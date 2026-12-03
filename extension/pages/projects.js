@@ -1,0 +1,564 @@
+(function (global) {
+  'use strict';
+
+  const DevBridge = (global.DevBridge = global.DevBridge || {});
+  DevBridge.Pages = DevBridge.Pages || {};
+
+  let searchQuery = '';
+  let statusFilter = 'ALL';
+
+  function openImportModal(navigate) {
+    const { el, closeModal, toast } = DevBridge.UI;
+    let nameVal = '';
+    let folderVal = '';
+    let descVal = '';
+    let langVal = '';
+    const errBox = el('div', { className: 'hidden' });
+
+    const nameInput = el('input', {
+      type: 'text',
+      className: 'input',
+      placeholder: 'e.g., My Portfolio Website',
+      onInput: (e) => {
+        nameVal = e.target.value;
+      }
+    });
+
+    const folderInput = el('input', {
+      type: 'text',
+      className: 'input',
+      placeholder: 'e.g., Projects/portfolio-site',
+      onInput: (e) => {
+        folderVal = e.target.value;
+      }
+    });
+
+    const langInput = el('input', {
+      type: 'text',
+      className: 'input',
+      placeholder: 'Optional (e.g., HTML, CSS, JavaScript)',
+      onInput: (e) => {
+        langVal = e.target.value;
+      }
+    });
+
+    const descInput = el('textarea', {
+      className: 'textarea',
+      placeholder: 'Briefly describe what this existing project does and what you want to improve.',
+      onInput: (e) => {
+        descVal = e.target.value;
+      }
+    });
+
+    DevBridge.UI.openModal({
+      title: 'Import Existing Project (Demo Reference)',
+      body: [
+        el('div', { className: 'alert alert-info' }, [
+          el('div', {
+            text: 'In Phase 1, the extension stores only your folder reference label. Actual local folder access is handled securely in Phase 2.'
+          })
+        ]),
+        errBox,
+        el('div', { className: 'form-field' }, [
+          el('label', { className: 'form-label', text: 'Project Name *' }),
+          nameInput
+        ]),
+        el('div', { className: 'form-field' }, [
+          el('label', { className: 'form-label', text: 'Project Folder Reference *' }),
+          folderInput
+        ]),
+        el('div', { className: 'form-field' }, [
+          el('label', { className: 'form-label', text: 'Technologies (optional)' }),
+          langInput
+        ]),
+        el('div', { className: 'form-field' }, [
+          el('label', { className: 'form-label', text: 'What would you like to improve? (optional)' }),
+          descInput
+        ])
+      ],
+      footerButtons: [
+        el('button', { type: 'button', className: 'btn btn-outline', onClick: closeModal }, 'Cancel'),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-primary',
+            onClick: async () => {
+              const check = DevBridge.Validation.validateImportProject({
+                name: nameVal,
+                folderRef: folderVal
+              });
+              if (!check.valid) {
+                errBox.className = 'alert alert-error';
+                errBox.textContent = Object.values(check.errors).join(' ');
+                return;
+              }
+              const res = await DevBridge.ProjectService.importProject({
+                name: nameVal,
+                folderRef: folderVal,
+                description: descVal,
+                languages: langVal
+              });
+              closeModal();
+              if (!res.ok) {
+                navigate(res.reason === 'TOKEN_LIMIT_REACHED' ? 'token-limit' : 'free-project-limit');
+                return;
+              }
+              toast('Existing project reference imported.', 'success');
+              navigate('project-workspace');
+            }
+          },
+          'Import Project'
+        )
+      ]
+    });
+  }
+
+  function parseDurationDraft(targetDuration) {
+    const raw = String(targetDuration || '').trim();
+    if (DevBridge.Config.TARGET_DURATIONS.includes(raw) && raw !== 'Custom duration') {
+      return { targetDuration: raw, customDuration: '90' };
+    }
+    const match = /^(\d+)\s+minutes/i.exec(raw);
+    if (match) {
+      return { targetDuration: 'Custom duration', customDuration: match[1] };
+    }
+    return { targetDuration: 'Let AI recommend', customDuration: '90' };
+  }
+
+  function openEditProjectModal(prj) {
+    const { el, clear, closeModal, toast } = DevBridge.UI;
+    const parsedDur = parseDurationDraft(prj.targetDuration);
+    const editData = {
+      name: prj.name || '',
+      folderRef: prj.folderRef || '',
+      description: prj.description || '',
+      features: prj.features || '',
+      projectType: prj.projectType || 'Website',
+      languages:
+        prj.languages && prj.languages !== 'Not specified (AI may suggest)' ? prj.languages : '',
+      targetDuration: parsedDur.targetDuration,
+      customDuration: parsedDur.customDuration,
+      instructions: prj.instructions && prj.instructions !== 'None provided' ? prj.instructions : ''
+    };
+
+    const errBanner = el('div', { className: 'hidden', role: 'alert' });
+    const customWrap = el('div', {
+      className: `form-field${editData.targetDuration === 'Custom duration' ? '' : ' hidden'}`
+    });
+
+    const customInput = el('input', {
+      id: 'edit-prj-custom-duration',
+      type: 'number',
+      min: '15',
+      max: '2400',
+      className: 'input',
+      value: editData.customDuration,
+      onInput: (e) => {
+        editData.customDuration = e.target.value;
+      }
+    });
+    customWrap.appendChild(el('label', { className: 'form-label', for: 'edit-prj-custom-duration', text: 'Custom Target (minutes) *' }));
+    customWrap.appendChild(customInput);
+
+    const nameInput = el('input', {
+      id: 'edit-prj-name',
+      type: 'text',
+      className: 'input',
+      value: editData.name,
+      onInput: (e) => {
+        editData.name = e.target.value;
+      }
+    });
+
+    const folderInput = el('input', {
+      id: 'edit-prj-folder',
+      type: 'text',
+      className: 'input',
+      value: editData.folderRef,
+      onInput: (e) => {
+        editData.folderRef = e.target.value;
+      }
+    });
+
+    const descInput = el('textarea', {
+      id: 'edit-prj-desc',
+      className: 'textarea',
+      value: editData.description,
+      onInput: (e) => {
+        editData.description = e.target.value;
+      }
+    });
+
+    const featuresInput = el('textarea', {
+      id: 'edit-prj-features',
+      className: 'textarea',
+      value: editData.features,
+      onInput: (e) => {
+        editData.features = e.target.value;
+      }
+    });
+
+    const typeSelect = el(
+      'select',
+      {
+        id: 'edit-prj-type',
+        className: 'select',
+        onChange: (e) => {
+          editData.projectType = e.target.value;
+        }
+      },
+      DevBridge.Config.PROJECT_TYPES.map((t) =>
+        el('option', { value: t, selected: editData.projectType === t, text: t })
+      )
+    );
+
+    const langInput = el('input', {
+      id: 'edit-prj-langs',
+      type: 'text',
+      className: 'input',
+      placeholder: 'Optional (e.g., HTML, CSS, JavaScript)',
+      value: editData.languages,
+      onInput: (e) => {
+        editData.languages = e.target.value;
+      }
+    });
+
+    const durSelect = el(
+      'select',
+      {
+        id: 'edit-prj-duration',
+        className: 'select',
+        onChange: (e) => {
+          editData.targetDuration = e.target.value;
+          customWrap.className = `form-field${editData.targetDuration === 'Custom duration' ? '' : ' hidden'}`;
+        }
+      },
+      DevBridge.Config.TARGET_DURATIONS.map((d) =>
+        el('option', { value: d, selected: editData.targetDuration === d, text: d })
+      )
+    );
+
+    const instrInput = el('textarea', {
+      id: 'edit-prj-instructions',
+      className: 'textarea',
+      placeholder: 'Optional preferences, colors, or special notes...',
+      value: editData.instructions,
+      onInput: (e) => {
+        editData.instructions = e.target.value;
+      }
+    });
+
+    DevBridge.UI.openModal({
+      title: `Edit Project — ${prj.name}`,
+      body: [
+        errBanner,
+        el('div', { className: 'form-field' }, [
+          el('label', { className: 'form-label', for: 'edit-prj-name', text: 'Project Name *' }),
+          nameInput
+        ]),
+        el('div', { className: 'form-field' }, [
+          el('label', { className: 'form-label', for: 'edit-prj-folder', text: 'Project Folder Reference *' }),
+          folderInput
+        ]),
+        el('div', { className: 'form-field' }, [
+          el('label', { className: 'form-label', for: 'edit-prj-desc', text: 'Project Description *' }),
+          descInput
+        ]),
+        el('div', { className: 'form-field' }, [
+          el('label', { className: 'form-label', for: 'edit-prj-features', text: 'Required Features *' }),
+          featuresInput
+        ]),
+        el('div', { className: 'grid grid-2' }, [
+          el('div', { className: 'form-field' }, [
+            el('label', { className: 'form-label', for: 'edit-prj-type', text: 'Project Type *' }),
+            typeSelect
+          ]),
+          el('div', { className: 'form-field' }, [
+            el('label', { className: 'form-label', for: 'edit-prj-langs', text: 'Preferred Languages (optional)' }),
+            langInput
+          ])
+        ]),
+        el('div', { className: 'grid grid-2' }, [
+          el('div', { className: 'form-field' }, [
+            el('label', { className: 'form-label', for: 'edit-prj-duration', text: 'Target Duration (Goal, Not Guarantee)' }),
+            durSelect
+          ]),
+          customWrap
+        ]),
+        el('div', { className: 'form-field' }, [
+          el('label', { className: 'form-label', for: 'edit-prj-instructions', text: 'Preferences & Additional Instructions (optional)' }),
+          instrInput
+        ])
+      ],
+      footerButtons: [
+        el('button', { type: 'button', className: 'btn btn-outline', onClick: closeModal }, 'Cancel'),
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'btn-save-edit-project',
+            className: 'btn btn-primary',
+            onClick: async () => {
+              const check = DevBridge.Validation.validateProjectStep1(editData);
+              if (!check.valid) {
+                clear(errBanner);
+                errBanner.className = 'alert alert-error';
+                errBanner.appendChild(el('div', { text: Object.values(check.errors).join(' ') }));
+                return;
+              }
+              await DevBridge.ProjectService.updateProject(prj.id, editData);
+              closeModal();
+              toast('Project details updated.', 'success');
+            }
+          },
+          'Save Changes'
+        )
+      ]
+    });
+  }
+
+  DevBridge.Pages.openEditProjectModal = openEditProjectModal;
+
+  DevBridge.Pages.Projects = function renderProjects(navigate) {
+    const { el, statusBadge, progressBar, formatDate, formatNumber, emptyState, confirmDialog, toast, banner } =
+      DevBridge.UI;
+    const s = DevBridge.State.get();
+    const planCfg = DevBridge.Config.PLANS[s.plan] || DevBridge.Config.PLANS.free;
+
+    const filtered = s.projects.filter((prj) => {
+      if (statusFilter === 'ACTIVE' && (prj.archived || prj.status === 'Completed')) return false;
+      if (statusFilter === 'ARCHIVED' && !prj.archived) return false;
+      if (statusFilter === 'COMPLETED' && prj.status !== 'Completed') return false;
+      if (searchQuery.trim()) {
+        const hay = `${prj.name} ${prj.description} ${prj.projectType} ${prj.folderRef}`.toLowerCase();
+        if (!hay.includes(searchQuery.trim().toLowerCase())) return false;
+      }
+      return true;
+    });
+
+    const usedAllowanceCount =
+      s.plan === 'premium' ? s.monthlyProjectsCreated || 0 : s.lifetimeProjectsCreated;
+    const allowanceBanner =
+      s.plan === 'free'
+        ? banner(
+            usedAllowanceCount >= planCfg.projectsLimit ? 'warning' : 'info',
+            `Free Plan Allowance: ${usedAllowanceCount} of ${planCfg.projectsLimit} lifetime project used`,
+            'Deleting or archiving a project does not reset your free trial project counter. You can continue existing projects anytime while tokens remain.',
+            usedAllowanceCount >= planCfg.projectsLimit
+              ? [
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn-primary btn-sm',
+                      onClick: () => navigate('upgrade')
+                    },
+                    'Upgrade to Premium'
+                  )
+                ]
+              : null
+          )
+        : banner(
+            usedAllowanceCount >= planCfg.projectsLimit ? 'warning' : 'info',
+            `Premium Monthly Allowance (Demo): ${usedAllowanceCount} of ${planCfg.projectsLimit} projects created this month`,
+            'Archiving or deleting a project does not restore your monthly project creation allowance.'
+          );
+
+    const controls = el('div', { className: 'card card-compact' }, [
+      el('div', { className: 'row-between' }, [
+        el('div', { className: 'row flex-1' }, [
+          el('input', {
+            type: 'search',
+            className: 'input filter-search',
+            value: searchQuery,
+            placeholder: 'Search projects by name, type, or folder...',
+            'aria-label': 'Search projects',
+            onInput: (e) => {
+              searchQuery = e.target.value;
+              DevBridge.Router.rerender();
+            }
+          }),
+          el(
+            'select',
+            {
+              className: 'select filter-select',
+              'aria-label': 'Filter projects by status',
+              value: statusFilter,
+              onChange: (e) => {
+                statusFilter = e.target.value;
+                DevBridge.Router.rerender();
+              }
+            },
+            [
+              el('option', { value: 'ALL', selected: statusFilter === 'ALL', text: 'All Statuses' }),
+              el('option', { value: 'ACTIVE', selected: statusFilter === 'ACTIVE', text: 'Active / Paused' }),
+              el('option', { value: 'COMPLETED', selected: statusFilter === 'COMPLETED', text: 'Completed' }),
+              el('option', { value: 'ARCHIVED', selected: statusFilter === 'ARCHIVED', text: 'Archived' })
+            ]
+          )
+        ]),
+        el('div', { className: 'row' }, [
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-outline',
+              onClick: () => openImportModal(navigate)
+            },
+            'Import Existing Project'
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-primary',
+              onClick: () => navigate('create-project')
+            },
+            'Create Project'
+          )
+        ])
+      ])
+    ]);
+
+    const listNode =
+      filtered.length === 0
+        ? emptyState(
+            s.projects.length === 0 ? 'No projects created yet' : 'No matching projects',
+            s.projects.length === 0
+              ? 'Create your first project in 3 easy steps or load a sample project to preview the workspace.'
+              : 'Try clearing your search or status filter.',
+            [
+              el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn btn-primary',
+                  onClick: () => navigate('create-project')
+                },
+                'Create Project'
+              )
+            ]
+          )
+        : el(
+            'div',
+            { className: 'grid grid-2' },
+            filtered.map((prj) =>
+              el('article', { className: 'card stack-sm' }, [
+                el('div', { className: 'row-between' }, [
+                  el('div', {}, [
+                    el('h2', { className: 'card-title', text: prj.name }),
+                    el('div', { className: 'card-subtitle', text: `${prj.projectType} · ${prj.folderRef}` })
+                  ]),
+                  statusBadge(prj.status)
+                ]),
+                el('p', { className: 'text-muted', text: prj.description }),
+                el('div', { className: 'usage-bar-row' }, [
+                  el('div', { className: 'row-between text-small' }, [
+                    el('span', { text: `Tasks: ${prj.completedTasks}/${prj.totalTasks} completed` }),
+                    el('strong', { text: `${prj.progress}%` })
+                  ]),
+                  progressBar(prj.progress)
+                ]),
+                el('div', { className: 'meta-list' }, [
+                  el('div', { className: 'meta-item' }, [
+                    el('div', { className: 'meta-label', text: 'Created' }),
+                    el('div', { className: 'meta-value', text: formatDate(prj.createdAt) })
+                  ]),
+                  el('div', { className: 'meta-item' }, [
+                    el('div', { className: 'meta-label', text: 'Last Updated' }),
+                    el('div', { className: 'meta-value', text: formatDate(prj.updatedAt) })
+                  ]),
+                  el('div', { className: 'meta-item' }, [
+                    el('div', { className: 'meta-label', text: 'Tokens Used' }),
+                    el('div', { className: 'meta-value', text: formatNumber(prj.tokensUsed) })
+                  ]),
+                  el('div', { className: 'meta-item' }, [
+                    el('div', { className: 'meta-label', text: 'Target Duration' }),
+                    el('div', { className: 'meta-value', text: prj.targetDuration })
+                  ])
+                ]),
+                el('div', { className: 'row' }, [
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn-primary btn-sm',
+                      onClick: async () => {
+                        await DevBridge.ProjectService.setActiveProject(prj.id);
+                        navigate('project-workspace');
+                      }
+                    },
+                    'Open Project'
+                  ),
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn-secondary btn-sm',
+                      onClick: async () => {
+                        await DevBridge.ProjectService.setActiveProject(prj.id);
+                        navigate('project-workspace');
+                      }
+                    },
+                    'Continue Project'
+                  ),
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn-outline btn-sm',
+                      dataset: { editProjectId: prj.id },
+                      onClick: () => openEditProjectModal(prj)
+                    },
+                    'Edit Project'
+                  ),
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn-outline btn-sm',
+                      onClick: async () => {
+                        await DevBridge.ProjectService.toggleArchive(prj.id);
+                        toast(prj.archived ? 'Project restored from archive.' : 'Project archived.');
+                      }
+                    },
+                    prj.archived ? 'Unarchive' : 'Archive'
+                  ),
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn-outline btn-sm',
+                      onClick: () =>
+                        confirmDialog({
+                          title: 'Delete demo project?',
+                          message: `Are you sure you want to delete "${prj.name}"? Note: Deleting a project does not reset your Free plan lifetime project counter.`,
+                          confirmLabel: 'Delete Project',
+                          confirmVariant: 'danger',
+                          onConfirm: async () => {
+                            await DevBridge.ProjectService.deleteProject(prj.id);
+                            toast('Project deleted from local demo storage.');
+                          }
+                        })
+                    },
+                    'Delete'
+                  )
+                ])
+              ])
+            )
+          );
+
+    return el('div', { className: 'stack' }, [
+      el('div', { className: 'page-header' }, [
+        el('div', {}, [
+          el('h1', { className: 'page-heading', text: 'My Projects' }),
+          el('p', { className: 'page-description', text: 'Manage all your software projects, review progress, or continue building.' })
+        ])
+      ]),
+      allowanceBanner,
+      controls,
+      listNode
+    ]);
+  };
+})(window);

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DevBridge AI 2.0 — Quick Status</title>
+  <link rel="stylesheet" href="css/variables.css">
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/layout.css">
+  <link rel="stylesheet" href="css/components.css">
+  <link rel="stylesheet" href="css/pages.css">
+  <link rel="stylesheet" href="css/responsive.css">
+</head>
+<body class="popup-body">
+  <div class="popup-shell" id="popup-root">
+    <header class="popup-header">
+      <div class="brand-lockup">
+        <img src="assets/images/devbridge-logo.svg" alt="DevBridge AI logo" class="brand-logo">
+        <div>
+          <div class="brand-name">DevBridge AI</div>
+          <div class="brand-subtitle">Phase 1 Frontend Preview</div>
+        </div>
+      </div>
+      <span class="badge badge-warning" id="popup-plan-badge">Free Plan</span>
+    </header>
+
+    <main class="popup-main" aria-live="polite">
+      <section class="card card-compact">
+        <div class="popup-status-row">
+          <span class="text-muted">Account</span>
+          <span class="badge badge-neutral" id="popup-auth-status">Checking...</span>
+        </div>
+        <div class="popup-status-row">
+          <span class="text-muted">ChatGPT</span>
+          <span class="badge badge-neutral" id="popup-chatgpt-status">Not Connected</span>
+        </div>
+        <div class="popup-status-row">
+          <span class="text-muted">Antigravity</span>
+          <span class="badge badge-neutral" id="popup-antigravity-status">Not Connected</span>
+        </div>
+      </section>
+
+      <section class="card card-compact">
+        <div class="card-header">
+          <div>
+            <h1 class="card-title" id="popup-project-title">No Active Project</h1>
+            <p class="card-subtitle" id="popup-project-subtitle">Open the workspace to create your first project.</p>
+          </div>
+          <span class="badge badge-neutral" id="popup-project-badge">Idle</span>
+        </div>
+        <div class="usage-bar-row">
+          <div class="row-between text-small">
+            <span class="text-muted">Development progress</span>
+            <strong id="popup-progress-label">0%</strong>
+          </div>
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="popup-progress-bar-wrap">
+            <div class="progress-fill" id="popup-progress-fill"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card card-compact">
+        <div class="row-between">
+          <div>
+            <div class="text-small text-muted">Remaining DevBridge Tokens</div>
+            <div class="card-title" id="popup-tokens-remaining">100,000</div>
+          </div>
+          <span class="text-small text-muted" id="popup-tokens-note">Trial allowance</span>
+        </div>
+      </section>
+
+      <div class="popup-actions">
+        <button type="button" class="btn btn-primary btn-block" id="btn-open-workspace">Open Workspace</button>
+        <button type="button" class="btn btn-secondary btn-block" id="btn-create-project">Create Project</button>
+        <button type="button" class="btn btn-outline btn-block" id="btn-upgrade-premium">Upgrade to Premium</button>
+      </div>
+    </main>
+
+    <footer class="popup-footer">
+      Phase 1 Demo UI — AI execution connects in Phase 2
+    </footer>
+  </div>
+
+  <script defer src="js/config.js"></script>
+  <script defer src="js/storage.js"></script>
+  <script defer src="demo/demo-data.js"></script>
+  <script defer src="js/state.js"></script>
+  <script defer src="js/ui.js"></script>
+  <script defer src="js/popup.js"></script>
+</body>
+</html>
+

@@ -1,0 +1,564 @@
+(function (global) {
+  'use strict';
+
+  const DevBridge = (global.DevBridge = global.DevBridge || {});
+  DevBridge.Pages = DevBridge.Pages || {};
+
+  let openHelpTopicId = 'chatgpt-not-connected';
+  let diagResults = null;
+  let bugDraft = { topic: 'ChatGPT not connected', summary: '', details: '' };
+  let bugErrors = {};
+
+  DevBridge.Pages.Settings = function renderSettings(navigate) {
+    const { el, banner, confirmDialog, downloadTextFile, toast } = DevBridge.UI;
+    const s = DevBridge.State.get();
+
+    const profileNameInput = el('input', {
+      id: 'set-profile-name',
+      type: 'text',
+      className: 'input',
+      value: s.settings.profileName
+    });
+
+    const roleInput = el('input', {
+      id: 'set-role-label',
+      type: 'text',
+      className: 'input',
+      value: s.settings.roleLabel
+    });
+
+    return el('div', { className: 'stack' }, [
+      el('div', { className: 'page-header' }, [
+        el('div', {}, [
+          el('h1', { className: 'page-heading', text: 'Settings' }),
+          el('p', { className: 'page-description', text: 'Manage your profile, preferences, local demo data export, and sign-out options.' })
+        ])
+      ]),
+
+      el('div', { className: 'grid grid-2' }, [
+        el('section', { className: 'card stack' }, [
+          el('h2', { className: 'card-title', text: 'Account & Profile Information' }),
+          el('div', { className: 'meta-item' }, [
+            el('div', { className: 'meta-label', text: 'Account Status' }),
+            el('div', { className: 'meta-value', text: `Preview Mode (${s.auth.email})` })
+          ]),
+          el('div', { className: 'form-field' }, [
+            el('label', { className: 'form-label', for: 'set-profile-name', text: 'Display Name' }),
+            profileNameInput
+          ]),
+          el('div', { className: 'form-field' }, [
+            el('label', { className: 'form-label', for: 'set-role-label', text: 'Builder Label' }),
+            roleInput
+          ]),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-primary btn-sm',
+              onClick: async () => {
+                await DevBridge.State.update((draft) => {
+                  draft.settings.profileName = profileNameInput.value.trim() || 'Preview User';
+                  draft.settings.roleLabel = roleInput.value.trim() || 'Beginner Builder (Demo)';
+                  draft.auth.displayName = draft.settings.profileName;
+                });
+                toast('Profile preferences saved locally.', 'success');
+              }
+            },
+            'Save Profile Preferences'
+          )
+        ]),
+
+        el('section', { className: 'card stack' }, [
+          el('h2', { className: 'card-title', text: 'Notifications & Appearance' }),
+          el('label', { className: 'checkbox-row' }, [
+            el('input', {
+              type: 'checkbox',
+              checked: Boolean(s.settings.notifications.taskAlerts),
+              onChange: async (e) => {
+                await DevBridge.State.update((d) => {
+                  d.settings.notifications.taskAlerts = e.target.checked;
+                });
+              }
+            }),
+            el('span', { text: 'Show alerts when tasks fail or finish' })
+          ]),
+          el('label', { className: 'checkbox-row' }, [
+            el('input', {
+              type: 'checkbox',
+              checked: Boolean(s.settings.notifications.approvalAlerts),
+              onChange: async (e) => {
+                await DevBridge.State.update((d) => {
+                  d.settings.notifications.approvalAlerts = e.target.checked;
+                });
+              }
+            }),
+            el('span', { text: 'Highlight pending AI approval requests' })
+          ]),
+          el('label', { className: 'checkbox-row' }, [
+            el('input', {
+              type: 'checkbox',
+              checked: Boolean(s.settings.notifications.tokenWarnings),
+              onChange: async (e) => {
+                await DevBridge.State.update((d) => {
+                  d.settings.notifications.tokenWarnings = e.target.checked;
+                });
+              }
+            }),
+            el('span', { text: 'Warn when DevBridge tokens drop below 20%' })
+          ]),
+          el('label', { className: 'checkbox-row' }, [
+            el('input', {
+              type: 'checkbox',
+              checked: Boolean(s.settings.appearance.reducedMotion),
+              onChange: async (e) => {
+                await DevBridge.State.update((d) => {
+                  d.settings.appearance.reducedMotion = e.target.checked;
+                });
+              }
+            }),
+            el('span', { text: 'Reduce animations and visual transitions' })
+          ])
+        ]),
+
+        el('section', { className: 'card stack' }, [
+          el('h2', { className: 'card-title', text: 'Default Project Preferences' }),
+          el('div', { className: 'form-field' }, [
+            el('label', { className: 'form-label', for: 'def-type', text: 'Default Project Type' }),
+            el(
+              'select',
+              {
+                id: 'def-type',
+                className: 'select',
+                onChange: async (e) => {
+                  await DevBridge.State.update((d) => {
+                    d.settings.defaults.projectType = e.target.value;
+                  });
+                  toast('Default project type saved.');
+                }
+              },
+              DevBridge.Config.PROJECT_TYPES.map((t) =>
+                el('option', { value: t, selected: s.settings.defaults.projectType === t, text: t })
+              )
+            )
+          ]),
+          el('div', { className: 'form-field' }, [
+            el('label', { className: 'form-label', for: 'def-dur', text: 'Default Target Duration' }),
+            el(
+              'select',
+              {
+                id: 'def-dur',
+                className: 'select',
+                onChange: async (e) => {
+                  await DevBridge.State.update((d) => {
+                    d.settings.defaults.duration = e.target.value;
+                  });
+                  toast('Default target duration saved.');
+                }
+              },
+              DevBridge.Config.TARGET_DURATIONS.map((d) =>
+                el('option', { value: d, selected: s.settings.defaults.duration === d, text: d })
+              )
+            )
+          ])
+        ]),
+
+        el('section', { className: 'card stack' }, [
+          el('h2', { className: 'card-title', text: 'Privacy, Data Export & Demo Controls' }),
+          banner('info', 'Local-Only Demo Storage', 'Only non-sensitive demo preferences and sample projects are kept in local browser storage.'),
+          el('div', { className: 'row' }, [
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn-outline btn-sm',
+                onClick: () => {
+                  downloadTextFile(
+                    'devbridge-phase1-demo-export.json',
+                    JSON.stringify(DevBridge.State.get(), null, 2),
+                    'application/json'
+                  );
+                  toast('Exported local demo workspace JSON.', 'success');
+                }
+              },
+              'Export My Data'
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn-outline btn-sm',
+                onClick: async () => {
+                  await DevBridge.State.resetDemoData();
+                  toast('Demo data reset.');
+                }
+              },
+              'Reset Demo Data'
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn-secondary btn-sm',
+                onClick: async () => {
+                  await DevBridge.AuthService.signOut();
+                  navigate('login');
+                }
+              },
+              'Sign Out'
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn-danger btn-sm',
+                onClick: () =>
+                  confirmDialog({
+                    title: 'Request Account Deletion?',
+                    message: 'In Phase 1, this clears your local demo workspace and returns to the login screen. Backend account deletion will be wired in Phase 2.',
+                    confirmLabel: 'Clear & Delete Demo Data',
+                    confirmVariant: 'danger',
+                    onConfirm: async () => {
+                      const res = await DevBridge.AuthService.requestAccountDeletion();
+                      toast(res.message);
+                      navigate('login');
+                    }
+                  })
+              },
+              'Request Account Deletion'
+            )
+          ])
+        ])
+      ])
+    ]);
+  };
+
+  DevBridge.Pages.Help = function renderHelp(navigate) {
+    const { el, banner, statusBadge, downloadTextFile, toast } = DevBridge.UI;
+
+    const runRealDiagnostics = () => {
+      const s = DevBridge.State.get();
+      const online = typeof navigator !== 'undefined' ? navigator.onLine : false;
+      const extStorage = DevBridge.Storage.isChromeExtensionStorage();
+      diagResults = [
+        {
+          check: 'Browser Internet Status',
+          status: online ? 'Online' : 'Offline',
+          variant: online ? 'success' : 'error',
+          detail: online
+            ? 'navigator.onLine reports an active network connection.'
+            : 'Device reports offline. Check Wi-Fi or Ethernet.'
+        },
+        {
+          check: 'Storage Backend',
+          status: extStorage ? 'Chrome Extension Storage' : 'Browser LocalStorage Fallback',
+          variant: 'primary',
+          detail: extStorage
+            ? 'Using chrome.storage.local for non-sensitive demo preferences.'
+            : 'Running outside unpacked extension context; using localStorage fallback.'
+        },
+        {
+          check: 'ChatGPT MCP Bridge',
+          status: s.connections.chatgpt.status,
+          variant: 'warning',
+          detail: 'Phase 2 integration pending — live AI link not active yet.'
+        },
+        {
+          check: 'Antigravity MCP Bridge',
+          status: s.connections.antigravity.status,
+          variant: 'warning',
+          detail: 'Phase 2 integration pending — live AI link not active yet.'
+        }
+      ];
+      DevBridge.Router.rerender();
+    };
+
+    return el('div', { className: 'stack' }, [
+      el('div', { className: 'page-header' }, [
+        el('div', {}, [
+          el('h1', { className: 'page-heading', text: 'Help & Recovery' }),
+          el('p', { className: 'page-description', text: 'Simple answers when something stops, fails, or disconnects.' })
+        ]),
+        el('div', { className: 'page-actions' }, [
+          el('button', { type: 'button', className: 'btn btn-primary', onClick: runRealDiagnostics }, 'Run Diagnostic Check')
+        ])
+      ]),
+
+      diagResults
+        ? el('section', { className: 'card stack-sm' }, [
+            el('div', { className: 'row-between' }, [
+              el('h2', { className: 'card-title', text: 'Live Browser & Extension Diagnostics' }),
+              el('button', { type: 'button', className: 'btn btn-outline btn-sm', onClick: runRealDiagnostics }, 'Re-check')
+            ]),
+            el(
+              'div',
+              { className: 'stack-sm' },
+              diagResults.map((r) =>
+                el('div', { className: 'meta-item row-between' }, [
+                  el('div', {}, [
+                    el('strong', { text: r.check }),
+                    el('div', { className: 'text-small text-muted', text: r.detail })
+                  ]),
+                  statusBadge(r.status, r.variant)
+                ])
+              )
+            )
+          ])
+        : banner('info', 'No fabricated diagnostics', 'Click "Run Diagnostic Check" to inspect your actual browser connectivity, storage mode, and Phase 1 bridge states.'),
+
+      el('section', { className: 'stack-sm' }, [
+        el('h2', { className: 'card-title', text: 'Common Troubleshooting Topics' }),
+        ...DevBridge.Config.HELP_TOPICS.map((topic) => {
+          const isOpen = openHelpTopicId === topic.id;
+          return el('article', { className: 'accordion-item' }, [
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'accordion-trigger',
+                'aria-expanded': isOpen ? 'true' : 'false',
+                onClick: () => {
+                  openHelpTopicId = isOpen ? null : topic.id;
+                  DevBridge.Router.rerender();
+                }
+              },
+              [
+                el('span', { text: topic.title }),
+                el('span', { className: 'badge badge-neutral', text: isOpen ? 'Hide' : 'Open' })
+              ]
+            ),
+            isOpen
+              ? el('div', { className: 'accordion-body stack-sm' }, [
+                  el('p', { className: 'text-muted', text: topic.summary }),
+                  el('ol', {}, topic.steps.map((st) => el('li', { text: st }))),
+                  el('div', { className: 'row' }, [
+                    el('button', { type: 'button', className: 'btn btn-outline btn-sm', onClick: () => navigate('connections') }, 'Check Connections'),
+                    el('button', { type: 'button', className: 'btn btn-outline btn-sm', onClick: () => navigate('projects') }, 'Restore Project Session')
+                  ])
+                ])
+              : null
+          ]);
+        })
+      ]),
+
+      el(
+        'form',
+        {
+          className: 'card stack',
+          noValidate: true,
+          onSubmit: (e) => {
+            e.preventDefault();
+            const check = DevBridge.Validation.validateBugReport(bugDraft);
+            if (!check.valid) {
+              bugErrors = check.errors;
+              DevBridge.Router.rerender();
+              return;
+            }
+            bugErrors = {};
+            const payload = {
+              submittedIn: 'Phase 1 Local Demo',
+              createdAt: new Date().toISOString(),
+              topic: bugDraft.topic,
+              summary: bugDraft.summary,
+              details: bugDraft.details
+            };
+            downloadTextFile('devbridge-bug-report.json', JSON.stringify(payload, null, 2), 'application/json');
+            toast('Bug report saved locally as JSON (no server configured in Phase 1).', 'success');
+            bugDraft = { topic: 'ChatGPT not connected', summary: '', details: '' };
+            DevBridge.Router.rerender();
+          }
+        },
+        [
+          el('h2', { className: 'card-title', text: 'Report a Problem' }),
+          el('div', { className: 'form-field' }, [
+            el('label', { className: 'form-label', for: 'bug-topic', text: 'Topic *' }),
+            el(
+              'select',
+              {
+                id: 'bug-topic',
+                className: 'select',
+                onChange: (e) => {
+                  bugDraft.topic = e.target.value;
+                }
+              },
+              DevBridge.Config.HELP_TOPICS.map((t) =>
+                el('option', { value: t.title, selected: bugDraft.topic === t.title, text: t.title })
+              )
+            )
+          ]),
+          el('div', { className: 'form-field' }, [
+            el('label', { className: 'form-label', for: 'bug-summary', text: 'What happened? *' }),
+            el('textarea', {
+              id: 'bug-summary',
+              className: `textarea${bugErrors.summary ? ' is-invalid' : ''}`,
+              placeholder: 'Describe what you clicked and what went wrong...',
+              value: bugDraft.summary,
+              onInput: (e) => {
+                bugDraft.summary = e.target.value;
+              }
+            }),
+            bugErrors.summary ? el('div', { className: 'form-error', text: bugErrors.summary }) : null
+          ]),
+          el('div', { className: 'row' }, [
+            el('button', { type: 'submit', className: 'btn btn-primary' }, 'Export Bug Report Locally')
+          ])
+        ]
+      )
+    ]);
+  };
+
+  DevBridge.Pages.DeliveryReport = function renderDeliveryReport(navigate) {
+    const { el, banner, formatNumber, emptyState, downloadTextFile, closeModal, toast } = DevBridge.UI;
+    const s = DevBridge.State.get();
+    const project = s.projects.find((p) => p.id === s.activeProjectId) || s.projects[0] || null;
+
+    if (!project) {
+      return el('div', { className: 'stack' }, [
+        el('div', { className: 'page-header' }, [
+          el('h1', { className: 'page-heading', text: 'Final Project Delivery Report' })
+        ]),
+        emptyState(
+          'No project selected for delivery report',
+          'Create or select a project to inspect its delivery summary.',
+          [el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('projects') }, 'Go to My Projects')]
+        )
+      ]);
+    }
+
+    const projectTasks = s.tasks.filter((t) => t.projectId === project.id);
+    const completed = projectTasks.filter((t) => t.status === 'Completed');
+    const incomplete = projectTasks.filter((t) => t.status !== 'Completed');
+    const rpt = s.reports.find((r) => r.projectId === project.id);
+
+    const reportText = [
+      `Final Project Delivery Report — ${project.name}`,
+      `Status: ${project.status}`,
+      `Requirements: ${project.description}`,
+      `Features: ${project.features}`,
+      `Technologies: ${project.languages}`,
+      `Completed Tasks: ${completed.length}`,
+      `Incomplete Tasks: ${incomplete.length}`,
+      `Development Duration: ${project.elapsedMinutes} min (Target: ${project.targetDuration})`,
+      `Tokens Consumed: ${project.tokensUsed}`,
+      'Note: Phase 1 UI preview — actual project completion requires verified acceptance tests.'
+    ].join('\n');
+
+    return el('div', { className: 'stack' }, [
+      el('div', { className: 'page-header' }, [
+        el('div', {}, [
+          el('h1', { className: 'page-heading', text: 'Final Project Delivery Report' }),
+          el('p', { className: 'page-description', text: project.name })
+        ]),
+        el('div', { className: 'page-actions' }, [
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-primary',
+              onClick: () => {
+                downloadTextFile(`${project.id}-delivery-report.txt`, reportText, 'text/plain');
+                toast('Final delivery report exported locally.', 'success');
+              }
+            },
+            'Export Report'
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-outline',
+              onClick: () =>
+                DevBridge.UI.openModal({
+                  title: 'Project Folder Reference',
+                  body: [
+                    el('p', { text: `Configured reference: ${project.folderRef}` }),
+                    el('p', {
+                      className: 'text-muted',
+                      text: 'Browser extensions cannot open native OS file explorer folders without local integration permissions. Local folder authorization is planned for Phase 2.'
+                    })
+                  ],
+                  footerButtons: [el('button', { type: 'button', className: 'btn btn-primary', onClick: closeModal }, 'Close')]
+                })
+            },
+            'Open Project Folder'
+          ),
+          el('button', { type: 'button', className: 'btn btn-outline', onClick: () => navigate('project-workspace') }, 'View Project'),
+          el('button', { type: 'button', className: 'btn btn-secondary', onClick: () => navigate('activity-reports') }, 'Review Completion')
+        ])
+      ]),
+
+      banner(
+        'warning',
+        'Verification Gate',
+        'Actual project completion depends on verified acceptance tests and implementation evidence. Unverified Phase 1 projects cannot be marked genuinely complete.'
+      ),
+
+      el('div', { className: 'grid grid-2' }, [
+        el('section', { className: 'card stack-sm' }, [
+          el('h2', { className: 'card-title', text: 'Requirements & Features' }),
+          el('p', { text: project.description }),
+          el('div', { className: 'meta-item' }, [
+            el('div', { className: 'meta-label', text: 'Requested Features' }),
+            el('div', { className: 'meta-value', text: project.features })
+          ]),
+          el('div', { className: 'meta-item' }, [
+            el('div', { className: 'meta-label', text: 'Technologies Used' }),
+            el('div', { className: 'meta-value', text: project.languages })
+          ])
+        ]),
+        el('section', { className: 'card stack-sm' }, [
+          el('h2', { className: 'card-title', text: 'Effort & Usage Summary' }),
+          el('div', { className: 'meta-list' }, [
+            el('div', { className: 'meta-item' }, [
+              el('div', { className: 'meta-label', text: 'Development Duration' }),
+              el('div', { className: 'meta-value', text: `${project.elapsedMinutes} min (Target: ${project.targetDuration})` })
+            ]),
+            el('div', { className: 'meta-item' }, [
+              el('div', { className: 'meta-label', text: 'Tokens Consumed' }),
+              el('div', { className: 'meta-value', text: formatNumber(project.tokensUsed) })
+            ])
+          ]),
+          el('div', { className: 'meta-item' }, [
+            el('div', { className: 'meta-label', text: 'Testing Results' }),
+            el('div', {
+              className: 'meta-value',
+              text: rpt ? `${rpt.passedTests} passed, ${rpt.failedTests} failed (${rpt.testEvidence})` : 'No tests run yet in Phase 1.'
+            })
+          ])
+        ]),
+        el('section', { className: 'card stack-sm' }, [
+          el('h2', { className: 'card-title', text: `Completed Features (${completed.length})` }),
+          completed.length
+            ? el('ul', {}, completed.map((t) => el('li', { text: `${t.id}: ${t.title}` })))
+            : el('p', { className: 'text-muted', text: 'No completed tasks yet.' }),
+          el('h3', { className: 'card-title mt-4', text: `Incomplete Features (${incomplete.length})` }),
+          incomplete.length
+            ? el('ul', {}, incomplete.map((t) => el('li', { text: `${t.id}: ${t.title} (${t.status})` })))
+            : el('p', { className: 'text-muted', text: 'None remaining.' })
+        ]),
+        el('section', { className: 'card stack-sm' }, [
+          el('h2', { className: 'card-title', text: 'Modified Files, Setup & Limitations' }),
+          el('div', { className: 'meta-item' }, [
+            el('div', { className: 'meta-label', text: 'Modified Files' }),
+            el('div', {
+              className: 'meta-value mono text-small',
+              text: rpt && rpt.modifiedFiles ? rpt.modifiedFiles.join(', ') : 'No local files modified in Phase 1'
+            })
+          ]),
+          el('div', { className: 'meta-item' }, [
+            el('div', { className: 'meta-label', text: 'Installation & How to Run' }),
+            el('div', { className: 'meta-value text-small', text: 'Follow generated project README instructions once Antigravity builds files in Phase 2.' })
+          ]),
+          el('div', { className: 'meta-item' }, [
+            el('div', { className: 'meta-label', text: 'Database Setup Instructions' }),
+            el('div', { className: 'meta-value text-small', text: 'If database tables are needed, Google Antigravity configures Supabase through its supported integration.' })
+          ]),
+          el('div', { className: 'meta-item' }, [
+            el('div', { className: 'meta-label', text: 'Known Limitations' }),
+            el('div', { className: 'meta-value text-small', text: 'Phase 1 Frontend Preview only; live AI code execution and test runs connect in Phase 2.' })
+          ])
+        ])
+      ])
+    ]);
+  };
+})(window);
+

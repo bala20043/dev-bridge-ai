@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DevBridge AI 2.0 — Workspace</title>
+  <link rel="stylesheet" href="css/variables.css">
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/layout.css">
+  <link rel="stylesheet" href="css/components.css">
+  <link rel="stylesheet" href="css/pages.css">
+  <link rel="stylesheet" href="css/responsive.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
+
+  <div id="app-root"></div>
+  <div id="modal-root" aria-live="polite"></div>
+  <div id="toast-root" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Core Config & Persistence -->
+  <script defer src="js/config.js"></script>
+  <script defer src="js/storage.js"></script>
+  <script defer src="demo/demo-data.js"></script>
+  <script defer src="js/validation.js"></script>
+  <script defer src="js/state.js"></script>
+
+  <!-- Service Interfaces (Phase 2 backend-ready) -->
+  <script defer src="js/services/auth-service.js"></script>
+  <script defer src="js/services/project-service.js"></script>
+  <script defer src="js/services/task-service.js"></script>
+  <script defer src="js/services/connection-service.js"></script>
+  <script defer src="js/services/token-service.js"></script>
+  <script defer src="js/services/payment-service.js"></script>
+
+  <!-- UI & Components -->
+  <script defer src="js/ui.js"></script>
+  <script defer src="components/sidebar.js"></script>
+  <script defer src="components/header.js"></script>
+
+  <!-- Page Renderers -->
+  <script defer src="pages/login.js"></script>
+  <script defer src="pages/home.js"></script>
+  <script defer src="pages/projects.js"></script>
+  <script defer src="pages/create-project.js"></script>
+  <script defer src="pages/project-workspace.js"></script>
+  <script defer src="pages/tasks.js"></script>
+  <script defer src="pages/activity-reports.js"></script>
+  <script defer src="pages/project-memory.js"></script>
+  <script defer src="pages/approvals.js"></script>
+  <script defer src="pages/connections.js"></script>
+  <script defer src="pages/usage-upgrade.js"></script>
+  <script defer src="pages/payment.js"></script>
+  <script defer src="pages/settings-help.js"></script>
+
+  <!-- Router & Entry -->
+  <script defer src="js/router.js"></script>
+  <script defer src="js/app.js"></script>
+</body>
+</html>
+
