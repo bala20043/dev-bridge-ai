@@ -1,0 +1,15 @@
+{
+  "name": "devbridge-chatgpt-gate-test",
+  "version": "0.1.1",
+  "description": "Isolated Step 2.5 compatibility gate plugin for ChatGPT Desktop (chatgpt role).",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "4.6.7"
+  }
+}
+

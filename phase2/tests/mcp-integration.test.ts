@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { SERVICE_VERSION } from '../src/common/config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PHASE2_ROOT = path.resolve(__dirname, '../..');
@@ -52,12 +55,14 @@ test('ChatGPT role initializes in modern mode, lists only devbridge_ping, execut
   assert.equal(era, 'modern');
   assert.ok(negotiatedVersion, 'Expected negotiated protocol version');
   assert.equal(serverVersion?.name, 'devbridge-mcp-test-chatgpt');
-  assert.equal(serverVersion?.version, '0.1.0');
+  assert.equal(serverVersion?.version, SERVICE_VERSION);
   assert.ok(serverCapabilities?.tools, 'Server must advertise tools capability');
 
   const toolsList = await client.listTools();
-  assert.equal(toolsList.tools.length, 1, 'Step 2.2 must expose only devbridge_ping');
-  assert.equal(toolsList.tools[0].name, 'devbridge_ping');
+  assert.deepEqual(
+    toolsList.tools.map((t) => t.name),
+    ['devbridge_ping', 'gate_write_challenge', 'gate_read_response']
+  );
 
   const pingRes = await client.callTool({
     name: 'devbridge_ping',
@@ -70,7 +75,7 @@ test('ChatGPT role initializes in modern mode, lists only devbridge_ping, execut
 
   assert.equal(payload.ok, true);
   assert.equal(payload.service, 'devbridge-mcp-test');
-  assert.equal(payload.version, '0.1.0');
+  assert.equal(payload.version, SERVICE_VERSION);
   assert.equal(payload.role, 'chatgpt');
   assert.equal(payload.echo_note, 'chatgpt-modern-check');
   assert.match(payload.session_id, UUID_REGEX);
@@ -133,12 +138,12 @@ test('Antigravity role supports legacy 2025-era protocol negotiation and execute
   assert.equal(era, 'legacy');
   assert.equal(negotiatedVersion, '2025-11-25');
   assert.equal(serverVersion?.name, 'devbridge-mcp-test-antigravity');
-  assert.equal(serverVersion?.version, '0.1.0');
+  assert.equal(serverVersion?.version, SERVICE_VERSION);
 
   const toolsList = await client.listTools();
   assert.deepEqual(
     toolsList.tools.map((t) => t.name),
-    ['devbridge_ping']
+    ['devbridge_ping', 'gate_read_challenge', 'gate_write_response']
   );
 
   const pingRes = await client.callTool({
@@ -204,4 +209,48 @@ test('Server handles malformed stdin input and stdin-end graceful shutdown clean
   assert.equal(code, 0, `Expected clean exit 0 on stdin end, got ${code}`);
   assert.equal(stdoutData.trim(), '', 'Malformed stdin must not pollute stdout with non-protocol logs');
   assert.ok(stderrData.includes('mcp_server_closed'));
+});
+
+test('Two independent stdio role processes exchange gate challenge across isolated shared store', async () => {
+  const tempStore = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-mcp-gate-'));
+  const childEnv = { ...process.env, DEVBRIDGE_STORE_DIR: tempStore };
+
+  const chatgpt = new Client({ name: 'sim-chatgpt', version: '0.1.1' });
+  const agy = new Client({ name: 'sim-agy', version: '0.1.1' });
+
+  try {
+    await chatgpt.connect(
+      new StdioClientTransport({ command: process.execPath, args: [CHATGPT_ENTRY], env: childEnv, stderr: 'pipe' })
+    );
+    await agy.connect(
+      new StdioClientTransport({ command: process.execPath, args: [ANTIGRAVITY_ENTRY], env: childEnv, stderr: 'pipe' })
+    );
+
+    const wRes = await chatgpt.callTool({ name: 'gate_write_challenge', arguments: { label: 'mcp-cross-proc' } });
+    const wJson = JSON.parse((wRes.content[0] as { text: string }).text);
+    assert.equal(wJson.ok, true);
+
+    const rRes = await agy.callTool({ name: 'gate_read_challenge', arguments: {} });
+    const rJson = JSON.parse((rRes.content[0] as { text: string }).text);
+    assert.equal(rJson.ok, true);
+    assert.equal(rJson.challenge_id, wJson.challenge_id);
+    assert.equal(rJson.challenge_nonce, wJson.challenge_nonce);
+
+    const respRes = await agy.callTool({
+      name: 'gate_write_response',
+      arguments: { expected_challenge_id: rJson.challenge_id }
+    });
+    const respJson = JSON.parse((respRes.content[0] as { text: string }).text);
+    assert.equal(respJson.ok, true);
+
+    const verifyRes = await chatgpt.callTool({ name: 'gate_read_response', arguments: {} });
+    const verifyJson = JSON.parse((verifyRes.content[0] as { text: string }).text);
+    assert.equal(verifyJson.ok, true);
+    assert.equal(verifyJson.gate_verified, true);
+    assert.equal(verifyJson.response.response_nonce, respJson.response_nonce);
+  } finally {
+    await chatgpt.close().catch(() => {});
+    await agy.close().catch(() => {});
+    fs.rmSync(tempStore, { recursive: true, force: true });
+  }
 });

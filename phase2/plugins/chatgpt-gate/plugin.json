@@ -1,0 +1,37 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "devbridge-chatgpt-gate-test",
+  "version": "0.1.1",
+  "description": "Isolated Step 2.5 compatibility gate plugin for ChatGPT Desktop exposing devbridge_ping, gate_write_challenge, and gate_read_response.",
+  "author": {
+    "name": "DevBridge AI"
+  },
+  "keywords": [
+    "devbridge",
+    "mcp",
+    "compatibility-gate",
+    "stdio"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "DevBridge Compatibility Test",
+        "shortDescription": "Shared-store gate probe",
+        "longDescription": "Isolated diagnostic plugin for DevBridge AI 2.0 Step 2.5 shared-storage compatibility testing (chatgpt role). Exposes devbridge_ping, gate_write_challenge, and gate_read_response.",
+        "developerName": "DevBridge AI",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Read",
+          "Diagnostics"
+        ],
+        "defaultPrompt": [
+          "Invoke devbridge_ping with note GATE_CHATGPT_011 and gate_write_challenge with label COMPAT_GATE_HOST_CHECK."
+        ],
+        "brandColor": "#244FC5",
+        "composerIcon": "./assets/logo.svg",
+        "logo": "./assets/logo.svg"
+      }
+    }
+  }
+}
+

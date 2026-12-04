@@ -3,7 +3,29 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 import { DevBridgeRole, SERVICE_NAME, SERVICE_VERSION } from '../common/config.js';
 import { createStderrLogger, type StderrLogger } from '../common/logger.js';
+import {
+  gateReadChallenge,
+  gateReadChallengeInputSchema,
+  gateReadResponse,
+  gateReadResponseInputSchema,
+  gateWriteChallenge,
+  gateWriteChallengeInputSchema,
+  gateWriteResponse,
+  gateWriteResponseInputSchema
+} from '../diagnostics/gate-service.js';
 import { buildPingPayload, pingInputSchema, pingOutputSchema } from './ping-tool.js';
+
+function jsonToolResult<T extends Record<string, unknown>>(payload: T) {
+  return {
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify(payload)
+      }
+    ],
+    structuredContent: payload
+  };
+}
 
 export function createDevBridgeMcpServer(
   role: DevBridgeRole,
@@ -19,7 +41,10 @@ export function createDevBridgeMcpServer(
       capabilities: {
         tools: {}
       },
-      instructions: `DevBridge Phase 2 minimal MCP test server running in "${role}" role. Only read-only tool devbridge_ping is active in Step 2.2.`
+      instructions:
+        role === 'chatgpt'
+          ? 'DevBridge Phase 2 MCP server running in "chatgpt" role (Step 2.5 compatibility gate). Exposes devbridge_ping, gate_write_challenge, and gate_read_response.'
+          : 'DevBridge Phase 2 MCP server running in "antigravity" role (Step 2.5 compatibility gate). Exposes devbridge_ping, gate_read_challenge, and gate_write_response.'
     }
   );
 
@@ -44,17 +69,113 @@ export function createDevBridgeMcpServer(
         session_id: sessionId,
         has_note: Boolean(payload.echo_note)
       });
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(payload)
-          }
-        ],
-        structuredContent: payload
-      };
+      return jsonToolResult(payload);
     }
   );
+
+  if (role === 'chatgpt') {
+    server.registerTool(
+      'gate_write_challenge',
+      {
+        title: 'Write Shared-Store Gate Challenge',
+        description:
+          'Generate a random non-sensitive challenge and write it atomically to the shared local DevBridge store.',
+        inputSchema: gateWriteChallengeInputSchema,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: false
+        }
+      },
+      async (args) => {
+        const result = gateWriteChallenge(role, args);
+        logger.info('tool_gate_write_challenge_executed', {
+          role,
+          ok: result.ok,
+          stage: result.stage
+        });
+        return jsonToolResult(result);
+      }
+    );
+
+    server.registerTool(
+      'gate_read_response',
+      {
+        title: 'Read Shared-Store Gate Response',
+        description:
+          'Read the Antigravity challenge response record from the shared local DevBridge store.',
+        inputSchema: gateReadResponseInputSchema,
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false
+        }
+      },
+      async () => {
+        const result = gateReadResponse(role);
+        logger.info('tool_gate_read_response_executed', {
+          role,
+          ok: result.ok,
+          stage: result.stage
+        });
+        return jsonToolResult(result);
+      }
+    );
+  }
+
+  if (role === 'antigravity') {
+    server.registerTool(
+      'gate_read_challenge',
+      {
+        title: 'Read Shared-Store Gate Challenge',
+        description:
+          'Read the active ChatGPT compatibility gate challenge from the shared local DevBridge store.',
+        inputSchema: gateReadChallengeInputSchema,
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false
+        }
+      },
+      async () => {
+        const result = gateReadChallenge(role);
+        logger.info('tool_gate_read_challenge_executed', {
+          role,
+          ok: result.ok,
+          stage: result.stage
+        });
+        return jsonToolResult(result);
+      }
+    );
+
+    server.registerTool(
+      'gate_write_response',
+      {
+        title: 'Write Shared-Store Gate Response',
+        description:
+          'Verify the active ChatGPT gate challenge and atomically write a random Antigravity response challenge.',
+        inputSchema: gateWriteResponseInputSchema,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: false
+        }
+      },
+      async (args) => {
+        const result = gateWriteResponse(role, args);
+        logger.info('tool_gate_write_response_executed', {
+          role,
+          ok: result.ok,
+          stage: result.stage
+        });
+        return jsonToolResult(result);
+      }
+    );
+  }
 
   return server;
 }

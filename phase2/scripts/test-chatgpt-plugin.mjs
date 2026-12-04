@@ -150,6 +150,7 @@ const packageStats = getDirStats(SOURCE_PLUGIN_DIR);
 // 5. Copy isolated plugin to TEMP outside repo to verify zero development workspace dependency
 const tempCacheRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-chatgpt-cache-'));
 const tempPluginRoot = path.join(tempCacheRoot, 'devbridge-ai-local', 'devbridge-chatgpt-test', 'local');
+const tempStoreRoot = path.join(tempCacheRoot, 'shared-store-isolated');
 fs.cpSync(SOURCE_PLUGIN_DIR, tempPluginRoot, { recursive: true });
 
 try {
@@ -159,13 +160,14 @@ try {
 
   async function runProtocolTest(label, negotiationMode, note) {
     const client = new Client(
-      { name: `chatgpt-standalone-${label}`, version: '0.1.0' },
+      { name: `chatgpt-standalone-${label}`, version: manifest.version },
       { versionNegotiation: { mode: negotiationMode } }
     );
     const transport = new StdioClientTransport({
       command: srv.command,
       args: resolvedArgs,
       cwd: resolvedCwd,
+      env: { ...process.env, DEVBRIDGE_STORE_DIR: tempStoreRoot },
       stderr: 'pipe'
     });
     const stderrChunks = [];
@@ -184,8 +186,10 @@ try {
     const toolsList = await client.listTools();
     const listToolsMs = +(performance.now() - t1).toFixed(2);
 
-    assert.equal(toolsList.tools.length, 1);
-    assert.equal(toolsList.tools[0].name, 'devbridge_ping');
+    assert.deepEqual(
+      toolsList.tools.map((t) => t.name),
+      ['devbridge_ping', 'gate_write_challenge', 'gate_read_response']
+    );
 
     const t2 = performance.now();
     const pingRes = await client.callTool({
@@ -201,11 +205,21 @@ try {
 
     assert.equal(payload.ok, true);
     assert.equal(payload.service, 'devbridge-mcp-test');
-    assert.equal(payload.version, '0.1.0');
+    assert.equal(payload.version, manifest.version);
     assert.equal(payload.role, 'chatgpt');
     assert.equal(payload.echo_note, note);
     assert.match(payload.session_id, UUID_REGEX);
     assert.ok(!Number.isNaN(Date.parse(payload.timestamp)));
+
+    const gateRes = await client.callTool({
+      name: 'gate_write_challenge',
+      arguments: { label: `standalone-${label}` }
+    });
+    assert.notEqual(gateRes.isError, true);
+    const gatePayload = JSON.parse(gateRes.content.find((c) => c.type === 'text').text);
+    assert.equal(gatePayload.ok, true);
+    assert.equal(gatePayload.role, 'chatgpt');
+    assert.match(gatePayload.challenge_id, UUID_REGEX);
 
     // Negative / malformed inputs
     await expectToolError(() => client.callTool({ name: 'devbridge_ping', arguments: { badKey: true } }));

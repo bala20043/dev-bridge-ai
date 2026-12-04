@@ -46,3 +46,30 @@ export async function bundlePluginServer({ label, entryRelativeJs, bundleOutPath
   return { bundleOutPath, bytes };
 }
 
+/**
+ * Packages a plugin folder into a ZIP archive with standard forward-slash entry paths.
+ */
+export function createPluginZipArchive(pluginRootDir, zipOutPath) {
+  fs.mkdirSync(path.dirname(zipOutPath), { recursive: true });
+  const psScript = `
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $src = (Resolve-Path '${pluginRootDir}').Path
+    $dst = '${zipOutPath}'
+    if (Test-Path $dst) { Remove-Item $dst -Force }
+    $zip = [System.IO.Compression.ZipFile]::Open($dst, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+      Get-ChildItem -Recurse -File $src | ForEach-Object {
+        $rel = $_.FullName.Substring($src.Length).TrimStart('\\', '/').Replace('\\', '/')
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+      }
+    } finally {
+      $zip.Dispose()
+    }
+  `;
+  execFileSync('powershell.exe', ['-NoProfile', '-Command', psScript], { stdio: 'inherit' });
+  const zipBytes = fs.statSync(zipOutPath).size;
+  console.log(`Packaged ChatGPT plugin archive (${(zipBytes / 1024).toFixed(2)} KB): ${zipOutPath}`);
+  return { zipOutPath, zipBytes };
+}
+

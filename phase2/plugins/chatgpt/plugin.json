@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "devbridge-chatgpt-test",
-  "version": "0.1.0",
-  "description": "Minimal read-only MCP connection test plugin for ChatGPT Desktop exposing devbridge_ping.",
+  "version": "0.1.1",
+  "description": "DevBridge AI ChatGPT Desktop MCP plugin (Step 2.5 shared-storage gate + devbridge_ping).",
   "author": {
     "name": "DevBridge AI"
   },
@@ -25,7 +25,8 @@
           "Diagnostics"
         ],
         "defaultPrompt": [
-          "Invoke devbridge_ping with note DEVBRIDGE_CHATGPT_LIVE_TEST and return the exact tool response."
+          "Run gate_write_challenge to verify shared storage compatibility.",
+          "Invoke devbridge_ping with note DEVBRIDGE_CHATGPT_LIVE_TEST."
         ],
         "brandColor": "#244FC5",
         "composerIcon": "./assets/logo.svg",

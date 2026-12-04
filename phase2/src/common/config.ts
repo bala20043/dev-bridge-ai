@@ -1,5 +1,5 @@
 export const SERVICE_NAME = 'devbridge-mcp-test';
-export const SERVICE_VERSION = '0.1.0';
+export const SERVICE_VERSION = '0.1.1';
 
 export const SUPPORTED_ROLES = ['chatgpt', 'antigravity'] as const;
 export type DevBridgeRole = (typeof SUPPORTED_ROLES)[number];
