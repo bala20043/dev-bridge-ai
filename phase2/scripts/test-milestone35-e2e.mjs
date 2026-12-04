@@ -49,6 +49,18 @@ function createBackendFetch(actorUid) {
     const method = (init.method || 'GET').toUpperCase();
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
 
+    if (u.includes('/v1/health')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    if (u.includes('/v1/pairing/challenge')) {
+      return new Response(JSON.stringify({ ok: true, challengeId: 'chal-1', nonce: 'n-1' }), { status: 200 });
+    }
+    if (u.includes('/v1/pairing/verify')) {
+      return new Response(JSON.stringify({ ok: true, pairingId: 'pair-1', pairingToken: 'ptok-1', expiresAt: Date.now() + 60000 }), { status: 200 });
+    }
+    if (u.includes('/v1/status')) {
+      return new Response(JSON.stringify({ ok: true, userId: actorUid, pairingId: 'pair-1' }), { status: 200 });
+    }
     if (u.includes('/rest/v1/rpc/register_active_session')) {
       db.activeSessions.add(`${actorUid}:${body.p_session_key}`);
       return new Response(JSON.stringify({ ok: true, active_sessions: 1, active_sessions_limit: 3 }), {
@@ -217,7 +229,10 @@ extSandbox.DevBridge.AuthService.ensureValidSession = async () => ({
 // Secure local pairing check
 const pairRes = await extSandbox.DevBridge.ConnectionService.testConnection('antigravity');
 assert.equal(pairRes.ok, true);
-assert.equal(extSandbox.DevBridge.State.get().connections.antigravity.status, 'Connected (Supabase Sync)');
+assert.equal(
+  extSandbox.DevBridge.State.get().connections.antigravity.status,
+  'Connected (Paired Local Bridge + Supabase)'
+);
 assert.equal((await extSandbox.DevBridge.ConnectionService.togglePreviewState('antigravity')).code, 'DEMO_DISABLED_WHEN_SIGNED_IN');
 
 // Extension creates project -> Supabase -> planning_request queued

@@ -12,6 +12,7 @@
       URL: 'https://szupymtumvpuujqzdvaa.supabase.co',
       PUBLISHABLE_KEY: 'sb_publishable_py1EAH_XlYfDfUUAuORDCw_adBXunfj'
     },
+    LOCAL_BRIDGE_URL: 'http://127.0.0.1:43117',
 
     SIDEBAR_NAV: [
       { id: 'home', label: 'Home', icon: 'home' },
