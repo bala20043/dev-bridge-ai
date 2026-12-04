@@ -1,7 +1,7 @@
 {
   "name": "devbridge-chatgpt-recovery-test",
-  "version": "0.2.1",
-  "description": "Unique-ID v0.2.1 ChatGPT Desktop MCP recovery plugin (chatgpt role).",
+  "version": "0.2.2",
+  "description": "Unique-ID v0.2.2 ChatGPT Desktop MCP recovery plugin (chatgpt role).",
   "private": true,
   "type": "module",
   "engines": {
