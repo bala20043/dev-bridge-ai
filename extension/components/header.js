@@ -34,6 +34,8 @@
     const s = DevBridge.State.get();
     const meta = ROUTE_META[route] || { title: 'DevBridge AI', subtitle: '' };
 
+    const isSignedIn = s.auth && s.auth.status === 'signed_in';
+
     const topbar = el('header', { className: 'topbar' }, [
       el('div', { className: 'topbar-left' }, [
         el(
@@ -52,7 +54,10 @@
         ])
       ]),
       el('div', { className: 'topbar-right' }, [
-        el('span', { className: 'badge badge-warning', text: 'Phase 1 Preview Mode' }),
+        el('span', {
+          className: `badge ${isSignedIn ? 'badge-success' : 'badge-neutral'}`,
+          text: isSignedIn ? (s.auth.displayName || s.auth.email || 'Signed In') : 'Signed Out'
+        }),
         el(
           'button',
           {
@@ -61,46 +66,27 @@
             onClick: () => onNavigate('create-project')
           },
           'Create Project'
-        )
-      ])
-    ]);
-
-    const demoBanner = el('div', { className: 'demo-mode-banner', role: 'region', 'aria-label': 'Phase 1 demo controls' }, [
-      el('span', {
-        text: 'Phase 1 Frontend Preview: AI bridges and backend billing are not connected yet. All actions update local demo state only.'
-      }),
-      el('div', { className: 'demo-banner-actions' }, [
-        s.projects.length === 0
+        ),
+        isSignedIn
           ? el(
               'button',
               {
                 type: 'button',
                 className: 'btn btn-outline btn-sm',
+                id: 'btn-header-signout',
                 onClick: async () => {
-                  await DevBridge.State.loadSampleWorkspace();
-                  toast('Sample demo project loaded.', 'success');
+                  await DevBridge.AuthService.signOut();
+                  toast('Signed out.', 'success');
+                  onNavigate('login');
                 }
               },
-              'Load Sample Project'
+              'Sign Out'
             )
-          : null,
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'btn btn-outline btn-sm',
-            onClick: async () => {
-              await DevBridge.State.resetDemoData();
-              toast('Demo data reset to clean empty state.');
-              onNavigate('home');
-            }
-          },
-          'Reset Demo Data'
-        )
-      ])
+          : null
+      ].filter(Boolean))
     ]);
 
-    return { topbar, demoBanner };
+    return { topbar, demoBanner: null };
   };
 })(window);
 

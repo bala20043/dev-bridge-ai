@@ -56,7 +56,7 @@
   async function fetchOwnerProfileAndWallet(accessToken, userId) {
     const authHeaders = { Authorization: `Bearer ${accessToken}` };
     const [profRes, subRes, walletRes] = await Promise.all([
-      supabaseRequest(`/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=id,email,display_name,role`, {
+      supabaseRequest(`/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=id,email,display_name,avatar_url,role`, {
         headers: authHeaders
       }),
       supabaseRequest(`/rest/v1/subscriptions?user_id=eq.${encodeURIComponent(userId)}&select=plan_tier,status,project_limit,monthly_token_limit,active_sessions_limit,free_projects_created`, {
@@ -86,26 +86,44 @@
       (accountData.profile && accountData.profile.display_name) ||
       (user.user_metadata && (user.user_metadata.full_name || user.user_metadata.name)) ||
       (user.email ? user.email.split('@')[0] : 'DevBridge User');
+    const avatarUrl =
+      (accountData.profile && accountData.profile.avatar_url) ||
+      (user.user_metadata && user.user_metadata.avatar_url) ||
+      '';
 
     await DevBridge.State.update((draft) => {
       draft.auth = {
         status: 'signed_in',
         userId: user.id || null,
-        email: user.email || '',
+        email: (accountData.profile && accountData.profile.email) || user.email || '',
         displayName,
+        avatarUrl,
         role: (accountData.profile && accountData.profile.role) || 'owner',
         accessToken: tokenPayload.access_token,
         refreshToken: tokenPayload.refresh_token,
         expiresAt,
         signedInAt: new Date().toISOString()
       };
+      draft.settings = draft.settings || {};
+      draft.settings.profileName = displayName;
       if (accountData.subscription) {
         draft.plan = accountData.subscription.plan_tier || 'free';
+        draft.lifetimeProjectsCreated = Number(accountData.subscription.free_projects_created || 0);
       }
-      if (accountData.wallet && typeof accountData.wallet.balance === 'number') {
-        draft.tokens = draft.tokens || {};
-        draft.tokens.remaining = accountData.wallet.balance;
-      }
+      const allocated =
+        (accountData.subscription && Number(accountData.subscription.monthly_token_limit)) ||
+        100000;
+      const used =
+        (accountData.wallet && Number(accountData.wallet.lifetime_consumed)) || 0;
+      const remaining =
+        accountData.wallet && typeof accountData.wallet.balance === 'number'
+          ? accountData.wallet.balance
+          : Math.max(0, allocated - used);
+      draft.tokens = {
+        allocated,
+        used,
+        remaining
+      };
     });
 
     return { ok: true, user, profile: accountData.profile };
@@ -342,6 +360,7 @@
           userId: null,
           email: '',
           displayName: '',
+          avatarUrl: '',
           role: 'owner',
           accessToken: null,
           refreshToken: null,

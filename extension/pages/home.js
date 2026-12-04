@@ -181,7 +181,7 @@
       s.projects.length === 0
         ? emptyState(
             'No projects yet — ready to build your first one?',
-            'You have 1 free trial project and 100,000 trial tokens waiting. Create your first project or load the sample project to explore every screen.',
+            'You have 1 free trial project and 100,000 trial tokens waiting. Create your first project to get started.',
             [
               el(
                 'button',
@@ -191,18 +191,6 @@
                   onClick: () => navigate('create-project')
                 },
                 'Create My Project'
-              ),
-              el(
-                'button',
-                {
-                  type: 'button',
-                  className: 'btn btn-outline',
-                  onClick: async () => {
-                    await DevBridge.State.loadSampleWorkspace();
-                    toast('Loaded sample workspace for Phase 1 review.', 'success');
-                  }
-                },
-                'Load Sample Project'
               )
             ]
           )
@@ -210,7 +198,7 @@
             el('div', { className: 'card-header' }, [
               el('div', {}, [
                 el('h2', { className: 'card-title', text: 'Recent Project Activity' }),
-                el('p', { className: 'card-subtitle', text: 'Latest updates from your demo workspace' })
+                el('p', { className: 'card-subtitle', text: 'Latest updates from your workspace' })
               ]),
               el(
                 'button',

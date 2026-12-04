@@ -23,7 +23,7 @@
     "identity"
   ],
   "content_security_policy": {
-    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https://szupymtumvpuujqzdvaa.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self';"
+    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://lh3.googleusercontent.com; font-src 'self'; connect-src 'self' https://szupymtumvpuujqzdvaa.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self';"
   }
 }
 

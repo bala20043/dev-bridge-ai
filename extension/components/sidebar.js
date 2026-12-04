@@ -9,7 +9,10 @@
     const { el, icon, formatNumber } = DevBridge.UI;
     const s = DevBridge.State.get();
     const planCfg = DevBridge.Config.PLANS[s.plan] || DevBridge.Config.PLANS.free;
-    const remainingTokens = Math.max(0, (s.tokens.allocated || 0) - (s.tokens.used || 0));
+    const remainingTokens =
+      typeof s.tokens.remaining === 'number'
+        ? Math.max(0, s.tokens.remaining)
+        : Math.max(0, (s.tokens.allocated || 0) - (s.tokens.used || 0));
     const pendingApprovalsCount = s.approvals.filter((a) => a.status === 'Pending').length;
 
     const navItems = DevBridge.Config.SIDEBAR_NAV.map((item) => {
@@ -80,14 +83,32 @@
         el('nav', { className: 'sidebar-nav' }, navItems),
         el('div', { className: 'sidebar-footer' }, [
           el('div', { className: 'account-summary-box' }, [
-            el('div', {
-              className: 'account-summary-name',
-              text: s.auth.status === 'preview' ? `${s.auth.displayName} (Preview)` : 'Not Signed In'
-            }),
+            el('div', { className: 'row', style: { alignItems: 'center', gap: '8px' } }, [
+              s.auth.status === 'signed_in' && s.auth.avatarUrl
+                ? el('img', {
+                    src: s.auth.avatarUrl,
+                    alt: s.auth.displayName || 'User avatar',
+                    style: { width: '28px', height: '28px', borderRadius: '999px', objectFit: 'cover' }
+                  })
+                : null,
+              el('div', { style: { minWidth: 0 } }, [
+                el('div', {
+                  className: 'account-summary-name',
+                  text: s.auth.status === 'signed_in' ? (s.auth.displayName || s.auth.email || 'Signed In') : 'Not Signed In'
+                }),
+                s.auth.status === 'signed_in' && s.auth.email
+                  ? el('div', {
+                      className: 'text-small text-muted',
+                      style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                      text: s.auth.email
+                    })
+                  : null
+              ])
+            ].filter(Boolean)),
             el('div', { className: 'account-summary-meta' }, [
               el('span', {
                 className: `plan-pill${s.plan === 'premium' ? ' is-premium' : ''}`,
-                text: s.plan === 'premium' ? 'Premium (Demo)' : 'Free Plan'
+                text: s.plan === 'premium' ? 'Premium Plan' : 'Free Plan'
               }),
               el('span', { text: `${formatNumber(remainingTokens)} tokens` })
             ])

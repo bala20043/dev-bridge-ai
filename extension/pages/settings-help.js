@@ -17,7 +17,7 @@
       id: 'set-profile-name',
       type: 'text',
       className: 'input',
-      value: s.settings.profileName
+      value: s.auth.displayName || s.settings.profileName || ''
     });
 
     const roleInput = el('input', {
@@ -40,7 +40,10 @@
           el('h2', { className: 'card-title', text: 'Account & Profile Information' }),
           el('div', { className: 'meta-item' }, [
             el('div', { className: 'meta-label', text: 'Account Status' }),
-            el('div', { className: 'meta-value', text: `Preview Mode (${s.auth.email})` })
+            el('div', {
+              className: 'meta-value',
+              text: s.auth.status === 'signed_in' ? `Signed In (${s.auth.email})` : 'Signed Out'
+            })
           ]),
           el('div', { className: 'form-field' }, [
             el('label', { className: 'form-label', for: 'set-profile-name', text: 'Display Name' }),
@@ -57,8 +60,8 @@
               className: 'btn btn-primary btn-sm',
               onClick: async () => {
                 await DevBridge.State.update((draft) => {
-                  draft.settings.profileName = profileNameInput.value.trim() || 'Preview User';
-                  draft.settings.roleLabel = roleInput.value.trim() || 'Beginner Builder (Demo)';
+                  draft.settings.profileName = profileNameInput.value.trim() || draft.auth.displayName || 'DevBridge User';
+                  draft.settings.roleLabel = roleInput.value.trim() || 'Builder';
                   draft.auth.displayName = draft.settings.profileName;
                 });
                 toast('Profile preferences saved locally.', 'success');

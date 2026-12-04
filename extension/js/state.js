@@ -55,13 +55,7 @@
 
     async resetDemoData() {
       const fresh = DevBridge.DemoData.createEmptyState();
-      // Preserve preview login mode if currently inside workspace so user isn't kicked out unexpectedly unless requested
-      fresh.auth = {
-        status: state.auth.status,
-        displayName: 'Preview User',
-        email: 'preview-demo@devbridge.local',
-        signedInAt: state.auth.signedInAt
-      };
+      fresh.auth = deepClone(state.auth);
       state = fresh;
       await persist();
       notify();
