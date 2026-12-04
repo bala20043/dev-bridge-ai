@@ -1,0 +1,48 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import * as esbuild from 'esbuild';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const PHASE2_ROOT = path.resolve(__dirname, '../..');
+
+function runNpm(args, cwd) {
+  const npmCli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  if (fs.existsSync(npmCli)) {
+    execFileSync(process.execPath, [npmCli, ...args], { cwd, stdio: 'inherit' });
+    return;
+  }
+  execFileSync('npm', args, { cwd, stdio: 'inherit' });
+}
+
+/**
+ * Compiles Phase 2 TypeScript sources and bundles a role-specific standalone
+ * ESM MCP server runtime for portable plugin packaging.
+ */
+export async function bundlePluginServer({ label, entryRelativeJs, bundleOutPath, cleanServerPaths = [] }) {
+  runNpm(['run', 'build'], PHASE2_ROOT);
+
+  for (const target of cleanServerPaths) {
+    fs.rmSync(target, { recursive: true, force: true });
+  }
+
+  fs.mkdirSync(path.dirname(bundleOutPath), { recursive: true });
+
+  await esbuild.build({
+    entryPoints: [path.join(PHASE2_ROOT, entryRelativeJs)],
+    bundle: true,
+    platform: 'node',
+    target: 'node20',
+    format: 'esm',
+    outfile: bundleOutPath,
+    banner: {
+      js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);"
+    }
+  });
+
+  const bytes = fs.statSync(bundleOutPath).size;
+  console.log(`Built single-file ${label} plugin runtime (${(bytes / 1024).toFixed(2)} KB): ${bundleOutPath}`);
+  return { bundleOutPath, bytes };
+}
+

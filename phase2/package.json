@@ -1,0 +1,32 @@
+{
+  "name": "devbridge-phase2-mcp",
+  "version": "0.1.0",
+  "description": "DevBridge AI 2.0 Phase 2 minimal MCP stdio prototype for compatibility testing",
+  "private": true,
+  "type": "module",
+  "main": "dist/src/mcp/index.js",
+  "bin": {
+    "devbridge-mcp-chatgpt": "dist/src/mcp/chatgpt-server.js",
+    "devbridge-mcp-antigravity": "dist/src/mcp/antigravity-server.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test:unit": "node --test dist/tests/unit.test.js",
+    "test:mcp": "node --test dist/tests/mcp-integration.test.js",
+    "test": "npm run build && npm run test:unit && npm run test:mcp",
+    "measure": "node scripts/measure-runtime.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@types/node": "24.19.4",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}

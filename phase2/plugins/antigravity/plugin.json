@@ -1,0 +1,11 @@
+{
+  "name": "devbridge-antigravity-test",
+  "displayName": "DevBridge AI — Connection Test",
+  "version": "0.1.0",
+  "description": "Minimal read-only MCP connection test plugin for Google Antigravity exposing devbridge_ping.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "DevBridge AI"
+  }
+}
+

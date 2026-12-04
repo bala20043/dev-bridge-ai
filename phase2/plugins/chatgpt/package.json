@@ -1,0 +1,15 @@
+{
+  "name": "devbridge-chatgpt-test",
+  "version": "0.1.0",
+  "description": "Minimal read-only MCP connection test plugin for ChatGPT Desktop (chatgpt role).",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "4.6.7"
+  }
+}
+

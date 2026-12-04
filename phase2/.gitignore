@@ -1,0 +1,12 @@
+node_modules/
+dist/
+plugins/antigravity/server/devbridge-antigravity.mjs
+plugins/chatgpt/server/devbridge-chatgpt.mjs
+test-data/*
+!test-data/.gitkeep
+test-workspace/*
+!test-workspace/.gitkeep
+*.log
+.env
+.env.*
+
