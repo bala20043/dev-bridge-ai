@@ -27,7 +27,9 @@
     applyBadge(planBadge, planCfg.name, s.plan === 'premium' ? 'success' : 'warning');
 
     const authEl = document.getElementById('popup-auth-status');
-    if (s.auth.status === 'preview') {
+    if (s.auth.status === 'signed_in') {
+      applyBadge(authEl, 'Signed In', 'success');
+    } else if (s.auth.status === 'preview') {
       applyBadge(authEl, 'Preview Mode', 'primary');
     } else {
       applyBadge(authEl, 'Not Signed In', 'neutral');
@@ -73,7 +75,10 @@
       progressWrap.setAttribute('aria-valuenow', '0');
     }
 
-    const remaining = Math.max(0, (s.tokens.allocated || 0) - (s.tokens.used || 0));
+    const remaining =
+      typeof s.tokens.remaining === 'number'
+        ? Math.max(0, s.tokens.remaining)
+        : Math.max(0, (s.tokens.allocated || 0) - (s.tokens.used || 0));
     document.getElementById('popup-tokens-remaining').textContent =
       DevBridge.UI.formatNumber(remaining);
     document.getElementById('popup-tokens-note').textContent =

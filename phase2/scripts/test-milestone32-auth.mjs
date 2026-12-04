@@ -78,10 +78,10 @@ vm.runInContext(
 
 const AuthService = extSandbox.DevBridge.AuthService;
 
-// Test Google OAuth blocker detection against live Supabase /auth/v1/settings
+// Test Google OAuth PKCE detection against live Supabase /auth/v1/settings (now enabled -> reaches chrome.identity check)
 const googleRes = await AuthService.initiateGoogleOAuth();
 assert.equal(googleRes.ok, false);
-assert.equal(googleRes.code, 'GOOGLE_OAUTH_NOT_ENABLED');
+assert.equal(googleRes.code, 'CHROME_IDENTITY_UNAVAILABLE');
 
 // Test validation & invalid login against live Supabase Auth
 const shortPass = await AuthService.signUpWithEmail('test@example.com', '123');
