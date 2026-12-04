@@ -42,9 +42,18 @@
     const projectApprovals = s.approvals.filter((a) => a.projectId === project.id && a.status === 'Pending');
     const projectActivities = s.activities.filter((a) => a.projectId === project.id);
 
-    const handleControl = async (nextStatus, note) => {
-      await DevBridge.ProjectService.updateProjectStatus(project.id, nextStatus, note);
-      toast(`${note} (Demo UI state only — AI execution connects in Phase 2.)`);
+    const handleControl = async (action, fallbackStatus, note) => {
+      if (s.auth && s.auth.status === 'signed_in' && ['start', 'pause', 'resume'].includes(action)) {
+        const res = await DevBridge.ProjectService.controlLifecycle(project.id, action);
+        if (!res.ok) {
+          toast(res.message || `Could not ${action} project.`);
+          return;
+        }
+        toast(res.budgetExceeded ? 'Time budget reached — project auto-paused.' : note);
+        return;
+      }
+      await DevBridge.ProjectService.updateProjectStatus(project.id, fallbackStatus, note);
+      toast(`${note} (Demo UI state only)`);
     };
 
     const header = el('div', { className: 'page-header' }, [
@@ -120,7 +129,7 @@
             {
               type: 'button',
               className: 'btn btn-primary btn-sm',
-              onClick: () => handleControl('In Progress (Demo UI)', 'Requested Start (Phase 1 demo state updated)')
+              onClick: () => handleControl('start', 'In Progress (Demo UI)', 'Started project execution')
             },
             'Start'
           ),
@@ -129,7 +138,7 @@
             {
               type: 'button',
               className: 'btn btn-outline btn-sm',
-              onClick: () => handleControl('Paused (Demo)', 'Paused development safely')
+              onClick: () => handleControl('pause', 'Paused (Demo)', 'Paused project safely')
             },
             'Pause'
           ),
@@ -138,7 +147,7 @@
             {
               type: 'button',
               className: 'btn btn-secondary btn-sm',
-              onClick: () => handleControl('In Progress (Demo UI)', 'Resumed project preview')
+              onClick: () => handleControl('resume', 'In Progress (Demo UI)', 'Resumed project execution')
             },
             'Resume'
           ),
@@ -147,7 +156,7 @@
             {
               type: 'button',
               className: 'btn btn-danger btn-sm',
-              onClick: () => handleControl('Stopped (Demo)', 'Stopped project safely')
+              onClick: () => handleControl('stop', 'Stopped (Demo)', 'Stopped project safely')
             },
             'Stop Safely'
           ),

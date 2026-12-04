@@ -33,6 +33,42 @@
     }
   }
 
+  function parseTargetDurationMinutes(label) {
+    const m = String(label || '').match(/(\d+)\s*min/i);
+    if (m) return Math.max(0, Number(m[1]));
+    const h = String(label || '').match(/(\d+)\s*hour/i);
+    if (h) return Math.max(0, Number(h[1]) * 60);
+    return 0;
+  }
+
+  function mapDbProjectStatusToUi(status) {
+    switch (String(status || '').toUpperCase()) {
+      case 'RUNNING':
+        return 'In Progress';
+      case 'PAUSED':
+        return 'Paused';
+      case 'COMPLETED':
+        return 'Completed';
+      case 'ARCHIVED':
+        return 'Archived';
+      case 'CANCELLED':
+        return 'Cancelled';
+      default:
+        return 'Active (Cloud Synced)';
+    }
+  }
+
+  function computeEffectiveElapsedSeconds(p) {
+    const base = Number(p.elapsed_seconds || 0);
+    if (String(p.status || '').toUpperCase() === 'RUNNING' && p.last_started_at) {
+      const startedMs = Date.parse(p.last_started_at);
+      if (Number.isFinite(startedMs)) {
+        return base + Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
+      }
+    }
+    return base;
+  }
+
   async function supabaseRequest(path, accessToken, options) {
     const cfg = getSupabaseConfig();
     if (!cfg || !cfg.URL || !cfg.PUBLISHABLE_KEY) {
@@ -139,6 +175,8 @@
         const completed = pTasks.filter((t) => t.status === 'Completed').length;
         const progress = pTasks.length ? Math.round((completed / pTasks.length) * 100) : 0;
         const reqList = Array.isArray(p.requirements) ? p.requirements : [];
+        const effectiveSeconds = computeEffectiveElapsedSeconds(p);
+        const targetMins = Number(p.target_duration_minutes || 0);
         return {
           id: p.id,
           projectKey: p.project_key,
@@ -148,14 +186,19 @@
           features: reqList.join(', '),
           projectType: 'Connected Supabase Project',
           languages: 'Detected by MCP',
-          targetDuration: 'Let AI recommend',
+          targetDuration: targetMins > 0 ? `${targetMins} minutes` : 'Let AI recommend',
+          targetDurationMinutes: targetMins,
           instructions: '',
-          status: p.status === 'ARCHIVED' ? 'Archived' : 'Active (Cloud Synced)',
+          status: mapDbProjectStatusToUi(p.status),
+          dbStatus: p.status,
           version: Number(p.version || 1),
           progress,
           completedTasks: completed,
           totalTasks: pTasks.length,
-          elapsedMinutes: 0,
+          elapsedMinutes: Math.floor(effectiveSeconds / 60),
+          elapsedSeconds: effectiveSeconds,
+          lastStartedAt: p.last_started_at || null,
+          budgetExceededAt: p.budget_exceeded_at || null,
           tokensUsed: 0,
           currentStageIndex: 0,
           createdAt: p.created_at,
@@ -168,9 +211,10 @@
         id: ev.id,
         projectId: ev.project_id,
         category: ev.event_type || 'Sync Event',
-        tone: 'info',
+        tone: /BUDGET|ERROR|FAIL/i.test(String(ev.event_type || '')) ? 'warning' : 'info',
         actor: ev.actor_role || 'system',
         message: ev.summary || '',
+        metadata: ev.metadata || {},
         timestamp: ev.created_at
       }));
 
@@ -236,6 +280,17 @@
         }
 
         const createdRow = rpcRes.data;
+        const targetMinutes = parseTargetDurationMinutes(durationLabel);
+        if (targetMinutes > 0) {
+          await supabaseRequest(
+            `/rest/v1/projects?id=eq.${encodeURIComponent(createdRow.id)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
+            session.accessToken,
+            {
+              method: 'PATCH',
+              body: { target_duration_minutes: targetMinutes }
+            }
+          );
+        }
         const planReqIdempotency = `plan-req:${createdRow.id}`;
         await supabaseRequest('/rest/v1/planning_requests?on_conflict=project_id,idempotency_key', session.accessToken, {
           method: 'POST',
@@ -445,6 +500,98 @@
           });
         }
       });
+    },
+
+    async controlLifecycle(projectId, action) {
+      if (!isSignedIn()) {
+        const nextStatus = action === 'pause' ? 'Paused (Demo)' : 'In Progress (Demo UI)';
+        await this.updateProjectStatus(projectId, nextStatus, `Project ${action} (Demo UI)`);
+        return { ok: true, status: nextStatus };
+      }
+      const session = await DevBridge.AuthService.ensureValidSession();
+      if (!session.ok) {
+        return { ok: false, code: session.code || 'SESSION_EXPIRED', message: session.message || 'Sign in again.' };
+      }
+
+      const pairing =
+        DevBridge.ConnectionService &&
+        typeof DevBridge.ConnectionService.getActivePairing === 'function'
+          ? DevBridge.ConnectionService.getActivePairing()
+          : null;
+
+      if (action === 'start' || action === 'resume') {
+        if (!pairing || pairing.userId !== session.userId) {
+          return {
+            ok: false,
+            code: 'BRIDGE_PAIRING_REQUIRED',
+            message: 'Pair with the local bridge and authorize the workspace folder before starting.'
+          };
+        }
+        const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
+        const nonce =
+          global.crypto && typeof global.crypto.randomUUID === 'function'
+            ? global.crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const res = await global.fetch(`${bridgeUrl}/v1/project/lifecycle`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${session.accessToken}`,
+            'Content-Type': 'application/json',
+            'X-DevBridge-Pairing': pairing.pairingToken,
+            'X-DevBridge-Nonce': nonce,
+            'X-DevBridge-Timestamp': String(Date.now())
+          },
+          body: JSON.stringify({ projectId, action })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return {
+            ok: false,
+            code: data.code || 'LIFECYCLE_FAILED',
+            message: data.message || `Could not ${action} project.`
+          };
+        }
+        await this.syncFromSupabase();
+        return { ok: true, project: data.project, budgetExceeded: Boolean(data.budgetExceeded) };
+      }
+
+      if (action === 'pause') {
+        const s = DevBridge.State.get();
+        const prj = s.projects.find((p) => p.id === projectId);
+        const versionFilter = prj && typeof prj.version === 'number' ? `&version=eq.${prj.version}` : '';
+        const patchRes = await supabaseRequest(
+          `/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(session.userId)}${versionFilter}`,
+          session.accessToken,
+          {
+            method: 'PATCH',
+            prefer: 'return=representation',
+            body: { status: 'PAUSED' }
+          }
+        );
+        if (!patchRes.ok) {
+          return {
+            ok: false,
+            code: 'LIFECYCLE_FAILED',
+            message: (patchRes.data && patchRes.data.message) || 'Failed to pause project.'
+          };
+        }
+        await this.syncFromSupabase();
+        return { ok: true };
+      }
+
+      return { ok: false, code: 'INVALID_ACTION' };
+    },
+
+    startProject(projectId) {
+      return this.controlLifecycle(projectId, 'start');
+    },
+
+    pauseProject(projectId) {
+      return this.controlLifecycle(projectId, 'pause');
+    },
+
+    resumeProject(projectId) {
+      return this.controlLifecycle(projectId, 'resume');
     },
 
     async updateProject(projectId, details) {

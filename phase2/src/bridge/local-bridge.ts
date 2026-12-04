@@ -321,6 +321,50 @@ export class LocalBridgeServer {
     return {};
   }
 
+  private getLogFilePath(userId: string, projectId: string): string {
+    const safeUid = userId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safePid = projectId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const paths = getCommStorePaths(this.env);
+    const logsDir = path.join(paths.commDir, 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    return path.join(logsDir, `project-${safePid}.${safeUid}.ndjson`);
+  }
+
+  private appendProjectLog(
+    userId: string,
+    projectId: string,
+    entry: { eventType: string; summary: string; metadata?: Record<string, unknown> }
+  ): void {
+    const file = this.getLogFilePath(userId, projectId);
+    const line = JSON.stringify({
+      timestamp: new Date().toISOString(),
+      userId,
+      projectId,
+      eventType: entry.eventType,
+      summary: entry.summary,
+      metadata: entry.metadata ?? {}
+    });
+    fs.appendFileSync(file, `${line}\n`, 'utf8');
+  }
+
+  private readProjectLogs(userId: string, projectId: string): Record<string, unknown>[] {
+    const file = this.getLogFilePath(userId, projectId);
+    if (!fs.existsSync(file)) return [];
+    const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+    const out: Record<string, unknown>[] = [];
+    for (const line of lines.slice(-200)) {
+      try {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        if (parsed.userId === userId && parsed.projectId === projectId) {
+          out.push(parsed);
+        }
+      } catch {
+        // skip malformed line
+      }
+    }
+    return out;
+  }
+
   private writeUserWorkspace(userId: string, projectId: string, workspacePath: string): void {
     const { primary, backup } = this.getWorkspaceStorePaths(userId);
     const current = this.readUserWorkspaces(userId);
@@ -470,12 +514,148 @@ export class LocalBridgeServer {
         }
         const canonical = validateAndAuthorizeWorkspacePath(rawWorkspace, this.workspaceGuard);
         this.writeUserWorkspace(verified.userId, projectId, canonical);
+        this.appendProjectLog(verified.userId, projectId, {
+          eventType: 'WORKSPACE_AUTHORIZED',
+          summary: `Authorized local workspace folder.`,
+          metadata: { authorizedPath: canonical }
+        });
         this.writeJson(
           res,
           200,
           { ok: true, projectId, authorizedPath: canonical },
           origin
         );
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/v1/project/lifecycle') {
+        const body = await this.readJsonBody(req);
+        const projectId = String(body.projectId ?? '').trim();
+        const action = String(body.action ?? '').trim().toLowerCase();
+        if (!projectId) {
+          throw new DevBridgeDomainError('PROJECT_ID_REQUIRED', 'projectId is required.');
+        }
+        if (!['start', 'pause', 'resume', 'tick'].includes(action)) {
+          throw new DevBridgeDomainError('INVALID_ACTION', 'action must be start, pause, resume, or tick.');
+        }
+
+        if (action === 'start' || action === 'resume') {
+          const authEntry = this.readUserWorkspaces(verified.userId)[projectId];
+          if (!authEntry) {
+            throw new DevBridgeDomainError(
+              'WORKSPACE_NOT_AUTHORIZED',
+              'Local workspace folder must be explicitly authorized before starting execution.'
+            );
+          }
+          validateAndAuthorizeWorkspacePath(authEntry.workspacePath, this.workspaceGuard);
+        }
+
+        const bearer = String(req.headers.authorization ?? '');
+        const projGet = await this.fetchFn(
+          `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(verified.userId)}`,
+          {
+            method: 'GET',
+            headers: {
+              apikey: this.publishableKey,
+              Authorization: bearer
+            }
+          }
+        );
+        const projRows = (await projGet.json().catch(() => [])) as Record<string, unknown>[];
+        if (!projGet.ok || !Array.isArray(projRows) || projRows.length === 0) {
+          throw new DevBridgeDomainError('PROJECT_NOT_FOUND', 'Project not found for this account.');
+        }
+        const currentProj = projRows[0];
+        const currentStatus = String(currentProj.status ?? 'ACTIVE');
+        const targetMinutes = Number(currentProj.target_duration_minutes ?? 0);
+        const baseElapsed = Number(currentProj.elapsed_seconds ?? 0);
+        const lastStartedAt = currentProj.last_started_at ? Date.parse(String(currentProj.last_started_at)) : NaN;
+        const deltaSeconds =
+          currentStatus === 'RUNNING' && Number.isFinite(lastStartedAt)
+            ? Math.max(0, Math.floor((Date.now() - lastStartedAt) / 1000))
+            : 0;
+        const effectiveElapsed = baseElapsed + deltaSeconds;
+        const budgetExceeded = targetMinutes > 0 && effectiveElapsed >= targetMinutes * 60;
+
+        let nextStatus = currentStatus;
+        if (action === 'pause' || budgetExceeded) {
+          nextStatus = 'PAUSED';
+        } else if (action === 'start' || action === 'resume') {
+          nextStatus = 'RUNNING';
+        }
+
+        const patchRes = await this.fetchFn(
+          `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(verified.userId)}&version=eq.${Number(currentProj.version ?? 1)}`,
+          {
+            method: 'PATCH',
+            headers: {
+              apikey: this.publishableKey,
+              Authorization: bearer,
+              'Content-Type': 'application/json',
+              Prefer: 'return=representation'
+            },
+            body: JSON.stringify({
+              status: nextStatus,
+              elapsed_seconds: effectiveElapsed
+            })
+          }
+        );
+        const updatedRows = (await patchRes.json().catch(() => [])) as Record<string, unknown>[];
+        if (!patchRes.ok) {
+          const msg =
+            updatedRows && typeof updatedRows === 'object' && 'message' in updatedRows
+              ? String((updatedRows as { message: unknown }).message)
+              : 'Lifecycle transition rejected.';
+          throw new DevBridgeDomainError('INVALID_PROJECT_STATE_TRANSITION', msg);
+        }
+        const updatedProj = Array.isArray(updatedRows) && updatedRows[0] ? updatedRows[0] : currentProj;
+        const eventType = budgetExceeded ? 'BUDGET_AUTO_PAUSE' : `PROJECT_${action.toUpperCase()}`;
+        const summary = budgetExceeded
+          ? `Auto-paused project after reaching ${targetMinutes} min budget.`
+          : `Project ${action} -> ${updatedProj.status}.`;
+        const metadata = {
+          action,
+          status: updatedProj.status,
+          elapsedSeconds: Number(updatedProj.elapsed_seconds ?? effectiveElapsed),
+          targetDurationMinutes: targetMinutes,
+          budgetExceeded
+        };
+
+        this.appendProjectLog(verified.userId, projectId, { eventType, summary, metadata });
+        await this.fetchFn(`${this.supabaseUrl}/rest/v1/communication_events`, {
+          method: 'POST',
+          headers: {
+            apikey: this.publishableKey,
+            Authorization: bearer,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            project_id: projectId,
+            owner_id: verified.userId,
+            event_type: eventType,
+            actor_role: 'system',
+            summary,
+            metadata
+          })
+        }).catch(() => {});
+
+        this.writeJson(
+          res,
+          200,
+          { ok: true, project: updatedProj, budgetExceeded },
+          origin
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && urlPath === '/v1/project/logs') {
+        const u = new URL(req.url ?? '/', `http://${DEFAULT_BRIDGE_HOST}:${this.boundPort}`);
+        const projectId = String(u.searchParams.get('projectId') ?? '').trim();
+        if (!projectId) {
+          throw new DevBridgeDomainError('PROJECT_ID_REQUIRED', 'projectId query parameter is required.');
+        }
+        const logs = this.readProjectLogs(verified.userId, projectId);
+        this.writeJson(res, 200, { ok: true, projectId, logs }, origin);
         return;
       }
 
@@ -494,7 +674,8 @@ export class LocalBridgeServer {
                 err.code === 'ORIGIN_MISMATCH' ||
                 err.code === 'SYMLINK_OR_JUNCTION_FORBIDDEN' ||
                 err.code === 'SENSITIVE_PATH_FORBIDDEN' ||
-                err.code === 'OUTSIDE_ALLOWED_ROOT'
+                err.code === 'OUTSIDE_ALLOWED_ROOT' ||
+                err.code === 'WORKSPACE_NOT_AUTHORIZED'
               ? 403
               : 400;
         this.writeJson(res, status, { ok: false, code: err.code, message: err.message }, origin);
