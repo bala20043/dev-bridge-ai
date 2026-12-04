@@ -7,9 +7,21 @@
     await DevBridge.State.init();
     const s = DevBridge.State.get();
     if (s && s.auth && s.auth.status === 'signed_in' && DevBridge.AuthService) {
-      await DevBridge.AuthService.ensureValidSession();
+      const session = await DevBridge.AuthService.ensureValidSession();
+      if (session && session.ok) {
+        const syncJobs = [];
+        if (DevBridge.ProjectService && typeof DevBridge.ProjectService.syncFromSupabase === 'function') {
+          syncJobs.push(DevBridge.ProjectService.syncFromSupabase());
+        }
+        if (DevBridge.TokenService && typeof DevBridge.TokenService.syncWalletAndLedger === 'function') {
+          syncJobs.push(DevBridge.TokenService.syncWalletAndLedger());
+        }
+        if (DevBridge.PaymentService && typeof DevBridge.PaymentService.refreshPaymentStatus === 'function') {
+          syncJobs.push(DevBridge.PaymentService.refreshPaymentStatus());
+        }
+        await Promise.allSettled(syncJobs);
+      }
     }
     DevBridge.Router.init();
   });
 })(window);
-
