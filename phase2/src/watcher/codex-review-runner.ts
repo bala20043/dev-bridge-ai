@@ -54,6 +54,7 @@ export class CodexReviewRunner {
 
   private readonly handledReportKeys: PersistentDedupStore;
   private readonly inFlightKeys = new Set<string>();
+  private readonly inFlightPromises = new Set<Promise<unknown>>();
 
   public constructor(options: CodexReviewRunnerOptions = {}) {
     this.codexExe = options.codexExecutable ?? resolveCodexExecutable();
@@ -66,6 +67,12 @@ export class CodexReviewRunner {
     this.logger = options.logger ?? createStderrLogger('devbridge-codex-review-runner');
     this.onRunCompleted = options.onRunCompleted;
     this.handledReportKeys = new PersistentDedupStore(options.dedupStatePath);
+  }
+
+  public async awaitIdle(): Promise<void> {
+    while (this.inFlightPromises.size > 0) {
+      await Promise.allSettled(Array.from(this.inFlightPromises));
+    }
   }
 
   public async handleNotification(
@@ -88,42 +95,51 @@ export class CodexReviewRunner {
     }
 
     this.inFlightKeys.add(reportKey);
+    const runPromise = (async () => {
+      try {
+        const prompt = [
+          `Review DevBridge report_id="${notification.related_report_id}" for project_id="${notification.project_id}", task_id="${notification.task_id}".`,
+          `Use ONLY ${this.mcpServerName} tools: first call get_report (project_id="${notification.project_id}", report_id="${notification.related_report_id}"),`,
+          `then call submit_review (project_id="${notification.project_id}", task_id="${notification.task_id}", report_id="${notification.related_report_id}", review_decision="ACCEPTED" if passed_tests>0 and failed_tests===0 else "CHANGES_REQUIRED", concise review_summary).`,
+          'Do not run shell commands, do not use other MCP servers, and reply with a 1-line JSON summary.'
+        ].join(' ');
+
+        const execRes = await runCodexMcpExec({
+          codexExe: this.codexExe,
+          codexArgsPrefix: this.codexArgsPrefix,
+          mcpServerName: this.mcpServerName,
+          enabledTools: ['get_report', 'submit_review'],
+          isolatedCwd: this.isolatedCwd,
+          prompt,
+          storeDirOverride: this.storeDirOverride,
+          timeoutMs: this.timeoutMs,
+          logger: this.logger
+        });
+
+        const result: CodexReviewRunResult = {
+          dedup_key: reportKey,
+          task_id: notification.task_id,
+          report_id: notification.related_report_id!,
+          ...execRes
+        };
+
+        if (result.exit_code === 0) {
+          this.handledReportKeys.add(reportKey);
+        }
+        if (this.onRunCompleted) {
+          await this.onRunCompleted(result);
+        }
+        return result;
+      } finally {
+        this.inFlightKeys.delete(reportKey);
+      }
+    })();
+
+    this.inFlightPromises.add(runPromise);
     try {
-      const prompt = [
-        `Review DevBridge report_id="${notification.related_report_id}" for project_id="${notification.project_id}", task_id="${notification.task_id}".`,
-        `Use ONLY ${this.mcpServerName} tools: first call get_report (project_id="${notification.project_id}", report_id="${notification.related_report_id}"),`,
-        `then call submit_review (project_id="${notification.project_id}", task_id="${notification.task_id}", report_id="${notification.related_report_id}", review_decision="ACCEPTED" if passed_tests>0 and failed_tests===0 else "CHANGES_REQUIRED", concise review_summary).`,
-        'Do not run shell commands, do not use other MCP servers, and reply with a 1-line JSON summary.'
-      ].join(' ');
-
-      const execRes = await runCodexMcpExec({
-        codexExe: this.codexExe,
-        codexArgsPrefix: this.codexArgsPrefix,
-        mcpServerName: this.mcpServerName,
-        enabledTools: ['get_report', 'submit_review'],
-        isolatedCwd: this.isolatedCwd,
-        prompt,
-        storeDirOverride: this.storeDirOverride,
-        timeoutMs: this.timeoutMs,
-        logger: this.logger
-      });
-
-      const result: CodexReviewRunResult = {
-        dedup_key: reportKey,
-        task_id: notification.task_id,
-        report_id: notification.related_report_id,
-        ...execRes
-      };
-
-      if (result.exit_code === 0) {
-        this.handledReportKeys.add(reportKey);
-      }
-      if (this.onRunCompleted) {
-        await this.onRunCompleted(result);
-      }
-      return result;
+      return await runPromise;
     } finally {
-      this.inFlightKeys.delete(reportKey);
+      this.inFlightPromises.delete(runPromise);
     }
   }
 }

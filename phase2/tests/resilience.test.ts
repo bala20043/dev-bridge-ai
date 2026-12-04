@@ -7,6 +7,7 @@ import { submitPlan } from '../src/communication/plan-service.js';
 import { registerAuthorizedProject } from '../src/communication/project-service.js';
 import { submitReport } from '../src/communication/report-service.js';
 import { claimTask, createTask, getTask, updateTaskStatus } from '../src/communication/task-service.js';
+import { safeRemoveDirWithRetries } from '../src/watcher/codex-exec-helper.js';
 import { CodexPlannerRunner } from '../src/watcher/codex-planner-runner.js';
 import { CodexReviewRunner } from '../src/watcher/codex-review-runner.js';
 import { DevBridgeStoreWatcher } from '../src/watcher/store-watcher.js';
@@ -205,6 +206,30 @@ test('Partial plan recovery, persistent deduplication across restarts, quota fai
     const afterRestartWatch = fs.readFileSync(argsLog, 'utf8').trim().split(/\r?\n/).length;
     assert.equal(afterRestartWatch, afterFirstWatch, 'Restarted watcher + runner must not re-invoke Codex for already-reviewed report');
     assert.equal(getTask('chatgpt', { project_id: proj.project.project_id, task_id: t.task.task_id }, tmp.env).task?.status, 'WAITING_FOR_REVIEW');
+
+    // 5. Verify watcher.stop() awaits in-flight async handler + reviewRunner.awaitIdle() + safeRemoveDirWithRetries()
+    let slowFinished = false;
+    const slowWatcher = new DevBridgeStoreWatcher({
+      env: tmp.env,
+      debounceMs: 20,
+      notifyOnStartup: true,
+      onNotification: async () => {
+        await new Promise((r) => setTimeout(r, 120));
+        slowFinished = true;
+      }
+    });
+    const startPromise = slowWatcher.start();
+    await new Promise((r) => setTimeout(r, 30));
+    await slowWatcher.stop();
+    await startPromise;
+    await reviewRunner2.awaitIdle();
+    assert.equal(slowFinished, true, 'watcher.stop() must await active scan/notification handler before resolving');
+
+    const cleanTarget = path.join(tmp.root, 'cleanup-dir');
+    fs.mkdirSync(cleanTarget, { recursive: true });
+    fs.writeFileSync(path.join(cleanTarget, 'a.txt'), 'ok', 'utf8');
+    assert.equal(await safeRemoveDirWithRetries(cleanTarget), true);
+    assert.equal(fs.existsSync(cleanTarget), false);
   } finally {
     delete process.env.MOCK_QUOTA_FAIL;
     tmp.cleanup();

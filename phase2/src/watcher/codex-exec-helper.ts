@@ -122,6 +122,30 @@ export class PersistentDedupStore {
 }
 
 /**
+ * Removes a directory on Windows with bounded retries on EPERM/EBUSY file-handle locks.
+ */
+export async function safeRemoveDirWithRetries(
+  dirPath: string,
+  maxRetries = 8,
+  delayMs = 150
+): Promise<boolean> {
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      fs.rmSync(dirPath, { recursive: true, force: true });
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'ENOTEMPTY') && attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
  * Executes a non-interactive read-only codex exec turn with restricted MCP tools,
  * isolated working directory, and preserved execpolicy rules (no --ignore-rules).
  */

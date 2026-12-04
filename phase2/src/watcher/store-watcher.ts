@@ -110,6 +110,7 @@ export class DevBridgeStoreWatcher {
   private stopped = false;
   private scanning = false;
   private rescanRequested = false;
+  private activeScanPromise: Promise<WatcherNotification[]> | null = null;
 
   public constructor(options: StoreWatcherOptions = {}) {
     this.env = options.env ?? process.env;
@@ -168,6 +169,9 @@ export class DevBridgeStoreWatcher {
       this.watcher.close();
       this.watcher = null;
     }
+    if (this.activeScanPromise) {
+      await this.activeScanPromise.catch(() => {});
+    }
     this.logger.info('watcher_stopped', { dedup_cache_size: this.emittedKeys.size });
   }
 
@@ -221,9 +225,26 @@ export class DevBridgeStoreWatcher {
     }
 
     this.scanning = true;
-    const emitted: WatcherNotification[] = [];
-
+    const scanPromise = this.runScanOnce(opts);
+    this.activeScanPromise = scanPromise;
     try {
+      return await scanPromise;
+    } finally {
+      if (this.activeScanPromise === scanPromise) {
+        this.activeScanPromise = null;
+      }
+      this.scanning = false;
+      if (this.rescanRequested && !this.stopped) {
+        this.rescanRequested = false;
+        this.scheduleDebouncedScan();
+      }
+    }
+  }
+
+  private async runScanOnce(
+    opts: { suppressNotifications?: boolean } = {}
+  ): Promise<WatcherNotification[]> {
+    const emitted: WatcherNotification[] = [];
       const nowMs = Date.now();
       let { snapshot } = readCommStoreSnapshot('antigravity', this.env);
 
@@ -288,13 +309,6 @@ export class DevBridgeStoreWatcher {
 
       this.scheduleNextSweep(snapshot.tasks, Date.now());
       return emitted;
-    } finally {
-      this.scanning = false;
-      if (this.rescanRequested && !this.stopped) {
-        this.rescanRequested = false;
-        this.scheduleDebouncedScan();
-      }
-    }
   }
 
   private rememberKey(key: string): void {
