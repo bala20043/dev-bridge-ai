@@ -188,7 +188,17 @@ try {
 
     assert.deepEqual(
       toolsList.tools.map((t) => t.name).sort(),
-      ['create_task', 'devbridge_ping', 'get_project', 'get_report', 'get_task', 'submit_plan', 'submit_review'].sort()
+      [
+        'create_task',
+        'devbridge_ping',
+        'get_project',
+        'get_report',
+        'get_review',
+        'get_task',
+        'recover_task',
+        'submit_plan',
+        'submit_review'
+      ].sort()
     );
 
     const t2 = performance.now();

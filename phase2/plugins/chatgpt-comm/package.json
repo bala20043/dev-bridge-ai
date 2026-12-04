@@ -1,7 +1,7 @@
 {
   "name": "devbridge-chatgpt-comm-test",
-  "version": "0.2.0",
-  "description": "Unique-ID v0.2.0 ChatGPT Desktop MCP communication plugin (chatgpt role).",
+  "version": "0.2.1",
+  "description": "Unique-ID v0.2.1 ChatGPT Desktop MCP communication plugin (chatgpt role).",
   "private": true,
   "type": "module",
   "engines": {

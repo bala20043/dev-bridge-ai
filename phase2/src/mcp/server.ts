@@ -11,7 +11,12 @@ import {
   submitReport,
   submitReportInputSchema
 } from '../communication/report-service.js';
-import { submitReview, submitReviewInputSchema } from '../communication/review-service.js';
+import {
+  getReview,
+  getReviewInputSchema,
+  submitReview,
+  submitReviewInputSchema
+} from '../communication/review-service.js';
 import { DevBridgeDomainError } from '../communication/schemas.js';
 import {
   claimTask,
@@ -20,6 +25,8 @@ import {
   createTaskInputSchema,
   getTask,
   getTaskInputSchema,
+  recoverTask,
+  recoverTaskInputSchema,
   updateStatusInputSchema,
   updateTaskStatus
 } from '../communication/task-service.js';
@@ -98,8 +105,8 @@ export function createDevBridgeMcpServer(
       },
       instructions:
         role === 'chatgpt'
-          ? 'DevBridge Phase 2 MCP server running in "chatgpt" role (Step 2.5 v0.2.0). Tools: devbridge_ping, get_project, submit_plan, create_task, get_task, get_report, submit_review.'
-          : 'DevBridge Phase 2 MCP server running in "antigravity" role (Step 2.5 v0.2.0). Tools: devbridge_ping, get_project, claim_task, get_task, update_status, submit_report.'
+          ? 'DevBridge Phase 2 MCP server running in "chatgpt" role (Step 2.6 v0.2.1). Tools: devbridge_ping, get_project, submit_plan, create_task, get_task, get_report, get_review, submit_review, recover_task.'
+          : 'DevBridge Phase 2 MCP server running in "antigravity" role (Step 2.6 v0.2.1). Tools: devbridge_ping, get_project, claim_task, get_task, get_review, update_status, submit_report.'
     }
   );
 
@@ -157,6 +164,24 @@ export function createDevBridgeMcpServer(
     },
     async (args) =>
       executeToolSafely(role, 'get_task', logger, () => getTask(role, args))
+  );
+
+  server.registerTool(
+    'get_review',
+    {
+      title: 'Get Review Feedback',
+      description:
+        'Retrieve ChatGPT review decisions, summaries, identified problems, and requested corrections for an authorized project task.',
+      inputSchema: getReviewInputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
+      }
+    },
+    async (args) =>
+      executeToolSafely(role, 'get_review', logger, () => getReview(role, args))
   );
 
   if (role === 'chatgpt') {
@@ -230,6 +255,24 @@ export function createDevBridgeMcpServer(
       },
       async (args) =>
         executeToolSafely(role, 'submit_review', logger, () => submitReview(role, args))
+    );
+
+    server.registerTool(
+      'recover_task',
+      {
+        title: 'Recover Blocked Task',
+        description:
+          'Owner-authorized recovery moving an expired BLOCKED task back to READY without bypassing active claims or overwriting prior attempts (ChatGPT role only).',
+        inputSchema: recoverTaskInputSchema,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false
+        }
+      },
+      async (args) =>
+        executeToolSafely(role, 'recover_task', logger, () => recoverTask(role, args))
     );
   }
 

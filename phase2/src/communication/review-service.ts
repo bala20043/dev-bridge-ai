@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import * as z from 'zod';
 import { DevBridgeRole } from '../common/config.js';
-import { appendEvent, mutateCommStore } from '../storage/shared-store.js';
+import { appendEvent, mutateCommStore, readCommStoreSnapshot } from '../storage/shared-store.js';
 import { resolveAuthorizedProject } from './project-service.js';
 import {
   DEFAULT_PROJECT_ID,
@@ -146,6 +146,94 @@ export function submitReview(
     role: callerRole,
     store_scope: storeScope,
     ...result
+  };
+}
+
+export const getReviewInputSchema = z
+  .object({
+    project_id: safeIdSchema.optional().describe('Target authorized project ID'),
+    task_id: safeIdSchema.optional().describe('Retrieve review(s) associated with this task ID'),
+    review_id: safeIdSchema.optional().describe('Specific review ID to retrieve')
+  })
+  .strict();
+
+export function getReview(
+  callerRole: DevBridgeRole,
+  input: z.infer<typeof getReviewInputSchema> = {},
+  env: Record<string, string | undefined> = process.env
+) {
+  if (callerRole !== 'chatgpt' && callerRole !== 'antigravity') {
+    throw new DevBridgeDomainError(
+      'UNAUTHORIZED_ROLE',
+      'Only authorized ChatGPT or Antigravity roles may retrieve reviews via get_review.'
+    );
+  }
+
+  const parsed = getReviewInputSchema.parse(input);
+  const { snapshot, storeScope } = readCommStoreSnapshot(callerRole, env);
+  const project = resolveAuthorizedProject(snapshot, parsed.project_id ?? DEFAULT_PROJECT_ID);
+
+  if (parsed.review_id) {
+    const review = snapshot.reviews.find((r) => r.review_id === parsed.review_id);
+    if (
+      !review ||
+      review.project_id !== project.project_id ||
+      (parsed.task_id && review.task_id !== parsed.task_id)
+    ) {
+      throw new DevBridgeDomainError(
+        'REVIEW_NOT_FOUND',
+        `Review "${parsed.review_id}" not found in authorized project "${project.project_id}".`
+      );
+    }
+    return {
+      ok: true as const,
+      role: callerRole,
+      store_scope: storeScope,
+      latest_review: review,
+      review,
+      reviews: [review],
+      review_count: 1
+    };
+  }
+
+  if (parsed.task_id) {
+    const task = snapshot.tasks.find((t) => t.task_id === parsed.task_id);
+    if (!task || task.project_id !== project.project_id) {
+      throw new DevBridgeDomainError(
+        'TASK_NOT_FOUND',
+        `Task "${parsed.task_id}" not found in authorized project "${project.project_id}".`
+      );
+    }
+    const reviews = snapshot.reviews.filter(
+      (r) => r.project_id === project.project_id && r.task_id === parsed.task_id
+    );
+    if (reviews.length === 0) {
+      throw new DevBridgeDomainError(
+        'REVIEW_NOT_FOUND',
+        `No reviews found for task "${parsed.task_id}".`
+      );
+    }
+    return {
+      ok: true as const,
+      role: callerRole,
+      store_scope: storeScope,
+      latest_review: reviews[reviews.length - 1],
+      reviews,
+      review_count: reviews.length
+    };
+  }
+
+  const projectReviews = snapshot.reviews
+    .filter((r) => r.project_id === project.project_id)
+    .slice(-20);
+
+  return {
+    ok: true as const,
+    role: callerRole,
+    store_scope: storeScope,
+    latest_review: projectReviews.at(-1) ?? null,
+    reviews: projectReviews,
+    review_count: projectReviews.length
   };
 }
 

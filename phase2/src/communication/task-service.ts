@@ -71,6 +71,18 @@ export const updateStatusInputSchema = z
   })
   .strict();
 
+export const recoverTaskInputSchema = z
+  .object({
+    project_id: safeIdSchema.optional().describe('Target authorized project ID'),
+    task_id: safeIdSchema.describe('Expired/BLOCKED task ID to recover to READY'),
+    owner_authorized: z
+      .literal(true)
+      .describe('Explicit owner authorization confirmation (must be true)'),
+    recovery_reason: z.string().trim().min(5).max(500),
+    idempotency_key: safeIdSchema.optional()
+  })
+  .strict();
+
 export function createTask(
   callerRole: DevBridgeRole,
   input: z.infer<typeof createTaskInputSchema>,
@@ -433,6 +445,139 @@ export function updateTaskStatus(
     role: callerRole,
     store_scope: storeScope,
     task: result
+  };
+}
+
+/**
+ * Owner-authorized recovery of an expired/BLOCKED task back to READY without
+ * bypassing active claim leases, overwriting prior reports/reviews, or forging sessions.
+ */
+export function recoverTask(
+  callerRole: DevBridgeRole,
+  input: z.infer<typeof recoverTaskInputSchema>,
+  env: Record<string, string | undefined> = process.env
+) {
+  if (callerRole !== 'chatgpt') {
+    throw new DevBridgeDomainError(
+      'UNAUTHORIZED_ROLE',
+      'Only ChatGPT role with explicit owner authorization may recover a blocked task.'
+    );
+  }
+
+  const parsed = recoverTaskInputSchema.parse(input);
+  if (parsed.owner_authorized !== true) {
+    throw new DevBridgeDomainError(
+      'OWNER_AUTHORIZATION_REQUIRED',
+      'Explicit owner_authorized=true confirmation is required for task recovery.'
+    );
+  }
+
+  const { result, storeScope } = mutateCommStore(callerRole, env, (snapshot, markDirty) => {
+    const nowMs = Date.now();
+    expireStaleTaskClaims(snapshot, nowMs, markDirty);
+
+    const project = resolveAuthorizedProject(snapshot, parsed.project_id ?? DEFAULT_PROJECT_ID);
+    const task = snapshot.tasks.find((t) => t.task_id === parsed.task_id);
+    if (!task || task.project_id !== project.project_id) {
+      throw new DevBridgeDomainError(
+        'TASK_NOT_FOUND',
+        `Task "${parsed.task_id}" not found in authorized project "${project.project_id}".`
+      );
+    }
+
+    if (parsed.idempotency_key) {
+      const idempTag = `[key:${parsed.idempotency_key}]`;
+      const priorIdempotent = snapshot.events.find(
+        (ev) =>
+          ev.event_type === 'TASK_RECOVERED' &&
+          ev.project_id === project.project_id &&
+          ev.task_id === task.task_id &&
+          ev.summary.includes(idempTag)
+      );
+      if (priorIdempotent) {
+        throw new DevBridgeDomainError(
+          'DUPLICATE_RECOVERY',
+          `Recovery idempotency_key "${parsed.idempotency_key}" was already applied to task "${task.task_id}".`
+        );
+      }
+    }
+
+    if (task.status === 'READY') {
+      throw new DevBridgeDomainError(
+        'DUPLICATE_RECOVERY',
+        `Task "${task.task_id}" is already READY and does not need duplicate recovery.`
+      );
+    }
+
+    if (task.status === 'COMPLETED') {
+      throw new DevBridgeDomainError(
+        'INVALID_STATE_TRANSITION',
+        `Completed task "${task.task_id}" cannot be recovered.`
+      );
+    }
+
+    if (
+      (task.status === 'CLAIMED' || task.status === 'IN_PROGRESS' || task.status === 'TESTING') &&
+      task.claim_expiry &&
+      nowMs < Date.parse(task.claim_expiry)
+    ) {
+      throw new DevBridgeDomainError(
+        'ACTIVE_CLAIM_LEASE',
+        `Task "${task.task_id}" has an active claim lease until ${task.claim_expiry} and cannot be recovered before expiry.`
+      );
+    }
+
+    if (task.status !== 'BLOCKED') {
+      throw new DevBridgeDomainError(
+        'INVALID_STATE_TRANSITION',
+        `Task "${task.task_id}" cannot be recovered from status "${task.status}". Only expired BLOCKED tasks are eligible.`
+      );
+    }
+
+    assertAuthorizedTransition('BLOCKED', 'READY', callerRole, task.requires_review);
+
+    const nowIso = new Date(nowMs).toISOString();
+    task.claim_owner = null;
+    task.claim_session_id = null;
+    task.claim_expiry = null;
+
+    const note = `Owner-authorized recovery to READY: ${parsed.recovery_reason}`.slice(0, 500);
+    recordTaskTransition(task, 'READY', callerRole, nowIso, note);
+
+    const idempTag = parsed.idempotency_key ? ` [key:${parsed.idempotency_key}]` : '';
+    const eventSummary = `Owner-authorized recovery moved task "${task.title}" (attempt ${task.attempt_number}) from BLOCKED to READY: ${parsed.recovery_reason}${idempTag}`.slice(
+      0,
+      500
+    );
+    appendEvent(
+      snapshot,
+      {
+        event_type: 'TASK_RECOVERED',
+        project_id: project.project_id,
+        task_id: task.task_id,
+        actor_role: callerRole,
+        summary: eventSummary
+      },
+      nowIso
+    );
+    markDirty('tasks', 'events');
+
+    return {
+      task,
+      recovered_from: 'BLOCKED' as const,
+      recovered_at: nowIso,
+      recovery_reason: parsed.recovery_reason,
+      preserved_attempt_number: task.attempt_number,
+      preserved_report_id: task.related_report_id,
+      preserved_review_id: task.latest_review_id
+    };
+  });
+
+  return {
+    ok: true as const,
+    role: callerRole,
+    store_scope: storeScope,
+    ...result
   };
 }
 

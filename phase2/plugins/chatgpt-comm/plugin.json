@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "devbridge-chatgpt-comm-test",
-  "version": "0.2.0",
-  "description": "DevBridge AI ChatGPT Desktop MCP plugin (v0.2.0, unique ID) for project lookup, planning, task creation, report retrieval, and reviews.",
+  "version": "0.2.1",
+  "description": "DevBridge AI ChatGPT Desktop MCP plugin (v0.2.1, unique ID) for project lookup, planning, task creation, report/review retrieval, reviews, and owner-authorized task recovery.",
   "author": {
     "name": "DevBridge AI"
   },

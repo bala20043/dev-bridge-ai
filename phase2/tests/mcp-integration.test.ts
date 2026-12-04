@@ -76,7 +76,17 @@ test('ChatGPT role initializes in modern mode, lists only devbridge_ping, execut
   const toolsList = await client.listTools();
   assert.deepEqual(
     toolsList.tools.map((t) => t.name).sort(),
-    ['create_task', 'devbridge_ping', 'get_project', 'get_report', 'get_task', 'submit_plan', 'submit_review'].sort()
+    [
+      'create_task',
+      'devbridge_ping',
+      'get_project',
+      'get_report',
+      'get_review',
+      'get_task',
+      'recover_task',
+      'submit_plan',
+      'submit_review'
+    ].sort()
   );
 
   const pingRes = await client.callTool({
@@ -158,7 +168,7 @@ test('Antigravity role supports legacy 2025-era protocol negotiation and execute
   const toolsList = await client.listTools();
   assert.deepEqual(
     toolsList.tools.map((t) => t.name).sort(),
-    ['claim_task', 'devbridge_ping', 'get_project', 'get_task', 'submit_report', 'update_status'].sort()
+    ['claim_task', 'devbridge_ping', 'get_project', 'get_review', 'get_task', 'submit_report', 'update_status'].sort()
   );
 
   const pingRes = await client.callTool({
@@ -365,7 +375,7 @@ test('Independent ChatGPT and Antigravity stdio processes enforce role separatio
   }
 });
 
-test('Preserved v0.2.0 bundled plugins support registered calculator project while isolating default project', async () => {
+test('v0.2.1 bundled plugins support registered calculator project, get_review, controlled recovery, and project isolation', async () => {
   const tempStore = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-mcp-calc-iso-'));
   const childEnv = { ...process.env, DEVBRIDGE_STORE_DIR: tempStore };
 
@@ -432,12 +442,100 @@ test('Preserved v0.2.0 bundled plugins support registered calculator project whi
     assert.equal(commClaimAttempt.isError, true);
     assert.equal(commClaimAttempt.payload.error_code, 'NO_READY_TASKS');
 
-    // Calc project can claim the task through preserved Antigravity v0.2.0 bundle
+    // Calc project can claim the task through Antigravity v0.2.1 bundle
     const calcClaim = await callJson(antigravity, 'claim_task', {
-      project_id: 'proj_devbridge_calc_test'
+      project_id: 'proj_devbridge_calc_test',
+      lease_seconds: 1
     });
     assert.equal(calcClaim.isError, false);
+    const calcTaskId = calcClaim.payload.task.task_id as string;
     assert.equal(calcClaim.payload.task.project_id, 'proj_devbridge_calc_test');
+
+    // Antigravity cannot recover while active lease is valid, and cannot self-recover at all
+    const unauthRecover = await callJson(antigravity, 'recover_task', {
+      project_id: 'proj_devbridge_calc_test',
+      task_id: calcTaskId,
+      owner_authorized: true,
+      recovery_reason: 'Unauthorized'
+    }).catch(() => ({ isError: true, payload: {} }));
+    assert.equal(unauthRecover.isError, true);
+
+    const activeRecover = await callJson(chatgpt, 'recover_task', {
+      project_id: 'proj_devbridge_calc_test',
+      task_id: calcTaskId,
+      owner_authorized: true,
+      recovery_reason: 'Too early'
+    });
+    assert.equal(activeRecover.isError, true);
+    assert.equal(activeRecover.payload.error_code, 'ACTIVE_CLAIM_LEASE');
+
+    // After lease expires, ChatGPT recovers task with owner_authorized=true and Antigravity completes + retrieves review
+    await new Promise((r) => setTimeout(r, 1150));
+    const recovered = await callJson(chatgpt, 'recover_task', {
+      project_id: 'proj_devbridge_calc_test',
+      task_id: calcTaskId,
+      owner_authorized: true,
+      recovery_reason: 'Owner authorized recovery after lease expiry',
+      idempotency_key: 'mcp-rec-1'
+    });
+    assert.equal(recovered.isError, false);
+    assert.equal(recovered.payload.task.status, 'READY');
+    assert.equal(recovered.payload.preserved_attempt_number, 1);
+
+    const claim2 = await callJson(antigravity, 'claim_task', {
+      project_id: 'proj_devbridge_calc_test',
+      task_id: calcTaskId
+    });
+    assert.equal(claim2.isError, false);
+    assert.equal(claim2.payload.task.attempt_number, 2);
+
+    await callJson(antigravity, 'update_status', {
+      project_id: 'proj_devbridge_calc_test',
+      task_id: calcTaskId,
+      status: 'IN_PROGRESS'
+    });
+    await callJson(antigravity, 'update_status', {
+      project_id: 'proj_devbridge_calc_test',
+      task_id: calcTaskId,
+      status: 'TESTING'
+    });
+    const rep = await callJson(antigravity, 'submit_report', {
+      project_id: 'proj_devbridge_calc_test',
+      task_id: calcTaskId,
+      implementation_summary: 'Attempt 2 ready',
+      passed_tests: 1,
+      failed_tests: 0,
+      completion_status: 'READY_FOR_REVIEW'
+    });
+    assert.equal(rep.isError, false);
+
+    const rev = await callJson(chatgpt, 'submit_review', {
+      project_id: 'proj_devbridge_calc_test',
+      task_id: calcTaskId,
+      report_id: rep.payload.report.report_id,
+      review_decision: 'CHANGES_REQUIRED',
+      review_summary: 'Update screenshot hash',
+      identified_problems: ['Screenshot mismatch'],
+      requested_corrections: ['Recapture final screenshot']
+    });
+    assert.equal(rev.isError, false);
+
+    // Antigravity retrieves ChatGPT's review via get_review
+    const agyRev = await callJson(antigravity, 'get_review', {
+      project_id: 'proj_devbridge_calc_test',
+      task_id: calcTaskId
+    });
+    assert.equal(agyRev.isError, false);
+    assert.equal(agyRev.payload.latest_review.review_decision, 'CHANGES_REQUIRED');
+    assert.deepEqual(agyRev.payload.latest_review.requested_corrections, ['Recapture final screenshot']);
+
+    // Cross-project get_review is rejected
+    const crossRev = await callJson(antigravity, 'get_review', {
+      project_id: 'proj_devbridge_comm_test',
+      task_id: calcTaskId
+    });
+    assert.equal(crossRev.isError, true);
+    assert.equal(crossRev.payload.error_code, 'TASK_NOT_FOUND');
   } finally {
     await chatgpt?.close().catch(() => {});
     await antigravity?.close().catch(() => {});

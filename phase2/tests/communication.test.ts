@@ -10,12 +10,13 @@ import {
   registerAuthorizedProject
 } from '../src/communication/project-service.js';
 import { getReport, submitReport } from '../src/communication/report-service.js';
-import { submitReview } from '../src/communication/review-service.js';
+import { getReview, submitReview } from '../src/communication/review-service.js';
 import { DEFAULT_PROJECT_ID, DevBridgeDomainError } from '../src/communication/schemas.js';
 import {
   claimTask,
   createTask,
   getTask,
+  recoverTask,
   releaseTaskToReady,
   updateTaskStatus
 } from '../src/communication/task-service.js';
@@ -570,6 +571,284 @@ test('Controlled project registration preserves existing records and enforces st
     assertDomainError(
       () => getTask('chatgpt', { project_id: DEFAULT_PROJECT_ID, task_id: calcTask.task.task_id }, store.env),
       'TASK_NOT_FOUND'
+    );
+  } finally {
+    store.cleanup();
+  }
+});
+
+test('Review retrieval (getReview) preserves history, handles missing reviews, and enforces cross-project isolation', () => {
+  const store = createTempStore();
+  try {
+    registerAuthorizedProject(
+      {
+        project_id: 'proj_devbridge_calc_test',
+        project_name: 'DevBridge Calculator Test',
+        project_description: 'Calculator project',
+        requirements: ['Vanilla JS calculator'],
+        approved_workspace_ref: 'phase2/test-workspace/calculator/'
+      },
+      store.env
+    );
+
+    const task = createTask(
+      'chatgpt',
+      {
+        project_id: 'proj_devbridge_calc_test',
+        title: 'Review Retrieval Task',
+        instructions: 'Test getReview',
+        acceptance_criteria: ['AC1']
+      },
+      store.env
+    );
+
+    // Missing review handling
+    assertDomainError(
+      () => getReview('antigravity', { project_id: 'proj_devbridge_calc_test', task_id: task.task.task_id }, store.env),
+      'REVIEW_NOT_FOUND'
+    );
+    assertDomainError(
+      () => getReview('antigravity', { project_id: 'proj_devbridge_calc_test', review_id: 'rev_missing' }, store.env),
+      'REVIEW_NOT_FOUND'
+    );
+
+    // Attempt 1 -> CHANGES_REQUIRED
+    claimTask('antigravity', 's1', { project_id: 'proj_devbridge_calc_test', task_id: task.task.task_id }, store.env);
+    updateTaskStatus('antigravity', 's1', { project_id: 'proj_devbridge_calc_test', task_id: task.task.task_id, status: 'IN_PROGRESS' }, store.env);
+    updateTaskStatus('antigravity', 's1', { project_id: 'proj_devbridge_calc_test', task_id: task.task.task_id, status: 'TESTING' }, store.env);
+    const rep1 = submitReport(
+      'antigravity',
+      's1',
+      {
+        project_id: 'proj_devbridge_calc_test',
+        task_id: task.task.task_id,
+        implementation_summary: 'Pass 1',
+        passed_tests: 1,
+        failed_tests: 0
+      },
+      store.env
+    );
+    const rev1 = submitReview(
+      'chatgpt',
+      {
+        project_id: 'proj_devbridge_calc_test',
+        task_id: task.task.task_id,
+        report_id: rep1.report.report_id,
+        review_decision: 'CHANGES_REQUIRED',
+        review_summary: 'Fix screenshot hash',
+        identified_problems: ['Hash mismatch on desktop.png'],
+        requested_corrections: ['Re-run browser test and record final hash']
+      },
+      store.env
+    );
+
+    const fetched1 = getReview('antigravity', { project_id: 'proj_devbridge_calc_test', task_id: task.task.task_id }, store.env);
+    assert.equal(fetched1.latest_review?.review_id, rev1.review.review_id);
+    assert.equal(fetched1.latest_review?.review_decision, 'CHANGES_REQUIRED');
+    assert.deepEqual(fetched1.latest_review?.identified_problems, ['Hash mismatch on desktop.png']);
+    assert.deepEqual(fetched1.latest_review?.requested_corrections, ['Re-run browser test and record final hash']);
+    assert.equal(fetched1.review_count, 1);
+
+    // Cross-project isolation
+    assertDomainError(
+      () => getReview('antigravity', { project_id: DEFAULT_PROJECT_ID, task_id: task.task.task_id }, store.env),
+      'TASK_NOT_FOUND'
+    );
+    assertDomainError(
+      () => getReview('antigravity', { project_id: DEFAULT_PROJECT_ID, review_id: rev1.review.review_id }, store.env),
+      'REVIEW_NOT_FOUND'
+    );
+
+    // Attempt 2 -> ACCEPTED, review history preserved
+    claimTask('antigravity', 's2', { project_id: 'proj_devbridge_calc_test', task_id: task.task.task_id }, store.env);
+    updateTaskStatus('antigravity', 's2', { project_id: 'proj_devbridge_calc_test', task_id: task.task.task_id, status: 'IN_PROGRESS' }, store.env);
+    updateTaskStatus('antigravity', 's2', { project_id: 'proj_devbridge_calc_test', task_id: task.task.task_id, status: 'TESTING' }, store.env);
+    const rep2 = submitReport(
+      'antigravity',
+      's2',
+      {
+        project_id: 'proj_devbridge_calc_test',
+        task_id: task.task.task_id,
+        implementation_summary: 'Pass 2',
+        passed_tests: 2,
+        failed_tests: 0
+      },
+      store.env
+    );
+    const rev2 = submitReview(
+      'chatgpt',
+      {
+        project_id: 'proj_devbridge_calc_test',
+        task_id: task.task.task_id,
+        report_id: rep2.report.report_id,
+        review_decision: 'ACCEPTED',
+        review_summary: 'Verified and accepted'
+      },
+      store.env
+    );
+
+    const fetched2 = getReview('antigravity', { project_id: 'proj_devbridge_calc_test', task_id: task.task.task_id }, store.env);
+    assert.equal(fetched2.review_count, 2);
+    assert.equal(fetched2.reviews[0].review_id, rev1.review.review_id);
+    assert.equal(fetched2.reviews[1].review_id, rev2.review.review_id);
+    assert.equal(fetched2.latest_review?.review_id, rev2.review.review_id);
+  } finally {
+    store.cleanup();
+  }
+});
+
+test('Controlled task recovery enforces authorization, blocks active leases, rejects duplicates/completed, and preserves history', async () => {
+  const store = createTempStore();
+  try {
+    const t = createTask(
+      'chatgpt',
+      {
+        title: 'Recovery Lifecycle Test',
+        instructions: 'Test controlled recovery',
+        acceptance_criteria: ['AC']
+      },
+      store.env
+    );
+
+    // Attempt 1 -> report -> CHANGES_REQUIRED -> READY
+    claimTask('antigravity', 's1', { task_id: t.task.task_id }, store.env);
+    updateTaskStatus('antigravity', 's1', { task_id: t.task.task_id, status: 'IN_PROGRESS' }, store.env);
+    updateTaskStatus('antigravity', 's1', { task_id: t.task.task_id, status: 'TESTING' }, store.env);
+    const rep1 = submitReport(
+      'antigravity',
+      's1',
+      { task_id: t.task.task_id, implementation_summary: 'Attempt 1', passed_tests: 1, failed_tests: 0 },
+      store.env
+    );
+    const rev1 = submitReview(
+      'chatgpt',
+      {
+        task_id: t.task.task_id,
+        report_id: rep1.report.report_id,
+        review_decision: 'CHANGES_REQUIRED',
+        review_summary: 'Needs fix',
+        requested_corrections: ['Fix it']
+      },
+      store.env
+    );
+
+    // Attempt 2 claimed with 1s lease, moves to IN_PROGRESS
+    claimTask('antigravity', 's2', { task_id: t.task.task_id, lease_seconds: 1 }, store.env);
+    updateTaskStatus('antigravity', 's2', { task_id: t.task.task_id, status: 'IN_PROGRESS' }, store.env);
+
+    // Unauthorized role rejected
+    assertDomainError(
+      () =>
+        recoverTask(
+          'antigravity',
+          {
+            task_id: t.task.task_id,
+            owner_authorized: true,
+            recovery_reason: 'Self recovery'
+          },
+          store.env
+        ),
+      'UNAUTHORIZED_ROLE'
+    );
+
+    // Missing/false owner_authorized rejected
+    assert.throws(() =>
+      recoverTask(
+        'chatgpt',
+        {
+          task_id: t.task.task_id,
+          owner_authorized: false as never,
+          recovery_reason: 'Missing approval'
+        },
+        store.env
+      )
+    );
+
+    // Active claim lease cannot be bypassed
+    assertDomainError(
+      () =>
+        recoverTask(
+          'chatgpt',
+          {
+            task_id: t.task.task_id,
+            owner_authorized: true,
+            recovery_reason: 'Too early'
+          },
+          store.env
+        ),
+      'ACTIVE_CLAIM_LEASE'
+    );
+
+    // Wait for lease expiry -> recovery moves expired BLOCKED task to READY
+    await new Promise((r) => setTimeout(r, 1150));
+
+    const recovered = recoverTask(
+      'chatgpt',
+      {
+        task_id: t.task.task_id,
+        owner_authorized: true,
+        recovery_reason: 'Owner authorized recovery after attempt 2 interruption',
+        idempotency_key: 'rec-key-1'
+      },
+      store.env
+    );
+    assert.equal(recovered.task.status, 'READY');
+    assert.equal(recovered.preserved_attempt_number, 2);
+    assert.equal(recovered.preserved_report_id, rep1.report.report_id);
+    assert.equal(recovered.preserved_review_id, rev1.review.review_id);
+
+    // Duplicate recovery rejected
+    assertDomainError(
+      () =>
+        recoverTask(
+          'chatgpt',
+          {
+            task_id: t.task.task_id,
+            owner_authorized: true,
+            recovery_reason: 'Duplicate',
+            idempotency_key: 'rec-key-1'
+          },
+          store.env
+        ),
+      'DUPLICATE_RECOVERY'
+    );
+
+    // Re-claim increments attempt_number to 3, submit revised report, accept -> COMPLETED
+    const claim3 = claimTask('antigravity', 's3', { task_id: t.task.task_id }, store.env);
+    assert.equal(claim3.task.attempt_number, 3);
+    updateTaskStatus('antigravity', 's3', { task_id: t.task.task_id, status: 'IN_PROGRESS' }, store.env);
+    updateTaskStatus('antigravity', 's3', { task_id: t.task.task_id, status: 'TESTING' }, store.env);
+    const rep2 = submitReport(
+      'antigravity',
+      's3',
+      { task_id: t.task.task_id, implementation_summary: 'Attempt 3 fixed', passed_tests: 2, failed_tests: 0 },
+      store.env
+    );
+    const rev2 = submitReview(
+      'chatgpt',
+      {
+        task_id: t.task.task_id,
+        report_id: rep2.report.report_id,
+        review_decision: 'ACCEPTED',
+        review_summary: 'Accepted on attempt 3'
+      },
+      store.env
+    );
+    assert.equal(rev2.task.status, 'COMPLETED');
+
+    // Completed task recovery rejected
+    assertDomainError(
+      () =>
+        recoverTask(
+          'chatgpt',
+          {
+            task_id: t.task.task_id,
+            owner_authorized: true,
+            recovery_reason: 'Cannot reopen completed'
+          },
+          store.env
+        ),
+      'INVALID_STATE_TRANSITION'
     );
   } finally {
     store.cleanup();
