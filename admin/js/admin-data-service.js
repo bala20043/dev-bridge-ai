@@ -235,9 +235,93 @@
       this.notify();
     },
 
-    decidePayment(paymentId, decision, note) {
+    async loadFromSupabase(session) {
+      if (!session || !session.accessToken) return { ok: false };
+      const headers = {
+        apikey: 'sb_publishable_py1EAH_XlYfDfUUAuORDCw_adBXunfj',
+        Authorization: `Bearer ${session.accessToken}`,
+        'Content-Type': 'application/json'
+      };
+      const base = 'https://szupymtumvpuujqzdvaa.supabase.co';
+      const [profRes, subRes, walRes, payRes] = await Promise.all([
+        global.fetch(`${base}/rest/v1/profiles?select=id,email,display_name,role,created_at&order=created_at.desc`, { headers }),
+        global.fetch(`${base}/rest/v1/subscriptions?select=user_id,plan_tier,status,monthly_token_limit,free_projects_created,period_end`, { headers }),
+        global.fetch(`${base}/rest/v1/token_wallets?select=user_id,balance,lifetime_granted,lifetime_consumed`, { headers }),
+        global.fetch(`${base}/rest/v1/upi_payments?select=id,user_id,utr_reference,amount_inr,plan_tier,status,proof_storage_path,admin_note,created_at&order=created_at.desc`, { headers })
+      ]);
+
+      if (!profRes.ok) return { ok: false };
+      const profiles = await profRes.json().catch(() => []);
+      const subs = subRes.ok ? await subRes.json().catch(() => []) : [];
+      const wallets = walRes.ok ? await walRes.json().catch(() => []) : [];
+      const payments = payRes.ok ? await payRes.json().catch(() => []) : [];
+
+      const subByUser = new Map(subs.map((s) => [s.user_id, s]));
+      const walletByUser = new Map(wallets.map((w) => [w.user_id, w]));
+      const emailByUser = new Map(profiles.map((p) => [p.id, p.email || p.display_name || p.id]));
+
+      state.users = profiles.map((p) => {
+        const sub = subByUser.get(p.id) || {};
+        const wal = walletByUser.get(p.id) || {};
+        return {
+          id: p.id,
+          email: p.email || p.display_name || p.id,
+          registeredAt: p.created_at,
+          status: sub.status === 'active' ? 'Active' : 'Inactive',
+          plan: sub.plan_tier === 'premium' ? 'Premium' : 'Free',
+          projectsCreated: Number(sub.free_projects_created || 0),
+          tokensAllocated: Number(sub.monthly_token_limit || 100000),
+          tokensConsumed: Number(wal.lifetime_consumed || 0),
+          validity: sub.period_end ? `Valid until ${String(sub.period_end).slice(0, 10)}` : 'Trial (1 lifetime project)'
+        };
+      });
+
+      state.payments = payments.map((pay) => ({
+        id: pay.id,
+        userEmail: emailByUser.get(pay.user_id) || pay.user_id,
+        requestedPlan: 'Premium Monthly',
+        amount: pay.amount_inr,
+        utr: pay.utr_reference,
+        receiptImage: pay.proof_storage_path || 'assets/sample-receipt-preview.svg',
+        submittedAt: pay.created_at,
+        status: pay.status === 'approved' ? 'Approved' : pay.status === 'rejected' ? 'Rejected' : 'Pending',
+        bankVerified: pay.status === 'approved',
+        note: pay.admin_note || ''
+      }));
+
+      this.notify();
+      return { ok: true };
+    },
+
+    async decidePayment(paymentId, decision, note) {
+      const authCheck = DevBridgeAdmin.AuthService && DevBridgeAdmin.AuthService.verifyActiveAdminSession
+        ? await DevBridgeAdmin.AuthService.verifyActiveAdminSession()
+        : { ok: false };
+
+      if (authCheck.ok && authCheck.session) {
+        const res = await global.fetch('https://szupymtumvpuujqzdvaa.supabase.co/rest/v1/rpc/review_upi_payment', {
+          method: 'POST',
+          headers: {
+            apikey: 'sb_publishable_py1EAH_XlYfDfUUAuORDCw_adBXunfj',
+            Authorization: `Bearer ${authCheck.session.accessToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            p_payment_id: paymentId,
+            p_decision: decision === 'Approved' ? 'approved' : 'rejected',
+            p_admin_note: note || ''
+          })
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return { ok: false, message: payload.message || 'Server rejected payment review.' };
+        }
+        await this.loadFromSupabase(authCheck.session);
+        return { ok: true, payment: payload };
+      }
+
       const pay = state.payments.find((p) => p.id === paymentId);
-      if (!pay) return;
+      if (!pay) return { ok: false };
       const prev = pay.status;
       pay.status = decision;
       pay.bankVerified = decision === 'Approved';
@@ -247,17 +331,12 @@
         if (user && user.plan !== 'Premium') {
           user.plan = 'Premium';
           user.tokensAllocated = state.plansConfig.premiumMonthlyTokens;
-          user.validity = `${state.plansConfig.subscriptionDays} days (Demo)`;
+          user.validity = `${state.plansConfig.subscriptionDays} days`;
         }
       }
-      this.recordAudit(
-        `Payment ${decision} (Demo)`,
-        `${pay.userEmail} (UTR: ${pay.utr})`,
-        prev,
-        decision,
-        'Success (Demo)'
-      );
+      this.recordAudit(`Payment ${decision}`, `${pay.userEmail} (UTR: ${pay.utr})`, prev, decision, 'Success');
       this.notify();
+      return { ok: true };
     },
 
     savePlansConfig(nextCfg) {

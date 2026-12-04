@@ -37,10 +37,14 @@
             {
               type: 'button',
               className: decision === 'Approved' ? 'btn btn-success' : 'btn btn-danger',
-              onClick: () => {
-                DevBridgeAdmin.DataService.decidePayment(pay.id, decision, noteVal);
+              onClick: async () => {
+                const res = await DevBridgeAdmin.DataService.decidePayment(pay.id, decision, noteVal);
+                if (!res || !res.ok) {
+                  toast((res && res.message) || `Failed to ${decision} payment ${pay.id}.`);
+                  return;
+                }
                 closeModal();
-                toast(`Payment ${pay.id} marked ${decision} (demo).`);
+                toast(`Payment ${pay.id} marked ${decision}.`);
               }
             },
             `Confirm ${decision}`

@@ -3,23 +3,141 @@
 
   const DevBridge = (global.DevBridge = global.DevBridge || {});
 
+  function getSupabaseConfig() {
+    return (DevBridge.Config && DevBridge.Config.SUPABASE) || null;
+  }
+
+  async function supabaseAuthedFetch(path, accessToken, options) {
+    const cfg = getSupabaseConfig();
+    if (!cfg || !cfg.URL || !cfg.PUBLISHABLE_KEY) {
+      return { ok: false, status: 500, data: { message: 'Supabase configuration missing.' } };
+    }
+    const res = await global.fetch(`${cfg.URL}${path}`, {
+      method: (options && options.method) || 'GET',
+      headers: {
+        apikey: cfg.PUBLISHABLE_KEY,
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: options && options.body ? JSON.stringify(options.body) : undefined
+    });
+    const text = await res.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { message: text };
+    }
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  function mapDbStatusToUi(dbStatus) {
+    if (dbStatus === 'approved') return 'approved';
+    if (dbStatus === 'rejected') return 'needs_correction';
+    return 'under_review';
+  }
+
   DevBridge.PaymentService = {
     async submitPaymentProof(formData, file) {
-      // Never persist or upload actual sensitive payment screenshots in Phase 1
+      const s = DevBridge.State.get();
+      const utr = String(formData.utr || '').trim().toUpperCase();
+      const amount = Number(formData.amount || 199);
+      const paymentDate = String(formData.paymentDate || '');
+      const fileName = file ? file.name : formData.fileName || 'receipt.png';
+
+      if (s && s.auth && s.auth.status === 'signed_in') {
+        const session = await DevBridge.AuthService.ensureValidSession();
+        if (!session.ok) {
+          return { ok: false, code: session.code || 'SESSION_EXPIRED', message: session.message || 'Sign in again.' };
+        }
+        const res = await supabaseAuthedFetch('/rest/v1/rpc/submit_upi_payment', session.accessToken, {
+          method: 'POST',
+          body: {
+            p_utr_reference: utr,
+            p_amount_inr: amount,
+            p_payment_date: paymentDate,
+            p_proof_storage_path: fileName
+          }
+        });
+        if (!res.ok) {
+          const msg = res.data && (res.data.message || res.data.details || res.data.hint) || 'Payment submission failed.';
+          const isDup = /duplicate|unique|23505/i.test(msg);
+          return {
+            ok: false,
+            code: isDup ? 'DUPLICATE_UTR' : 'PAYMENT_SUBMIT_FAILED',
+            message: isDup ? 'This UTR reference has already been submitted.' : msg
+          };
+        }
+        const row = res.data;
+        await DevBridge.State.update((draft) => {
+          draft.payment = {
+            id: row.id,
+            status: mapDbStatusToUi(row.status),
+            selectedPlan: row.plan_tier || 'premium',
+            amount: row.amount_inr || 199,
+            utr: row.utr_reference || utr,
+            paymentDate: row.payment_date || paymentDate,
+            fileName: row.proof_storage_path || fileName,
+            submittedAt: row.created_at || new Date().toISOString(),
+            correctionReason: row.admin_note || ''
+          };
+        });
+        return { ok: true, payment: row };
+      }
+
       const now = new Date().toISOString();
       await DevBridge.State.update((draft) => {
         draft.payment = {
           status: 'under_review',
           selectedPlan: 'premium',
-          amount: Number(formData.amount || 199),
-          utr: String(formData.utr || '').trim().toUpperCase(),
-          paymentDate: String(formData.paymentDate || ''),
-          fileName: file ? file.name : formData.fileName || 'sample-receipt-preview.svg',
+          amount,
+          utr,
+          paymentDate,
+          fileName,
           submittedAt: now,
           correctionReason: ''
         };
       });
       return { ok: true };
+    },
+
+    async refreshPaymentStatus() {
+      const s = DevBridge.State.get();
+      if (!s || !s.auth || s.auth.status !== 'signed_in') {
+        return { ok: false, code: 'NOT_SIGNED_IN' };
+      }
+      const session = await DevBridge.AuthService.ensureValidSession();
+      if (!session.ok) {
+        return { ok: false, code: session.code || 'SESSION_EXPIRED' };
+      }
+
+      const res = await supabaseAuthedFetch(
+        `/rest/v1/upi_payments?user_id=eq.${encodeURIComponent(session.userId)}&order=created_at.desc&limit=1`,
+        session.accessToken
+      );
+      if (!res.ok || !Array.isArray(res.data)) {
+        return { ok: false, code: 'PAYMENT_FETCH_FAILED' };
+      }
+      const latest = res.data[0] || null;
+      if (latest) {
+        await DevBridge.State.update((draft) => {
+          draft.payment = {
+            id: latest.id,
+            status: mapDbStatusToUi(latest.status),
+            selectedPlan: latest.plan_tier || 'premium',
+            amount: latest.amount_inr,
+            utr: latest.utr_reference,
+            paymentDate: latest.payment_date || '',
+            fileName: latest.proof_storage_path || '',
+            submittedAt: latest.created_at,
+            correctionReason: latest.admin_note || ''
+          };
+        });
+      }
+      if (DevBridge.TokenService && DevBridge.TokenService.syncWalletAndLedger) {
+        await DevBridge.TokenService.syncWalletAndLedger();
+      }
+      return { ok: true, latest };
     },
 
     async previewStatus(status) {
@@ -54,4 +172,3 @@
     }
   };
 })(window);
-

@@ -167,6 +167,9 @@
     const authCheck = await DevBridgeAdmin.AuthService.verifyActiveAdminSession();
     if (authCheck.ok) {
       activeAdminSession = authCheck.session;
+      if (DevBridgeAdmin.DataService && DevBridgeAdmin.DataService.loadFromSupabase) {
+        await DevBridgeAdmin.DataService.loadFromSupabase(authCheck.session);
+      }
     } else {
       sessionExpiredGate = Boolean(authCheck.expired);
     }
