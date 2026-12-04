@@ -76,6 +76,11 @@ export interface LocalBridgeOptions {
   logger?: StderrLogger;
 }
 
+export interface ManagedWorkerProcess {
+  id: string;
+  kill: (signal?: NodeJS.Signals) => boolean | void;
+}
+
 export class LocalBridgeServer {
   private readonly requestedPort: number;
   private readonly supabaseUrl: string;
@@ -93,6 +98,7 @@ export class LocalBridgeServer {
   private readonly pairingSessions = new Map<string, PairingSession>();
   private readonly seenNonces = new Map<string, number>();
   private readonly jwtCache = new Map<string, VerifiedJwt>();
+  private readonly activeProcesses = new Map<string, Set<ManagedWorkerProcess>>();
 
   public constructor(options: LocalBridgeOptions = {}) {
     this.requestedPort = options.port ?? DEFAULT_BRIDGE_PORT;
@@ -141,8 +147,85 @@ export class LocalBridgeServer {
     return this.getAddress();
   }
 
+  public registerActiveProcess(
+    userId: string,
+    projectId: string,
+    proc: ManagedWorkerProcess
+  ): () => void {
+    const key = `${userId}:${projectId}`;
+    let set = this.activeProcesses.get(key);
+    if (!set) {
+      set = new Set();
+      this.activeProcesses.set(key, set);
+    }
+    set.add(proc);
+
+    const marker = this.getInflightMarkerPath(userId, projectId);
+    writeJsonAtomicWithBackup(marker.primary, marker.backup, {
+      userId,
+      projectId,
+      processId: proc.id,
+      startedAt: new Date().toISOString()
+    });
+
+    return () => {
+      set?.delete(proc);
+      if (set && set.size === 0) {
+        this.activeProcesses.delete(key);
+        this.clearInflightMarker(userId, projectId);
+      }
+    };
+  }
+
+  public terminateProjectProcesses(userId: string, projectId: string): number {
+    const key = `${userId}:${projectId}`;
+    const set = this.activeProcesses.get(key);
+    let killed = 0;
+    if (set) {
+      for (const proc of set) {
+        try {
+          proc.kill('SIGTERM');
+          killed += 1;
+        } catch {
+          // ignore already-exited process
+        }
+      }
+      set.clear();
+      this.activeProcesses.delete(key);
+    }
+    this.clearInflightMarker(userId, projectId);
+    return killed;
+  }
+
+  private getInflightMarkerPath(userId: string, projectId: string): { primary: string; backup: string } {
+    const safeUid = userId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safePid = projectId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const paths = getCommStorePaths(this.env);
+    fs.mkdirSync(paths.commDir, { recursive: true });
+    fs.mkdirSync(paths.backupDir, { recursive: true });
+    return {
+      primary: path.join(paths.commDir, `inflight.${safePid}.${safeUid}.json`),
+      backup: path.join(paths.backupDir, `inflight.${safePid}.${safeUid}.bak.json`)
+    };
+  }
+
+  private clearInflightMarker(userId: string, projectId: string): void {
+    const marker = this.getInflightMarkerPath(userId, projectId);
+    for (const f of [marker.primary, marker.backup]) {
+      if (fs.existsSync(f)) {
+        fs.rmSync(f, { force: true });
+      }
+    }
+  }
+
   public async stop(): Promise<void> {
     if (!this.server) return;
+    for (const key of Array.from(this.activeProcesses.keys())) {
+      const [uid, pid] = key.split(':');
+      if (uid && pid) {
+        this.terminateProjectProcesses(uid, pid);
+      }
+    }
     const srv = this.server;
     this.server = null;
     await new Promise<void>((resolve) => srv.close(() => resolve()));
@@ -609,16 +692,21 @@ export class LocalBridgeServer {
           throw new DevBridgeDomainError('INVALID_PROJECT_STATE_TRANSITION', msg);
         }
         const updatedProj = Array.isArray(updatedRows) && updatedRows[0] ? updatedRows[0] : currentProj;
+        let terminatedProcesses = 0;
+        if (nextStatus === 'PAUSED' || budgetExceeded) {
+          terminatedProcesses = this.terminateProjectProcesses(verified.userId, projectId);
+        }
         const eventType = budgetExceeded ? 'BUDGET_AUTO_PAUSE' : `PROJECT_${action.toUpperCase()}`;
         const summary = budgetExceeded
-          ? `Auto-paused project after reaching ${targetMinutes} min budget.`
+          ? `Auto-paused project after reaching ${targetMinutes} min budget (stopped ${terminatedProcesses} active worker(s)).`
           : `Project ${action} -> ${updatedProj.status}.`;
         const metadata = {
           action,
           status: updatedProj.status,
           elapsedSeconds: Number(updatedProj.elapsed_seconds ?? effectiveElapsed),
           targetDurationMinutes: targetMinutes,
-          budgetExceeded
+          budgetExceeded,
+          terminatedProcesses
         };
 
         this.appendProjectLog(verified.userId, projectId, { eventType, summary, metadata });
@@ -642,7 +730,130 @@ export class LocalBridgeServer {
         this.writeJson(
           res,
           200,
-          { ok: true, project: updatedProj, budgetExceeded },
+          { ok: true, project: updatedProj, budgetExceeded, terminatedProcesses },
+          origin
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/v1/project/cancel') {
+        const body = await this.readJsonBody(req);
+        const projectId = String(body.projectId ?? '').trim();
+        const reason = String(body.reason ?? 'Cancelled by user').trim();
+        if (!projectId) {
+          throw new DevBridgeDomainError('PROJECT_ID_REQUIRED', 'projectId is required.');
+        }
+        const terminatedProcesses = this.terminateProjectProcesses(verified.userId, projectId);
+        const bearer = String(req.headers.authorization ?? '');
+        const rpcRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/cancel_project_safe`, {
+          method: 'POST',
+          headers: {
+            apikey: this.publishableKey,
+            Authorization: bearer,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ p_project_id: projectId, p_reason: reason })
+        });
+        const rpcData = (await rpcRes.json().catch(() => ({}))) as Record<string, unknown>;
+        if (!rpcRes.ok) {
+          throw new DevBridgeDomainError(
+            'CANCEL_FAILED',
+            String(rpcData.message ?? 'Project cancellation failed.')
+          );
+        }
+        this.appendProjectLog(verified.userId, projectId, {
+          eventType: 'PROJECT_CANCELLED',
+          summary: `${reason} (terminated ${terminatedProcesses} active worker(s)).`,
+          metadata: { terminatedProcesses, ...rpcData }
+        });
+        this.writeJson(
+          res,
+          200,
+          { ok: true, ...rpcData, terminatedProcesses },
+          origin
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/v1/approval/consume') {
+        const body = await this.readJsonBody(req);
+        const bearer = String(req.headers.authorization ?? '');
+        const rpcRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/consume_action_approval`, {
+          method: 'POST',
+          headers: {
+            apikey: this.publishableKey,
+            Authorization: bearer,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            p_approval_id: body.approvalId,
+            p_project_id: body.projectId,
+            p_task_id: body.taskId,
+            p_attempt_number: body.attemptNumber,
+            p_action_type: body.actionType,
+            p_action_digest: body.actionDigest,
+            p_execution_id: body.executionId
+          })
+        });
+        const rpcData = (await rpcRes.json().catch(() => ({}))) as Record<string, unknown>;
+        if (!rpcRes.ok) {
+          this.writeJson(
+            res,
+            403,
+            {
+              ok: false,
+              code: 'APPROVAL_REJECTED',
+              message: String(rpcData.message ?? 'Approval invalid, expired, replayed, or mismatched.')
+            },
+            origin
+          );
+          return;
+        }
+        this.writeJson(res, 200, { ok: true, approval: rpcData }, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/v1/recovery/run') {
+        const body = await this.readJsonBody(req);
+        const projectId = typeof body.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : null;
+        const bearer = String(req.headers.authorization ?? '');
+        const rpcRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/recover_stale_task_leases`, {
+          method: 'POST',
+          headers: {
+            apikey: this.publishableKey,
+            Authorization: bearer,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ p_project_id: projectId })
+        });
+        const recoveredLeases = await rpcRes.json().catch(() => 0);
+
+        const paths = getCommStorePaths(this.env);
+        const safeUid = verified.userId.replace(/[^a-zA-Z0-9_-]/g, '_');
+        let interruptedWorkersCleaned = 0;
+        if (fs.existsSync(paths.commDir)) {
+          for (const entry of fs.readdirSync(paths.commDir)) {
+            if (entry.startsWith('inflight.') && entry.endsWith(`.${safeUid}.json`)) {
+              fs.rmSync(path.join(paths.commDir, entry), { force: true });
+              interruptedWorkersCleaned += 1;
+            }
+          }
+        }
+        if (projectId) {
+          this.appendProjectLog(verified.userId, projectId, {
+            eventType: 'RESTART_RECOVERY',
+            summary: `Recovered ${Number(recoveredLeases || 0)} stale lease(s) and cleaned ${interruptedWorkersCleaned} interrupted worker marker(s).`,
+            metadata: { recoveredLeases, interruptedWorkersCleaned }
+          });
+        }
+        this.writeJson(
+          res,
+          200,
+          {
+            ok: true,
+            recoveredLeases: Number(recoveredLeases || 0),
+            interruptedWorkersCleaned
+          },
           origin
         );
         return;

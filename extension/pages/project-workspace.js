@@ -43,14 +43,25 @@
     const projectActivities = s.activities.filter((a) => a.projectId === project.id);
 
     const handleControl = async (action, fallbackStatus, note) => {
-      if (s.auth && s.auth.status === 'signed_in' && ['start', 'pause', 'resume'].includes(action)) {
-        const res = await DevBridge.ProjectService.controlLifecycle(project.id, action);
-        if (!res.ok) {
-          toast(res.message || `Could not ${action} project.`);
+      if (s.auth && s.auth.status === 'signed_in') {
+        if (action === 'stop') {
+          const res = await DevBridge.ProjectService.cancelProject(project.id, note);
+          if (!res.ok) {
+            toast(res.message || 'Could not cancel project.');
+            return;
+          }
+          toast('Project and active tasks cancelled.');
           return;
         }
-        toast(res.budgetExceeded ? 'Time budget reached — project auto-paused.' : note);
-        return;
+        if (['start', 'pause', 'resume'].includes(action)) {
+          const res = await DevBridge.ProjectService.controlLifecycle(project.id, action);
+          if (!res.ok) {
+            toast(res.message || `Could not ${action} project.`);
+            return;
+          }
+          toast(res.budgetExceeded ? 'Time budget reached — project auto-paused.' : note);
+          return;
+        }
       }
       await DevBridge.ProjectService.updateProjectStatus(project.id, fallbackStatus, note);
       toast(`${note} (Demo UI state only)`);

@@ -123,11 +123,12 @@
         return { ok: false, code: session.code || 'SESSION_EXPIRED' };
       }
       const uid = encodeURIComponent(session.userId);
-      const [projRes, taskRes, repRes, eventRes] = await Promise.all([
+      const [projRes, taskRes, repRes, eventRes, apRes] = await Promise.all([
         supabaseRequest(`/rest/v1/projects?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
         supabaseRequest(`/rest/v1/tasks?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
         supabaseRequest(`/rest/v1/reports?owner_id=eq.${uid}&order=submitted_at.desc`, session.accessToken),
-        supabaseRequest(`/rest/v1/communication_events?owner_id=eq.${uid}&order=created_at.desc&limit=50`, session.accessToken)
+        supabaseRequest(`/rest/v1/communication_events?owner_id=eq.${uid}&order=created_at.desc&limit=50`, session.accessToken),
+        supabaseRequest(`/rest/v1/approval_requests?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken)
       ]);
 
       if (!projRes.ok || !Array.isArray(projRes.data)) {
@@ -137,6 +138,7 @@
       const rawTasks = Array.isArray(taskRes.data) ? taskRes.data : [];
       const rawReports = Array.isArray(repRes.data) ? repRes.data : [];
       const rawEvents = Array.isArray(eventRes.data) ? eventRes.data : [];
+      const rawApprovals = Array.isArray(apRes.data) ? apRes.data : [];
 
       const uiTasks = rawTasks.map((t) => ({
         id: t.id,
@@ -218,11 +220,42 @@
         timestamp: ev.created_at
       }));
 
+      const uiApprovals = rawApprovals.map((ap) => {
+        const proj = uiProjects.find((p) => p.id === ap.project_id);
+        return {
+          id: ap.id,
+          projectId: ap.project_id,
+          projectName: proj ? proj.name : ap.project_id,
+          taskId: ap.task_id,
+          attemptNumber: Number(ap.attempt_number || 0),
+          actionType: ap.action_type,
+          actionDigest: ap.action_digest,
+          operation: ap.operation_label,
+          riskLevel: ap.risk_level || 'Medium',
+          requestingAi: 'Google Antigravity',
+          affectedResource: ap.affected_resource || '',
+          reason: ap.reason || '',
+          consequences: `Bound to task ${ap.task_id} (attempt #${ap.attempt_number}).`,
+          status:
+            ap.status === 'APPROVED'
+              ? 'Approved'
+              : ap.status === 'REJECTED'
+                ? 'Rejected'
+                : ap.status === 'PENDING'
+                  ? 'Pending'
+                  : ap.status,
+          requestedAt: ap.created_at,
+          decidedAt: ap.decided_at || null,
+          decisionNote: ap.decision_note || ''
+        };
+      });
+
       await DevBridge.State.update((draft) => {
         draft.projects = uiProjects;
         draft.tasks = uiTasks;
         draft.reports = uiReports;
         draft.activities = uiActivities;
+        draft.approvals = uiApprovals;
         if (!draft.activeProjectId || !uiProjects.some((p) => p.id === draft.activeProjectId)) {
           draft.activeProjectId = uiProjects[0] ? uiProjects[0].id : null;
         }
@@ -592,6 +625,93 @@
 
     resumeProject(projectId) {
       return this.controlLifecycle(projectId, 'resume');
+    },
+
+    async cancelProject(projectId, reason) {
+      if (!isSignedIn()) {
+        await this.updateProjectStatus(projectId, 'Cancelled (Demo)', reason || 'Cancelled in demo UI.');
+        return { ok: true };
+      }
+      const session = await DevBridge.AuthService.ensureValidSession();
+      if (!session.ok) {
+        return { ok: false, code: session.code || 'SESSION_EXPIRED' };
+      }
+      const pairing =
+        DevBridge.ConnectionService &&
+        typeof DevBridge.ConnectionService.getActivePairing === 'function'
+          ? DevBridge.ConnectionService.getActivePairing()
+          : null;
+
+      if (pairing && pairing.userId === session.userId) {
+        const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
+        const nonce =
+          global.crypto && typeof global.crypto.randomUUID === 'function'
+            ? global.crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const res = await global.fetch(`${bridgeUrl}/v1/project/cancel`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${session.accessToken}`,
+            'Content-Type': 'application/json',
+            'X-DevBridge-Pairing': pairing.pairingToken,
+            'X-DevBridge-Nonce': nonce,
+            'X-DevBridge-Timestamp': String(Date.now())
+          },
+          body: JSON.stringify({ projectId, reason: reason || 'Cancelled by user' })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          return { ok: false, code: data.code || 'CANCEL_FAILED', message: data.message };
+        }
+        await this.syncFromSupabase();
+        return { ok: true, ...data };
+      }
+
+      const rpcRes = await supabaseRequest('/rest/v1/rpc/cancel_project_safe', session.accessToken, {
+        method: 'POST',
+        body: { p_project_id: projectId, p_reason: reason || 'Cancelled by user' }
+      });
+      if (!rpcRes.ok) {
+        return {
+          ok: false,
+          code: 'CANCEL_FAILED',
+          message: (rpcRes.data && rpcRes.data.message) || 'Cancellation failed.'
+        };
+      }
+      await this.syncFromSupabase();
+      return { ok: true, ...rpcRes.data };
+    },
+
+    async decideApproval(approvalId, decision, note) {
+      if (!isSignedIn()) {
+        return { ok: false, code: 'NOT_SIGNED_IN' };
+      }
+      const session = await DevBridge.AuthService.ensureValidSession();
+      if (!session.ok) {
+        return { ok: false, code: session.code || 'SESSION_EXPIRED' };
+      }
+      const dbStatus = String(decision).toUpperCase() === 'APPROVED' ? 'APPROVED' : 'REJECTED';
+      const patchRes = await supabaseRequest(
+        `/rest/v1/approval_requests?id=eq.${encodeURIComponent(approvalId)}&owner_id=eq.${encodeURIComponent(session.userId)}&status=eq.PENDING`,
+        session.accessToken,
+        {
+          method: 'PATCH',
+          prefer: 'return=representation',
+          body: {
+            status: dbStatus,
+            decision_note: note || `User selected ${dbStatus}.`
+          }
+        }
+      );
+      if (!patchRes.ok || !Array.isArray(patchRes.data) || patchRes.data.length === 0) {
+        return {
+          ok: false,
+          code: 'APPROVAL_DECISION_FAILED',
+          message: (patchRes.data && patchRes.data.message) || 'Could not update approval request.'
+        };
+      }
+      await this.syncFromSupabase();
+      return { ok: true, approval: patchRes.data[0] };
     },
 
     async updateProject(projectId, details) {

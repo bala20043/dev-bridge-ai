@@ -51,6 +51,14 @@
   }
 
   async function decideApproval(apId, decision) {
+    const s = DevBridge.State.get();
+    if (s && s.auth && s.auth.status === 'signed_in' && DevBridge.ProjectService) {
+      const res = await DevBridge.ProjectService.decideApproval(apId, decision);
+      if (!res.ok) {
+        DevBridge.UI.toast(res.message || 'Could not record approval decision.');
+      }
+      return;
+    }
     const now = new Date().toISOString();
     await DevBridge.State.update((draft) => {
       const target = draft.approvals.find((a) => a.id === apId);
