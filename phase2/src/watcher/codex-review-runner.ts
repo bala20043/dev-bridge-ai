@@ -5,6 +5,7 @@ import { createStderrLogger, type StderrLogger } from '../common/logger.js';
 import {
   type CodexMcpCallRecord,
   type CodexTokenUsage,
+  PersistentDedupStore,
   resolveCodexExecutable,
   runCodexMcpExec
 } from './codex-exec-helper.js';
@@ -25,9 +26,11 @@ export interface CodexReviewRunResult {
 
 export interface CodexReviewRunnerOptions {
   codexExecutable?: string;
+  codexArgsPrefix?: readonly string[];
   mcpServerName?: string;
   storeDirOverride?: string;
   isolatedCwd?: string;
+  dedupStatePath?: string;
   timeoutMs?: number;
   logger?: StderrLogger;
   onRunCompleted?: (result: CodexReviewRunResult) => void | Promise<void>;
@@ -36,10 +39,12 @@ export interface CodexReviewRunnerOptions {
 /**
  * Event-triggered non-interactive Codex review runner.
  * Only executes on TASK_WAITING_FOR_REVIEW notifications, deduplicates by
- * task_id:report_id, and restricts Codex to read-only sandbox + minimal MCP tools.
+ * task_id:report_id (with optional persistent disk store across restarts),
+ * and restricts Codex to read-only sandbox + minimal MCP tools.
  */
 export class CodexReviewRunner {
   private readonly codexExe: string;
+  private readonly codexArgsPrefix?: readonly string[];
   private readonly mcpServerName: string;
   private readonly storeDirOverride?: string;
   private readonly isolatedCwd: string;
@@ -47,11 +52,12 @@ export class CodexReviewRunner {
   private readonly logger: StderrLogger;
   private readonly onRunCompleted?: (result: CodexReviewRunResult) => void | Promise<void>;
 
-  private readonly handledReportKeys = new Set<string>();
+  private readonly handledReportKeys: PersistentDedupStore;
   private readonly inFlightKeys = new Set<string>();
 
   public constructor(options: CodexReviewRunnerOptions = {}) {
     this.codexExe = options.codexExecutable ?? resolveCodexExecutable();
+    this.codexArgsPrefix = options.codexArgsPrefix;
     this.mcpServerName = options.mcpServerName ?? 'devbridge_chatgpt';
     this.storeDirOverride = options.storeDirOverride;
     this.isolatedCwd =
@@ -59,6 +65,7 @@ export class CodexReviewRunner {
     this.timeoutMs = options.timeoutMs ?? 90_000;
     this.logger = options.logger ?? createStderrLogger('devbridge-codex-review-runner');
     this.onRunCompleted = options.onRunCompleted;
+    this.handledReportKeys = new PersistentDedupStore(options.dedupStatePath);
   }
 
   public async handleNotification(
@@ -91,6 +98,7 @@ export class CodexReviewRunner {
 
       const execRes = await runCodexMcpExec({
         codexExe: this.codexExe,
+        codexArgsPrefix: this.codexArgsPrefix,
         mcpServerName: this.mcpServerName,
         enabledTools: ['get_report', 'submit_review'],
         isolatedCwd: this.isolatedCwd,

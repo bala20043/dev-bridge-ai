@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import { type StderrLogger } from '../common/logger.js';
 
 export interface CodexTokenUsage {
@@ -26,6 +27,7 @@ export interface CodexExecResult {
 
 export interface CodexExecOptions {
   codexExe: string;
+  codexArgsPrefix?: readonly string[];
   mcpServerName: string;
   enabledTools: readonly string[];
   isolatedCwd: string;
@@ -66,6 +68,60 @@ function toTomlBasicString(val: string): string {
 }
 
 /**
+ * Bounded persistent deduplication store so handled keys survive process restarts.
+ */
+export class PersistentDedupStore {
+  private readonly keys = new Set<string>();
+  private readonly filePath?: string;
+  private readonly maxEntries: number;
+
+  public constructor(filePath?: string, maxEntries = 1000) {
+    this.filePath = filePath;
+    this.maxEntries = Math.max(50, maxEntries);
+    if (this.filePath && fs.existsSync(this.filePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as { keys?: unknown };
+        if (Array.isArray(parsed.keys)) {
+          for (const item of parsed.keys) {
+            if (typeof item === 'string') {
+              this.keys.add(item);
+            }
+          }
+        }
+      } catch {
+        // Ignore corrupted dedup file; start clean rather than crashing
+      }
+    }
+  }
+
+  public has(key: string): boolean {
+    return this.keys.has(key);
+  }
+
+  public add(key: string): void {
+    this.keys.add(key);
+    while (this.keys.size > this.maxEntries) {
+      const oldest = this.keys.values().next().value;
+      if (oldest === undefined) break;
+      this.keys.delete(oldest);
+    }
+    this.persist();
+  }
+
+  public size(): number {
+    return this.keys.size;
+  }
+
+  private persist(): void {
+    if (!this.filePath) return;
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    const tmp = `${this.filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ keys: Array.from(this.keys) }), 'utf8');
+    fs.renameSync(tmp, this.filePath);
+  }
+}
+
+/**
  * Executes a non-interactive read-only codex exec turn with restricted MCP tools,
  * isolated working directory, and preserved execpolicy rules (no --ignore-rules).
  */
@@ -99,8 +155,10 @@ export function runCodexMcpExec(opts: CodexExecOptions): Promise<CodexExecResult
 
   args.push(opts.prompt);
 
+  const spawnArgs = [...(opts.codexArgsPrefix ?? []), ...args];
+
   return new Promise((resolve, reject) => {
-    const child = spawn(opts.codexExe, args, {
+    const child = spawn(opts.codexExe, spawnArgs, {
       cwd: opts.isolatedCwd,
       stdio: ['ignore', 'pipe', 'pipe']
     });
