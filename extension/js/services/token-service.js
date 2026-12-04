@@ -24,6 +24,10 @@
     },
 
     async previewLowTokens() {
+      const current = DevBridge.State.get();
+      if (current && current.auth && current.auth.status === 'signed_in') {
+        return { ok: false, code: 'DEMO_DISABLED_WHEN_SIGNED_IN' };
+      }
       await DevBridge.State.update((draft) => {
         const allocated = draft.tokens.allocated || 100000;
         draft.tokens.used = Math.round(allocated * 0.88);
@@ -31,6 +35,10 @@
     },
 
     async previewTokenExhaustion() {
+      const current = DevBridge.State.get();
+      if (current && current.auth && current.auth.status === 'signed_in') {
+        return { ok: false, code: 'DEMO_DISABLED_WHEN_SIGNED_IN' };
+      }
       await DevBridge.State.update((draft) => {
         const allocated = draft.tokens.allocated || 100000;
         draft.tokens.used = allocated;
@@ -38,6 +46,10 @@
     },
 
     async resetDemoUsage() {
+      const current = DevBridge.State.get();
+      if (current && current.auth && current.auth.status === 'signed_in') {
+        return { ok: false, code: 'DEMO_DISABLED_WHEN_SIGNED_IN' };
+      }
       await DevBridge.State.update((draft) => {
         const planCfg = DevBridge.Config.PLANS[draft.plan] || DevBridge.Config.PLANS.free;
         draft.tokens.allocated = planCfg.tokens;

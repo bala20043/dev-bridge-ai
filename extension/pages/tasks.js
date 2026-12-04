@@ -215,23 +215,11 @@
         ? emptyState(
             s.tasks.length === 0 ? 'No development tasks yet' : 'No tasks match your filter',
             s.tasks.length === 0
-              ? 'Tasks appear once a project is planned in Phase 2, or load the sample project to inspect all task fields and states.'
+              ? 'Tasks appear once a project is planned.'
               : 'Try choosing "All 12 Task States" or clearing your search box.',
             s.tasks.length === 0
               ? [
-                  el(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'btn btn-primary',
-                      onClick: async () => {
-                        await DevBridge.State.loadSampleWorkspace();
-                        toast('Sample project tasks loaded.', 'success');
-                      }
-                    },
-                    'Load Sample Project'
-                  ),
-                  el('button', { type: 'button', className: 'btn btn-outline', onClick: () => navigate('create-project') }, 'Create Project')
+                  el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('create-project') }, 'Create Project')
                 ]
               : null
           )

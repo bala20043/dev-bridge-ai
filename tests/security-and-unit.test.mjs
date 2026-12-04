@@ -70,13 +70,14 @@ test('Extension manifest follows Manifest V3 with minimal permissions and strict
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 
   assert.equal(manifest.manifest_version, 3);
-  assert.deepEqual(manifest.permissions, ['storage']);
+  assert.deepEqual(manifest.permissions, ['storage', 'identity']);
   assert.equal(manifest.host_permissions, undefined);
 
   const csp = manifest.content_security_policy?.extension_pages || '';
   assert.ok(csp.includes("default-src 'self'"), 'CSP must restrict default-src');
   assert.ok(csp.includes("script-src 'self'"), 'CSP must restrict script-src');
   assert.ok(csp.includes("style-src 'self'"), 'CSP must restrict style-src');
+  assert.ok(csp.includes("connect-src 'self' https://szupymtumvpuujqzdvaa.supabase.co"), 'CSP must restrict connect-src to Supabase');
   assert.ok(!csp.includes('unsafe-inline'), 'CSP must not allow unsafe-inline');
   assert.ok(!csp.includes('unsafe-eval'), 'CSP must not allow unsafe-eval');
 
@@ -285,21 +286,28 @@ test('ProjectService supports Edit Project, consistent deletion cleanup, and mon
   assert.equal(blocked.reason, 'MONTHLY_PROJECT_LIMIT_REACHED');
 });
 
-test('Admin auth service fails closed without backend and stores no hardcoded credentials', async () => {
+test('Admin auth service fails closed with Supabase Auth, stores no hardcoded credentials, and removes preview bypass', async () => {
   const adminFiles = walkFiles(ADMIN_DIR);
   for (const file of adminFiles) {
     if (!/\.(html|js)$/i.test(file)) continue;
     const content = fs.readFileSync(file, 'utf8');
     assert.ok(!/service_role/i.test(content), `Forbidden service_role in ${file}`);
     assert.ok(!/\bpassword(?:Attempt)?\s*===|adminPassword\s*===/i.test(content), `Client-side password comparison in ${file}`);
+    assert.ok(!content.includes('isDesignPreviewEnabled'), `Demo bypass isDesignPreviewEnabled found in ${file}`);
   }
 
-  const ctx = { setTimeout, URLSearchParams, location: { search: '' } };
+  const ctx = {
+    setTimeout,
+    URLSearchParams,
+    location: { search: '' },
+    fetch: async () => new Response(JSON.stringify({ error_code: 'invalid_credentials', msg: 'Invalid login credentials' }), { status: 400 }),
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+  };
   ctx.window = ctx;
   vm.runInNewContext(fs.readFileSync(path.join(ADMIN_DIR, 'js', 'admin-auth-service.js'), 'utf8'), ctx);
 
   const res = await ctx.DevBridgeAdmin.AuthService.signIn('admin@devbridge.local', 'AnyPassword123!');
   assert.equal(res.ok, false);
-  assert.equal(res.code, 'AUTH_BACKEND_NOT_CONFIGURED');
-  assert.equal(ctx.DevBridgeAdmin.AuthService.isDesignPreviewEnabled(), false);
+  assert.equal(res.code, 'invalid_credentials');
+  assert.equal(ctx.DevBridgeAdmin.AuthService.isDesignPreviewEnabled, undefined);
 });

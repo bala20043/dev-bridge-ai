@@ -53,7 +53,29 @@
       return state;
     },
 
+    async resetForAuthBoundary(nextAuth) {
+      const fresh = DevBridge.DemoData.createEmptyState();
+      fresh.auth = nextAuth || {
+        status: 'signed_out',
+        userId: null,
+        email: '',
+        displayName: '',
+        avatarUrl: '',
+        role: 'owner',
+        accessToken: null,
+        refreshToken: null,
+        expiresAt: null
+      };
+      state = fresh;
+      await persist();
+      notify();
+      return state;
+    },
+
     async resetDemoData() {
+      if (state.auth && state.auth.status === 'signed_in') {
+        return state;
+      }
       const fresh = DevBridge.DemoData.createEmptyState();
       fresh.auth = deepClone(state.auth);
       state = fresh;
@@ -63,6 +85,9 @@
     },
 
     async loadSampleWorkspace() {
+      if (state.auth && state.auth.status === 'signed_in') {
+        return { ok: false, code: 'DEMO_DISABLED_WHEN_SIGNED_IN' };
+      }
       const sample = DevBridge.DemoData.createSampleWorkspaceData();
       await this.update((draft) => {
         draft.auth.status = 'preview';

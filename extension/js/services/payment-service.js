@@ -23,6 +23,10 @@
     },
 
     async previewStatus(status) {
+      const current = DevBridge.State.get();
+      if (current && current.auth && current.auth.status === 'signed_in') {
+        return { ok: false, code: 'DEMO_DISABLED_WHEN_SIGNED_IN' };
+      }
       const now = new Date().toISOString();
       await DevBridge.State.update((draft) => {
         draft.payment.status = status;

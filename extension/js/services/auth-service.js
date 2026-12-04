@@ -78,6 +78,14 @@
     const user = tokenPayload.user || {};
     const expiresIn = Number(tokenPayload.expires_in || 3600);
     const expiresAt = Date.now() + expiresIn * 1000;
+    const prevState = DevBridge.State.get();
+    const prevUserId = prevState && prevState.auth && prevState.auth.userId;
+
+    // Cross-account isolation: wipe cached workspace state whenever switching accounts
+    if (prevUserId && user.id && prevUserId !== user.id && DevBridge.State.resetForAuthBoundary) {
+      await DevBridge.State.resetForAuthBoundary();
+    }
+
     const accountData = user.id
       ? await fetchOwnerProfileAndWallet(tokenPayload.access_token, user.id)
       : { profile: null, subscription: null, wallet: null };
@@ -220,8 +228,8 @@
 
     async sendPasswordReset(email) {
       const cleanEmail = String(email || '').trim();
-      if (!cleanEmail) {
-        return { ok: false, code: 'VALIDATION_ERROR', message: 'Enter your email address to reset your password.' };
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return { ok: false, code: 'VALIDATION_ERROR', message: 'Enter a valid email address to reset your password.' };
       }
       const res = await supabaseRequest('/auth/v1/recover', {
         method: 'POST',
@@ -235,6 +243,35 @@
         };
       }
       return { ok: true, message: 'Password reset email sent if an account exists for that address.' };
+    },
+
+    async updatePassword(newPassword, accessTokenOverride) {
+      const cleanPwd = String(newPassword || '');
+      if (cleanPwd.length < 8) {
+        return {
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'New password must be at least 8 characters.'
+        };
+      }
+      const state = DevBridge.State.get();
+      const token = accessTokenOverride || (state && state.auth && state.auth.accessToken);
+      if (!token) {
+        return { ok: false, code: 'NOT_SIGNED_IN', message: 'Active session required to update password.' };
+      }
+      const res = await supabaseRequest('/auth/v1/user', {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}` },
+        body: { password: cleanPwd }
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          code: res.data.error_code || 'PASSWORD_UPDATE_FAILED',
+          message: res.data.msg || res.data.error_description || 'Unable to update password.'
+        };
+      }
+      return { ok: true, message: 'Password updated successfully.' };
     },
 
     async initiateGoogleOAuth() {
@@ -354,8 +391,8 @@
           headers: { Authorization: `Bearer ${token}` }
         }).catch(() => {});
       }
-      await DevBridge.State.update((draft) => {
-        draft.auth = {
+      if (DevBridge.State.resetForAuthBoundary) {
+        await DevBridge.State.resetForAuthBoundary({
           status: 'signed_out',
           userId: null,
           email: '',
@@ -365,8 +402,22 @@
           accessToken: null,
           refreshToken: null,
           expiresAt: null
-        };
-      });
+        });
+      } else {
+        await DevBridge.State.update((draft) => {
+          draft.auth = {
+            status: 'signed_out',
+            userId: null,
+            email: '',
+            displayName: '',
+            avatarUrl: '',
+            role: 'owner',
+            accessToken: null,
+            refreshToken: null,
+            expiresAt: null
+          };
+        });
+      }
     },
 
     async requestAccountDeletion() {

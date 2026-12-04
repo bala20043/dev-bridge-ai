@@ -135,22 +135,7 @@
         ? emptyState(
             activeTab === 'pending' ? 'No pending permission requests' : 'No approval decisions recorded yet',
             'Sensitive operations requiring approval appear here automatically once projects run.',
-            s.approvals.length === 0
-              ? [
-                  el(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'btn btn-outline',
-                      onClick: async () => {
-                        await DevBridge.State.loadSampleWorkspace();
-                        toast('Sample approval requests loaded.', 'success');
-                      }
-                    },
-                    'Load Sample Project & Approvals'
-                  )
-                ]
-              : null
+            null
           )
         : el(
             'div',

@@ -38,21 +38,9 @@
         ]),
         emptyState(
           'No project memory stored yet',
-          'Create a project or load the sample project to inspect structured requirements, decisions, and review history.',
+          'Create a project to inspect structured requirements, decisions, and review history.',
           [
-            el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('create-project') }, 'Create Project'),
-            el(
-              'button',
-              {
-                type: 'button',
-                className: 'btn btn-outline',
-                onClick: async () => {
-                  await DevBridge.State.loadSampleWorkspace();
-                  toast('Sample project memory loaded.', 'success');
-                }
-              },
-              'Load Sample Project'
-            )
+            el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('create-project') }, 'Create Project')
           ]
         )
       ]);

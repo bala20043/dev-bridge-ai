@@ -284,49 +284,8 @@
     ]);
   };
 
-  function renderStatusPreviewSwitcher(navigate) {
-    const { el } = DevBridge.UI;
-    return el('div', { className: 'card card-compact subtle-card stack-sm mt-4' }, [
-      el('strong', { text: 'Phase 1 Demo Preview Controls (Inspect All 3 Payment Status Screens)' }),
-      el('div', { className: 'row' }, [
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'btn btn-outline btn-sm',
-            onClick: async () => {
-              await DevBridge.PaymentService.previewStatus('under_review');
-              navigate('payment-review');
-            }
-          },
-          'Under Review'
-        ),
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'btn btn-outline btn-sm',
-            onClick: async () => {
-              await DevBridge.PaymentService.previewStatus('approved');
-              navigate('payment-approved');
-            }
-          },
-          'Premium Activated (Demo)'
-        ),
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'btn btn-outline btn-sm',
-            onClick: async () => {
-              await DevBridge.PaymentService.previewStatus('needs_correction');
-              navigate('payment-rejected');
-            }
-          },
-          'Needs Correction'
-        )
-      ])
-    ]);
+  function renderStatusPreviewSwitcher(_navigate) {
+    return null;
   }
 
   DevBridge.Pages.PaymentReview = function renderPaymentReview(navigate) {

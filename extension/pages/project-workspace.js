@@ -20,21 +20,9 @@
         ]),
         emptyState(
           'No project selected',
-          'Create a new project or load the sample project to explore the live monitoring workspace.',
+          'Create a new project to open the live monitoring workspace.',
           [
-            el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('create-project') }, 'Create Project'),
-            el(
-              'button',
-              {
-                type: 'button',
-                className: 'btn btn-outline',
-                onClick: async () => {
-                  await DevBridge.State.loadSampleWorkspace();
-                  toast('Sample project loaded.', 'success');
-                }
-              },
-              'Load Sample Project'
-            )
+            el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('create-project') }, 'Create Project')
           ]
         )
       ]);

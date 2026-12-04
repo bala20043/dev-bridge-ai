@@ -297,19 +297,8 @@
         ]),
         el('p', {
           className: 'text-small text-muted mt-4',
-          text: 'Payment & Terms: Phase 1 displays configurable proposed pricing. In production, UPI payments require manual verification before Premium access is activated.'
+          text: 'Payment & Terms: UPI payments require manual verification before Premium access is activated.'
         })
-      ]),
-
-      el('section', { className: 'card card-compact subtle-card stack-sm' }, [
-        el('strong', { text: 'Phase 1 Screen Previews (For UI Testing)' }),
-        el('div', { className: 'row' }, [
-          el('button', { type: 'button', className: 'btn btn-outline btn-sm', onClick: () => navigate('free-project-limit') }, 'Preview Free Project Limit'),
-          el('button', { type: 'button', className: 'btn btn-outline btn-sm', onClick: () => navigate('token-limit') }, 'Preview Token Limit'),
-          el('button', { type: 'button', className: 'btn btn-outline btn-sm', onClick: () => navigate('payment-review') }, 'Preview Payment Under Review'),
-          el('button', { type: 'button', className: 'btn btn-outline btn-sm', onClick: () => navigate('payment-approved') }, 'Preview Premium Activated'),
-          el('button', { type: 'button', className: 'btn btn-outline btn-sm', onClick: () => navigate('payment-rejected') }, 'Preview Payment Needs Correction')
-        ])
       ])
     ]);
   };

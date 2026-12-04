@@ -34,7 +34,7 @@ for (const rel of checkedFiles) {
   assert.equal(txt.includes('isDesignPreviewEnabled'), false, `Demo bypass isDesignPreviewEnabled left in ${rel}`);
 }
 
-// 2. Load extension Config + AuthService into isolated VM with real fetch + crypto
+// 2. Load extension Config + Storage + DemoData + State + Services into isolated VM
 function createStorageMock() {
   const map = new Map();
   return {
@@ -44,12 +44,7 @@ function createStorageMock() {
   };
 }
 
-const extState = {
-  auth: { status: 'signed_out' },
-  plan: 'free',
-  tokens: { remaining: 0 }
-};
-
+const extLocalStorage = createStorageMock();
 const extSandbox = {
   window: null,
   fetch: globalThis.fetch,
@@ -58,25 +53,28 @@ const extSandbox = {
   URL,
   btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
   setTimeout,
-  DevBridge: {
-    State: {
-      get: () => extState,
-      update: async (fn) => {
-        fn(extState);
-      },
-      resetDemoData: async () => {}
-    }
-  }
+  clearTimeout,
+  localStorage: extLocalStorage
 };
 extSandbox.window = extSandbox;
 vm.createContext(extSandbox);
-vm.runInContext(fs.readFileSync(path.join(ROOT, 'extension', 'js', 'config.js'), 'utf8'), extSandbox);
-vm.runInContext(
-  fs.readFileSync(path.join(ROOT, 'extension', 'js', 'services', 'auth-service.js'), 'utf8'),
-  extSandbox
-);
+for (const rel of [
+  'extension/js/config.js',
+  'extension/js/storage.js',
+  'extension/demo/demo-data.js',
+  'extension/js/validation.js',
+  'extension/js/state.js',
+  'extension/js/services/auth-service.js',
+  'extension/js/services/payment-service.js',
+  'extension/js/services/token-service.js'
+]) {
+  vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), extSandbox);
+}
+await extSandbox.DevBridge.State.init();
 
 const AuthService = extSandbox.DevBridge.AuthService;
+const PaymentService = extSandbox.DevBridge.PaymentService;
+const TokenService = extSandbox.DevBridge.TokenService;
 
 // Test Google OAuth PKCE detection against live Supabase /auth/v1/settings (now enabled -> reaches chrome.identity check)
 const googleRes = await AuthService.initiateGoogleOAuth();
@@ -88,21 +86,105 @@ const shortPass = await AuthService.signUpWithEmail('test@example.com', '123');
 assert.equal(shortPass.ok, false);
 assert.equal(shortPass.code, 'VALIDATION_ERROR');
 
+const badReset = await AuthService.sendPasswordReset('not-an-email');
+assert.equal(badReset.ok, false);
+assert.equal(badReset.code, 'VALIDATION_ERROR');
+
+const shortUpdatePwd = await AuthService.updatePassword('123');
+assert.equal(shortUpdatePwd.ok, false);
+assert.equal(shortUpdatePwd.code, 'VALIDATION_ERROR');
+
 const badLogin = await AuthService.signInWithEmail('nonexistent-user@example.com', 'WrongPass123!');
 assert.equal(badLogin.ok, false);
 
-// Test session expiry + invalid refresh token fails closed and signs out
-extState.auth = {
-  status: 'signed_in',
-  userId: '11111111-1111-4111-8111-111111111111',
-  accessToken: 'expired.jwt.token',
-  refreshToken: 'invalid-refresh-token',
-  expiresAt: Date.now() - 10_000
+// Test two-account switching, demo-control lockout when signed_in, and logout cache wipe
+const realFetch = globalThis.fetch;
+extSandbox.fetch = async (url, opts) => {
+  const u = String(url);
+  if (u.includes('/auth/v1/token?grant_type=password')) {
+    const body = JSON.parse(opts.body);
+    const isA = body.email === 'usera@example.com';
+    return new Response(
+      JSON.stringify({
+        access_token: isA ? 'jwt-a' : 'jwt-b',
+        refresh_token: isA ? 'ref-a' : 'ref-b',
+        expires_in: 3600,
+        user: { id: isA ? 'aaaa1111-1111-4111-8111-111111111111' : 'bbbb2222-2222-4222-8222-222222222222', email: body.email }
+      }),
+      { status: 200 }
+    );
+  }
+  if (u.includes('/rest/v1/profiles')) {
+    const isA = u.includes('aaaa1111');
+    return new Response(
+      JSON.stringify([{ id: isA ? 'aaaa1111-1111-4111-8111-111111111111' : 'bbbb2222-2222-4222-8222-222222222222', email: isA ? 'usera@example.com' : 'userb@example.com', display_name: isA ? 'User A' : 'User B', role: 'owner' }]),
+      { status: 200 }
+    );
+  }
+  if (u.includes('/rest/v1/subscriptions')) {
+    return new Response(
+      JSON.stringify([{ plan_tier: 'free', status: 'active', project_limit: 1, monthly_token_limit: 100000, active_sessions_limit: 1, free_projects_created: 0 }]),
+      { status: 200 }
+    );
+  }
+  if (u.includes('/rest/v1/token_wallets')) {
+    return new Response(
+      JSON.stringify([{ balance: 100000, lifetime_granted: 100000, lifetime_consumed: 0 }]),
+      { status: 200 }
+    );
+  }
+  if (u.includes('/auth/v1/user') && opts.method === 'PUT') {
+    return new Response(JSON.stringify({ id: 'aaaa1111-1111-4111-8111-111111111111' }), { status: 200 });
+  }
+  if (u.includes('/auth/v1/logout')) {
+    return new Response('', { status: 204 });
+  }
+  return new Response('{}', { status: 404 });
 };
+
+await AuthService.signInWithEmail('usera@example.com', 'Password123!');
+await extSandbox.DevBridge.State.update((d) => {
+  d.projects.push({ id: 'prj_user_a', name: 'Secret User A Project' });
+});
+assert.equal(extSandbox.DevBridge.State.get().projects.length, 1);
+
+// Demo controls must be locked out while signed_in
+assert.equal((await PaymentService.previewStatus('approved')).code, 'DEMO_DISABLED_WHEN_SIGNED_IN');
+assert.equal((await TokenService.previewLowTokens()).code, 'DEMO_DISABLED_WHEN_SIGNED_IN');
+assert.equal((await extSandbox.DevBridge.State.loadSampleWorkspace()).code, 'DEMO_DISABLED_WHEN_SIGNED_IN');
+assert.equal(extSandbox.DevBridge.State.get().plan, 'free');
+
+// Password update succeeds with active session
+assert.equal((await AuthService.updatePassword('NewStrongPass123!')).ok, true);
+
+// Switch directly to User B -> User A's projects must be completely wiped
+await AuthService.signInWithEmail('userb@example.com', 'Password123!');
+assert.equal(extSandbox.DevBridge.State.get().auth.email, 'userb@example.com');
+assert.equal(extSandbox.DevBridge.State.get().projects.length, 0, 'Cross-account leakage: User B must not see User A projects');
+
+// Logout wipes all workspace & auth data
+await extSandbox.DevBridge.State.update((d) => {
+  d.projects.push({ id: 'prj_user_b', name: 'User B Project' });
+});
+await AuthService.signOut();
+assert.equal(extSandbox.DevBridge.State.get().auth.status, 'signed_out');
+assert.equal(extSandbox.DevBridge.State.get().projects.length, 0, 'Logout must wipe cached projects');
+
+// Test session expiry + invalid refresh token fails closed and signs out
+extSandbox.fetch = realFetch;
+await extSandbox.DevBridge.State.update((d) => {
+  d.auth = {
+    status: 'signed_in',
+    userId: '11111111-1111-4111-8111-111111111111',
+    accessToken: 'expired.jwt.token',
+    refreshToken: 'invalid-refresh-token',
+    expiresAt: Date.now() - 10_000
+  };
+});
 const expiredRes = await AuthService.ensureValidSession();
 assert.equal(expiredRes.ok, false);
 assert.equal(expiredRes.code, 'SESSION_EXPIRED');
-assert.equal(extState.auth.status, 'signed_out');
+assert.equal(extSandbox.DevBridge.State.get().auth.status, 'signed_out');
 
 // 3. Load Admin AuthService into isolated VM and verify fail-closed + non-admin rejection
 const adminSessionStore = createStorageMock();

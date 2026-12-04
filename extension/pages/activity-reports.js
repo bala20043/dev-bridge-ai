@@ -101,19 +101,16 @@
       s.reports.length === 0
         ? emptyState(
             'No test or progress reports yet',
-            'DevBridge AI never generates false test reports. Reports appear here once tests run, or load the sample project to inspect a sample mixed pass/fail report.',
+            'DevBridge AI never generates false test reports. Reports appear here once tests run.',
             [
               el(
                 'button',
                 {
                   type: 'button',
                   className: 'btn btn-primary',
-                  onClick: async () => {
-                    await DevBridge.State.loadSampleWorkspace();
-                    toast('Sample project report loaded.', 'success');
-                  }
+                  onClick: () => navigate('create-project')
                 },
-                'Load Sample Project'
+                'Create Project'
               )
             ]
           )
