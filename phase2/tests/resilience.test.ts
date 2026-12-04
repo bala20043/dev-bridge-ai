@@ -9,7 +9,7 @@ import { submitReport } from '../src/communication/report-service.js';
 import { claimTask, createTask, getTask, updateTaskStatus } from '../src/communication/task-service.js';
 import { safeRemoveDirWithRetries } from '../src/watcher/codex-exec-helper.js';
 import { CodexPlannerRunner } from '../src/watcher/codex-planner-runner.js';
-import { CodexReviewRunner } from '../src/watcher/codex-review-runner.js';
+import { CodexReviewRunner, type CodexReviewRunResult } from '../src/watcher/codex-review-runner.js';
 import { DevBridgeStoreWatcher } from '../src/watcher/store-watcher.js';
 
 function createTempEnv() {
@@ -224,6 +224,41 @@ test('Partial plan recovery, persistent deduplication across restarts, quota fai
     await startPromise;
     await reviewRunner2.awaitIdle();
     assert.equal(slowFinished, true, 'watcher.stop() must await active scan/notification handler before resolving');
+
+    // 6. Verify active CodexReviewRunner shutdown awaits onRunCompleted & token usage log flush
+    const delayedMockJs = writeMockCodexScript(
+      tmp.root,
+      `
+      setTimeout(() => {
+        console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 250, cached_input_tokens: 200, cache_write_input_tokens: 0, output_tokens: 25, reasoning_output_tokens: 0 } }));
+      }, 150);
+      `
+    );
+    const flushedLogs: CodexReviewRunResult[] = [];
+    const activeReviewer = new CodexReviewRunner({
+      codexExecutable: process.execPath,
+      codexArgsPrefix: [delayedMockJs],
+      storeDirOverride: tmp.storeDir,
+      isolatedCwd: tmp.cwd,
+      onRunCompleted: (res) => {
+        flushedLogs.push(res);
+      }
+    });
+    const activeWatcher = new DevBridgeStoreWatcher({
+      env: tmp.env,
+      debounceMs: 20,
+      notifyOnStartup: true,
+      onNotification: async (n) => {
+        await activeReviewer.handleNotification(n);
+      }
+    });
+    const activeStart = activeWatcher.start();
+    await new Promise((r) => setTimeout(r, 30));
+    await activeWatcher.stop();
+    await activeStart;
+    await activeReviewer.awaitIdle();
+    assert.equal(flushedLogs.length, 1, 'Active Codex run must flush onRunCompleted before shutdown completes');
+    assert.equal(flushedLogs[0].usage?.input_tokens, 250);
 
     const cleanTarget = path.join(tmp.root, 'cleanup-dir');
     fs.mkdirSync(cleanTarget, { recursive: true });
