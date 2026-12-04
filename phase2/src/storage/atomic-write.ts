@@ -109,3 +109,98 @@ export function readJsonSafe<T>(filePath: string, schema: ZodType<T>): SafeReadR
   return { status: 'found', data: validated.data };
 }
 
+/**
+ * Commits data to primaryPath and maintains a rolling backup snapshot at backupPath
+ * so an interrupted write never destroys both copies.
+ */
+export function writeJsonAtomicWithBackup(
+  primaryPath: string,
+  backupPath: string,
+  data: unknown
+): void {
+  if (fs.existsSync(primaryPath)) {
+    try {
+      const priorRaw = fs.readFileSync(primaryPath, 'utf8');
+      JSON.parse(priorRaw);
+      writeJsonAtomic(backupPath, JSON.parse(priorRaw));
+    } catch {
+      // If current primary is already invalid/unreadable, skip overwriting good backup
+    }
+  }
+  writeJsonAtomic(primaryPath, data);
+  writeJsonAtomic(backupPath, data);
+}
+
+/**
+ * Cleans orphaned .tmp files older than maxAgeMs left by interrupted writers.
+ */
+export function cleanupStaleTempFiles(dirPath: string, maxAgeMs = 60_000): number {
+  if (!fs.existsSync(dirPath)) return 0;
+  let removed = 0;
+  const cutoff = Date.now() - maxAgeMs;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.tmp')) continue;
+    const full = path.join(dirPath, entry.name);
+    try {
+      const st = fs.statSync(full);
+      if (st.mtimeMs < cutoff) {
+        fs.unlinkSync(full);
+        removed += 1;
+      }
+    } catch {
+      // Ignore concurrent deletion
+    }
+  }
+  return removed;
+}
+
+export type RecoveredReadResult<T> =
+  | { status: 'found'; data: T }
+  | { status: 'recovered'; data: T; quarantineFile?: string }
+  | { status: 'missing' }
+  | { status: 'corrupted'; reason: string }
+  | { status: 'access_error'; code: string; message: string };
+
+/**
+ * Reads primaryPath with schema validation, automatically recovering from backupPath
+ * if primaryPath was truncated, missing after rename failure, or schema-corrupted.
+ */
+export function readJsonWithRecovery<T>(
+  primaryPath: string,
+  backupPath: string,
+  schema: ZodType<T>,
+  onRecover?: (info: { reason: string; quarantineFile?: string }) => void
+): RecoveredReadResult<T> {
+  const primary = readJsonSafe(primaryPath, schema);
+  if (primary.status === 'found') {
+    return primary;
+  }
+  if (primary.status === 'access_error') {
+    return primary;
+  }
+
+  const backup = readJsonSafe(backupPath, schema);
+  if (backup.status === 'found') {
+    let quarantineFile: string | undefined;
+    if (primary.status === 'corrupted' && fs.existsSync(primaryPath)) {
+      quarantineFile = path.join(
+        path.dirname(backupPath),
+        `${path.basename(primaryPath)}.corrupt.${Date.now()}.json`
+      );
+      try {
+        fs.renameSync(primaryPath, quarantineFile);
+      } catch {
+        quarantineFile = undefined;
+      }
+    }
+    writeJsonAtomic(primaryPath, backup.data);
+    onRecover?.({
+      reason: primary.status === 'corrupted' ? primary.reason : 'Primary file missing while backup existed',
+      quarantineFile
+    });
+    return { status: 'recovered', data: backup.data, quarantineFile };
+  }
+
+  return primary;
+}
+

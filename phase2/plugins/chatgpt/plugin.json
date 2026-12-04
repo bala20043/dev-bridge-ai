@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "devbridge-chatgpt-test",
-  "version": "0.1.1",
-  "description": "DevBridge AI ChatGPT Desktop MCP plugin (Step 2.5 shared-storage gate + devbridge_ping).",
+  "version": "0.2.0",
+  "description": "DevBridge AI ChatGPT Desktop MCP plugin (v0.2.0) for project lookup, planning, task creation, report retrieval, and reviews.",
   "author": {
     "name": "DevBridge AI"
   },
@@ -16,17 +16,18 @@
     "com.openai": {
       "interface": {
         "displayName": "DevBridge AI — ChatGPT Connection",
-        "shortDescription": "MCP ping test for ChatGPT",
-        "longDescription": "Minimal local stdio MCP connection test plugin for DevBridge AI 2.0 Phase 2 (chatgpt role). Exposes only the read-only devbridge_ping diagnostic tool for compatibility verification.",
+        "shortDescription": "ChatGPT-Antigravity MCP bridge",
+        "longDescription": "DevBridge AI 2.0 Phase 2 (v0.2.0, chatgpt role) plugin. Reads authorized projects, submits development plans, creates tasks for Antigravity, retrieves implementation reports, and submits reviews over canonical shared storage.",
         "developerName": "DevBridge AI",
         "category": "Developer Tools",
         "capabilities": [
           "Read",
+          "Write",
           "Diagnostics"
         ],
         "defaultPrompt": [
-          "Run gate_write_challenge to verify shared storage compatibility.",
-          "Invoke devbridge_ping with note DEVBRIDGE_CHATGPT_LIVE_TEST."
+          "Inspect the project with get_project, create a task, retrieve the report, and submit a review.",
+          "Invoke devbridge_ping with note DEVBRIDGE_CHATGPT_020_CHECK."
         ],
         "brandColor": "#244FC5",
         "composerIcon": "./assets/logo.svg",

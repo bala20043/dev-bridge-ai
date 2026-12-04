@@ -1,0 +1,151 @@
+import { randomUUID } from 'node:crypto';
+import * as z from 'zod';
+import { DevBridgeRole } from '../common/config.js';
+import { appendEvent, mutateCommStore } from '../storage/shared-store.js';
+import { resolveAuthorizedProject } from './project-service.js';
+import {
+  DEFAULT_PROJECT_ID,
+  DevBridgeDomainError,
+  MAX_RECORDS,
+  MAX_SUMMARY_LEN,
+  REVIEW_DECISIONS,
+  ReviewRecord,
+  TaskStatus,
+  safeIdSchema
+} from './schemas.js';
+import { assertAuthorizedTransition, recordTaskTransition } from './task-state-machine.js';
+
+export const submitReviewInputSchema = z
+  .object({
+    project_id: safeIdSchema.optional().describe('Target authorized project ID'),
+    task_id: safeIdSchema,
+    report_id: safeIdSchema,
+    review_decision: z.enum(REVIEW_DECISIONS),
+    review_summary: z.string().trim().min(1).max(MAX_SUMMARY_LEN),
+    identified_problems: z.array(z.string().trim().min(1).max(500)).max(20).optional(),
+    requested_corrections: z.array(z.string().trim().min(1).max(500)).max(20).optional(),
+    reopen_ready: z
+      .boolean()
+      .optional()
+      .describe('When decision is CHANGES_REQUIRED, move task to READY (default true) or BLOCKED'),
+    idempotency_key: safeIdSchema.optional()
+  })
+  .strict();
+
+export function submitReview(
+  callerRole: DevBridgeRole,
+  input: z.infer<typeof submitReviewInputSchema>,
+  env: Record<string, string | undefined> = process.env
+) {
+  if (callerRole !== 'chatgpt') {
+    throw new DevBridgeDomainError(
+      'UNAUTHORIZED_ROLE',
+      'Only ChatGPT role may submit implementation reviews.'
+    );
+  }
+
+  const parsed = submitReviewInputSchema.parse(input);
+
+  const { result, storeScope } = mutateCommStore(callerRole, env, (snapshot, markDirty) => {
+    const project = resolveAuthorizedProject(snapshot, parsed.project_id ?? DEFAULT_PROJECT_ID);
+
+    const task = snapshot.tasks.find((t) => t.task_id === parsed.task_id);
+    if (!task || task.project_id !== project.project_id) {
+      throw new DevBridgeDomainError(
+        'TASK_NOT_FOUND',
+        `Task "${parsed.task_id}" not found in authorized project "${project.project_id}".`
+      );
+    }
+
+    const report = snapshot.reports.find((r) => r.report_id === parsed.report_id);
+    if (!report || report.project_id !== project.project_id || report.task_id !== task.task_id) {
+      throw new DevBridgeDomainError(
+        'REPORT_NOT_FOUND',
+        `Report "${parsed.report_id}" does not belong to task "${task.task_id}".`
+      );
+    }
+
+    if (task.status !== 'WAITING_FOR_REVIEW') {
+      throw new DevBridgeDomainError(
+        'INVALID_STATE_TRANSITION',
+        `Task "${task.task_id}" is not waiting for review (current status=${task.status}).`
+      );
+    }
+
+    const existingForReport = snapshot.reviews.find(
+      (rv) => rv.task_id === task.task_id && rv.report_id === report.report_id
+    );
+    if (existingForReport) {
+      throw new DevBridgeDomainError(
+        'DUPLICATE_REVIEW',
+        `Report "${report.report_id}" has already been reviewed (${existingForReport.review_id}).`
+      );
+    }
+
+    if (snapshot.reviews.length >= MAX_RECORDS) {
+      throw new DevBridgeDomainError(
+        'STORE_LIMIT_REACHED',
+        `Review limit (${MAX_RECORDS}) reached in temporary shared test store.`
+      );
+    }
+
+    let nextStatus: TaskStatus;
+    if (parsed.review_decision === 'ACCEPTED') {
+      nextStatus = 'COMPLETED';
+    } else if (parsed.review_decision === 'CHANGES_REQUIRED') {
+      nextStatus = parsed.reopen_ready === false ? 'BLOCKED' : 'READY';
+    } else {
+      nextStatus = 'FAILED';
+    }
+
+    assertAuthorizedTransition(task.status, nextStatus, callerRole, task.requires_review);
+
+    const now = new Date().toISOString();
+    const review: ReviewRecord = {
+      review_id: `rev_${randomUUID()}`,
+      project_id: project.project_id,
+      task_id: task.task_id,
+      report_id: report.report_id,
+      reviewed_by_role: 'chatgpt',
+      idempotency_key: parsed.idempotency_key ?? `rev_key_${randomUUID()}`,
+      review_summary: parsed.review_summary,
+      identified_problems: parsed.identified_problems ?? [],
+      requested_corrections: parsed.requested_corrections ?? [],
+      review_decision: parsed.review_decision,
+      review_timestamp: now
+    };
+
+    snapshot.reviews.push(review);
+    task.latest_review_id = review.review_id;
+    recordTaskTransition(
+      task,
+      nextStatus,
+      callerRole,
+      now,
+      `Review ${review.review_id} decision=${review.review_decision}.`
+    );
+
+    appendEvent(
+      snapshot,
+      {
+        event_type: 'REVIEW_SUBMITTED',
+        project_id: project.project_id,
+        task_id: task.task_id,
+        actor_role: callerRole,
+        summary: `ChatGPT reviewed report ${report.report_id} (${review.review_decision}); task is now ${nextStatus}.`
+      },
+      now
+    );
+    markDirty('reviews', 'tasks', 'events');
+
+    return { review, task, preserved_report_id: report.report_id };
+  });
+
+  return {
+    ok: true as const,
+    role: callerRole,
+    store_scope: storeScope,
+    ...result
+  };
+}
+

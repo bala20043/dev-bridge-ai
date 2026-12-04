@@ -60,8 +60,8 @@ test('ChatGPT role initializes in modern mode, lists only devbridge_ping, execut
 
   const toolsList = await client.listTools();
   assert.deepEqual(
-    toolsList.tools.map((t) => t.name),
-    ['devbridge_ping', 'gate_write_challenge', 'gate_read_response']
+    toolsList.tools.map((t) => t.name).sort(),
+    ['create_task', 'devbridge_ping', 'get_project', 'get_report', 'get_task', 'submit_plan', 'submit_review'].sort()
   );
 
   const pingRes = await client.callTool({
@@ -142,8 +142,8 @@ test('Antigravity role supports legacy 2025-era protocol negotiation and execute
 
   const toolsList = await client.listTools();
   assert.deepEqual(
-    toolsList.tools.map((t) => t.name),
-    ['devbridge_ping', 'gate_read_challenge', 'gate_write_response']
+    toolsList.tools.map((t) => t.name).sort(),
+    ['claim_task', 'devbridge_ping', 'get_project', 'get_task', 'submit_report', 'update_status'].sort()
   );
 
   const pingRes = await client.callTool({
@@ -211,46 +211,141 @@ test('Server handles malformed stdin input and stdin-end graceful shutdown clean
   assert.ok(stderrData.includes('mcp_server_closed'));
 });
 
-test('Two independent stdio role processes exchange gate challenge across isolated shared store', async () => {
-  const tempStore = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-mcp-gate-'));
+test('Independent ChatGPT and Antigravity stdio processes enforce role separation, concurrent claims, persistence, and full lifecycle', async () => {
+  const tempStore = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-mcp-comm-'));
   const childEnv = { ...process.env, DEVBRIDGE_STORE_DIR: tempStore };
 
-  const chatgpt = new Client({ name: 'sim-chatgpt', version: '0.1.1' });
-  const agy = new Client({ name: 'sim-agy', version: '0.1.1' });
+  const connectRole = async (entry: string, name: string) => {
+    const c = new Client({ name, version: SERVICE_VERSION });
+    await c.connect(
+      new StdioClientTransport({ command: process.execPath, args: [entry], env: childEnv, stderr: 'pipe' })
+    );
+    return c;
+  };
+
+  const callJson = async (client: Client, toolName: string, args: Record<string, unknown>) => {
+    const res = await client.callTool({ name: toolName, arguments: args });
+    const txt = (res.content as Array<{ type: string; text?: string }>).find((c) => c.type === 'text')?.text ?? '{}';
+    return { isError: Boolean(res.isError), payload: JSON.parse(txt) };
+  };
+
+  let chatgpt1: Client | undefined;
+  let chatgpt2: Client | undefined;
+  let agy1: Client | undefined;
+  let agy2: Client | undefined;
+  let agy3: Client | undefined;
 
   try {
-    await chatgpt.connect(
-      new StdioClientTransport({ command: process.execPath, args: [CHATGPT_ENTRY], env: childEnv, stderr: 'pipe' })
-    );
-    await agy.connect(
-      new StdioClientTransport({ command: process.execPath, args: [ANTIGRAVITY_ENTRY], env: childEnv, stderr: 'pipe' })
-    );
+    chatgpt1 = await connectRole(CHATGPT_ENTRY, 'sim-chatgpt-1');
+    agy1 = await connectRole(ANTIGRAVITY_ENTRY, 'sim-agy-1');
+    agy2 = await connectRole(ANTIGRAVITY_ENTRY, 'sim-agy-2');
+    agy3 = await connectRole(ANTIGRAVITY_ENTRY, 'sim-agy-3');
 
-    const wRes = await chatgpt.callTool({ name: 'gate_write_challenge', arguments: { label: 'mcp-cross-proc' } });
-    const wJson = JSON.parse((wRes.content[0] as { text: string }).text);
-    assert.equal(wJson.ok, true);
+    // Role isolation at MCP boundary
+    const unauthClaim = await chatgpt1.callTool({ name: 'claim_task', arguments: {} }).catch((e) => ({ isError: true, e }));
+    assert.equal((unauthClaim as { isError?: boolean }).isError, true);
 
-    const rRes = await agy.callTool({ name: 'gate_read_challenge', arguments: {} });
-    const rJson = JSON.parse((rRes.content[0] as { text: string }).text);
-    assert.equal(rJson.ok, true);
-    assert.equal(rJson.challenge_id, wJson.challenge_id);
-    assert.equal(rJson.challenge_nonce, wJson.challenge_nonce);
+    const unauthCreate = await agy1.callTool({
+      name: 'create_task',
+      arguments: { title: 'Spoof', instructions: 'No', acceptance_criteria: ['No'] }
+    }).catch((e) => ({ isError: true, e }));
+    assert.equal((unauthCreate as { isError?: boolean }).isError, true);
 
-    const respRes = await agy.callTool({
-      name: 'gate_write_response',
-      arguments: { expected_challenge_id: rJson.challenge_id }
+    // ChatGPT reads authorized project, submits plan, creates task
+    const projRes = await callJson(chatgpt1, 'get_project', {});
+    assert.equal(projRes.isError, false);
+    assert.equal(projRes.payload.project.project_name, 'DevBridge Communication Test');
+
+    const planRes = await callJson(chatgpt1, 'submit_plan', {
+      title: 'Step 2.5 Bidirectional Integration Test Plan',
+      summary: 'End-to-end stdio verification',
+      steps: ['Create task', 'Concurrent claim', 'Execute & review'],
+      idempotency_key: 'mcp-plan-1'
     });
-    const respJson = JSON.parse((respRes.content[0] as { text: string }).text);
-    assert.equal(respJson.ok, true);
+    assert.equal(planRes.isError, false);
+    const planId = planRes.payload.plan.plan_id as string;
 
-    const verifyRes = await chatgpt.callTool({ name: 'gate_read_response', arguments: {} });
-    const verifyJson = JSON.parse((verifyRes.content[0] as { text: string }).text);
-    assert.equal(verifyJson.ok, true);
-    assert.equal(verifyJson.gate_verified, true);
-    assert.equal(verifyJson.response.response_nonce, respJson.response_nonce);
+    const createRes = await callJson(chatgpt1, 'create_task', {
+      plan_id: planId,
+      title: 'Concurrent Diagnostic Task',
+      instructions: 'Only one Antigravity worker may win the atomic claim.',
+      acceptance_criteria: ['Exactly one winner', 'Valid transitions through review'],
+      priority: 'HIGH',
+      idempotency_key: 'mcp-task-1'
+    });
+    assert.equal(createRes.isError, false);
+    const taskId = createRes.payload.task.task_id as string;
+
+    // Concurrent claim race across 3 independent Antigravity processes
+    const claimAttempts = await Promise.all([
+      callJson(agy1, 'claim_task', { task_id: taskId }),
+      callJson(agy2, 'claim_task', { task_id: taskId }),
+      callJson(agy3, 'claim_task', { task_id: taskId })
+    ]);
+    const winners = claimAttempts
+      .map((res, idx) => ({ res, idx }))
+      .filter((entry) => !entry.res.isError && entry.res.payload.ok === true);
+    const losers = claimAttempts.filter((entry) => entry.isError && entry.payload.error_code === 'CONFLICT_ALREADY_CLAIMED');
+
+    assert.equal(winners.length, 1, 'Exactly one Antigravity process may win concurrent claim');
+    assert.equal(losers.length, 2, 'Two competing claimers must receive CONFLICT_ALREADY_CLAIMED');
+
+    const winnerClient = [agy1, agy2, agy3][winners[0].idx];
+
+    // Winner progresses IN_PROGRESS -> TESTING -> WAITING_FOR_REVIEW
+    const inProg = await callJson(winnerClient, 'update_status', { task_id: taskId, status: 'IN_PROGRESS' });
+    assert.equal(inProg.isError, false);
+    const testing = await callJson(winnerClient, 'update_status', { task_id: taskId, status: 'TESTING' });
+    assert.equal(testing.isError, false);
+
+    // Non-relative traversal path must be rejected in report submission
+    const badPathReport = await winnerClient.callTool({
+      name: 'submit_report',
+      arguments: {
+        task_id: taskId,
+        implementation_summary: 'Traversal check',
+        modified_files: ['../outside.txt']
+      }
+    }).catch((e) => ({ isError: true, e }));
+    assert.equal((badPathReport as { isError?: boolean }).isError, true);
+
+    const reportRes = await callJson(winnerClient, 'submit_report', {
+      task_id: taskId,
+      implementation_summary: 'Verified cross-process concurrent claiming and status progression.',
+      modified_files: ['phase2/test-workspace/diag.txt'],
+      commands_executed: ['npm test'],
+      test_results: '1/1 simulated diagnostic check passed',
+      passed_tests: 1,
+      failed_tests: 0,
+      completion_status: 'READY_FOR_REVIEW'
+    });
+    assert.equal(reportRes.isError, false);
+    const reportId = reportRes.payload.report.report_id as string;
+
+    // Close first ChatGPT and Antigravity sessions, open fresh ChatGPT process to prove persistence
+    await chatgpt1.close();
+    chatgpt1 = undefined;
+    await winnerClient.close();
+
+    chatgpt2 = await connectRole(CHATGPT_ENTRY, 'sim-chatgpt-restarted');
+    const fetchedReport = await callJson(chatgpt2, 'get_report', { task_id: taskId });
+    assert.equal(fetchedReport.isError, false);
+    assert.equal(fetchedReport.payload.latest_report.report_id, reportId);
+
+    const reviewRes = await callJson(chatgpt2, 'submit_review', {
+      task_id: taskId,
+      report_id: reportId,
+      review_decision: 'ACCEPTED',
+      review_summary: 'Verified across independent restarted MCP processes.'
+    });
+    assert.equal(reviewRes.isError, false);
+    assert.equal(reviewRes.payload.task.status, 'COMPLETED');
   } finally {
-    await chatgpt.close().catch(() => {});
-    await agy.close().catch(() => {});
+    await chatgpt1?.close().catch(() => {});
+    await chatgpt2?.close().catch(() => {});
+    await agy1?.close().catch(() => {});
+    await agy2?.close().catch(() => {});
+    await agy3?.close().catch(() => {});
     fs.rmSync(tempStore, { recursive: true, force: true });
   }
 });

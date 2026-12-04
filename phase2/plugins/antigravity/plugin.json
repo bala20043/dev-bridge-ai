@@ -1,8 +1,8 @@
 {
   "name": "devbridge-antigravity-test",
   "displayName": "DevBridge AI — Connection Test",
-  "version": "0.1.1",
-  "description": "DevBridge AI Antigravity MCP plugin (Step 2.5 compatibility gate + devbridge_ping).",
+  "version": "0.2.0",
+  "description": "DevBridge AI Antigravity MCP plugin (v0.2.0) for project lookup, task claiming, status updates, and report submission.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "DevBridge AI"

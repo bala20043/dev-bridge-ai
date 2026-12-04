@@ -1,0 +1,39 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "devbridge-chatgpt-comm-test",
+  "version": "0.2.0",
+  "description": "DevBridge AI ChatGPT Desktop MCP plugin (v0.2.0, unique ID) for project lookup, planning, task creation, report retrieval, and reviews.",
+  "author": {
+    "name": "DevBridge AI"
+  },
+  "keywords": [
+    "devbridge",
+    "mcp",
+    "communication",
+    "stdio"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "DevBridge AI Communication",
+        "shortDescription": "ChatGPT-Antigravity MCP bridge",
+        "longDescription": "Unique-identifier v0.2.0 package of the DevBridge AI ChatGPT Desktop plugin (chatgpt role) preventing stale 0.1.0 archive caching during Upload Plugin Archive testing.",
+        "developerName": "DevBridge AI",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Read",
+          "Write",
+          "Diagnostics"
+        ],
+        "defaultPrompt": [
+          "Inspect the project with get_project, create a task, retrieve the report, and submit a review.",
+          "Invoke devbridge_ping with note DEVBRIDGE_CHATGPT_020_CHECK."
+        ],
+        "brandColor": "#244FC5",
+        "composerIcon": "./assets/logo.svg",
+        "logo": "./assets/logo.svg"
+      }
+    }
+  }
+}
+

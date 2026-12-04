@@ -3,19 +3,30 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 import { DevBridgeRole, SERVICE_NAME, SERVICE_VERSION } from '../common/config.js';
 import { createStderrLogger, type StderrLogger } from '../common/logger.js';
+import { submitPlan, submitPlanInputSchema } from '../communication/plan-service.js';
+import { getProject, getProjectInputSchema } from '../communication/project-service.js';
 import {
-  gateReadChallenge,
-  gateReadChallengeInputSchema,
-  gateReadResponse,
-  gateReadResponseInputSchema,
-  gateWriteChallenge,
-  gateWriteChallengeInputSchema,
-  gateWriteResponse,
-  gateWriteResponseInputSchema
-} from '../diagnostics/gate-service.js';
+  getReport,
+  getReportInputSchema,
+  submitReport,
+  submitReportInputSchema
+} from '../communication/report-service.js';
+import { submitReview, submitReviewInputSchema } from '../communication/review-service.js';
+import { DevBridgeDomainError } from '../communication/schemas.js';
+import {
+  claimTask,
+  claimTaskInputSchema,
+  createTask,
+  createTaskInputSchema,
+  getTask,
+  getTaskInputSchema,
+  updateStatusInputSchema,
+  updateTaskStatus
+} from '../communication/task-service.js';
+import { sanitizeDiagnosticMessage } from '../storage/shared-store-path.js';
 import { buildPingPayload, pingInputSchema, pingOutputSchema } from './ping-tool.js';
 
-function jsonToolResult<T extends Record<string, unknown>>(payload: T) {
+function jsonToolSuccess<T extends Record<string, unknown>>(payload: T) {
   return {
     content: [
       {
@@ -25,6 +36,50 @@ function jsonToolResult<T extends Record<string, unknown>>(payload: T) {
     ],
     structuredContent: payload
   };
+}
+
+function executeToolSafely<T extends Record<string, unknown>>(
+  role: DevBridgeRole,
+  toolName: string,
+  logger: StderrLogger,
+  fn: () => T
+) {
+  try {
+    const result = fn();
+    logger.info(`tool_${toolName}_executed`, { role, ok: true });
+    return jsonToolSuccess(result);
+  } catch (err) {
+    const isDomainErr = err instanceof DevBridgeDomainError;
+    const errorCode = isDomainErr
+      ? err.code
+      : (err as NodeJS.ErrnoException)?.code || 'INTERNAL_ERROR';
+    const message = sanitizeDiagnosticMessage(
+      err instanceof Error ? err.message : String(err)
+    );
+    logger.warn(`tool_${toolName}_failed`, {
+      role,
+      error_code: errorCode,
+      message
+    });
+    const errorPayload = {
+      ok: false,
+      service: SERVICE_NAME,
+      version: SERVICE_VERSION,
+      role,
+      error_code: errorCode,
+      error_message: message
+    };
+    return {
+      isError: true,
+      content: [
+        {
+          type: 'text' as const,
+          text: JSON.stringify(errorPayload)
+        }
+      ],
+      structuredContent: errorPayload
+    };
+  }
 }
 
 export function createDevBridgeMcpServer(
@@ -43,8 +98,8 @@ export function createDevBridgeMcpServer(
       },
       instructions:
         role === 'chatgpt'
-          ? 'DevBridge Phase 2 MCP server running in "chatgpt" role (Step 2.5 compatibility gate). Exposes devbridge_ping, gate_write_challenge, and gate_read_response.'
-          : 'DevBridge Phase 2 MCP server running in "antigravity" role (Step 2.5 compatibility gate). Exposes devbridge_ping, gate_read_challenge, and gate_write_response.'
+          ? 'DevBridge Phase 2 MCP server running in "chatgpt" role (Step 2.5 v0.2.0). Tools: devbridge_ping, get_project, submit_plan, create_task, get_task, get_report, submit_review.'
+          : 'DevBridge Phase 2 MCP server running in "antigravity" role (Step 2.5 v0.2.0). Tools: devbridge_ping, get_project, claim_task, get_task, update_status, submit_report.'
     }
   );
 
@@ -62,50 +117,92 @@ export function createDevBridgeMcpServer(
         openWorldHint: false
       }
     },
-    async (args) => {
-      const payload = buildPingPayload(role, sessionId, args);
-      logger.info('tool_devbridge_ping_executed', {
-        role,
-        session_id: sessionId,
-        has_note: Boolean(payload.echo_note)
-      });
-      return jsonToolResult(payload);
-    }
+    async (args) =>
+      executeToolSafely(role, 'devbridge_ping', logger, () =>
+        buildPingPayload(role, sessionId, args)
+      )
+  );
+
+  server.registerTool(
+    'get_project',
+    {
+      title: 'Get Authorized Project',
+      description:
+        'Retrieve authorized project requirements, workspace reference, and current plan/task/report summary counts.',
+      inputSchema: getProjectInputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
+      }
+    },
+    async (args) =>
+      executeToolSafely(role, 'get_project', logger, () => getProject(role, args))
+  );
+
+  server.registerTool(
+    'get_task',
+    {
+      title: 'Get Task',
+      description:
+        'Retrieve a specific development task with status history or list tasks for the authorized project.',
+      inputSchema: getTaskInputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
+      }
+    },
+    async (args) =>
+      executeToolSafely(role, 'get_task', logger, () => getTask(role, args))
   );
 
   if (role === 'chatgpt') {
     server.registerTool(
-      'gate_write_challenge',
+      'submit_plan',
       {
-        title: 'Write Shared-Store Gate Challenge',
+        title: 'Submit Development Plan',
         description:
-          'Generate a random non-sensitive challenge and write it atomically to the shared local DevBridge store.',
-        inputSchema: gateWriteChallengeInputSchema,
+          'Submit a versioned development plan for an authorized project (ChatGPT role only).',
+        inputSchema: submitPlanInputSchema,
         annotations: {
           readOnlyHint: false,
           destructiveHint: false,
-          idempotentHint: false,
+          idempotentHint: true,
           openWorldHint: false
         }
       },
-      async (args) => {
-        const result = gateWriteChallenge(role, args);
-        logger.info('tool_gate_write_challenge_executed', {
-          role,
-          ok: result.ok,
-          stage: result.stage
-        });
-        return jsonToolResult(result);
-      }
+      async (args) =>
+        executeToolSafely(role, 'submit_plan', logger, () => submitPlan(role, args))
     );
 
     server.registerTool(
-      'gate_read_response',
+      'create_task',
       {
-        title: 'Read Shared-Store Gate Response',
+        title: 'Create Development Task',
         description:
-          'Read the Antigravity challenge response record from the shared local DevBridge store.',
-        inputSchema: gateReadResponseInputSchema,
+          'Create a structured development task queued for Antigravity in the authorized project (ChatGPT role only).',
+        inputSchema: createTaskInputSchema,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false
+        }
+      },
+      async (args) =>
+        executeToolSafely(role, 'create_task', logger, () => createTask(role, args))
+    );
+
+    server.registerTool(
+      'get_report',
+      {
+        title: 'Get Implementation Report',
+        description:
+          'Retrieve Antigravity implementation reports by report_id or task_id while preserving report history (ChatGPT role only).',
+        inputSchema: getReportInputSchema,
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -113,51 +210,37 @@ export function createDevBridgeMcpServer(
           openWorldHint: false
         }
       },
-      async () => {
-        const result = gateReadResponse(role);
-        logger.info('tool_gate_read_response_executed', {
-          role,
-          ok: result.ok,
-          stage: result.stage
-        });
-        return jsonToolResult(result);
-      }
+      async (args) =>
+        executeToolSafely(role, 'get_report', logger, () => getReport(role, args))
+    );
+
+    server.registerTool(
+      'submit_review',
+      {
+        title: 'Submit Review Decision',
+        description:
+          'Accept (COMPLETED), request changes (READY), or reject (FAILED) a task waiting for review without overwriting reports (ChatGPT role only).',
+        inputSchema: submitReviewInputSchema,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false
+        }
+      },
+      async (args) =>
+        executeToolSafely(role, 'submit_review', logger, () => submitReview(role, args))
     );
   }
 
   if (role === 'antigravity') {
     server.registerTool(
-      'gate_read_challenge',
+      'claim_task',
       {
-        title: 'Read Shared-Store Gate Challenge',
+        title: 'Claim Pending Task',
         description:
-          'Read the active ChatGPT compatibility gate challenge from the shared local DevBridge store.',
-        inputSchema: gateReadChallengeInputSchema,
-        annotations: {
-          readOnlyHint: true,
-          destructiveHint: false,
-          idempotentHint: true,
-          openWorldHint: false
-        }
-      },
-      async () => {
-        const result = gateReadChallenge(role);
-        logger.info('tool_gate_read_challenge_executed', {
-          role,
-          ok: result.ok,
-          stage: result.stage
-        });
-        return jsonToolResult(result);
-      }
-    );
-
-    server.registerTool(
-      'gate_write_response',
-      {
-        title: 'Write Shared-Store Gate Response',
-        description:
-          'Verify the active ChatGPT gate challenge and atomically write a random Antigravity response challenge.',
-        inputSchema: gateWriteResponseInputSchema,
+          'Atomically claim a specific READY task or the next highest-priority READY task with bounded lease expiry (Antigravity role only).',
+        inputSchema: claimTaskInputSchema,
         annotations: {
           readOnlyHint: false,
           destructiveHint: false,
@@ -165,15 +248,50 @@ export function createDevBridgeMcpServer(
           openWorldHint: false
         }
       },
-      async (args) => {
-        const result = gateWriteResponse(role, args);
-        logger.info('tool_gate_write_response_executed', {
-          role,
-          ok: result.ok,
-          stage: result.stage
-        });
-        return jsonToolResult(result);
-      }
+      async (args) =>
+        executeToolSafely(role, 'claim_task', logger, () =>
+          claimTask(role, sessionId, args)
+        )
+    );
+
+    server.registerTool(
+      'update_status',
+      {
+        title: 'Update Task Status',
+        description:
+          'Transition a claimed task strictly through valid execution states (IN_PROGRESS -> TESTING, or BLOCKED/FAILED) before submitting a report.',
+        inputSchema: updateStatusInputSchema,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: false
+        }
+      },
+      async (args) =>
+        executeToolSafely(role, 'update_status', logger, () =>
+          updateTaskStatus(role, sessionId, args)
+        )
+    );
+
+    server.registerTool(
+      'submit_report',
+      {
+        title: 'Submit Implementation Report',
+        description:
+          'Submit a single diagnostic/implementation report for a task in TESTING (or BLOCKED/FAILED) state and move it to WAITING_FOR_REVIEW.',
+        inputSchema: submitReportInputSchema,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: false
+        }
+      },
+      async (args) =>
+        executeToolSafely(role, 'submit_report', logger, () =>
+          submitReport(role, sessionId, args)
+        )
     );
   }
 
@@ -232,4 +350,3 @@ export function startDevBridgeStdioServer(role: DevBridgeRole): StdioServerHandl
 
   return handle;
 }
-

@@ -187,8 +187,8 @@ try {
     const listToolsMs = +(performance.now() - t1).toFixed(2);
 
     assert.deepEqual(
-      toolsList.tools.map((t) => t.name),
-      ['devbridge_ping', 'gate_write_challenge', 'gate_read_response']
+      toolsList.tools.map((t) => t.name).sort(),
+      ['create_task', 'devbridge_ping', 'get_project', 'get_report', 'get_task', 'submit_plan', 'submit_review'].sort()
     );
 
     const t2 = performance.now();
@@ -211,15 +211,14 @@ try {
     assert.match(payload.session_id, UUID_REGEX);
     assert.ok(!Number.isNaN(Date.parse(payload.timestamp)));
 
-    const gateRes = await client.callTool({
-      name: 'gate_write_challenge',
-      arguments: { label: `standalone-${label}` }
+    const projRes = await client.callTool({
+      name: 'get_project',
+      arguments: {}
     });
-    assert.notEqual(gateRes.isError, true);
-    const gatePayload = JSON.parse(gateRes.content.find((c) => c.type === 'text').text);
-    assert.equal(gatePayload.ok, true);
-    assert.equal(gatePayload.role, 'chatgpt');
-    assert.match(gatePayload.challenge_id, UUID_REGEX);
+    assert.notEqual(projRes.isError, true);
+    const projPayload = JSON.parse(projRes.content.find((c) => c.type === 'text').text);
+    assert.equal(projPayload.ok, true);
+    assert.equal(projPayload.project.project_name, 'DevBridge Communication Test');
 
     // Negative / malformed inputs
     await expectToolError(() => client.callTool({ name: 'devbridge_ping', arguments: { badKey: true } }));

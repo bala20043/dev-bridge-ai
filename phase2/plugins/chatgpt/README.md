@@ -1,40 +1,27 @@
 # DevBridge AI — ChatGPT Connection (`devbridge-chatgpt-test`)
 
-Version: `0.1.0`
+Version: `0.2.0`
 
-Minimal local ChatGPT Desktop MCP test plugin exposing only the read-only `devbridge_ping` tool using the shared Phase 2 TypeScript MCP server (`chatgpt` role).
+ChatGPT Desktop MCP communication plugin (`chatgpt` role) connected to `%USERPROFILE%\.devbridge-ai\shared-store\comm\`.
 
-## Package Contents
-- `plugin.json` — Portable Agent Plugins `1.0.0` manifest with `extensions["com.openai"].interface` metadata
-- `mcp.json` — Portable Agent Plugins `1.0.0` stdio MCP server definition (`devbridge`) using `${PLUGIN_ROOT}`
-- `assets/logo.svg` — 64x64 square plugin icon
-- `server/launcher.mjs` — Portable Node.js entrypoint (`chatgpt` role)
-- `server/devbridge-chatgpt.mjs` — Self-contained bundled runtime (`@modelcontextprotocol/server@2.4.0` + `zod@4.6.7`, no external `node_modules` install needed)
-- `package.json` — ESM package metadata (`"type": "module"`)
+## Exposed Tools
+- `devbridge_ping` — Connection and version check (`0.2.0`)
+- `get_project` — Retrieve authorized project requirements and counts
+- `submit_plan` — Submit versioned development plans
+- `create_task` — Create structured tasks for Antigravity (`READY` queue)
+- `get_task` — Retrieve task status and history
+- `get_report` — Retrieve Antigravity implementation reports (preserves history)
+- `submit_review` — Accept (`COMPLETED`), request changes (`READY`), or reject (`FAILED`) waiting reports
 
-## Build & Standalone Verification
-1. Refresh the bundled runtime:
-   ```powershell
-   node "<repo>\phase2\scripts\build-chatgpt-plugin.mjs"
-   ```
-2. Run schema + standalone MCP runtime verification (copies plugin to a temp folder outside the repo and tests modern + legacy MCP negotiation, malformed inputs, startup/memory, and clean shutdown):
-   ```powershell
-   node "<repo>\phase2\scripts\test-chatgpt-plugin.mjs"
-   ```
+## Build & Verify Archive
+```powershell
+node "<repo>\phase2\scripts\build-chatgpt-plugin.mjs"
+```
+Outputs forward-slash PKWARE archives:
+- `<repo>\phase2\packages\devbridge-chatgpt-test-0.2.0.zip` (`name: "devbridge-chatgpt-test"`)
+- `<repo>\phase2\packages\devbridge-chatgpt-comm-test-0.2.0.zip` (`name: "devbridge-chatgpt-comm-test"`, clean unique-ID fallback if ChatGPT keeps `0.1.0` cached under `devbridge-chatgpt-test`)
 
-## Local Marketplace Registration
-The repository marketplace is defined at `<repo>\.agents\plugins\marketplace.json` with display name `DevBridge AI` and relative source path `./phase2/plugins/chatgpt`.
-
-If you also open ChatGPT outside this repository, add the same plugin entry to `%USERPROFILE%\.agents\plugins\marketplace.json` pointing to a copy under `%USERPROFILE%\.codex\plugins\devbridge-chatgpt-test` (`source.path: "./.codex/plugins/devbridge-chatgpt-test"`).
-
-## ChatGPT Desktop Installation & Live Verification (Owner Steps)
-1. Install the official ChatGPT Desktop app for Windows (Microsoft Store ID `9PLM9XGG6VKS` or `https://chatgpt.com/download/`). Ensure Node.js (`>=20`) is available on PATH.
-2. Open ChatGPT Desktop and sign in to your ChatGPT account.
-3. Open this repository workspace (`<repo>`) and switch to a **Local** **ChatGPT Work** thread (or select **Work** with **Local** execution mode; local stdio plugins run in local threads only, not web/cloud-only threads).
-4. Open the **Plugins Directory** (**Plugins** tab) and select the **DevBridge AI** local marketplace source. If the repo marketplace does not appear immediately, restart ChatGPT Desktop once.
-5. Select **DevBridge AI — ChatGPT Connection** (`devbridge-chatgpt-test`), click install (`+`), and confirm it is enabled.
-6. Start a **new** local Work conversation, type `@` to select **DevBridge AI — ChatGPT Connection** if needed, and send:
-   `Invoke the actual DevBridge MCP tool devbridge_ping with the note DEVBRIDGE_CHATGPT_LIVE_TEST. Return the exact tool response without simulating it.`
-7. Confirm the returned JSON shows `ok: true`, `service: "devbridge-mcp-test"`, `version: "0.1.0"`, `role: "chatgpt"`, a valid UTC `timestamp`, UUID `session_id`, and `echo_note: "DEVBRIDGE_CHATGPT_LIVE_TEST"`.
-8. For restart/recovery check: close that conversation, open a fresh local Work thread, and invoke `devbridge_ping` again to confirm plugin persistence and a fresh `session_id`.
-
+## Update / Install Instructions
+1. Open ChatGPT Desktop -> **Plugins**.
+2. If upgrading an existing `devbridge-chatgpt-test` installation via **Upload Plugin Archive**, test `devbridge_ping` first; if ChatGPT Desktop still serves cached `0.1.0` (as observed in prior updates), either remove the older `0.1.0` entry / restart ChatGPT Desktop, **or** upload the unique-ID archive `devbridge-chatgpt-comm-test-0.2.0.zip` (`DevBridge AI Communication`).
+3. Start a **new** conversation before invoking `0.2.0` tools (`get_project`, `submit_plan`, `create_task`, `get_task`, `get_report`, `submit_review`).
