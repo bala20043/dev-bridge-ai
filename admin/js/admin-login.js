@@ -33,6 +33,7 @@
     const passwordInput = document.getElementById('admin-password');
     const toggleBtn = document.getElementById('btn-toggle-password');
     const signInBtn = document.getElementById('btn-admin-signin');
+    const resetBtn = document.getElementById('btn-admin-reset');
     const feedback = document.getElementById('admin-auth-feedback');
 
     toggleBtn.addEventListener('click', () => {
@@ -45,56 +46,30 @@
       e.preventDefault();
       signInBtn.disabled = true;
       signInBtn.textContent = 'Verifying Credentials...';
-      renderFeedback(feedback, 'info', 'Checking Authentication Service', 'Contacting administrator auth service...');
+      renderFeedback(feedback, 'info', 'Authenticating', 'Verifying Supabase session and administrator role...');
 
       const email = emailInput.value;
       const attempt = passwordInput.value;
-      // Clear password input immediately; never retain or compare passwords client-side
       passwordInput.value = '';
 
       const res = await DevBridgeAdmin.AuthService.signIn(email, attempt);
       signInBtn.disabled = false;
       signInBtn.textContent = 'Sign In';
 
-      renderFeedback(feedback, 'error', res.title, res.message);
+      if (res.ok) {
+        renderFeedback(feedback, 'success', 'Verified', 'Administrator role confirmed. Redirecting...');
+        global.location.href = 'index.html';
+        return;
+      }
+
+      renderFeedback(feedback, 'error', res.title || 'Access Denied', res.message);
     });
 
-    document.getElementById('btn-preview-invalid').addEventListener('click', () => {
-      renderFeedback(
-        feedback,
-        'error',
-        'Invalid Credentials (UI State Preview)',
-        'The email address or password did not match an authorized administrator account.'
-      );
-    });
-
-    document.getElementById('btn-preview-denied').addEventListener('click', () => {
-      renderFeedback(
-        feedback,
-        'error',
-        'Access Denied (UI State Preview)',
-        'Your account does not hold the server-verified Administrator role required to open DevBridge Admin.'
-      );
-    });
-
-    document.getElementById('btn-preview-expired').addEventListener('click', () => {
-      renderFeedback(
-        feedback,
-        'warning',
-        'Session Expired (UI State Preview)',
-        'Your administrator session has expired for security. Please sign in again to continue.'
-      );
-    });
-
-    document.getElementById('btn-preview-loading').addEventListener('click', () => {
-      signInBtn.disabled = true;
-      signInBtn.textContent = 'Signing In...';
-      renderFeedback(feedback, 'info', 'Loading State (UI State Preview)', 'Validating administrator session and role...');
-      global.setTimeout(() => {
-        signInBtn.disabled = false;
-        signInBtn.textContent = 'Sign In';
-      }, 1000);
-    });
+    if (resetBtn) {
+      resetBtn.addEventListener('click', async () => {
+        const res = await DevBridgeAdmin.AuthService.sendPasswordReset(emailInput.value);
+        renderFeedback(feedback, res.ok ? 'success' : 'error', res.title, res.message);
+      });
+    }
   });
 })(window);
-

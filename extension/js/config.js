@@ -5,9 +5,13 @@
 
   DevBridge.Config = {
     APP_NAME: 'DevBridge AI',
-    APP_VERSION: '2.0.0',
-    PHASE_LABEL: 'Phase 1 Frontend Preview',
+    APP_VERSION: '2.1.0',
+    PHASE_LABEL: 'Phase 3 Supabase Auth',
     STORAGE_KEY: 'devbridge_ai_phase1_demo_state_v1',
+    SUPABASE: {
+      URL: 'https://szupymtumvpuujqzdvaa.supabase.co',
+      PUBLISHABLE_KEY: 'sb_publishable_py1EAH_XlYfDfUUAuORDCw_adBXunfj'
+    },
 
     SIDEBAR_NAV: [
       { id: 'home', label: 'Home', icon: 'home' },

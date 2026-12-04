@@ -20,10 +20,10 @@
         </div>
       </div>
 
-      <div class="alert alert-warning" role="status">
-        <div class="alert-title">Phase 1 Security Fail-Closed Mode</div>
+      <div class="alert alert-info" role="status">
+        <div class="alert-title">Supabase Server-Verified Admin Auth</div>
         <div>
-          Backend administrator authentication is not configured yet. Submitting this form will always fail closed without granting access. No credentials or secrets are stored in client files.
+          Sign in with your Supabase administrator email and password. Access requires a server-verified administrator role.
         </div>
       </div>
 
@@ -67,28 +67,12 @@
         <button type="submit" id="btn-admin-signin" class="btn btn-primary btn-lg btn-block">
           Sign In
         </button>
+        <button type="button" id="btn-admin-reset" class="btn btn-ghost btn-sm btn-block">
+          Forgot Password?
+        </button>
       </form>
 
       <div id="admin-auth-feedback" aria-live="polite"></div>
-
-      <div class="card stack-sm subtle-card">
-        <strong>Inspect Login & Security States (Phase 1 UI Review)</strong>
-        <div class="row">
-          <button type="button" class="btn btn-outline btn-sm" id="btn-preview-invalid">Invalid Credentials</button>
-          <button type="button" class="btn btn-outline btn-sm" id="btn-preview-denied">Access Denied</button>
-          <button type="button" class="btn btn-outline btn-sm" id="btn-preview-expired">Session Expired</button>
-          <button type="button" class="btn btn-outline btn-sm" id="btn-preview-loading">Loading State</button>
-        </div>
-      </div>
-
-      <div class="stack-sm">
-        <a href="index.html?preview=phase1-design" id="link-design-preview" class="btn btn-outline btn-block">
-          Open Phase 1 Design Preview (Non-Sensitive Sample Data)
-        </a>
-        <p class="text-small text-muted">
-          Development-only UI preview uses sample data only and must be excluded from any production deployment. Real admin login uses Phase 2 Supabase Auth, server-verified admin roles, rate limiting, and RLS.
-        </p>
-      </div>
     </section>
   </main>
 

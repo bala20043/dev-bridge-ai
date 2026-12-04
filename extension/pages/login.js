@@ -4,25 +4,22 @@
   const DevBridge = (global.DevBridge = global.DevBridge || {});
   DevBridge.Pages = DevBridge.Pages || {};
 
-  let googleAuthState = 'idle'; // 'idle' | 'loading' | 'error'
-  let googleAuthError = '';
+  let authBusy = false;
+  let authTone = 'info';
+  let authMessage = '';
+  let authTitle = '';
+  let authMode = 'signin'; // 'signin' | 'signup' | 'reset'
 
   function openPolicyModal(kind) {
     const { el, closeModal } = DevBridge.UI;
     const isPrivacy = kind === 'privacy';
     DevBridge.UI.openModal({
-      title: isPrivacy ? 'Privacy Policy (Phase 1 Summary)' : 'Terms of Service (Phase 1 Summary)',
+      title: isPrivacy ? 'Privacy Policy' : 'Terms of Service',
       body: [
         el('p', {
           text: isPrivacy
-            ? 'DevBridge AI Phase 1 runs locally in your browser. It stores only non-sensitive demo preferences and sample projects using browser storage. No passwords, API keys, or real payment screenshots are collected or sent to any server.'
-            : 'DevBridge AI 2.0 is currently in Phase 1 Frontend Preview. Live AI coding, real Google sign-in, and real Premium billing are not active yet. Premium upgrades require manual verification once backend services launch in Phase 2.'
-        }),
-        el('p', {
-          className: 'text-muted',
-          text: isPrivacy
-            ? 'In Phase 2, Supabase Google OAuth will be used for authentication without collecting your Google password.'
-            : 'Free trial accounts include 100,000 trial DevBridge tokens and 1 lifetime project. Third-party AI subscriptions (ChatGPT and Google Antigravity) remain separate.'
+            ? 'DevBridge AI authenticates via Supabase Auth (Google OAuth PKCE or email/password). Passwords are never stored in browser extension storage.'
+            : 'Free accounts receive 100,000 trial tokens and 1 lifetime project. Premium plans (₹199/month) provide 1,000,000 monthly tokens, 10 projects, and 3 active sessions.'
         })
       ],
       footerButtons: [
@@ -34,34 +31,121 @@
   DevBridge.Pages.Login = function renderLogin(navigate) {
     const { el, banner, toast } = DevBridge.UI;
 
-    const googleIcon = el('span', { className: 'badge badge-neutral', text: 'G' });
+    const feedback = authMessage ? banner(authTone, authTitle || 'Authentication', authMessage) : null;
 
-    const authFeedback =
-      googleAuthState === 'error'
-        ? banner('error', 'Google Sign-In unavailable in Phase 1', googleAuthError)
-        : null;
+    const emailInput = el('input', {
+      id: 'login-email',
+      type: 'email',
+      className: 'input',
+      placeholder: 'you@example.com',
+      autocomplete: 'email',
+      required: true
+    });
+    const passwordInput = el('input', {
+      id: 'login-password',
+      type: 'password',
+      className: 'input',
+      placeholder: 'Minimum 8 characters',
+      autocomplete: authMode === 'signup' ? 'new-password' : 'current-password',
+      required: authMode !== 'reset'
+    });
+    const nameInput = el('input', {
+      id: 'login-display-name',
+      type: 'text',
+      className: 'input',
+      placeholder: 'Your name (optional)'
+    });
 
     const googleBtn = el(
       'button',
       {
         type: 'button',
-        className: 'btn btn-primary btn-lg btn-block',
-        disabled: googleAuthState === 'loading',
+        className: 'btn btn-outline btn-lg btn-block',
+        disabled: authBusy,
         onClick: async () => {
-          googleAuthState = 'loading';
-          googleAuthError = '';
+          authBusy = true;
+          authMessage = '';
+          DevBridge.Router.rerender();
+          const res = await DevBridge.AuthService.initiateGoogleOAuth();
+          authBusy = false;
+          if (res.ok) {
+            toast('Signed in with Google.', 'success');
+            navigate('home');
+            return;
+          }
+          authTone = 'error';
+          authTitle = 'Google Sign-In';
+          authMessage = res.message;
+          DevBridge.Router.rerender();
+        }
+      },
+      [el('span', { className: 'badge badge-neutral', text: 'G' }), authBusy ? 'Connecting...' : 'Continue with Google (PKCE)']
+    );
+
+    const submitForm = el(
+      'form',
+      {
+        className: 'stack-sm',
+        onSubmit: async (e) => {
+          e.preventDefault();
+          const email = emailInput.value;
+          const password = passwordInput.value;
+          passwordInput.value = '';
+          authBusy = true;
+          authMessage = '';
           DevBridge.Router.rerender();
 
-          const res = await DevBridge.AuthService.initiateGoogleOAuth();
-          googleAuthState = res.ok ? 'idle' : 'error';
-          googleAuthError = res.message;
+          let res;
+          if (authMode === 'signup') {
+            res = await DevBridge.AuthService.signUpWithEmail(email, password, nameInput.value);
+          } else if (authMode === 'reset') {
+            res = await DevBridge.AuthService.sendPasswordReset(email);
+          } else {
+            res = await DevBridge.AuthService.signInWithEmail(email, password);
+          }
+
+          authBusy = false;
+          if (res.ok && authMode !== 'reset' && !res.needsEmailVerification) {
+            toast('Signed in to DevBridge AI.', 'success');
+            navigate('home');
+            return;
+          }
+
+          authTone = res.ok ? 'success' : 'error';
+          authTitle = res.ok ? 'Check Your Email' : 'Authentication Error';
+          authMessage = res.message;
           DevBridge.Router.rerender();
         }
       },
       [
-        googleIcon,
-        googleAuthState === 'loading' ? 'Connecting to Google...' : 'Continue with Google'
-      ]
+        authMode === 'signup'
+          ? el('div', { className: 'form-field' }, [
+              el('label', { className: 'form-label', htmlFor: 'login-display-name', text: 'Display Name' }),
+              nameInput
+            ])
+          : null,
+        el('div', { className: 'form-field' }, [
+          el('label', { className: 'form-label', htmlFor: 'login-email', text: 'Email Address' }),
+          emailInput
+        ]),
+        authMode !== 'reset'
+          ? el('div', { className: 'form-field' }, [
+              el('label', { className: 'form-label', htmlFor: 'login-password', text: 'Password' }),
+              passwordInput
+            ])
+          : null,
+        el(
+          'button',
+          { type: 'submit', className: 'btn btn-primary btn-lg btn-block', disabled: authBusy },
+          authBusy
+            ? 'Please wait...'
+            : authMode === 'signup'
+              ? 'Create Account'
+              : authMode === 'reset'
+                ? 'Send Password Reset Email'
+                : 'Sign In with Email'
+        )
+      ].filter(Boolean)
     );
 
     return el('div', { className: 'login-shell' }, [
@@ -81,91 +165,69 @@
           ])
         ]),
 
-        el('p', {
-          className: 'text-muted',
-          text: 'Describe what app you want to build. DevBridge helps ChatGPT plan the steps and Google Antigravity build and test your project clearly.'
-        }),
-
         el('div', { className: 'alert alert-info mt-4' }, [
           el('div', {}, [
             el('div', { className: 'alert-title', text: 'Free Trial Included' }),
             el('div', {
-              text: 'Start with 100,000 DevBridge trial tokens and 1 free lifetime project. No credit card required.'
+              text: 'Start with 100,000 DevBridge trial tokens and 1 free lifetime project.'
             })
           ])
         ]),
 
         el('div', { className: 'stack-sm mt-4' }, [
-          googleBtn,
-          el('p', {
-            className: 'text-small text-muted',
-            text: 'DevBridge never asks for or collects your Google password. Real Google OAuth connects in Phase 2.'
-          }),
-          authFeedback
-        ]),
-
-        el('div', { className: 'divider-text' }, 'Phase 1 Testing Option'),
-
-        el('div', { className: 'card card-compact subtle-card' }, [
-          el('div', { className: 'stack-sm' }, [
-            el('div', { className: 'row-between' }, [
-              el('strong', { text: 'Preview Mode (Demo UI)' }),
-              el('span', { className: 'badge badge-warning', text: 'Phase 1 Demo' })
-            ]),
-            el('p', {
-              className: 'text-small text-muted',
-              text: 'Explore every workspace screen safely using local browser storage without real sign-in or live AI execution.'
-            }),
+          submitForm,
+          el('div', { className: 'row-between text-small' }, [
             el(
               'button',
               {
                 type: 'button',
-                className: 'btn btn-secondary btn-block',
-                id: 'btn-enter-preview-empty',
-                onClick: async () => {
-                  await DevBridge.AuthService.enterPreviewMode();
-                  toast('Entered Phase 1 Preview Mode.', 'success');
-                  navigate('home');
+                className: 'btn btn-ghost btn-sm',
+                onClick: () => {
+                  authMode = authMode === 'signup' ? 'signin' : 'signup';
+                  authMessage = '';
+                  DevBridge.Router.rerender();
                 }
               },
-              'Enter Preview Mode'
+              authMode === 'signup' ? 'Already have an account? Sign In' : 'Create new account'
             ),
             el(
               'button',
               {
                 type: 'button',
-                className: 'btn btn-outline btn-sm btn-block',
-                id: 'btn-enter-preview-sample',
-                onClick: async () => {
-                  await DevBridge.State.loadSampleWorkspace();
-                  toast('Loaded Preview Mode with sample project.', 'success');
-                  navigate('home');
+                className: 'btn btn-ghost btn-sm',
+                onClick: () => {
+                  authMode = authMode === 'reset' ? 'signin' : 'reset';
+                  authMessage = '';
+                  DevBridge.Router.rerender();
                 }
               },
-              'Enter Preview Mode with Sample Project'
+              authMode === 'reset' ? 'Back to Sign In' : 'Forgot password?'
             )
-          ])
+          ]),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-ghost btn-sm',
+              disabled: authBusy,
+              onClick: async () => {
+                const res = await DevBridge.AuthService.resendVerificationEmail(emailInput.value);
+                authTone = res.ok ? 'success' : 'error';
+                authTitle = res.ok ? 'Verification Sent' : 'Resend Failed';
+                authMessage = res.message;
+                DevBridge.Router.rerender();
+              }
+            },
+            'Resend verification email'
+          ),
+          el('div', { className: 'divider-text' }, 'Or'),
+          googleBtn,
+          feedback
         ]),
 
         el('div', { className: 'row-between text-small mt-4' }, [
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'btn btn-ghost btn-sm',
-              onClick: () => openPolicyModal('privacy')
-            },
-            'Privacy Policy'
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'btn btn-ghost btn-sm',
-              onClick: () => openPolicyModal('terms')
-            },
-            'Terms of Service'
-          )
+          el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onClick: () => openPolicyModal('privacy') }, 'Privacy Policy'),
+          el('button', { type: 'button', className: 'btn btn-ghost btn-sm', onClick: () => openPolicyModal('terms') }, 'Terms of Service')
         ])
       ])
     ]);

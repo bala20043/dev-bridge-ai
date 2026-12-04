@@ -14,7 +14,8 @@
 
   let activeRoute = 'dashboard';
   let drawerOpen = false;
-  let sessionExpiredPreview = false;
+  let activeAdminSession = null;
+  let sessionExpiredGate = false;
 
   function renderAccessDeniedGate(isExpired) {
     const { el } = DevBridgeAdmin.UI;
@@ -34,27 +35,12 @@
           }),
           el('div', {
             text: isExpired
-              ? 'Your preview session was closed. Sign in again once Phase 2 backend authentication is active.'
-              : 'No active administrator session exists. Phase 1 backend authentication is not configured.'
+              ? 'Your administrator session has expired. Please sign in again.'
+              : 'A server-verified Supabase administrator session is required.'
           })
         ]),
         el('div', { className: 'stack-sm' }, [
-          el('a', { href: 'login.html', className: 'btn btn-primary btn-block' }, 'Go to Admin Sign In'),
-          el(
-            'a',
-            {
-              href: 'index.html?preview=phase1-design',
-              className: 'btn btn-outline btn-block',
-              onClick: (e) => {
-                if (isExpired) {
-                  e.preventDefault();
-                  sessionExpiredPreview = false;
-                  render();
-                }
-              }
-            },
-            'Inspect Phase 1 Design Preview (Sample Data Only)'
-          )
+          el('a', { href: 'login.html', className: 'btn btn-primary btn-block' }, 'Go to Admin Sign In')
         ])
       ])
     ]);
@@ -76,12 +62,12 @@
     if (!root) return;
     clear(root);
 
-    if (sessionExpiredPreview) {
+    if (sessionExpiredGate) {
       root.appendChild(renderAccessDeniedGate(true));
       return;
     }
 
-    if (!DevBridgeAdmin.AuthService.isDesignPreviewEnabled()) {
+    if (!activeAdminSession) {
       root.appendChild(renderAccessDeniedGate(false));
       return;
     }
@@ -115,20 +101,19 @@
         )
       ),
       el('div', { className: 'sidebar-footer' }, [
-        el('div', { className: 'text-small', text: 'Preview Identity: Sample Admin' }),
+        el('div', { className: 'text-small', text: `${activeAdminSession.email} (${activeAdminSession.role})` }),
         el(
           'button',
           {
             type: 'button',
-            className: 'btn btn-outline btn-sm btn-block',
-            onClick: () => {
-              sessionExpiredPreview = true;
-              render();
+            className: 'btn btn-danger btn-sm btn-block',
+            onClick: async () => {
+              await DevBridgeAdmin.AuthService.signOut();
+              global.location.href = 'login.html';
             }
           },
-          'Test Session Expired'
-        ),
-        el('a', { href: 'login.html', className: 'btn btn-danger btn-sm btn-block' }, 'Sign Out')
+          'Sign Out'
+        )
       ])
     ]);
 
@@ -139,13 +124,6 @@
         render();
       }
     });
-
-    const previewBar = el('div', { className: 'preview-warning-bar', role: 'region', 'aria-label': 'Design preview banner' }, [
-      el('span', {
-        text: 'DEVELOPMENT DESIGN PREVIEW ONLY — NOT AUTHENTICATED — NON-SENSITIVE SAMPLE DATA — EXCLUDED FROM PRODUCTION EXTENSION'
-      }),
-      el('a', { href: 'login.html', className: 'btn btn-outline btn-sm' }, 'Return to Admin Login')
-    ]);
 
     const topbar = el('header', { className: 'topbar' }, [
       el('div', { className: 'row' }, [
@@ -164,7 +142,7 @@
         ),
         el('strong', { text: activeItem.label })
       ]),
-      el('span', { className: 'badge badge-warning', text: 'Sample Data Mode' })
+      el('span', { className: 'badge badge-success', text: 'Verified Admin' })
     ]);
 
     const main = el('main', { className: 'page-content' }, pageFactory(navigate));
@@ -173,7 +151,7 @@
       el('div', { className: 'app-shell' }, [
         sidebar,
         backdrop,
-        el('div', { className: 'main-wrapper' }, [previewBar, topbar, main])
+        el('div', { className: 'main-wrapper' }, [topbar, main])
       ])
     );
   }
@@ -183,9 +161,15 @@
     rerender: render
   };
 
-  document.addEventListener('DOMContentLoaded', () => {
+  document.addEventListener('DOMContentLoaded', async () => {
     const hash = (global.location.hash || '').replace(/^#/, '').trim();
     if (NAV_ITEMS.some((n) => n.id === hash)) activeRoute = hash;
+    const authCheck = await DevBridgeAdmin.AuthService.verifyActiveAdminSession();
+    if (authCheck.ok) {
+      activeAdminSession = authCheck.session;
+    } else {
+      sessionExpiredGate = Boolean(authCheck.expired);
+    }
     DevBridgeAdmin.DataService.subscribe(() => render());
     render();
   });
