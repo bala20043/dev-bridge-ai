@@ -121,6 +121,25 @@ export function validateApprovedWorkspaceRef(workspaceRef: string): string {
   return trimmed;
 }
 
+export function authorizeLocalWorkspace(workspaceRef: string): string {
+  const validated = validateApprovedWorkspaceRef(workspaceRef);
+  const resolved = path.resolve(validated);
+  if (!fs.existsSync(resolved)) {
+    throw new DevBridgeDomainError(
+      'WORKSPACE_NOT_FOUND',
+      'Approved workspace directory does not exist on disk.'
+    );
+  }
+  const stat = fs.statSync(resolved);
+  if (!stat.isDirectory()) {
+    throw new DevBridgeDomainError(
+      'WORKSPACE_NOT_DIRECTORY',
+      'Approved workspace reference must be a directory.'
+    );
+  }
+  return fs.realpathSync(resolved);
+}
+
 export class SupabaseStoreSync {
   private readonly supabaseUrl: string;
   private readonly publishableKey: string;
@@ -494,7 +513,7 @@ export class SupabaseStoreSync {
     let failed = 0;
     for (const req of reqRes.data as PlanningRequestRecord[]) {
       if (req.owner_id !== uid) continue;
-      await this.restRequest(
+      const claimRes = await this.restRequest(
         `/rest/v1/planning_requests?id=eq.${encodeURIComponent(req.id)}&owner_id=eq.${encodeURIComponent(uid)}&status=eq.PENDING`,
         {
           method: 'PATCH',
@@ -502,6 +521,10 @@ export class SupabaseStoreSync {
           body: { status: 'IN_PROGRESS', updated_at: new Date().toISOString() }
         }
       );
+      if (!claimRes.ok || !Array.isArray(claimRes.data) || claimRes.data.length !== 1) {
+        // Another concurrent worker already claimed this planning request
+        continue;
+      }
 
       try {
         const result = await plannerRunner.handlePlanningEvent({
@@ -540,6 +563,41 @@ export class SupabaseStoreSync {
     }
 
     return { processed, failed };
+  }
+
+  public async claimTask(
+    taskId: string,
+    expectedVersion: number,
+    claimSessionId: string
+  ): Promise<{ ok: true; task: Record<string, unknown> } | { ok: false; code: string }> {
+    if (!this.session) {
+      throw new DevBridgeDomainError('NOT_AUTHENTICATED', 'Authenticated session required.');
+    }
+    const uid = this.session.userId;
+    const res = await this.restRequest(
+      `/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&owner_id=eq.${encodeURIComponent(uid)}&status=eq.READY&version=eq.${expectedVersion}`,
+      {
+        method: 'PATCH',
+        prefer: 'return=representation',
+        body: {
+          status: 'CLAIMED',
+          claim_owner: 'antigravity',
+          claim_session_id: claimSessionId,
+          claim_expiry: new Date(Date.now() + 15 * 60_000).toISOString()
+        }
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, code: 'CLAIM_REJECTED' };
+    }
+    const rows = Array.isArray(res.data) ? (res.data as Record<string, unknown>[]) : [];
+    if (rows.length !== 1) {
+      return { ok: false, code: 'CONFLICT_CLAIM_LOST' };
+    }
+    if (typeof rows[0].version === 'number') {
+      this.remoteTaskVersions.set(taskId, rows[0].version);
+    }
+    return { ok: true, task: rows[0] };
   }
 }
 
