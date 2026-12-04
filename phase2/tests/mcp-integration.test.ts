@@ -8,11 +8,26 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { SERVICE_VERSION } from '../src/common/config.js';
+import { registerAuthorizedProject } from '../src/communication/project-service.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PHASE2_ROOT = path.resolve(__dirname, '../..');
 const CHATGPT_ENTRY = path.join(PHASE2_ROOT, 'dist', 'src', 'mcp', 'chatgpt-server.js');
 const ANTIGRAVITY_ENTRY = path.join(PHASE2_ROOT, 'dist', 'src', 'mcp', 'antigravity-server.js');
+const CHATGPT_COMM_PLUGIN_BUNDLE = path.join(
+  PHASE2_ROOT,
+  'plugins',
+  'chatgpt-comm',
+  'server',
+  'devbridge-chatgpt.mjs'
+);
+const ANTIGRAVITY_PLUGIN_BUNDLE = path.join(
+  PHASE2_ROOT,
+  'plugins',
+  'antigravity',
+  'server',
+  'devbridge-antigravity.mjs'
+);
 const INDEX_ENTRY = path.join(PHASE2_ROOT, 'dist', 'src', 'mcp', 'index.js');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -346,6 +361,86 @@ test('Independent ChatGPT and Antigravity stdio processes enforce role separatio
     await agy1?.close().catch(() => {});
     await agy2?.close().catch(() => {});
     await agy3?.close().catch(() => {});
+    fs.rmSync(tempStore, { recursive: true, force: true });
+  }
+});
+
+test('Preserved v0.2.0 bundled plugins support registered calculator project while isolating default project', async () => {
+  const tempStore = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-mcp-calc-iso-'));
+  const childEnv = { ...process.env, DEVBRIDGE_STORE_DIR: tempStore };
+
+  registerAuthorizedProject(
+    {
+      project_id: 'proj_devbridge_calc_test',
+      project_name: 'DevBridge Calculator Test',
+      project_description: 'Isolated calculator project check via preserved v0.2.0 bundles.',
+      requirements: ['HTML5/CSS3/Vanilla JS calculator without eval'],
+      approved_workspace_ref: 'phase2/test-workspace/calculator/'
+    },
+    childEnv
+  );
+
+  const connectBundle = async (bundlePath: string, name: string) => {
+    const c = new Client({ name, version: SERVICE_VERSION });
+    await c.connect(
+      new StdioClientTransport({ command: process.execPath, args: [bundlePath], env: childEnv, stderr: 'pipe' })
+    );
+    return c;
+  };
+
+  const callJson = async (client: Client, toolName: string, args: Record<string, unknown>) => {
+    const res = await client.callTool({ name: toolName, arguments: args });
+    const txt = (res.content as Array<{ type: string; text?: string }>).find((c) => c.type === 'text')?.text ?? '{}';
+    return { isError: Boolean(res.isError), payload: JSON.parse(txt) };
+  };
+
+  let chatgpt: Client | undefined;
+  let antigravity: Client | undefined;
+
+  try {
+    chatgpt = await connectBundle(CHATGPT_COMM_PLUGIN_BUNDLE, 'bundle-chatgpt-calc');
+    antigravity = await connectBundle(ANTIGRAVITY_PLUGIN_BUNDLE, 'bundle-agy-calc');
+
+    const calcProj = await callJson(chatgpt, 'get_project', { project_id: 'proj_devbridge_calc_test' });
+    assert.equal(calcProj.isError, false);
+    assert.equal(calcProj.payload.project.project_name, 'DevBridge Calculator Test');
+    assert.equal(calcProj.payload.project.approved_workspace_ref, 'phase2/test-workspace/calculator/');
+
+    const commProj = await callJson(chatgpt, 'get_project', {});
+    assert.equal(commProj.isError, false);
+    assert.equal(commProj.payload.project.project_name, 'DevBridge Communication Test');
+
+    const planRes = await callJson(chatgpt, 'submit_plan', {
+      project_id: 'proj_devbridge_calc_test',
+      title: 'Isolation Probe Plan',
+      summary: 'Verify multi-project isolation across preserved v0.2.0 bundles',
+      steps: ['Probe']
+    });
+    assert.equal(planRes.isError, false);
+
+    const taskRes = await callJson(chatgpt, 'create_task', {
+      project_id: 'proj_devbridge_calc_test',
+      plan_id: planRes.payload.plan.plan_id,
+      title: 'Isolation Probe Task',
+      instructions: 'Stay scoped to proj_devbridge_calc_test',
+      acceptance_criteria: ['No leak to comm project']
+    });
+    assert.equal(taskRes.isError, false);
+
+    // Comm project remains isolated (no READY task to claim)
+    const commClaimAttempt = await callJson(antigravity, 'claim_task', {});
+    assert.equal(commClaimAttempt.isError, true);
+    assert.equal(commClaimAttempt.payload.error_code, 'NO_READY_TASKS');
+
+    // Calc project can claim the task through preserved Antigravity v0.2.0 bundle
+    const calcClaim = await callJson(antigravity, 'claim_task', {
+      project_id: 'proj_devbridge_calc_test'
+    });
+    assert.equal(calcClaim.isError, false);
+    assert.equal(calcClaim.payload.task.project_id, 'proj_devbridge_calc_test');
+  } finally {
+    await chatgpt?.close().catch(() => {});
+    await antigravity?.close().catch(() => {});
     fs.rmSync(tempStore, { recursive: true, force: true });
   }
 });

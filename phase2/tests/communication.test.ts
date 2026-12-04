@@ -4,7 +4,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { submitPlan } from '../src/communication/plan-service.js';
-import { getProject } from '../src/communication/project-service.js';
+import {
+  assertPathWithinProjectWorkspace,
+  getProject,
+  registerAuthorizedProject
+} from '../src/communication/project-service.js';
 import { getReport, submitReport } from '../src/communication/report-service.js';
 import { submitReview } from '../src/communication/review-service.js';
 import { DEFAULT_PROJECT_ID, DevBridgeDomainError } from '../src/communication/schemas.js';
@@ -397,6 +401,176 @@ test('Interrupted-write recovery cleans orphaned .tmp files and restores corrupt
     fs.writeFileSync(tasksFile, '{corrupted_both', 'utf8');
     fs.writeFileSync(path.join(commDir, 'backups', 'tasks.bak.json'), '{corrupted_both', 'utf8');
     assertDomainError(() => readCommStoreSnapshot('chatgpt', store.env), 'CORRUPTED_STORE');
+  } finally {
+    store.cleanup();
+  }
+});
+
+test('Controlled project registration preserves existing records and enforces strict multi-project & workspace isolation', () => {
+  const store = createTempStore();
+  try {
+    // Bootstrap default diagnostic project and record its initial state
+    const commInitial = getProject('chatgpt', {}, store.env);
+    assert.equal(commInitial.project.project_id, DEFAULT_PROJECT_ID);
+
+    // Unsafe or escaping workspace refs must be rejected
+    for (const badWorkspace of [
+      '../outside/',
+      'extension/',
+      'admin/',
+      'phase2/test-workspace/',
+      'C:\\temp\\calc'
+    ]) {
+      assertDomainError(
+        () =>
+          registerAuthorizedProject(
+            {
+              project_id: 'proj_bad_ws',
+              project_name: 'Bad Workspace',
+              project_description: 'Must fail workspace confinement check',
+              requirements: ['Stay in workspace'],
+              approved_workspace_ref: badWorkspace
+            },
+            store.env
+          ),
+        'WORKSPACE_ISOLATION_VIOLATION'
+      );
+    }
+
+    // Register DevBridge Calculator Test cleanly
+    const calcInput = {
+      project_id: 'proj_devbridge_calc_test',
+      project_name: 'DevBridge Calculator Test',
+      project_description: 'Isolated HTML5/CSS3/Vanilla JS calculator workspace.',
+      requirements: ['Addition, subtraction, multiplication, division, decimal, Clear, Delete, keyboard support'],
+      approved_workspace_ref: 'phase2/test-workspace/calculator/'
+    };
+    const reg1 = registerAuthorizedProject(calcInput, store.env);
+    assert.equal(reg1.idempotent_replay, false);
+    assert.equal(reg1.project.approved_workspace_ref, 'phase2/test-workspace/calculator/');
+
+    // Idempotent replay succeeds without overwriting
+    const regReplay = registerAuthorizedProject(calcInput, store.env);
+    assert.equal(regReplay.idempotent_replay, true);
+    assert.equal(regReplay.project.created_at, reg1.project.created_at);
+
+    // Conflicting overwrite of default diagnostic project or registered calculator project is rejected
+    assertDomainError(
+      () =>
+        registerAuthorizedProject(
+          {
+            ...calcInput,
+            project_id: DEFAULT_PROJECT_ID,
+            project_name: 'Overwrite Attempt'
+          },
+          store.env
+        ),
+      'PROJECT_ALREADY_EXISTS'
+    );
+    assertDomainError(
+      () =>
+        registerAuthorizedProject(
+          {
+            ...calcInput,
+            project_description: 'Mutated description attempt'
+          },
+          store.env
+        ),
+      'PROJECT_ALREADY_EXISTS'
+    );
+
+    // Overlapping subdirectory workspace for a second project is rejected
+    assertDomainError(
+      () =>
+        registerAuthorizedProject(
+          {
+            project_id: 'proj_overlap_ws',
+            project_name: 'Overlap Project',
+            project_description: 'Cannot overlap calculator folder',
+            requirements: ['Overlap'],
+            approved_workspace_ref: 'phase2/test-workspace/calculator/nested/'
+          },
+          store.env
+        ),
+      'PROJECT_WORKSPACE_CONFLICT'
+    );
+
+    // Original diagnostic project stays untouched
+    const commAfter = getProject('chatgpt', { project_id: DEFAULT_PROJECT_ID }, store.env);
+    assert.deepEqual(commAfter.project, commInitial.project);
+
+    // Workspace path confinement checks
+    assert.equal(
+      assertPathWithinProjectWorkspace(reg1.project, 'phase2/test-workspace/calculator/index.html'),
+      'phase2/test-workspace/calculator/index.html'
+    );
+    for (const escapedPath of [
+      'phase2/test-workspace/calculator',
+      'phase2/test-workspace/calculator-evil/app.js',
+      'phase2/test-workspace/sample.txt',
+      'extension/popup.js',
+      'admin/index.html',
+      '../secrets.txt'
+    ]) {
+      assertDomainError(
+        () => assertPathWithinProjectWorkspace(reg1.project, escapedPath),
+        'WORKSPACE_ISOLATION_VIOLATION'
+      );
+    }
+
+    // Strict project data isolation between comm_test and calc_test
+    const calcPlan = submitPlan(
+      'chatgpt',
+      {
+        project_id: 'proj_devbridge_calc_test',
+        title: 'Calculator Plan',
+        summary: 'Isolated plan',
+        steps: ['Build UI']
+      },
+      store.env
+    );
+    const calcTask = createTask(
+      'chatgpt',
+      {
+        project_id: 'proj_devbridge_calc_test',
+        plan_id: calcPlan.plan.plan_id,
+        title: 'Build Calculator UI',
+        instructions: 'Only visible in calc project',
+        acceptance_criteria: ['Accessible controls']
+      },
+      store.env
+    );
+
+    // Default project sees zero plans/tasks from calculator project
+    const commSummary = getProject('antigravity', {}, store.env);
+    assert.equal(commSummary.summary.plan_count, 0);
+    assert.equal(commSummary.summary.task_count, 0);
+
+    // Claiming READY task on comm project must fail with NO_READY_TASKS
+    assertDomainError(() => claimTask('antigravity', 'sess-calc-iso', {}, store.env), 'NO_READY_TASKS');
+
+    // Cross-project task creation using calc plan ID in comm project must fail with PROJECT_ISOLATION_VIOLATION
+    assertDomainError(
+      () =>
+        createTask(
+          'chatgpt',
+          {
+            project_id: DEFAULT_PROJECT_ID,
+            plan_id: calcPlan.plan.plan_id,
+            title: 'Cross-project leak',
+            instructions: 'Should be blocked',
+            acceptance_criteria: ['Blocked']
+          },
+          store.env
+        ),
+      'PROJECT_ISOLATION_VIOLATION'
+    );
+
+    // Looking up calc task inside comm project must fail
+    assertDomainError(
+      () => getTask('chatgpt', { project_id: DEFAULT_PROJECT_ID, task_id: calcTask.task.task_id }, store.env),
+      'TASK_NOT_FOUND'
+    );
   } finally {
     store.cleanup();
   }
