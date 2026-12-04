@@ -50,13 +50,38 @@
         if (!session.ok) {
           return { ok: false, code: session.code || 'SESSION_EXPIRED', message: session.message || 'Sign in again.' };
         }
+        let proofStoragePath = null;
+        if (file && file.name) {
+          const safeName = String(file.name).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80) || 'receipt.png';
+          proofStoragePath = `${session.userId}/${Date.now()}_${safeName}`;
+          if (typeof file.arrayBuffer === 'function') {
+            const cfg = getSupabaseConfig();
+            const uploadRes = await global.fetch(`${cfg.URL}/storage/v1/object/upi-proofs/${proofStoragePath}`, {
+              method: 'POST',
+              headers: {
+                apikey: cfg.PUBLISHABLE_KEY,
+                Authorization: `Bearer ${session.accessToken}`,
+                'Content-Type': file.type || 'application/octet-stream',
+                'x-upsert': 'false'
+              },
+              body: file
+            });
+            if (!uploadRes.ok) {
+              return {
+                ok: false,
+                code: 'PROOF_UPLOAD_FAILED',
+                message: 'Could not upload payment proof to private storage.'
+              };
+            }
+          }
+        }
         const res = await supabaseAuthedFetch('/rest/v1/rpc/submit_upi_payment', session.accessToken, {
           method: 'POST',
           body: {
             p_utr_reference: utr,
             p_amount_inr: amount,
             p_payment_date: paymentDate,
-            p_proof_storage_path: fileName
+            p_proof_storage_path: proofStoragePath
           }
         });
         if (!res.ok) {

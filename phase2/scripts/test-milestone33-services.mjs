@@ -43,9 +43,18 @@ let mockFailReview = false;
 const mockFetch = async (url, opts = {}) => {
   const u = String(url);
   const method = (opts.method || 'GET').toUpperCase();
-  const body = opts.body ? JSON.parse(opts.body) : null;
+  const body = typeof opts.body === 'string' ? JSON.parse(opts.body) : null;
   fetchLog.push({ url: u, method, body });
 
+  if (u.includes('/storage/v1/object/upi-proofs/')) {
+    if (opts.headers && opts.headers['x-fail-upload'] === '1') {
+      return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 403 });
+    }
+    return new Response(JSON.stringify({ Key: u.split('/upi-proofs/')[1] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
   if (u.includes('/rest/v1/rpc/submit_upi_payment')) {
     return new Response(
       JSON.stringify({
@@ -189,11 +198,19 @@ const paySubmit = await PaymentService.submitPaymentProof(
     amount: 199,
     paymentDate: '2026-12-04'
   },
-  { name: 'receipt.png' }
+  {
+    name: 'receipt.png',
+    type: 'image/png',
+    arrayBuffer: async () => new ArrayBuffer(8)
+  }
 );
 assert.equal(paySubmit.ok, true);
 assert.equal(paySubmit.payment.status, 'pending');
 assert.equal(paySubmit.payment.utr_reference || paySubmit.payment.utr, 'UTR99887766');
+const uploadCall = fetchLog.find((c) => c.url.includes('/storage/v1/object/upi-proofs/user-33/'));
+assert.ok(uploadCall, 'Expected proof upload to user-scoped upi-proofs storage path');
+const rpcCall = fetchLog.find((c) => c.url.includes('/rest/v1/rpc/submit_upi_payment'));
+assert.match(rpcCall.body.p_proof_storage_path, /^user-33\/\d+_receipt\.png$/);
 
 // Preview helper must remain a no-op while signed in
 PaymentService.previewStatus('approved');
