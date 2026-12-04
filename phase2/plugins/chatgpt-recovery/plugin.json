@@ -1,0 +1,40 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "devbridge-chatgpt-recovery-test",
+  "version": "0.2.1",
+  "description": "DevBridge AI ChatGPT Desktop MCP plugin (v0.2.1, unique recovery ID) for project lookup, planning, task creation, report/review retrieval, reviews, and owner-authorized task recovery.",
+  "author": {
+    "name": "DevBridge AI"
+  },
+  "keywords": [
+    "devbridge",
+    "mcp",
+    "communication",
+    "recovery",
+    "stdio"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "DevBridge AI Recovery",
+        "shortDescription": "DevBridge v0.2.1 MCP bridge",
+        "longDescription": "Unique-identifier v0.2.1 package of the DevBridge AI ChatGPT Desktop plugin (chatgpt role) providing all nine v0.2.1 tools including get_review and owner-authorized recover_task over canonical shared storage.",
+        "developerName": "DevBridge AI",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Read",
+          "Write",
+          "Diagnostics"
+        ],
+        "defaultPrompt": [
+          "Invoke devbridge_ping to verify version 0.2.1 and list all nine MCP tools.",
+          "Inspect the project with get_project, review reports with get_report/get_review, or run owner-authorized recover_task."
+        ],
+        "brandColor": "#244FC5",
+        "composerIcon": "./assets/logo.svg",
+        "logo": "./assets/logo.svg"
+      }
+    }
+  }
+}
+

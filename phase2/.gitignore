@@ -4,6 +4,7 @@ plugins/antigravity/server/devbridge-antigravity.mjs
 plugins/chatgpt/server/devbridge-chatgpt.mjs
 plugins/chatgpt-gate/server/devbridge-chatgpt.mjs
 plugins/chatgpt-comm/server/devbridge-chatgpt.mjs
+plugins/chatgpt-recovery/server/devbridge-chatgpt.mjs
 rollback/
 packages/
 test-data/*
