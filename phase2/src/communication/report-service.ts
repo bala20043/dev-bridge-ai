@@ -3,6 +3,7 @@ import * as z from 'zod';
 import { DevBridgeRole } from '../common/config.js';
 import { appendEvent, mutateCommStore, readCommStoreSnapshot } from '../storage/shared-store.js';
 import { resolveAuthorizedProject } from './project-service.js';
+import { formatTaskResponse } from './task-service.js';
 import {
   DEFAULT_PROJECT_ID,
   DevBridgeDomainError,
@@ -31,7 +32,11 @@ export const submitReportInputSchema = z
     failed_tests: z.number().int().min(0).optional(),
     known_issues: z.array(z.string().trim().min(1).max(500)).max(20).optional(),
     completion_status: z.enum(['READY_FOR_REVIEW', 'BLOCKED', 'FAILED']).optional(),
-    idempotency_key: safeIdSchema.optional()
+    idempotency_key: safeIdSchema.optional(),
+    compact: z
+      .boolean()
+      .optional()
+      .describe('Return compact confirmation omitting full implementation_summary and status_history')
   })
   .strict();
 
@@ -39,7 +44,15 @@ export const getReportInputSchema = z
   .object({
     project_id: safeIdSchema.optional().describe('Target authorized project ID'),
     report_id: safeIdSchema.optional().describe('Specific report ID to retrieve'),
-    task_id: safeIdSchema.optional().describe('Retrieve reports associated with this task ID')
+    task_id: safeIdSchema.optional().describe('Retrieve reports associated with this task ID'),
+    include_history: z
+      .boolean()
+      .optional()
+      .describe('Include full reports[] array when querying by task_id (default true unless compact=true)'),
+    compact: z
+      .boolean()
+      .optional()
+      .describe('Return compact response omitting redundant reports[] array unless include_history=true')
   })
   .strict();
 
@@ -161,6 +174,22 @@ export function submitReport(
     );
     markDirty('reports', 'tasks', 'events');
 
+    if (parsed.compact === true) {
+      return {
+        report: {
+          report_id: report.report_id,
+          project_id: report.project_id,
+          task_id: report.task_id,
+          attempt_number: report.attempt_number,
+          completion_status: report.completion_status,
+          passed_tests: report.passed_tests,
+          failed_tests: report.failed_tests,
+          submitted_at: report.submitted_at
+        },
+        task: formatTaskResponse(task, { compact: true })
+      };
+    }
+
     return { report, task };
   });
 
@@ -185,6 +214,7 @@ export function getReport(
   }
 
   const parsed = getReportInputSchema.parse(input);
+  const includeHistory = parsed.include_history ?? !(parsed.compact === true);
   const { snapshot, storeScope } = readCommStoreSnapshot(callerRole, env);
   const project = resolveAuthorizedProject(snapshot, parsed.project_id ?? DEFAULT_PROJECT_ID);
 
@@ -226,7 +256,7 @@ export function getReport(
       role: callerRole,
       store_scope: storeScope,
       latest_report: reports[reports.length - 1],
-      reports,
+      ...(includeHistory ? { reports } : {}),
       report_count: reports.length
     };
   }

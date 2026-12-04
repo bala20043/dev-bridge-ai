@@ -23,10 +23,14 @@ import {
   claimTaskInputSchema,
   createTask,
   createTaskInputSchema,
+  getQueueSummary,
+  getQueueSummaryInputSchema,
   getTask,
   getTaskInputSchema,
   recoverTask,
   recoverTaskInputSchema,
+  renewLease,
+  renewLeaseInputSchema,
   updateStatusInputSchema,
   updateTaskStatus
 } from '../communication/task-service.js';
@@ -105,8 +109,8 @@ export function createDevBridgeMcpServer(
       },
       instructions:
         role === 'chatgpt'
-          ? 'DevBridge Phase 2 MCP server running in "chatgpt" role (Step 2.6 v0.2.1). Tools: devbridge_ping, get_project, submit_plan, create_task, get_task, get_report, get_review, submit_review, recover_task.'
-          : 'DevBridge Phase 2 MCP server running in "antigravity" role (Step 2.6 v0.2.1). Tools: devbridge_ping, get_project, claim_task, get_task, get_review, update_status, submit_report.'
+          ? 'DevBridge Phase 2 MCP server running in "chatgpt" role (Step 2.7A v0.2.2). Tools: devbridge_ping, get_project, get_queue_summary, submit_plan, create_task, get_task, get_report, get_review, submit_review, recover_task.'
+          : 'DevBridge Phase 2 MCP server running in "antigravity" role (Step 2.7A v0.2.2). Tools: devbridge_ping, get_project, get_queue_summary, claim_task, renew_lease, get_task, get_review, update_status, submit_report.'
     }
   );
 
@@ -164,6 +168,26 @@ export function createDevBridgeMcpServer(
     },
     async (args) =>
       executeToolSafely(role, 'get_task', logger, () => getTask(role, args))
+  );
+
+  server.registerTool(
+    'get_queue_summary',
+    {
+      title: 'Get Role-Scoped Queue Summary',
+      description:
+        'Retrieve a compact, role-scoped summary of actionable tasks (READY/active for Antigravity; WAITING_FOR_REVIEW/BLOCKED for ChatGPT) without full instructions or history.',
+      inputSchema: getQueueSummaryInputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
+      }
+    },
+    async (args) =>
+      executeToolSafely(role, 'get_queue_summary', logger, () =>
+        getQueueSummary(role, sessionId, args)
+      )
   );
 
   server.registerTool(
@@ -294,6 +318,26 @@ export function createDevBridgeMcpServer(
       async (args) =>
         executeToolSafely(role, 'claim_task', logger, () =>
           claimTask(role, sessionId, args)
+        )
+    );
+
+    server.registerTool(
+      'renew_lease',
+      {
+        title: 'Renew Active Claim Lease',
+        description:
+          'Extend the active claim lease for a task owned by this Antigravity session without altering task status or history (Antigravity role only).',
+        inputSchema: renewLeaseInputSchema,
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: false
+        }
+      },
+      async (args) =>
+        executeToolSafely(role, 'renew_lease', logger, () =>
+          renewLease(role, sessionId, args)
         )
     );
 

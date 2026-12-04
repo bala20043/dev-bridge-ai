@@ -80,6 +80,7 @@ test('ChatGPT role initializes in modern mode, lists only devbridge_ping, execut
       'create_task',
       'devbridge_ping',
       'get_project',
+      'get_queue_summary',
       'get_report',
       'get_review',
       'get_task',
@@ -168,7 +169,7 @@ test('Antigravity role supports legacy 2025-era protocol negotiation and execute
   const toolsList = await client.listTools();
   assert.deepEqual(
     toolsList.tools.map((t) => t.name).sort(),
-    ['claim_task', 'devbridge_ping', 'get_project', 'get_review', 'get_task', 'submit_report', 'update_status'].sort()
+    ['claim_task', 'devbridge_ping', 'get_project', 'get_queue_summary', 'get_review', 'get_task', 'renew_lease', 'submit_report', 'update_status'].sort()
   );
 
   const pingRes = await client.callTool({
@@ -539,6 +540,73 @@ test('v0.2.1 bundled plugins support registered calculator project, get_review, 
   } finally {
     await chatgpt?.close().catch(() => {});
     await antigravity?.close().catch(() => {});
+    fs.rmSync(tempStore, { recursive: true, force: true });
+  }
+});
+
+test('Step 2.7A v0.2.2 stdio MCP enforces get_queue_summary scoping, compact responses, and concurrent renew_lease isolation', async () => {
+  const tempStore = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-mcp-27a-'));
+  const childEnv = { ...process.env, DEVBRIDGE_STORE_DIR: tempStore };
+
+  const connectRole = async (entry: string, name: string) => {
+    const c = new Client({ name, version: SERVICE_VERSION });
+    await c.connect(
+      new StdioClientTransport({ command: process.execPath, args: [entry], env: childEnv, stderr: 'pipe' })
+    );
+    return c;
+  };
+
+  const callJson = async (client: Client, toolName: string, args: Record<string, unknown>) => {
+    const res = await client.callTool({ name: toolName, arguments: args });
+    const txt = (res.content as Array<{ type: string; text?: string }>).find((c) => c.type === 'text')?.text ?? '{}';
+    return { isError: Boolean(res.isError), payload: JSON.parse(txt) };
+  };
+
+  let chatgpt: Client | undefined;
+  let agy1: Client | undefined;
+  let agy2: Client | undefined;
+
+  try {
+    chatgpt = await connectRole(CHATGPT_ENTRY, 'v022-chatgpt');
+    agy1 = await connectRole(ANTIGRAVITY_ENTRY, 'v022-agy-1');
+    agy2 = await connectRole(ANTIGRAVITY_ENTRY, 'v022-agy-2');
+
+    const created = await callJson(chatgpt, 'create_task', {
+      title: 'Stdio 2.7A Task',
+      instructions: 'Test compact MCP and lease renewal.',
+      acceptance_criteria: ['AC1'],
+      priority: 'HIGH'
+    });
+    assert.equal(created.isError, false);
+    const taskId = created.payload.task.task_id as string;
+
+    const agyQueue = await callJson(agy1, 'get_queue_summary', {});
+    assert.equal(agyQueue.isError, false);
+    assert.equal(agyQueue.payload.actionable_count, 1);
+    assert.equal(agyQueue.payload.actionable_tasks[0].task_id, taskId);
+
+    const claim = await callJson(agy1, 'claim_task', { task_id: taskId, lease_seconds: 300, compact: true });
+    assert.equal(claim.isError, false);
+    assert.equal('status_history' in claim.payload.task, false);
+
+    // Concurrent renew_lease: owner agy1 succeeds, non-owner agy2 fails with CLAIM_OWNERSHIP_MISMATCH
+    const [r1, r2] = await Promise.all([
+      callJson(agy1, 'renew_lease', { task_id: taskId, lease_seconds: 1200 }),
+      callJson(agy2, 'renew_lease', { task_id: taskId, lease_seconds: 1200 })
+    ]);
+    assert.equal(r1.isError, false);
+    assert.equal(r1.payload.lease_seconds, 1200);
+    assert.equal(r2.isError, true);
+    assert.equal(r2.payload.error_code, 'CLAIM_OWNERSHIP_MISMATCH');
+
+    // ChatGPT cannot call renew_lease (not registered on ChatGPT role)
+    await expectToolError(() =>
+      chatgpt!.callTool({ name: 'renew_lease', arguments: { task_id: taskId, lease_seconds: 1200 } })
+    );
+  } finally {
+    await chatgpt?.close().catch(() => {});
+    await agy1?.close().catch(() => {});
+    await agy2?.close().catch(() => {});
     fs.rmSync(tempStore, { recursive: true, force: true });
   }
 });

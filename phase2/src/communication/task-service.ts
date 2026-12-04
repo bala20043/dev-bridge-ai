@@ -27,6 +27,42 @@ const PRIORITY_WEIGHT: Record<TaskPriority, number> = {
   LOW: 1
 };
 
+export interface TaskResponseOptions {
+  compact?: boolean;
+  include_history?: boolean;
+}
+
+export function formatTaskResponse(task: TaskRecord, opts: TaskResponseOptions = {}) {
+  if (opts.compact === true) {
+    return {
+      task_id: task.task_id,
+      project_id: task.project_id,
+      plan_id: task.plan_id,
+      title: task.title,
+      status: task.status,
+      priority: task.priority,
+      requires_review: task.requires_review,
+      attempt_number: task.attempt_number,
+      claim_owner: task.claim_owner,
+      claim_session_id: task.claim_session_id,
+      claim_expiry: task.claim_expiry,
+      related_report_id: task.related_report_id,
+      latest_review_id: task.latest_review_id,
+      updated_at: task.updated_at,
+      history_count: task.status_history.length,
+      ...(opts.include_history === true ? { status_history: task.status_history } : {})
+    };
+  }
+  if (opts.include_history === false) {
+    const { status_history, ...rest } = task;
+    return {
+      ...rest,
+      history_count: status_history.length
+    };
+  }
+  return task;
+}
+
 export const createTaskInputSchema = z
   .object({
     project_id: safeIdSchema.optional().describe('Target authorized project ID'),
@@ -46,7 +82,15 @@ export const getTaskInputSchema = z
     project_id: safeIdSchema.optional().describe('Target authorized project ID'),
     task_id: safeIdSchema.optional().describe('Specific task ID; omit to list tasks for the project'),
     status: z.enum(TASK_STATUSES).optional().describe('Optional status filter when listing tasks'),
-    limit: z.number().int().min(1).max(50).optional()
+    limit: z.number().int().min(1).max(50).optional(),
+    include_history: z
+      .boolean()
+      .optional()
+      .describe('Include full status_history array (default true unless compact=true)'),
+    compact: z
+      .boolean()
+      .optional()
+      .describe('Return compact task metadata omitting instructions, acceptance_criteria, and status_history')
   })
   .strict();
 
@@ -56,7 +100,15 @@ export const claimTaskInputSchema = z
     task_id: safeIdSchema
       .optional()
       .describe('Specific READY task ID to claim; omit to claim next highest-priority READY task'),
-    lease_seconds: z.number().int().min(1).max(3600).optional()
+    lease_seconds: z.number().int().min(1).max(3600).optional(),
+    include_history: z
+      .boolean()
+      .optional()
+      .describe('Include full status_history array (default true unless compact=true)'),
+    compact: z
+      .boolean()
+      .optional()
+      .describe('Return compact task metadata omitting instructions, acceptance_criteria, and status_history')
   })
   .strict();
 
@@ -67,7 +119,34 @@ export const updateStatusInputSchema = z
     status: z
       .enum(['IN_PROGRESS', 'TESTING', 'BLOCKED', 'FAILED'])
       .describe('Target execution status for claimed task'),
-    note: z.string().trim().max(500).optional()
+    note: z.string().trim().max(500).optional(),
+    include_history: z
+      .boolean()
+      .optional()
+      .describe('Include full status_history array (default true unless compact=true)'),
+    compact: z
+      .boolean()
+      .optional()
+      .describe('Return compact task state confirmation omitting instructions, acceptance_criteria, and status_history')
+  })
+  .strict();
+
+export const getQueueSummaryInputSchema = z
+  .object({
+    project_id: safeIdSchema.optional().describe('Target authorized project ID'),
+    limit: z.number().int().min(1).max(50).optional()
+  })
+  .strict();
+
+export const renewLeaseInputSchema = z
+  .object({
+    project_id: safeIdSchema.optional().describe('Target authorized project ID'),
+    task_id: safeIdSchema.describe('Actively claimed task ID owned by this Antigravity session'),
+    lease_seconds: z.number().int().min(60).max(3600).optional(),
+    compact: z
+      .boolean()
+      .optional()
+      .describe('Return compact lease renewal confirmation (default true)')
   })
   .strict();
 
@@ -253,13 +332,25 @@ export function getTask(
           `Task "${parsed.task_id}" not found in authorized project "${project.project_id}".`
         );
       }
-      return { mode: 'single' as const, task };
+      return {
+        mode: 'single' as const,
+        task: formatTaskResponse(task, {
+          compact: parsed.compact,
+          include_history: parsed.include_history
+        })
+      };
     }
 
     const filtered = snapshot.tasks
       .filter((t) => t.project_id === project.project_id)
       .filter((t) => (!parsed.status ? true : t.status === parsed.status))
-      .slice(-(parsed.limit ?? 20));
+      .slice(-(parsed.limit ?? 20))
+      .map((t) =>
+        formatTaskResponse(t, {
+          compact: parsed.compact,
+          include_history: parsed.include_history
+        })
+      );
 
     return { mode: 'list' as const, tasks: filtered, count: filtered.length };
   });
@@ -361,7 +452,10 @@ export function claimTask(
     );
     markDirty('tasks', 'events');
 
-    return target;
+    return formatTaskResponse(target, {
+      compact: parsed.compact,
+      include_history: parsed.include_history
+    });
   });
 
   return {
@@ -437,7 +531,10 @@ export function updateTaskStatus(
       nowIso
     );
     markDirty('tasks', 'events');
-    return task;
+    return formatTaskResponse(task, {
+      compact: parsed.compact,
+      include_history: parsed.include_history
+    });
   });
 
   return {
@@ -570,6 +667,185 @@ export function recoverTask(
       preserved_attempt_number: task.attempt_number,
       preserved_report_id: task.related_report_id,
       preserved_review_id: task.latest_review_id
+    };
+  });
+
+  return {
+    ok: true as const,
+    role: callerRole,
+    store_scope: storeScope,
+    ...result
+  };
+}
+
+/**
+ * Role-scoped compact queue summary for low-token polling/discovery without exposing
+ * full instructions, acceptance_criteria, status_history, or other sessions' IDs.
+ */
+export function getQueueSummary(
+  callerRole: DevBridgeRole,
+  sessionId: string,
+  input: z.infer<typeof getQueueSummaryInputSchema> = {},
+  env: Record<string, string | undefined> = process.env
+) {
+  if (callerRole !== 'chatgpt' && callerRole !== 'antigravity') {
+    throw new DevBridgeDomainError(
+      'UNAUTHORIZED_ROLE',
+      'Only authorized ChatGPT or Antigravity roles may query queue summary.'
+    );
+  }
+
+  const parsed = getQueueSummaryInputSchema.parse(input);
+  const limit = parsed.limit ?? 20;
+
+  const { result, storeScope } = mutateCommStore(callerRole, env, (snapshot, markDirty) => {
+    expireStaleTaskClaims(snapshot, Date.now(), markDirty);
+    const project = resolveAuthorizedProject(snapshot, parsed.project_id ?? DEFAULT_PROJECT_ID);
+    const projectTasks = snapshot.tasks.filter((t) => t.project_id === project.project_id);
+
+    const statusCounts: Record<string, number> = {};
+    for (const task of projectTasks) {
+      statusCounts[task.status] = (statusCounts[task.status] ?? 0) + 1;
+    }
+
+    const actionable =
+      callerRole === 'antigravity'
+        ? projectTasks
+            .filter(
+              (t) =>
+                t.status === 'READY' ||
+                t.status === 'CLAIMED' ||
+                t.status === 'IN_PROGRESS' ||
+                t.status === 'TESTING'
+            )
+            .sort((a, b) => {
+              const prioDiff = PRIORITY_WEIGHT[b.priority] - PRIORITY_WEIGHT[a.priority];
+              if (prioDiff !== 0) return prioDiff;
+              return Date.parse(a.created_at) - Date.parse(b.created_at);
+            })
+            .slice(0, limit)
+            .map((t) => ({
+              task_id: t.task_id,
+              title: t.title,
+              status: t.status,
+              priority: t.priority,
+              attempt_number: t.attempt_number,
+              updated_at: t.updated_at,
+              claim_expiry: t.claim_expiry,
+              latest_review_id: t.latest_review_id,
+              owned_by_current_session:
+                t.claim_owner === 'antigravity' && t.claim_session_id === sessionId
+            }))
+        : projectTasks
+            .filter((t) => t.status === 'WAITING_FOR_REVIEW' || t.status === 'BLOCKED')
+            .slice(0, limit)
+            .map((t) => ({
+              task_id: t.task_id,
+              title: t.title,
+              status: t.status,
+              priority: t.priority,
+              attempt_number: t.attempt_number,
+              updated_at: t.updated_at,
+              related_report_id: t.related_report_id,
+              latest_review_id: t.latest_review_id
+            }));
+
+    return {
+      project_id: project.project_id,
+      status_counts: statusCounts,
+      actionable_count: actionable.length,
+      actionable_tasks: actionable
+    };
+  });
+
+  return {
+    ok: true as const,
+    role: callerRole,
+    store_scope: storeScope,
+    ...result
+  };
+}
+
+/**
+ * Extends the active claim lease for the exact Antigravity session that owns the claim.
+ */
+export function renewLease(
+  callerRole: DevBridgeRole,
+  sessionId: string,
+  input: z.infer<typeof renewLeaseInputSchema>,
+  env: Record<string, string | undefined> = process.env
+) {
+  if (callerRole !== 'antigravity') {
+    throw new DevBridgeDomainError(
+      'UNAUTHORIZED_ROLE',
+      'Only Antigravity role may renew an active claim lease.'
+    );
+  }
+
+  const parsed = renewLeaseInputSchema.parse(input);
+  const leaseSeconds = parsed.lease_seconds ?? 900;
+  const compact = parsed.compact ?? true;
+
+  const { result, storeScope } = mutateCommStore(callerRole, env, (snapshot, markDirty) => {
+    const nowMs = Date.now();
+    expireStaleTaskClaims(snapshot, nowMs, markDirty);
+
+    const project = resolveAuthorizedProject(snapshot, parsed.project_id ?? DEFAULT_PROJECT_ID);
+    const task = snapshot.tasks.find((t) => t.task_id === parsed.task_id);
+    if (!task || task.project_id !== project.project_id) {
+      throw new DevBridgeDomainError(
+        'TASK_NOT_FOUND',
+        `Task "${parsed.task_id}" not found in authorized project "${project.project_id}".`
+      );
+    }
+
+    if (task.status !== 'CLAIMED' && task.status !== 'IN_PROGRESS' && task.status !== 'TESTING') {
+      throw new DevBridgeDomainError(
+        'CLAIM_REQUIRED',
+        `Task "${task.task_id}" cannot renew lease in status "${task.status}".`
+      );
+    }
+
+    if (task.claim_owner !== 'antigravity' || !task.claim_session_id) {
+      throw new DevBridgeDomainError(
+        'CLAIM_REQUIRED',
+        `Task "${task.task_id}" does not have an active Antigravity claim.`
+      );
+    }
+
+    if (task.claim_session_id !== sessionId) {
+      throw new DevBridgeDomainError(
+        'CLAIM_OWNERSHIP_MISMATCH',
+        `Task "${task.task_id}" is actively claimed by a different Antigravity session.`
+      );
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const expiryIso = new Date(nowMs + leaseSeconds * 1000).toISOString();
+    task.claim_expiry = expiryIso;
+    task.updated_at = nowIso;
+
+    appendEvent(
+      snapshot,
+      {
+        event_type: 'TASK_LEASE_RENEWED',
+        project_id: project.project_id,
+        task_id: task.task_id,
+        actor_role: callerRole,
+        summary: `Antigravity renewed claim lease on "${task.title}" (attempt ${task.attempt_number}, +${leaseSeconds}s).`
+      },
+      nowIso
+    );
+    markDirty('tasks', 'events');
+
+    return {
+      task_id: task.task_id,
+      project_id: task.project_id,
+      status: task.status,
+      attempt_number: task.attempt_number,
+      claim_expiry: task.claim_expiry,
+      lease_seconds: leaseSeconds,
+      ...(compact ? {} : { task })
     };
   });
 

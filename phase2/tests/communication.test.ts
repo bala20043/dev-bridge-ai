@@ -15,9 +15,11 @@ import { DEFAULT_PROJECT_ID, DevBridgeDomainError } from '../src/communication/s
 import {
   claimTask,
   createTask,
+  getQueueSummary,
   getTask,
   recoverTask,
   releaseTaskToReady,
+  renewLease,
   updateTaskStatus
 } from '../src/communication/task-service.js';
 import { assertAuthorizedTransition } from '../src/communication/task-state-machine.js';
@@ -271,7 +273,7 @@ test('Full plan, task lifecycle, correction loop, report history preservation, a
     );
 
     // ChatGPT retrieves report & submits CHANGES_REQUIRED
-    const fetchedRep1 = getReport('chatgpt', { task_id: created.task.task_id }, store.env);
+    const fetchedRep1 = getReport('chatgpt', { task_id: created.task.task_id }, store.env) as { latest_report?: { report_id: string } };
     assert.equal(fetchedRep1.latest_report?.report_id, rep1.report.report_id);
 
     const rev1 = submitReview(
@@ -689,8 +691,8 @@ test('Review retrieval (getReview) preserves history, handles missing reviews, a
 
     const fetched2 = getReview('antigravity', { project_id: 'proj_devbridge_calc_test', task_id: task.task.task_id }, store.env);
     assert.equal(fetched2.review_count, 2);
-    assert.equal(fetched2.reviews[0].review_id, rev1.review.review_id);
-    assert.equal(fetched2.reviews[1].review_id, rev2.review.review_id);
+    assert.equal(fetched2.reviews?.[0].review_id, rev1.review.review_id);
+    assert.equal(fetched2.reviews?.[1].review_id, rev2.review.review_id);
     assert.equal(fetched2.latest_review?.review_id, rev2.review.review_id);
   } finally {
     store.cleanup();
@@ -850,6 +852,219 @@ test('Controlled task recovery enforces authorization, blocks active leases, rej
         ),
       'INVALID_STATE_TRANSITION'
     );
+  } finally {
+    store.cleanup();
+  }
+});
+
+test('Step 2.7A v0.2.2: compact responses, optional history, role-scoped getQueueSummary, and secure renewLease', async () => {
+  const store = createTempStore();
+  try {
+    registerAuthorizedProject(
+      {
+        project_id: 'proj_devbridge_calc_test',
+        project_name: 'DevBridge Calculator Test',
+        project_description: 'Calculator project',
+        requirements: ['Vanilla JS calculator'],
+        approved_workspace_ref: 'phase2/test-workspace/calculator/'
+      },
+      store.env
+    );
+
+    const longInstructions = 'Implement calculator strictly in phase2/test-workspace/calculator/. '.repeat(18);
+    const created = createTask(
+      'chatgpt',
+      {
+        project_id: 'proj_devbridge_calc_test',
+        title: 'Multi-attempt Token & Lease Test',
+        instructions: longInstructions,
+        acceptance_criteria: ['2 + 3 = 5', '0.1 + 0.2 = 0.3', 'Division by zero handled', 'No eval()'],
+        priority: 'HIGH'
+      },
+      store.env
+    );
+    const taskId = created.task.task_id;
+
+    // Antigravity queue summary shows READY task without instructions/history
+    const agyReadyQ = getQueueSummary('antigravity', 'sess-a', { project_id: 'proj_devbridge_calc_test' }, store.env);
+    assert.equal(agyReadyQ.actionable_count, 1);
+    assert.equal(agyReadyQ.actionable_tasks[0].task_id, taskId);
+    assert.equal('instructions' in agyReadyQ.actionable_tasks[0], false);
+
+    // ChatGPT queue summary shows 0 actionable tasks while task is READY
+    const gptReadyQ = getQueueSummary('chatgpt', 'gpt-sess', { project_id: 'proj_devbridge_calc_test' }, store.env);
+    assert.equal(gptReadyQ.actionable_count, 0);
+
+    // Build up multi-attempt history (attempt 1 -> CHANGES_REQUIRED -> attempt 2)
+    claimTask('antigravity', 'sess-a', { project_id: 'proj_devbridge_calc_test', task_id: taskId }, store.env);
+    updateTaskStatus('antigravity', 'sess-a', { project_id: 'proj_devbridge_calc_test', task_id: taskId, status: 'IN_PROGRESS' }, store.env);
+    updateTaskStatus('antigravity', 'sess-a', { project_id: 'proj_devbridge_calc_test', task_id: taskId, status: 'TESTING' }, store.env);
+    const rep1 = submitReport(
+      'antigravity',
+      'sess-a',
+      {
+        project_id: 'proj_devbridge_calc_test',
+        task_id: taskId,
+        implementation_summary: 'Detailed implementation report for attempt 1. '.repeat(20),
+        passed_tests: 12,
+        failed_tests: 0
+      },
+      store.env
+    );
+
+    // ChatGPT queue summary now surfaces WAITING_FOR_REVIEW
+    const gptWaitQ = getQueueSummary('chatgpt', 'gpt-sess', { project_id: 'proj_devbridge_calc_test' }, store.env);
+    assert.equal(gptWaitQ.actionable_count, 1);
+    assert.equal(gptWaitQ.actionable_tasks[0].status, 'WAITING_FOR_REVIEW');
+
+    // Antigravity queue summary must NOT surface WAITING_FOR_REVIEW
+    const agyWaitQ = getQueueSummary('antigravity', 'sess-a', { project_id: 'proj_devbridge_calc_test' }, store.env);
+    assert.equal(agyWaitQ.actionable_count, 0);
+
+    submitReview(
+      'chatgpt',
+      {
+        project_id: 'proj_devbridge_calc_test',
+        task_id: taskId,
+        report_id: rep1.report.report_id,
+        review_decision: 'CHANGES_REQUIRED',
+        review_summary: 'Reconcile desktop screenshot hash',
+        identified_problems: ['Hash mismatch'],
+        requested_corrections: ['Update report hash']
+      },
+      store.env
+    );
+
+    // Attempt 2: test renewLease security + compact responses
+    const claimed2 = claimTask(
+      'antigravity',
+      'sess-b',
+      { project_id: 'proj_devbridge_calc_test', task_id: taskId, lease_seconds: 120, compact: true },
+      store.env
+    );
+    assert.equal('instructions' in claimed2.task, false);
+    assert.equal('status_history' in claimed2.task, false);
+
+    const updCompact = updateTaskStatus(
+      'antigravity',
+      'sess-b',
+      { project_id: 'proj_devbridge_calc_test', task_id: taskId, status: 'IN_PROGRESS', compact: true },
+      store.env
+    );
+    assert.equal(updCompact.task.status, 'IN_PROGRESS');
+    assert.equal('status_history' in updCompact.task, false);
+
+    // Cross-session queue check: sess-other sees owned_by_current_session=false and no raw claim_session_id
+    const otherQ = getQueueSummary('antigravity', 'sess-other', { project_id: 'proj_devbridge_calc_test' }, store.env);
+    assert.equal(otherQ.actionable_count, 1);
+    assert.equal((otherQ.actionable_tasks[0] as { owned_by_current_session?: boolean }).owned_by_current_session, false);
+    assert.equal('claim_session_id' in otherQ.actionable_tasks[0], false);
+
+    // renewLease security checks
+    assertDomainError(
+      () => renewLease('chatgpt', 'gpt-sess', { project_id: 'proj_devbridge_calc_test', task_id: taskId }, store.env),
+      'UNAUTHORIZED_ROLE'
+    );
+    assertDomainError(
+      () => renewLease('antigravity', 'sess-other', { project_id: 'proj_devbridge_calc_test', task_id: taskId }, store.env),
+      'CLAIM_OWNERSHIP_MISMATCH'
+    );
+    assertDomainError(
+      () => renewLease('antigravity', 'sess-b', { project_id: DEFAULT_PROJECT_ID, task_id: taskId }, store.env),
+      'TASK_NOT_FOUND'
+    );
+
+    const historyLenBeforeRenew = (getTask('antigravity', { project_id: 'proj_devbridge_calc_test', task_id: taskId }, store.env).task as { status_history: unknown[] }).status_history.length;
+    const renewed = renewLease(
+      'antigravity',
+      'sess-b',
+      { project_id: 'proj_devbridge_calc_test', task_id: taskId, lease_seconds: 1800 },
+      store.env
+    );
+    assert.equal(renewed.ok, true);
+    assert.equal(renewed.lease_seconds, 1800);
+    assert.equal(renewed.status, 'IN_PROGRESS');
+
+    // Measure full vs compact sizes across getTask, getReview, getReport, getQueueSummary
+    const fullTask = getTask('antigravity', { project_id: 'proj_devbridge_calc_test', task_id: taskId }, store.env);
+    assert.equal((fullTask.task as { status_history: unknown[] }).status_history.length, historyLenBeforeRenew, 'renewLease must not bloat status_history');
+    const compactTask = getTask(
+      'antigravity',
+      { project_id: 'proj_devbridge_calc_test', task_id: taskId, compact: true },
+      store.env
+    );
+    assert.equal('status_history' in (compactTask.task as Record<string, unknown>), false);
+
+    const compactWithHist = getTask(
+      'antigravity',
+      { project_id: 'proj_devbridge_calc_test', task_id: taskId, compact: true, include_history: true },
+      store.env
+    );
+    assert.equal(Array.isArray((compactWithHist.task as { status_history?: unknown[] }).status_history), true);
+
+    const fullReview = getReview('antigravity', { project_id: 'proj_devbridge_calc_test', task_id: taskId }, store.env);
+    const compactReview = getReview(
+      'antigravity',
+      { project_id: 'proj_devbridge_calc_test', task_id: taskId, compact: true },
+      store.env
+    );
+    assert.equal(Array.isArray(fullReview.reviews), true);
+    assert.equal('reviews' in compactReview, false);
+
+    const fullReport = getReport('chatgpt', { project_id: 'proj_devbridge_calc_test', task_id: taskId }, store.env);
+    const compactReport = getReport(
+      'chatgpt',
+      { project_id: 'proj_devbridge_calc_test', task_id: taskId, compact: true },
+      store.env
+    );
+    assert.equal(Array.isArray(fullReport.reports), true);
+    assert.equal('reports' in compactReport, false);
+
+    const fullTaskBytes = JSON.stringify(fullTask).length;
+    const compactTaskBytes = JSON.stringify(compactTask).length;
+    const queueBytes = JSON.stringify(otherQ).length;
+    const fullRevBytes = JSON.stringify(fullReview).length;
+    const compactRevBytes = JSON.stringify(compactReview).length;
+    const fullRepBytes = JSON.stringify(fullReport).length;
+    const compactRepBytes = JSON.stringify(compactReport).length;
+
+    assert.ok(compactTaskBytes < fullTaskBytes * 0.5, `Expected >50% reduction on compact getTask (${compactTaskBytes} vs ${fullTaskBytes})`);
+    assert.ok(queueBytes < fullTaskBytes * 0.4, `Expected >60% reduction on getQueueSummary (${queueBytes} vs ${fullTaskBytes})`);
+    assert.ok(compactRevBytes < fullRevBytes * 0.7, `Expected significant reduction on compact getReview (${compactRevBytes} vs ${fullRevBytes})`);
+    assert.ok(compactRepBytes < fullRepBytes * 0.7, `Expected significant reduction on compact getReport (${compactRepBytes} vs ${fullRepBytes})`);
+
+    console.log(
+      'TOKEN_REDUCTION_EVIDENCE:',
+      JSON.stringify({
+        get_task: { full_bytes: fullTaskBytes, compact_bytes: compactTaskBytes, reduction_pct: Number((((fullTaskBytes - compactTaskBytes) / fullTaskBytes) * 100).toFixed(1)) },
+        queue_vs_get_task: { full_bytes: fullTaskBytes, queue_bytes: queueBytes, reduction_pct: Number((((fullTaskBytes - queueBytes) / fullTaskBytes) * 100).toFixed(1)) },
+        get_review: { full_bytes: fullRevBytes, compact_bytes: compactRevBytes, reduction_pct: Number((((fullRevBytes - compactRevBytes) / fullRevBytes) * 100).toFixed(1)) },
+        get_report: { full_bytes: fullRepBytes, compact_bytes: compactRepBytes, reduction_pct: Number((((fullRepBytes - compactRepBytes) / fullRepBytes) * 100).toFixed(1)) }
+      })
+    );
+
+    // Expired lease cannot be renewed; expires safely to BLOCKED
+    updateTaskStatus('antigravity', 'sess-b', { project_id: 'proj_devbridge_calc_test', task_id: taskId, status: 'TESTING' }, store.env);
+    renewLease('antigravity', 'sess-b', { project_id: 'proj_devbridge_calc_test', task_id: taskId, lease_seconds: 60 }, store.env);
+    // Short-lease task expiration test using claimTask(1s) on a second task
+    const shortTask = createTask(
+      'chatgpt',
+      {
+        project_id: 'proj_devbridge_calc_test',
+        title: 'Short Lease Expiry Test',
+        instructions: 'Expire before renew',
+        acceptance_criteria: ['Expires safely']
+      },
+      store.env
+    );
+    claimTask('antigravity', 'sess-exp', { project_id: 'proj_devbridge_calc_test', task_id: shortTask.task.task_id, lease_seconds: 1 }, store.env);
+    await new Promise((r) => setTimeout(r, 1150));
+    assertDomainError(
+      () => renewLease('antigravity', 'sess-exp', { project_id: 'proj_devbridge_calc_test', task_id: shortTask.task.task_id }, store.env),
+      'CLAIM_REQUIRED'
+    );
+    const expiredCheck = getTask('chatgpt', { project_id: 'proj_devbridge_calc_test', task_id: shortTask.task.task_id, compact: true }, store.env);
+    assert.equal(expiredCheck.task?.status, 'BLOCKED');
   } finally {
     store.cleanup();
   }

@@ -153,7 +153,15 @@ export const getReviewInputSchema = z
   .object({
     project_id: safeIdSchema.optional().describe('Target authorized project ID'),
     task_id: safeIdSchema.optional().describe('Retrieve review(s) associated with this task ID'),
-    review_id: safeIdSchema.optional().describe('Specific review ID to retrieve')
+    review_id: safeIdSchema.optional().describe('Specific review ID to retrieve'),
+    include_history: z
+      .boolean()
+      .optional()
+      .describe('Include full reviews[] history array (default true; set false for compact response)'),
+    compact: z
+      .boolean()
+      .optional()
+      .describe('Return compact response omitting redundant reviews[] array unless include_history=true')
   })
   .strict();
 
@@ -170,6 +178,7 @@ export function getReview(
   }
 
   const parsed = getReviewInputSchema.parse(input);
+  const includeHistory = parsed.include_history ?? !(parsed.compact === true);
   const { snapshot, storeScope } = readCommStoreSnapshot(callerRole, env);
   const project = resolveAuthorizedProject(snapshot, parsed.project_id ?? DEFAULT_PROJECT_ID);
 
@@ -190,8 +199,8 @@ export function getReview(
       role: callerRole,
       store_scope: storeScope,
       latest_review: review,
-      review,
-      reviews: [review],
+      ...(parsed.compact ? {} : { review }),
+      ...(includeHistory ? { reviews: [review] } : {}),
       review_count: 1
     };
   }
@@ -218,7 +227,7 @@ export function getReview(
       role: callerRole,
       store_scope: storeScope,
       latest_review: reviews[reviews.length - 1],
-      reviews,
+      ...(includeHistory ? { reviews } : {}),
       review_count: reviews.length
     };
   }
@@ -232,7 +241,7 @@ export function getReview(
     role: callerRole,
     store_scope: storeScope,
     latest_review: projectReviews.at(-1) ?? null,
-    reviews: projectReviews,
+    ...(includeHistory ? { reviews: projectReviews } : {}),
     review_count: projectReviews.length
   };
 }
