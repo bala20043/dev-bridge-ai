@@ -17,8 +17,15 @@ const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js')
 const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
 const { computeAuthoritativeElapsedSeconds } = await import('../dist/src/bridge/elapsed-time.js');
 const {
+  DEFAULT_WORKER_TIMEOUT_MS,
+  buildAntigravityCliArgs,
+  buildAntigravityWorkerPrompt,
+  computeWorkerPrintTimeoutSeconds,
   createRealEngineAdapters,
-  ensureLocalProjectRegistration
+  ensureLocalProjectRegistration,
+  listWorkspaceFilesSummary,
+  parseAntigravityCliJson,
+  parseExecutionReportJson
 } = await import('../dist/src/bridge/real-engine-adapters.js');
 const { registerAuthorizedProject } = await import('../dist/src/communication/project-service.js');
 const { readCommStoreSnapshot } = await import('../dist/src/storage/shared-store.js');
@@ -163,6 +170,7 @@ try {
     ],
     reports: [],
     reviews: [],
+    events: [],
     planningRequests: [
       {
         id: 'preq-1',
@@ -271,6 +279,15 @@ try {
     }
     if (u.includes('/rest/v1/plans')) {
       return new Response(JSON.stringify(db.plans), { status: 200 });
+    }
+    if (method === 'POST' && u.includes('/rest/v1/communication_events')) {
+      const evRow = { id: `ev-${db.events.length + 1}`, created_at: new Date().toISOString(), ...body };
+      db.events.unshift(evRow);
+      return new Response(JSON.stringify([evRow]), { status: 201 });
+    }
+    if (method === 'GET' && u.includes('/rest/v1/communication_events')) {
+      if (u.includes('owner_id=eq.user-b')) return new Response(JSON.stringify([]), { status: 200 });
+      return new Response(JSON.stringify(db.events), { status: 200 });
     }
     if (method === 'GET' && u.includes('/rest/v1/tasks')) {
       if (u.includes('owner_id=eq.user-b')) return new Response(JSON.stringify([]), { status: 200 });
@@ -586,6 +603,70 @@ try {
       { code: 'WORKER_FAILED' }
     );
     assert.equal(db.project.status, 'PAUSED', 'Blocking failure must stop project clock by pausing project');
+    assert.ok(
+      db.events.some((e) => e.event_type === 'EXECUTION_BLOCKED' && e.summary.includes('Blocking test failure')),
+      'Blocking failure must persist EXECUTION_BLOCKED event for dashboard'
+    );
+
+    // Verify dashboard sync reads persisted lastBlockingError for user-a
+    activeUser = { id: 'user-a', email: 'a@example.com' };
+    await sandbox.DevBridge.State.resetForAuthBoundary({
+      status: 'signed_in',
+      userId: 'user-a',
+      user: activeUser,
+      email: 'a@example.com'
+    });
+    sandbox.fetch = extFetch;
+    const errSyncRes = await sandbox.DevBridge.ProjectService.syncFromSupabase();
+    assert.equal(errSyncRes.ok, true);
+    assert.ok(
+      String(sandbox.DevBridge.State.get().projects[0].lastBlockingError || '').includes('Blocking test failure'),
+      'Dashboard must display persisted actual execution failure reason'
+    );
+
+    // G. Antigravity CLI timeout (300000ms), 285s print-timeout, removed --mode auto,
+    //    retry-inspect prompt, and multiline JSON report parsing
+    assert.equal(DEFAULT_WORKER_TIMEOUT_MS, 300_000);
+    assert.equal(computeWorkerPrintTimeoutSeconds(DEFAULT_WORKER_TIMEOUT_MS), 285);
+
+    const cliArgs = buildAntigravityCliArgs({
+      prompt: 'test',
+      workspacePath: wsA,
+      printTimeoutSec: 285
+    });
+    assert.equal(cliArgs.includes('--mode'), false, 'Unsupported --mode auto must be removed');
+    assert.equal(cliArgs.includes('auto'), false, 'Unsupported --mode auto must be removed');
+    assert.equal(cliArgs.includes('--dangerously-skip-permissions'), false);
+    assert.equal(cliArgs[cliArgs.indexOf('--print-timeout') + 1], '285s');
+
+    fs.writeFileSync(path.join(wsA, 'index.html'), '<h1>Calculator { }</h1>', 'utf8');
+    const existingFiles = listWorkspaceFilesSummary(wsA);
+    assert.ok(existingFiles.includes('index.html'));
+    const retryPrompt = buildAntigravityWorkerPrompt({
+      title: 'Verify calculator',
+      instructions: 'Inspect calculator',
+      workspacePath: wsA,
+      attemptNumber: 2,
+      existingFiles
+    });
+    assert.ok(retryPrompt.includes('index.html'));
+    assert.ok(retryPrompt.includes('Do NOT rewrite working application files unnecessarily'));
+
+    const multilineCliStdout = `{
+  "status": "SUCCESS",
+  "response": "\`\`\`json\\n{\\n  \\"summary\\": \\"Verified calc.js and index.html {ok}\\",\\n  \\"modifiedFiles\\": [\\n    \\"calc.js\\",\\n    \\"index.html\\"\\n  ],\\n  \\"commandsExecuted\\": [\\n    \\"node --test\\"\\n  ],\\n  \\"testResults\\": \\"4 passed, 0 failed\\",\\n  \\"passedTests\\": 4,\\n  \\"failedTests\\": 0\\n}\\n\`\`\`",
+  "usage": {
+    "input_tokens": 1200,
+    "cache_read_tokens": 0,
+    "output_tokens": 300
+  }
+}`;
+    const parsedCli = parseAntigravityCliJson(multilineCliStdout);
+    assert.equal(parsedCli.status, 'SUCCESS');
+    const parsedRep = parseExecutionReportJson(parsedCli.response);
+    assert.equal(parsedRep.passedTests, 4);
+    assert.equal(parsedRep.failedTests, 0);
+    assert.deepEqual(parsedRep.modifiedFiles, ['calc.js', 'index.html']);
 
     console.log(
       JSON.stringify({
@@ -595,7 +676,11 @@ try {
         duplicateResumeSafe: true,
         editTargetDurationPersisted: true,
         staleDataAndAccountSwitchProtected: true,
-        clockStoppedOnBlockingFailure: true
+        clockStoppedOnBlockingFailure: true,
+        workerTimeout300sAnd285sPrint: true,
+        multilineJsonAccepted: true,
+        retryPreservesExistingFiles: true,
+        persistedFailureReasonLoaded: true
       })
     );
   } finally {

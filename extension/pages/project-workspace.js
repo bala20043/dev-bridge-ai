@@ -31,14 +31,19 @@
         if (typeof DevBridge.ProjectService.getWorkerProgress === 'function') {
           const pRes = await DevBridge.ProjectService.getWorkerProgress(project.id).catch(() => null);
           if (pRes && pRes.ok && pRes.progress) {
+            const prev = liveProgressByProject[project.id];
+            const changed = !prev || prev.updatedAt !== pRes.progress.updatedAt || prev.message !== pRes.progress.message;
             liveProgressByProject[project.id] = pRes.progress;
+            if (changed && DevBridge.Router && typeof DevBridge.Router.rerender === 'function') {
+              DevBridge.Router.rerender();
+            }
           }
         }
       }
       if (DevBridge.TokenService) {
         await DevBridge.TokenService.syncWalletAndLedger().catch(() => {});
       }
-    }, 4000);
+    }, 5000);
   }
 
   DevBridge.Pages.ProjectWorkspace = function renderProjectWorkspace(navigate) {
@@ -221,9 +226,12 @@
     ]);
 
     const liveProg = liveProgressByProject[project.id];
+    const effectiveError =
+      lastErrorByProject[project.id] ||
+      (project.dbStatus !== 'COMPLETED' && project.dbStatus !== 'RUNNING' ? project.lastBlockingError : null);
     const phaseNotice =
-      lastErrorByProject[project.id]
-        ? banner('error', 'Execution Blocked', lastErrorByProject[project.id])
+      effectiveError
+        ? banner('error', 'Execution Blocked', effectiveError)
         : liveProg && project.dbStatus === 'RUNNING'
           ? banner('info', `Live Worker: ${String(liveProg.phase || 'running').toUpperCase()}`, liveProg.message || '')
           : s.auth && s.auth.status === 'signed_in'

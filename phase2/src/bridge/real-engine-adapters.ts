@@ -306,6 +306,191 @@ async function ensureLocalTaskReadyForWorker(
   });
 }
 
+export const DEFAULT_WORKER_TIMEOUT_MS = 300_000;
+export const PRINT_TIMEOUT_BUFFER_SEC = 15;
+
+export function computeWorkerPrintTimeoutSeconds(workerTimeoutMs: number): number {
+  const totalSec = Math.ceil(workerTimeoutMs / 1000);
+  return totalSec > PRINT_TIMEOUT_BUFFER_SEC
+    ? totalSec - PRINT_TIMEOUT_BUFFER_SEC
+    : Math.max(5, totalSec);
+}
+
+export function buildAntigravityCliArgs(params: {
+  prompt: string;
+  workspacePath: string;
+  printTimeoutSec: number;
+}): string[] {
+  return [
+    '-p',
+    params.prompt,
+    '--add-dir',
+    params.workspacePath,
+    '--output-format',
+    'json',
+    '--print-timeout',
+    `${params.printTimeoutSec}s`,
+    '--disable-slash-commands'
+  ];
+}
+
+export function listWorkspaceFilesSummary(workspacePath: string, limit = 40): string[] {
+  if (!fs.existsSync(workspacePath)) return [];
+  const results: string[] = [];
+  const walk = (dir: string, relBase: string) => {
+    if (results.length >= limit) return;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (results.length >= limit) break;
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walk(path.join(dir, entry.name), rel);
+      } else {
+        results.push(rel);
+      }
+    }
+  };
+  walk(workspacePath, '');
+  return results;
+}
+
+export function buildAntigravityWorkerPrompt(params: {
+  title: string;
+  instructions: string;
+  workspacePath: string;
+  attemptNumber: number;
+  existingFiles: string[];
+}): string {
+  const hasExisting = params.existingFiles.length > 0;
+  const retryOrExistingGuidance =
+    params.attemptNumber > 1 || hasExisting
+      ? [
+          hasExisting
+            ? `Existing workspace files detected: ${params.existingFiles.join(', ')}.`
+            : 'This is a retry attempt.',
+          'FIRST inspect and test the existing project files before generating any new code.',
+          'Do NOT rewrite working application files unnecessarily—preserve verified working files and only create or update files if a requirement or test fails.'
+        ].join(' ')
+      : '';
+
+  return [
+    `Task: ${params.title}.`,
+    `Instructions: ${params.instructions}`,
+    retryOrExistingGuidance,
+    `Work ONLY inside "${params.workspacePath}". Verify the application files and run real automated tests against them.`,
+    'At the end, reply with a valid JSON object (single-line or multiline) containing real observed results (do not invent numbers): {"summary":"...","modifiedFiles":["relative/path"],"commandsExecuted":["..."],"testResults":"...","passedTests":<integer>,"failedTests":<integer>}.'
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+function extractBalancedJsonObjects(text: string): string[] {
+  const candidates: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escapeNext = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escapeNext) {
+        escapeNext = false;
+      } else if (ch === '\\') {
+        escapeNext = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start >= 0) {
+          candidates.push(text.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
+export function parseAntigravityCliJson(stdout: string): {
+  status?: string;
+  response?: string;
+  error?: string;
+  usage?: {
+    input_tokens?: number;
+    cache_read_tokens?: number;
+    output_tokens?: number;
+  };
+} {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    throw new Error('Antigravity CLI returned empty output.');
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const objects = extractBalancedJsonObjects(trimmed);
+    for (let i = objects.length - 1; i >= 0; i -= 1) {
+      try {
+        return JSON.parse(objects[i]);
+      } catch {
+        // continue scanning
+      }
+    }
+    throw new Error(`Antigravity CLI returned non-JSON output: ${stdout.slice(0, 400)}`);
+  }
+}
+
+export function parseExecutionReportJson(responseText: string): Partial<{
+  summary: string;
+  modifiedFiles: string[];
+  commandsExecuted: string[];
+  testResults: string;
+  passedTests: number;
+  failedTests: number;
+}> {
+  const stripped = responseText
+    .replace(/```(?:json)?\s*([\s\S]*?)```/gi, '$1')
+    .trim();
+  if (stripped) {
+    try {
+      const direct = JSON.parse(stripped);
+      if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+        return direct;
+      }
+    } catch {
+      // fall through to balanced scan
+    }
+  }
+  const objects = extractBalancedJsonObjects(responseText);
+  for (let i = objects.length - 1; i >= 0; i -= 1) {
+    try {
+      const candidate = JSON.parse(objects[i]);
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // keep trying
+    }
+  }
+  throw new DevBridgeDomainError(
+    'MISSING_EXECUTION_EVIDENCE',
+    `Antigravity AI response did not include valid structured JSON execution evidence: ${responseText.slice(0, 240)}`
+  );
+}
+
 async function runAntigravityCliStep(params: {
   agyExe: string;
   projectId: string;
@@ -330,33 +515,29 @@ async function runAntigravityCliStep(params: {
 }> {
   const title = String(params.task.title ?? 'Implement task');
   const instructions = String(params.task.instructions ?? 'Implement and test in workspace.');
-  const prompt = [
-    `Task: ${title}.`,
-    `Instructions: ${instructions}`,
-    `Work ONLY inside "${params.workspacePath}". Create/update the required application files and run real automated verification/tests against the files you created.`,
-    'At the end, reply ONLY with a valid JSON object containing real observed results (do not invent numbers): {"summary":"...","modifiedFiles":["relative/path"],"commandsExecuted":["..."],"testResults":"...","passedTests":<integer>,"failedTests":<integer>}.'
-  ].join(' ');
+  const existingFiles = listWorkspaceFilesSummary(params.workspacePath);
+  const prompt = buildAntigravityWorkerPrompt({
+    title,
+    instructions,
+    workspacePath: params.workspacePath,
+    attemptNumber: params.attemptNumber,
+    existingFiles
+  });
 
-  const timeoutSec = Math.max(30, Math.ceil(params.timeoutMs / 1000));
-  const args = [
-    '-p',
+  const printTimeoutSec = computeWorkerPrintTimeoutSeconds(params.timeoutMs);
+  const args = buildAntigravityCliArgs({
     prompt,
-    '--add-dir',
-    params.workspacePath,
-    '--mode',
-    'auto',
-    '--output-format',
-    'json',
-    '--print-timeout',
-    `${timeoutSec}s`,
-    '--disable-slash-commands'
-  ];
+    workspacePath: params.workspacePath,
+    printTimeoutSec
+  });
 
   params.logger.info('antigravity_worker_spawn', {
     agyExe: params.agyExe,
     workspacePath: params.workspacePath,
     attemptNumber: params.attemptNumber,
-    timeoutMs: params.timeoutMs
+    timeoutMs: params.timeoutMs,
+    printTimeoutSec,
+    existingFilesCount: existingFiles.length
   });
 
   const { stdout, stderr, exitCode } = await new Promise<{
@@ -384,7 +565,7 @@ async function runAntigravityCliStep(params: {
 
     const emitRunning = (force = false) => {
       const now = Date.now();
-      if (!force && now - lastProgressAt < 1500) return;
+      if (!force && now - lastProgressAt < 5000) return;
       lastProgressAt = now;
       params.onProgress?.({
         projectId: params.projectId,
@@ -398,8 +579,10 @@ async function runAntigravityCliStep(params: {
       });
     };
     emitRunning(true);
+    const progressTimer = setInterval(() => emitRunning(true), 5000);
 
     const cleanup = () => {
+      clearInterval(progressTimer);
       if (unregister) unregister();
     };
 
@@ -459,24 +642,7 @@ async function runAntigravityCliStep(params: {
     );
   }
 
-  let cliResult: {
-    status?: string;
-    response?: string;
-    error?: string;
-    usage?: {
-      input_tokens?: number;
-      cache_read_tokens?: number;
-      output_tokens?: number;
-    };
-  } = {};
-
-  try {
-    const trimmed = stdout.trim();
-    const lastLine = trimmed.split(/\r?\n/).filter(Boolean).pop() ?? trimmed;
-    cliResult = JSON.parse(lastLine);
-  } catch {
-    throw new Error(`Antigravity CLI returned non-JSON output: ${stdout.slice(0, 400)}`);
-  }
+  const cliResult = parseAntigravityCliJson(stdout);
 
   if (cliResult.status && cliResult.status !== 'SUCCESS') {
     throw new Error(
@@ -485,23 +651,7 @@ async function runAntigravityCliStep(params: {
   }
 
   const responseText = String(cliResult.response ?? '');
-  let parsed: Partial<{
-    summary: string;
-    modifiedFiles: string[];
-    commandsExecuted: string[];
-    testResults: string;
-    passedTests: number;
-    failedTests: number;
-  }> = {};
-  try {
-    const m = responseText.match(/\{[\s\S]*\}/);
-    if (m) parsed = JSON.parse(m[0]);
-  } catch {
-    throw new DevBridgeDomainError(
-      'MISSING_EXECUTION_EVIDENCE',
-      `Antigravity AI response did not include valid structured JSON execution evidence: ${responseText.slice(0, 240)}`
-    );
-  }
+  const parsed = parseExecutionReportJson(responseText);
 
   const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
   const testResults = typeof parsed.testResults === 'string' ? parsed.testResults.trim() : '';
@@ -576,7 +726,10 @@ async function runAntigravityCliStep(params: {
 export function createRealEngineAdapters(options: RealEngineAdapterOptions): EngineAdapters {
   const mcpServerName = options.mcpServerName ?? 'devbridge_chatgpt';
   const timeoutMs = Math.min(180_000, Math.max(10_000, options.timeoutMs ?? 90_000));
-  const workerTimeoutMs = Math.min(300_000, Math.max(10_000, options.workerTimeoutMs ?? 120_000));
+  const workerTimeoutMs = Math.min(
+    600_000,
+    Math.max(15_000, options.workerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS)
+  );
   const env = { ...process.env, DEVBRIDGE_STORE_DIR: options.storeDir };
   const logger = createStderrLogger('devbridge-real-adapters');
 

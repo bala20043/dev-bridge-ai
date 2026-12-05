@@ -283,6 +283,23 @@
         const reqList = Array.isArray(p.requirements) ? p.requirements : [];
         const effectiveSeconds = computeEffectiveElapsedSeconds(p);
         const targetMins = Number(p.target_duration_minutes || 0);
+        const pEvents = rawEvents.filter((ev) => ev.project_id === p.id);
+        const latestErrEv = pEvents.find((ev) =>
+          /EXECUTION_BLOCKED|WORKER_FAILED|BUDGET_AUTO_PAUSE/i.test(String(ev.event_type || ''))
+        );
+        const latestRecoveryEv = pEvents.find((ev) =>
+          /PROJECT_COMPLETED|REVIEW_SUBMITTED|PROJECT_RESUME|PROJECT_START/i.test(String(ev.event_type || ''))
+        );
+        const errMoreRecent =
+          Boolean(latestErrEv) &&
+          (!latestRecoveryEv ||
+            Date.parse(String(latestErrEv.created_at || 0)) >=
+              Date.parse(String(latestRecoveryEv.created_at || 0)));
+        const hasFailedOrBlockedTask = pTasks.some((t) => ['Failed', 'Blocked'].includes(t.status));
+        const lastBlockingError =
+          p.status !== 'COMPLETED' && (p.status === 'PAUSED' || hasFailedOrBlockedTask) && errMoreRecent
+            ? latestErrEv.summary || (latestErrEv.metadata && latestErrEv.metadata.errorMessage) || null
+            : null;
         return {
           id: p.id,
           projectKey: p.project_key,
@@ -307,6 +324,7 @@
           budgetExceededAt: p.budget_exceeded_at || null,
           tokensUsed: Number(creditsByProject[p.id] || 0),
           currentStageIndex: deriveProjectStageIndex(p.status, pPlans, pTasks, pReports, pReviews),
+          lastBlockingError,
           createdAt: p.created_at,
           updatedAt: p.updated_at,
           archived: p.status === 'ARCHIVED'

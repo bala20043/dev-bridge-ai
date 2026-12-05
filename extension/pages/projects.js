@@ -469,6 +469,9 @@
                   statusBadge(prj.status)
                 ]),
                 el('p', { className: 'text-muted', text: prj.description }),
+                prj.lastBlockingError && prj.dbStatus !== 'COMPLETED' && prj.dbStatus !== 'RUNNING'
+                  ? banner('error', 'Execution Blocked', prj.lastBlockingError)
+                  : null,
                 el('div', { className: 'usage-bar-row' }, [
                   el('div', { className: 'row-between text-small' }, [
                     el('span', { text: `Tasks: ${prj.completedTasks}/${prj.totalTasks} completed` }),

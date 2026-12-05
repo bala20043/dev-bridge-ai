@@ -338,13 +338,32 @@ export class EngineOrchestrator {
   private async pauseProjectOnBlockingFailure(
     accessToken: string,
     userId: string,
-    projectId: string
+    projectId: string,
+    reason?: string,
+    taskId?: string | null
   ): Promise<void> {
     await this.rest(
       accessToken,
       `/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(userId)}&status=eq.RUNNING`,
       { method: 'PATCH', body: { status: 'PAUSED' } }
     ).catch(() => {});
+    if (reason && reason.trim()) {
+      await this.rest(accessToken, '/rest/v1/communication_events', {
+        method: 'POST',
+        body: {
+          project_id: projectId,
+          owner_id: userId,
+          task_id: taskId || null,
+          event_type: 'EXECUTION_BLOCKED',
+          actor_role: 'system',
+          summary: reason.trim().slice(0, 500),
+          metadata: {
+            taskId: taskId || null,
+            errorMessage: reason.trim().slice(0, 500)
+          }
+        }
+      }).catch(() => {});
+    }
   }
 
   private isBudgetExceeded(project: Record<string, unknown>): boolean {
@@ -539,16 +558,23 @@ export class EngineOrchestrator {
                 onProcessSpawned: params.onProcessSpawned
               });
             } catch (err) {
+              const errMsg = err instanceof Error ? err.message : String(err);
               emitProgress({
                 phase: 'failed',
-                message: err instanceof Error ? err.message : String(err)
+                message: errMsg
               });
               await this.rest(
                 params.accessToken,
                 `/rest/v1/planning_requests?id=eq.${encodeURIComponent(String(preq.id))}&owner_id=eq.${encodeURIComponent(params.userId)}`,
                 { method: 'PATCH', body: { status: 'PENDING', updated_at: new Date().toISOString() } }
               );
-              await this.pauseProjectOnBlockingFailure(params.accessToken, params.userId, params.projectId);
+              await this.pauseProjectOnBlockingFailure(
+                params.accessToken,
+                params.userId,
+                params.projectId,
+                errMsg,
+                null
+              );
               throw err;
             }
             tokensUsedThisCycle +=
@@ -656,12 +682,19 @@ export class EngineOrchestrator {
               onProcessSpawned: params.onProcessSpawned
             });
           } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
             emitProgress({
               taskId,
               phase: 'failed',
-              message: err instanceof Error ? err.message : String(err)
+              message: errMsg
             });
-            await this.pauseProjectOnBlockingFailure(params.accessToken, params.userId, params.projectId);
+            await this.pauseProjectOnBlockingFailure(
+              params.accessToken,
+              params.userId,
+              params.projectId,
+              errMsg,
+              taskId
+            );
             throw err;
           }
           tokensUsedThisCycle +=
@@ -981,7 +1014,13 @@ export class EngineOrchestrator {
               );
               blockedTasks.push(taskId);
             }
-            await this.pauseProjectOnBlockingFailure(params.accessToken, params.userId, params.projectId);
+            await this.pauseProjectOnBlockingFailure(
+              params.accessToken,
+              params.userId,
+              params.projectId,
+              errMsg,
+              taskId
+            );
             throw new DevBridgeDomainError('WORKER_FAILED', errMsg);
           } finally {
             clearInterval(leaseRenewTimer);
