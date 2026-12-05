@@ -147,7 +147,7 @@
       }
 
       const cfg = getSupabaseConfig();
-      const sessionKey = `ext-${provider}-${session.userId.slice(0, 8)}`;
+      const sessionKey = `ext-dev-${session.userId.slice(0, 8)}`;
       const regRes = await global.fetch(`${cfg.URL}/rest/v1/rpc/register_active_session`, {
         method: 'POST',
         headers: {
@@ -174,7 +174,11 @@
 
       let bridgeRes;
       try {
-        bridgeRes = await pairWithLocalBridge(session.accessToken, session.userId);
+        if (activePairing && activePairing.userId === session.userId && activePairing.expiresAt > Date.now() + 10_000) {
+          bridgeRes = { ok: true, pairing: activePairing };
+        } else {
+          bridgeRes = await pairWithLocalBridge(session.accessToken, session.userId);
+        }
       } catch (err) {
         bridgeRes = {
           ok: false,
@@ -202,13 +206,27 @@
       }
 
       // Independent verification of Codex auth / MCP / Antigravity IDE (never assume connected from pairing alone)
-      const verifyRes = await global.fetch(
+      let verifyRes = await global.fetch(
         `${getBridgeUrl()}/v1/connections/verify?provider=${encodeURIComponent(provider)}`,
         {
           method: 'GET',
           headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken)
         }
       );
+      if (verifyRes.status === 401) {
+        // Stale bridge pairing (e.g. bridge restarted): re-pair once idempotently
+        activePairing = null;
+        bridgeRes = await pairWithLocalBridge(session.accessToken, session.userId);
+        if (bridgeRes.ok) {
+          verifyRes = await global.fetch(
+            `${getBridgeUrl()}/v1/connections/verify?provider=${encodeURIComponent(provider)}`,
+            {
+              method: 'GET',
+              headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken)
+            }
+          );
+        }
+      }
       const verifyData = await verifyRes.json().catch(() => ({}));
 
       if (!verifyRes.ok || !verifyData.connected) {
@@ -293,8 +311,20 @@
     },
 
     async disconnect(provider) {
+      await DevBridge.State.update((draft) => {
+        draft.connections[provider].previewConnected = false;
+        draft.connections[provider].status = 'Disconnected';
+        draft.connections[provider].error = '';
+        draft.connections[provider].checks = null;
+      });
+
       const s = DevBridge.State.get();
-      if (s && s.auth && s.auth.status === 'signed_in' && DevBridge.AuthService) {
+      const otherProvider = provider === 'chatgpt' ? 'antigravity' : 'chatgpt';
+      const otherStillConnected = Boolean(
+        s && s.connections && s.connections[otherProvider] && s.connections[otherProvider].status === 'Connected'
+      );
+
+      if (!otherStillConnected && s && s.auth && s.auth.status === 'signed_in' && DevBridge.AuthService) {
         const session = await DevBridge.AuthService.ensureValidSession();
         if (session.ok) {
           if (activePairing && activePairing.userId === session.userId) {
@@ -307,7 +337,7 @@
           activePairing = null;
 
           const cfg = getSupabaseConfig();
-          const sessionKey = `ext-${provider}-${session.userId.slice(0, 8)}`;
+          const sessionKey = `ext-dev-${session.userId.slice(0, 8)}`;
           await global.fetch(`${cfg.URL}/rest/v1/rpc/release_active_session`, {
             method: 'POST',
             headers: {
@@ -319,13 +349,9 @@
           }).catch(() => {});
         }
       }
-      activePairing = null;
-      await DevBridge.State.update((draft) => {
-        draft.connections[provider].previewConnected = false;
-        draft.connections[provider].status = 'Disconnected';
-        draft.connections[provider].error = '';
-        draft.connections[provider].checks = null;
-      });
+      if (!otherStillConnected) {
+        activePairing = null;
+      }
     }
   };
 })(window);
