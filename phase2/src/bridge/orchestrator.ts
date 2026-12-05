@@ -94,8 +94,10 @@ export interface OrchestrationCycleResult {
   plannedTasks: number;
   executedTasks: number;
   reviewedTasks: number;
+  recoveredTasks?: number;
   completedProject: boolean;
   pausedReason?: string;
+  error?: string;
   blockedTasks: string[];
 }
 
@@ -215,6 +217,7 @@ export class EngineOrchestrator {
     let plannedTasks = 0;
     let executedTasks = 0;
     let reviewedTasks = 0;
+    let recoveredTasks = 0;
     const blockedTasks: string[] = [];
 
     try {
@@ -306,12 +309,22 @@ export class EngineOrchestrator {
           );
           if (claimPlan.ok && Array.isArray(claimPlan.data) && claimPlan.data.length === 1) {
             aiCalls += 1;
-            const planOut = await params.adapters.runPlanner({
-              userId: params.userId,
-              projectId: params.projectId,
-              goalSummary: String(preq.goal_summary ?? ''),
-              workspacePath: params.workspacePath
-            });
+            let planOut: PlannerOutput;
+            try {
+              planOut = await params.adapters.runPlanner({
+                userId: params.userId,
+                projectId: params.projectId,
+                goalSummary: String(preq.goal_summary ?? ''),
+                workspacePath: params.workspacePath
+              });
+            } catch (err) {
+              await this.rest(
+                params.accessToken,
+                `/rest/v1/planning_requests?id=eq.${encodeURIComponent(String(preq.id))}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+                { method: 'PATCH', body: { status: 'PENDING', updated_at: new Date().toISOString() } }
+              );
+              throw err;
+            }
             await this.rest(
               params.accessToken,
               `/rest/v1/plans?on_conflict=project_id,idempotency_key`,
@@ -466,6 +479,74 @@ export class EngineOrchestrator {
           continue;
         }
 
+        // Step B.5: Recover stale or orphaned CLAIMED/IN_PROGRESS/TESTING tasks
+        const inFlightRes = await this.rest(
+          params.accessToken,
+          `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&status=in.(CLAIMED,IN_PROGRESS,TESTING)&order=created_at.asc`
+        );
+        const rawInFlight = Array.isArray(inFlightRes.data)
+          ? (inFlightRes.data as Record<string, unknown>[])
+          : [];
+        const inFlightTasks = rawInFlight.filter((t) =>
+          ['CLAIMED', 'IN_PROGRESS', 'TESTING'].includes(String(t.status ?? ''))
+        );
+        let recoveredAny = false;
+        for (const stuck of inFlightTasks) {
+          const leaseExpMs = stuck.claim_expiry ? Date.parse(String(stuck.claim_expiry)) : 0;
+          const isExpired = !Number.isFinite(leaseExpMs) || leaseExpMs <= Date.now();
+          // Since activeCycles guarantees no other worker is running in this bridge for this project,
+          // any task stuck in CLAIMED/IN_PROGRESS/TESTING on iter===0 or with an expired lease is orphaned.
+          if (iter === 0 || isExpired) {
+            const stuckId = String(stuck.id);
+            const stuckVer = Number(stuck.version ?? 1);
+            const stuckAttempt = Number(stuck.attempt_number ?? 1);
+            const repCheck = await this.rest(
+              params.accessToken,
+              `/rest/v1/reports?task_id=eq.${encodeURIComponent(stuckId)}&project_id=eq.${encodeURIComponent(params.projectId)}&attempt_number=eq.${stuckAttempt}&limit=1`
+            );
+            const hasReport = Array.isArray(repCheck.data) && repCheck.data.length > 0;
+            if (hasReport) {
+              await this.rest(
+                params.accessToken,
+                `/rest/v1/tasks?id=eq.${encodeURIComponent(stuckId)}&owner_id=eq.${encodeURIComponent(params.userId)}&version=eq.${stuckVer}`,
+                {
+                  method: 'PATCH',
+                  body: {
+                    status: 'WAITING_FOR_REVIEW',
+                    claim_owner: null,
+                    claim_session_id: null,
+                    claim_expiry: null
+                  }
+                }
+              );
+            } else {
+              const recoveredAttempt = Math.max(0, stuckAttempt - 1);
+              const nextStatus =
+                recoveredAttempt >= this.maxCorrectionAttempts ? 'BLOCKED' : 'READY';
+              await this.rest(
+                params.accessToken,
+                `/rest/v1/tasks?id=eq.${encodeURIComponent(stuckId)}&owner_id=eq.${encodeURIComponent(params.userId)}&version=eq.${stuckVer}`,
+                {
+                  method: 'PATCH',
+                  body: {
+                    status: nextStatus,
+                    attempt_number: recoveredAttempt,
+                    claim_owner: null,
+                    claim_session_id: null,
+                    claim_expiry: null
+                  }
+                }
+              );
+              if (nextStatus === 'BLOCKED') blockedTasks.push(stuckId);
+            }
+            recoveredTasks += 1;
+            recoveredAny = true;
+          }
+        }
+        if (recoveredAny) {
+          continue;
+        }
+
         // Step C: Claim and execute next READY task
         const readyRes = await this.rest(
           params.accessToken,
@@ -488,30 +569,78 @@ export class EngineOrchestrator {
           }
 
           let curVer = Number(claim.task.version ?? 2);
-          for (const st of ['IN_PROGRESS', 'TESTING']) {
-            const p = await this.rest(
+          const patchInProgress = await this.rest(
+            params.accessToken,
+            `/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&owner_id=eq.${encodeURIComponent(params.userId)}&version=eq.${curVer}`,
+            {
+              method: 'PATCH',
+              prefer: 'return=representation',
+              body: { status: 'IN_PROGRESS', attempt_number: nextAttempt }
+            }
+          );
+          if (patchInProgress.ok && Array.isArray(patchInProgress.data) && patchInProgress.data[0]) {
+            curVer = Number((patchInProgress.data[0] as { version: number }).version);
+          }
+
+          const leaseRenewTimer = setInterval(() => {
+            const newExpiry = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+            void this.rest(
+              params.accessToken,
+              `/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+              { method: 'PATCH', body: { claim_expiry: newExpiry } }
+            ).catch(() => {});
+          }, 60_000);
+
+          aiCalls += 1;
+          executedTasks += 1;
+          let workOut: WorkerExecutionOutput;
+          try {
+            workOut = await params.adapters.runWorker({
+              userId: params.userId,
+              projectId: params.projectId,
+              task: claim.task,
+              workspacePath: params.workspacePath,
+              attemptNumber: nextAttempt
+            });
+          } catch (err) {
+            clearInterval(leaseRenewTimer);
+            const revertAttempt = Math.max(0, nextAttempt - 1);
+            const revertStatus =
+              revertAttempt >= this.maxCorrectionAttempts ? 'BLOCKED' : 'READY';
+            await this.rest(
               params.accessToken,
               `/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&owner_id=eq.${encodeURIComponent(params.userId)}&version=eq.${curVer}`,
               {
                 method: 'PATCH',
-                prefer: 'return=representation',
-                body: { status: st, attempt_number: nextAttempt }
+                body: {
+                  status: revertStatus,
+                  attempt_number: revertAttempt,
+                  claim_owner: null,
+                  claim_session_id: null,
+                  claim_expiry: null
+                }
               }
             );
-            if (p.ok && Array.isArray(p.data) && p.data[0]) {
-              curVer = Number((p.data[0] as { version: number }).version);
-            }
+            throw new DevBridgeDomainError(
+              'WORKER_FAILED',
+              err instanceof Error ? err.message : String(err)
+            );
+          } finally {
+            clearInterval(leaseRenewTimer);
           }
 
-          aiCalls += 1;
-          executedTasks += 1;
-          const workOut = await params.adapters.runWorker({
-            userId: params.userId,
-            projectId: params.projectId,
-            task: claim.task,
-            workspacePath: params.workspacePath,
-            attemptNumber: nextAttempt
-          });
+          const patchTesting = await this.rest(
+            params.accessToken,
+            `/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&owner_id=eq.${encodeURIComponent(params.userId)}&version=eq.${curVer}`,
+            {
+              method: 'PATCH',
+              prefer: 'return=representation',
+              body: { status: 'TESTING' }
+            }
+          );
+          if (patchTesting.ok && Array.isArray(patchTesting.data) && patchTesting.data[0]) {
+            curVer = Number((patchTesting.data[0] as { version: number }).version);
+          }
 
           await this.rest(
             params.accessToken,
@@ -544,7 +673,15 @@ export class EngineOrchestrator {
           await this.rest(
             params.accessToken,
             `/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&owner_id=eq.${encodeURIComponent(params.userId)}&version=eq.${curVer}`,
-            { method: 'PATCH', body: { status: targetTaskStatus } }
+            {
+              method: 'PATCH',
+              body: {
+                status: targetTaskStatus,
+                claim_owner: null,
+                claim_session_id: null,
+                claim_expiry: null
+              }
+            }
           );
 
           if (params.adapters.debitCredits && (workOut.creditsUsed ?? 0) > 0) {
@@ -587,6 +724,7 @@ export class EngineOrchestrator {
             plannedTasks,
             executedTasks,
             reviewedTasks,
+            recoveredTasks,
             completedProject: true,
             blockedTasks
           };
@@ -599,6 +737,7 @@ export class EngineOrchestrator {
           plannedTasks,
           executedTasks,
           reviewedTasks,
+          recoveredTasks,
           completedProject: false,
           blockedTasks
         };
@@ -611,6 +750,7 @@ export class EngineOrchestrator {
         plannedTasks,
         executedTasks,
         reviewedTasks,
+        recoveredTasks,
         completedProject: false,
         blockedTasks
       };

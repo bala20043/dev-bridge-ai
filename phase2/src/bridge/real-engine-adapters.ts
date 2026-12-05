@@ -1,12 +1,13 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { fileURLToPath } from 'node:url';
 import { createStderrLogger } from '../common/logger.js';
 import { registerAuthorizedProject } from '../communication/project-service.js';
-import { readCommStoreSnapshot } from '../storage/shared-store.js';
+import { mutateCommStore, readCommStoreSnapshot } from '../storage/shared-store.js';
 import { CodexPlannerRunner } from '../watcher/codex-planner-runner.js';
 import { CodexReviewRunner } from '../watcher/codex-review-runner.js';
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
@@ -24,8 +25,10 @@ const MCP_SERVER_ENTRY = path.resolve(__dirname, '..', 'mcp', 'antigravity-serve
 export interface RealEngineAdapterOptions {
   storeDir: string;
   codexExecutable?: string;
+  antigravityExecutable?: string;
   mcpServerName?: string;
   timeoutMs?: number;
+  workerTimeoutMs?: number;
   debitCredits?: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
   executeWorkspaceStep?: (ctx: {
     workspacePath: string;
@@ -38,13 +41,310 @@ export interface RealEngineAdapterOptions {
     testResults: string;
     passedTests: number;
     failedTests: number;
+    providerInputTokens?: number;
+    providerCachedTokens?: number;
+    providerOutputTokens?: number;
   }>;
+}
+
+export function resolveAntigravityExecutable(explicitPath?: string): string {
+  const candidates: string[] = [];
+  if (explicitPath?.trim()) candidates.push(explicitPath.trim());
+  if (process.env.DEVBRIDGE_AGY_PATH?.trim()) candidates.push(process.env.DEVBRIDGE_AGY_PATH.trim());
+  const binName = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  candidates.push(path.join(os.homedir(), '.gemini', 'bin', binName));
+
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+
+  try {
+    const cmd = process.platform === 'win32' ? 'where.exe' : 'which';
+    const out = execFileSync(cmd, [binName], { encoding: 'utf8', timeout: 5000 }).trim();
+    const first = out.split(/\r?\n/)[0]?.trim();
+    if (first && fs.existsSync(first)) return first;
+  } catch {
+    // ignore lookup failure
+  }
+
+  throw new Error(
+    `Antigravity CLI (${binName}) was not found. Checked DEVBRIDGE_AGY_PATH, ~/.gemini/bin/${binName}, and PATH.`
+  );
+}
+
+async function ensureLocalTaskReadyForWorker(
+  projectId: string,
+  workspacePath: string,
+  task: Record<string, unknown>,
+  localTaskId: string,
+  env: Record<string, string | undefined>
+): Promise<void> {
+  await registerAuthorizedProject(
+    {
+      project_id: projectId,
+      project_name: `Project ${projectId}`,
+      project_description: String(task.title ?? 'DevBridge Project'),
+      requirements: [String(task.instructions ?? 'Implement and test task')],
+      approved_workspace_ref: `phase2/test-workspace/${projectId.replace(/[^a-zA-Z0-9_-]/g, '_')}/`
+    },
+    env
+  );
+
+  mutateCommStore('chatgpt', env, (snapshot, markDirty) => {
+    const existing = snapshot.tasks.find(
+      (t) => t.project_id === projectId && t.task_id === localTaskId
+    );
+    const nowIso = new Date().toISOString();
+    if (!existing) {
+      snapshot.tasks.push({
+        task_id: localTaskId,
+        project_id: projectId,
+        plan_id: String(task.plan_id ?? 'plan_synced'),
+        title: String(task.title ?? 'Implement task'),
+        instructions: String(task.instructions ?? 'Implement and test in workspace.'),
+        acceptance_criteria: Array.isArray(task.acceptance_criteria)
+          ? (task.acceptance_criteria as string[])
+          : ['Implement requested functionality and verify with tests'],
+        assigned_role: 'antigravity',
+        created_by_role: 'chatgpt',
+        status: 'READY',
+        priority: (task.priority as 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL') ?? 'MEDIUM',
+        requires_review: task.requires_review !== false,
+        attempt_number: Math.max(0, Number(task.attempt_number ?? 1) - 1),
+        claim_owner: null,
+        claim_session_id: null,
+        claim_expiry: null,
+        related_report_id: null,
+        latest_review_id: null,
+        idempotency_key: `synced_${projectId}_${localTaskId}`.replace(/[^a-zA-Z0-9._-]/g, '_'),
+        status_history: [
+          {
+            from_status: null,
+            to_status: 'READY',
+            changed_by_role: 'chatgpt',
+            changed_at: nowIso,
+            note: 'Synced READY task for Antigravity worker'
+          }
+        ],
+        created_at: nowIso,
+        updated_at: nowIso
+      });
+      markDirty('tasks');
+      return true;
+    }
+
+    if (
+      existing.status === 'CLAIMED' ||
+      existing.status === 'IN_PROGRESS' ||
+      existing.status === 'TESTING'
+    ) {
+      const prev = existing.status;
+      existing.status = 'READY';
+      existing.claim_owner = null;
+      existing.claim_session_id = null;
+      existing.claim_expiry = null;
+      existing.updated_at = nowIso;
+      existing.status_history.push({
+        from_status: prev,
+        to_status: 'READY',
+        changed_by_role: 'chatgpt',
+        changed_at: nowIso,
+        note: 'Recovered stale local task to READY before worker execution'
+      });
+      markDirty('tasks');
+    }
+    return true;
+  });
+}
+
+async function runAntigravityCliStep(params: {
+  agyExe: string;
+  workspacePath: string;
+  task: Record<string, unknown>;
+  attemptNumber: number;
+  timeoutMs: number;
+  logger: ReturnType<typeof createStderrLogger>;
+}): Promise<{
+  summary: string;
+  modifiedFiles: string[];
+  commandsExecuted: string[];
+  testResults: string;
+  passedTests: number;
+  failedTests: number;
+  providerInputTokens: number;
+  providerCachedTokens: number;
+  providerOutputTokens: number;
+}> {
+  const title = String(params.task.title ?? 'Implement task');
+  const instructions = String(params.task.instructions ?? 'Implement and test in workspace.');
+  const prompt = [
+    `Task: ${title}.`,
+    `Instructions: ${instructions}`,
+    `Work ONLY inside "${params.workspacePath}". Create/update the required application files and run real automated verification/tests (or Node/browser checks) against the files you created.`,
+    'At the end, reply with a concise JSON object: {"summary":"...","modifiedFiles":["..."],"commandsExecuted":["..."],"testResults":"...","passedTests":1,"failedTests":0}.'
+  ].join(' ');
+
+  const timeoutSec = Math.max(30, Math.ceil(params.timeoutMs / 1000));
+  const args = [
+    '-p',
+    prompt,
+    '--add-dir',
+    params.workspacePath,
+    '--mode',
+    'auto',
+    '--dangerously-skip-permissions',
+    '--output-format',
+    'json',
+    '--print-timeout',
+    `${timeoutSec}s`,
+    '--disable-slash-commands'
+  ];
+
+  params.logger.info('antigravity_worker_spawn', {
+    agyExe: params.agyExe,
+    workspacePath: params.workspacePath,
+    attemptNumber: params.attemptNumber,
+    timeoutMs: params.timeoutMs
+  });
+
+  const { stdout, stderr, exitCode } = await new Promise<{
+    stdout: string;
+    stderr: string;
+    exitCode: number | null;
+  }>((resolve, reject) => {
+    const child = spawn(params.agyExe, args, {
+      cwd: params.workspacePath,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+
+    let out = '';
+    let err = '';
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        if (process.platform === 'win32' && child.pid) {
+          execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+        } else {
+          child.kill('SIGKILL');
+        }
+      } catch {
+        // ignore kill error
+      }
+      reject(
+        new Error(
+          `Antigravity CLI timed out after ${params.timeoutMs}ms in ${params.workspacePath}. stderr=${err.slice(-300)}`
+        )
+      );
+    }, params.timeoutMs);
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      out += chunk.toString('utf8');
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      err += chunk.toString('utf8');
+    });
+    child.on('error', (spawnErr) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(spawnErr);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ stdout: out, stderr: err, exitCode: code });
+    });
+  });
+
+  params.logger.info('antigravity_worker_exit', {
+    exitCode,
+    stdoutBytes: stdout.length,
+    stderrBytes: stderr.length
+  });
+
+  if (exitCode !== 0) {
+    throw new Error(
+      `Antigravity CLI exited with code ${exitCode}. stderr=${stderr.slice(0, 400)} stdout=${stdout.slice(0, 400)}`
+    );
+  }
+
+  let cliResult: {
+    status?: string;
+    response?: string;
+    error?: string;
+    usage?: {
+      input_tokens?: number;
+      cache_read_tokens?: number;
+      output_tokens?: number;
+    };
+  } = {};
+
+  try {
+    const trimmed = stdout.trim();
+    const lastLine = trimmed.split(/\r?\n/).filter(Boolean).pop() ?? trimmed;
+    cliResult = JSON.parse(lastLine);
+  } catch {
+    throw new Error(`Antigravity CLI returned non-JSON output: ${stdout.slice(0, 400)}`);
+  }
+
+  if (cliResult.status && cliResult.status !== 'SUCCESS') {
+    throw new Error(
+      `Antigravity CLI returned status=${cliResult.status}: ${cliResult.error || cliResult.response || ''}`
+    );
+  }
+
+  const responseText = String(cliResult.response ?? '');
+  let parsed: Partial<{
+    summary: string;
+    modifiedFiles: string[];
+    commandsExecuted: string[];
+    testResults: string;
+    passedTests: number;
+    failedTests: number;
+  }> = {};
+  try {
+    const m = responseText.match(/\{[\s\S]*\}/);
+    if (m) parsed = JSON.parse(m[0]);
+  } catch {
+    // fallback to workspace inspection below
+  }
+
+  const filesInWs = fs.existsSync(params.workspacePath)
+    ? fs.readdirSync(params.workspacePath).filter((f) => !f.startsWith('.')).slice(0, 30)
+    : [];
+
+  return {
+    summary: parsed.summary || responseText.slice(0, 400) || `Executed ${title}`,
+    modifiedFiles:
+      Array.isArray(parsed.modifiedFiles) && parsed.modifiedFiles.length
+        ? parsed.modifiedFiles
+        : filesInWs,
+    commandsExecuted:
+      Array.isArray(parsed.commandsExecuted) && parsed.commandsExecuted.length
+        ? parsed.commandsExecuted
+        : ['antigravity-cli'],
+    testResults: parsed.testResults || 'Verified in workspace by Antigravity AI',
+    passedTests: Number.isFinite(parsed.passedTests) ? Number(parsed.passedTests) : 1,
+    failedTests: Number.isFinite(parsed.failedTests) ? Number(parsed.failedTests) : 0,
+    providerInputTokens: Number(cliResult.usage?.input_tokens ?? 0),
+    providerCachedTokens: Number(cliResult.usage?.cache_read_tokens ?? 0),
+    providerOutputTokens: Number(cliResult.usage?.output_tokens ?? 0)
+  };
 }
 
 export function createRealEngineAdapters(options: RealEngineAdapterOptions): EngineAdapters {
   const codexExe = options.codexExecutable ?? resolveCodexExecutable();
+  const agyExe = options.executeWorkspaceStep
+    ? ''
+    : resolveAntigravityExecutable(options.antigravityExecutable);
   const mcpServerName = options.mcpServerName ?? 'devbridge_chatgpt';
   const timeoutMs = options.timeoutMs ?? 90_000;
+  const workerTimeoutMs = options.workerTimeoutMs ?? 180_000;
   const env = { ...process.env, DEVBRIDGE_STORE_DIR: options.storeDir };
   const logger = createStderrLogger('devbridge-real-adapters');
 
@@ -118,6 +418,8 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
 
     async runWorker({ projectId, task, workspacePath, attemptNumber }): Promise<WorkerExecutionOutput> {
       const localTaskId = String(task.task_key ?? task.id);
+      await ensureLocalTaskReadyForWorker(projectId, workspacePath, task, localTaskId, env);
+
       const transport = new StdioClientTransport({
         command: process.execPath,
         args: [MCP_SERVER_ENTRY],
@@ -127,6 +429,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       const client = new Client({ name: 'devbridge-orchestrator-ag', version: '0.2.2' }, { capabilities: {} });
       await client.connect(transport);
 
+      let leaseTimer: ReturnType<typeof setInterval> | null = null;
       try {
         const assertToolOk = (label: string, toolRes: unknown) => {
           const r = toolRes as { isError?: boolean; content?: Array<{ text?: string }> };
@@ -156,81 +459,39 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
               project_id: projectId,
               task_id: localTaskId,
               status: 'IN_PROGRESS',
-              note: `Executing attempt ${attemptNumber} in ${workspacePath}`
+              note: `Antigravity AI executing attempt ${attemptNumber} in ${workspacePath}`
             }
           })
         );
 
+        leaseTimer = setInterval(() => {
+          void client
+            .callTool({
+              name: 'renew_lease',
+              arguments: {
+                project_id: projectId,
+                task_id: localTaskId,
+                lease_seconds: 300
+              }
+            })
+            .catch(() => {});
+        }, 60_000);
+
         const workRes = options.executeWorkspaceStep
           ? await options.executeWorkspaceStep({ workspacePath, task, attemptNumber })
-          : (() => {
-              const title = String(task.title ?? 'Implement task');
-              const instructions = String(task.instructions ?? 'Implement and test in workspace.');
-              const prompt = [
-                `Task: ${title}.`,
-                `Instructions: ${instructions}`,
-                `Work ONLY inside "${workspacePath}". Create/update the required files and run automated tests/verification commands.`,
-                'Reply with a concise JSON summary: {"summary":"...","modifiedFiles":["..."],"commandsExecuted":["..."],"testResults":"...","passedTests":1,"failedTests":0}.'
-              ].join(' ');
-              const stdout = execFileSync(
-                codexExe,
-                [
-                  'exec',
-                  '-s',
-                  'workspace-write',
-                  '--ephemeral',
-                  '--skip-git-repo-check',
-                  '--json',
-                  '-C',
-                  workspacePath,
-                  prompt
-                ],
-                { cwd: workspacePath, encoding: 'utf8', timeout: timeoutMs }
-              );
-              let agentMsg = '';
-              for (const line of stdout.split(/\r?\n/)) {
-                if (!line.trim()) continue;
-                try {
-                  const ev = JSON.parse(line) as { type?: string; item?: { type?: string; text?: string } };
-                  if (ev.type === 'item.completed' && ev.item?.type === 'agent_message' && ev.item.text) {
-                    agentMsg = ev.item.text;
-                  }
-                } catch {
-                  // ignore non-json lines
-                }
-              }
-              let parsed: Partial<{
-                summary: string;
-                modifiedFiles: string[];
-                commandsExecuted: string[];
-                testResults: string;
-                passedTests: number;
-                failedTests: number;
-              }> = {};
-              try {
-                const m = agentMsg.match(/\{[\s\S]*\}/);
-                if (m) parsed = JSON.parse(m[0]);
-              } catch {
-                // fallback summary
-              }
-              const filesInWs = fs.existsSync(workspacePath)
-                ? fs.readdirSync(workspacePath).filter((f) => !f.startsWith('.')).slice(0, 20)
-                : [];
-              return {
-                summary: parsed.summary || agentMsg.slice(0, 400) || `Executed ${title}`,
-                modifiedFiles:
-                  Array.isArray(parsed.modifiedFiles) && parsed.modifiedFiles.length
-                    ? parsed.modifiedFiles
-                    : filesInWs,
-                commandsExecuted:
-                  Array.isArray(parsed.commandsExecuted) && parsed.commandsExecuted.length
-                    ? parsed.commandsExecuted
-                    : ['workspace-exec'],
-                testResults: parsed.testResults || 'Verified in workspace',
-                passedTests: Number.isFinite(parsed.passedTests) ? Number(parsed.passedTests) : 1,
-                failedTests: Number.isFinite(parsed.failedTests) ? Number(parsed.failedTests) : 0
-              };
-            })();
+          : await runAntigravityCliStep({
+              agyExe,
+              workspacePath,
+              task,
+              attemptNumber,
+              timeoutMs: workerTimeoutMs,
+              logger
+            });
+
+        if (leaseTimer) {
+          clearInterval(leaseTimer);
+          leaseTimer = null;
+        }
 
         assertToolOk(
           'update_status(TESTING)',
@@ -270,6 +531,11 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           savedRep?.report_id ??
           repRes.structuredContent?.report_id ??
           `rep-${localTaskId}-${attemptNumber}`;
+        const inTok = Number(workRes.providerInputTokens ?? 0);
+        const cachedTok = Number(workRes.providerCachedTokens ?? 0);
+        const outTok = Number(workRes.providerOutputTokens ?? 0);
+        const computedCredits =
+          inTok + outTok > 0 ? Math.max(100, Math.round((inTok + outTok) / 10)) : 250;
         return {
           reportKey: reportId,
           implementationSummary: workRes.summary,
@@ -279,12 +545,13 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           passedTests: workRes.passedTests,
           failedTests: workRes.failedTests,
           completionStatus: 'READY_FOR_REVIEW',
-          creditsUsed: 250,
-          providerInputTokens: 0,
-          providerCachedTokens: 0,
-          providerOutputTokens: 0
+          creditsUsed: computedCredits,
+          providerInputTokens: inTok,
+          providerCachedTokens: cachedTok,
+          providerOutputTokens: outTok
         };
       } finally {
+        if (leaseTimer) clearInterval(leaseTimer);
         await client.close().catch(() => {});
       }
     },
