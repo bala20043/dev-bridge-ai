@@ -108,21 +108,21 @@ export class CodexPlannerRunner {
       const taskKey = `task_${event.request_id}`;
       const prompt = isPartialPlanRecovery
         ? [
-            `Recover partial plan for DevBridge project_id="${event.project_id}": plan_id="${existingPlanId}" already exists with 0 tasks.`,
+            `Recover partial plan for project_id="${event.project_id}" (plan_id="${existingPlanId}", 0 tasks).`,
             event.goal_summary ? `Goal: ${event.goal_summary}` : '',
-            `Use ONLY ${this.mcpServerName} tools: call get_project(project_id="${event.project_id}") then create_task(project_id="${event.project_id}", plan_id="${existingPlanId}", title, instructions, acceptance_criteria, priority="HIGH", initial_status="READY", idempotency_key="${taskKey}").`,
-            'Do NOT call submit_plan. Do not run shell commands or use other MCP servers, and reply with a 1-line JSON summary of plan_id, task_id, and status.'
+            `Call get_project(project_id="${event.project_id}") then create_task(project_id="${event.project_id}", plan_id="${existingPlanId}", title, instructions, acceptance_criteria, priority="HIGH", initial_status="READY", idempotency_key="${taskKey}").`,
+            'Do NOT call submit_plan or shell tools. Reply with 1-line JSON.'
           ]
             .filter(Boolean)
             .join(' ')
         : [
-            `Plan 1 initial READY task for project_id="${event.project_id}".`,
+            `Plan project_id="${event.project_id}" with minimal concise tasks.`,
             event.goal_summary ? `Goal: ${event.goal_summary}` : '',
-            `Use ONLY ${this.mcpServerName} tools in order:`,
+            `Call ${this.mcpServerName} tools in order:`,
             `1) get_project(project_id="${event.project_id}")`,
             `2) submit_plan(project_id="${event.project_id}", title, summary, steps, acceptance_criteria, idempotency_key="${planKey}")`,
-            `3) create_task(project_id="${event.project_id}", plan_id=<returned plan_id>, title, instructions, acceptance_criteria, priority="HIGH", initial_status="READY", idempotency_key="${taskKey}")`,
-            'No shell commands. Reply with 1-line JSON.'
+            `3) create_task(project_id="${event.project_id}", plan_id=<returned>, title, instructions, acceptance_criteria, priority="HIGH", initial_status="READY", idempotency_key="${taskKey}" plus concise independent subtasks when modules are disjoint).`,
+            'Specify exact test commands in acceptance_criteria. No shell tools. Reply ONLY with 1-line JSON.'
           ]
             .filter(Boolean)
             .join(' ');

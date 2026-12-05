@@ -252,12 +252,25 @@
         const testSummary = latestRep
           ? `${latestRep.passedTests} passed, ${latestRep.failedTests} failed${latestRep.testResults ? ` — ${latestRep.testResults}` : ''}`
           : 'Not reported yet';
+        const depList = [];
+        if (Array.isArray(t.depends_on)) {
+          depList.push(...t.depends_on.map((d) => String(d).trim()).filter(Boolean));
+        }
+        if (Array.isArray(t.acceptance_criteria)) {
+          for (const entry of t.acceptance_criteria) {
+            const m = /^\[devbridge:deps=([^\]]+)\]$/i.exec(String(entry || '').trim());
+            if (m) {
+              depList.push(...m[1].split(',').map((d) => d.trim()).filter(Boolean));
+            }
+          }
+        }
         return {
           id: t.id,
           taskKey: t.task_key,
           projectId: t.project_id,
           title: t.title,
           description: t.instructions || '',
+          dependencies: depList.length ? Array.from(new Set(depList)).join(', ') : '',
           status: mapDbTaskStatusToUi(t.status),
           dbStatus: t.status,
           version: Number(t.version || 1),
@@ -273,12 +286,16 @@
         };
       });
 
+      const memoryByProject = {};
       const uiProjects = projRes.data.map((p) => {
         const pTasks = uiTasks.filter((t) => t.projectId === p.id);
         const pReports = uiReports.filter((r) => r.projectId === p.id);
         const pReviews = rawReviews.filter((rv) => rv.project_id === p.id);
         const pPlans = rawPlans.filter((pl) => pl.project_id === p.id);
         const completed = pTasks.filter((t) => t.status === 'Completed').length;
+        const activeWorkersCount = pTasks.filter((t) =>
+          ['CLAIMED', 'IN_PROGRESS', 'TESTING'].includes(String(t.dbStatus || ''))
+        ).length;
         const progress = pTasks.length ? Math.round((completed / pTasks.length) * 100) : 0;
         const reqList = Array.isArray(p.requirements) ? p.requirements : [];
         const effectiveSeconds = computeEffectiveElapsedSeconds(p);
@@ -288,7 +305,7 @@
           /EXECUTION_BLOCKED|WORKER_FAILED|BUDGET_AUTO_PAUSE/i.test(String(ev.event_type || ''))
         );
         const latestRecoveryEv = pEvents.find((ev) =>
-          /PROJECT_COMPLETED|REVIEW_SUBMITTED|PROJECT_RESUME|PROJECT_START/i.test(String(ev.event_type || ''))
+          /PROJECT_COMPLETED|FINAL_DELIVERY_REPORT|REVIEW_SUBMITTED|PROJECT_RESUME|PROJECT_START/i.test(String(ev.event_type || ''))
         );
         const errMoreRecent =
           Boolean(latestErrEv) &&
@@ -300,6 +317,43 @@
           p.status !== 'COMPLETED' && (p.status === 'PAUSED' || hasFailedOrBlockedTask) && errMoreRecent
             ? latestErrEv.summary || (latestErrEv.metadata && latestErrEv.metadata.errorMessage) || null
             : null;
+        const deliveryEv = pEvents.find((ev) => String(ev.event_type || '') === 'FINAL_DELIVERY_REPORT');
+        const deliveryReport = deliveryEv && deliveryEv.metadata && typeof deliveryEv.metadata === 'object'
+          ? deliveryEv.metadata
+          : null;
+        const milestones = {
+          planReady: pPlans.length > 0 || pTasks.length > 0,
+          codeExecuted: pTasks.some((t) => Number(t.attemptNumber || 0) > 0) || pReports.length > 0,
+          testsReported: pReports.some((r) => (r.passedTests + r.failedTests) > 0),
+          reviewAccepted: pReviews.some((rv) => rv.review_decision === 'ACCEPTED'),
+          deliveryComplete: p.status === 'COMPLETED' && pTasks.length > 0 && completed === pTasks.length
+        };
+
+        const latestPlan = pPlans[0] || null;
+        const latestReport = pReports[0] || null;
+        const latestReview = pReviews[0] || null;
+        memoryByProject[p.id] = {
+          originalRequirements: `${p.description || ''}${reqList.length ? `\n\nRequired features: ${reqList.join(', ')}` : ''}`.trim() || 'No requirements stored.',
+          architectureDecisions: latestPlan ? `${latestPlan.title}: ${latestPlan.summary || ''}` : 'Awaiting Codex planner.',
+          selectedTechnologies: 'Detected via local workspace inspection',
+          completedWork: completed
+            ? pTasks.filter((t) => t.status === 'Completed').map((t) => t.title).join(', ')
+            : 'No completed tasks yet.',
+          pendingWork: pTasks.filter((t) => t.status !== 'Completed' && t.status !== 'Cancelled').length
+            ? pTasks.filter((t) => t.status !== 'Completed' && t.status !== 'Cancelled').map((t) => `${t.title} (${t.status})`).join(', ')
+            : pTasks.length
+              ? 'All tasks completed.'
+              : 'Planning pending.',
+          importantDecisions: `Workspace: ${p.approved_workspace_ref || 'Not set'} · Target: ${targetMins > 0 ? `${targetMins} min` : 'Let AI recommend'}`,
+          knownProblems: lastBlockingError || (hasFailedOrBlockedTask ? 'Blocked/Failed task requires attention.' : 'None.'),
+          testingSummaries: latestReport
+            ? `${latestReport.passedTests} passed, ${latestReport.failedTests} failed — ${latestReport.testEvidence}`
+            : 'Not reported yet.',
+          previousReviewSummaries: latestReview
+            ? `${latestReview.review_decision}: ${latestReview.review_summary || ''}`
+            : 'No reviews yet.'
+        };
+
         return {
           id: p.id,
           projectKey: p.project_key,
@@ -318,6 +372,9 @@
           progress,
           completedTasks: completed,
           totalTasks: pTasks.length,
+          activeWorkersCount,
+          milestones,
+          deliveryReport,
           elapsedMinutes: Math.floor(effectiveSeconds / 60),
           elapsedSeconds: effectiveSeconds,
           lastStartedAt: p.last_started_at || null,
@@ -382,6 +439,7 @@
         draft.reports = uiReports;
         draft.activities = uiActivities;
         draft.approvals = uiApprovals;
+        draft.memoryByProject = Object.assign({}, draft.memoryByProject || {}, memoryByProject);
         draft.syncStatus = {
           stale: false,
           lastError: null,
@@ -748,6 +806,32 @@
       }
 
       if (action === 'pause') {
+        if (pairing && pairing.userId === session.userId) {
+          const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
+          const nonce =
+            global.crypto && typeof global.crypto.randomUUID === 'function'
+              ? global.crypto.randomUUID()
+              : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          try {
+            const bridgePause = await global.fetch(`${bridgeUrl}/v1/project/lifecycle`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${session.accessToken}`,
+                'Content-Type': 'application/json',
+                'X-DevBridge-Pairing': pairing.pairingToken,
+                'X-DevBridge-Nonce': nonce,
+                'X-DevBridge-Timestamp': String(Date.now())
+              },
+              body: JSON.stringify({ projectId, action: 'pause' })
+            });
+            if (bridgePause.ok) {
+              await this.syncFromSupabase();
+              return { ok: true };
+            }
+          } catch {
+            // Fall through to Supabase direct PATCH if bridge is offline
+          }
+        }
         const s = DevBridge.State.get();
         const prj = s.projects.find((p) => p.id === projectId);
         const versionFilter = prj && typeof prj.version === 'number' ? `&version=eq.${prj.version}` : '';

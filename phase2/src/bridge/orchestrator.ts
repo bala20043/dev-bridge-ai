@@ -9,6 +9,25 @@ import { isProjectBudgetExceeded } from './elapsed-time.js';
 export const DEFAULT_MAX_CORRECTION_ATTEMPTS = 2;
 export const DEFAULT_MAX_AI_CALLS_PER_CYCLE = 6;
 export const DEFAULT_MAX_TOKENS_PER_CYCLE = 120_000;
+export const DEFAULT_MAX_PARALLEL_WORKERS = 2;
+export const STALE_PLANNING_MS = 120_000;
+
+export interface FinalDeliveryReportSummary {
+  projectId: string;
+  projectName: string;
+  status: 'COMPLETED';
+  completedAt: string;
+  completedTasks: number;
+  totalTasks: number;
+  passedTests: number;
+  failedTests: number;
+  modifiedFiles: string[];
+  commandsExecuted: string[];
+  acceptedReviews: number;
+  reviewSummaries: string[];
+  elapsedSeconds: number;
+  creditsUsed: number;
+}
 
 export interface CreditDebitInput {
   userId: string;
@@ -33,6 +52,9 @@ export interface PlannerOutput {
     instructions: string;
     priority?: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
     requiresReview?: boolean;
+    dependsOn?: string[];
+    targetFiles?: string[];
+    parallelSafe?: boolean;
   }>;
   creditsUsed?: number;
   providerInputTokens?: number;
@@ -134,10 +156,14 @@ export interface OrchestrationCycleResult {
   executedTasks: number;
   reviewedTasks: number;
   recoveredTasks?: number;
+  parallelBatches?: number;
+  verificationOnlyRecoveries?: number;
   completedProject: boolean;
+  hasMoreRunnableWork?: boolean;
   pausedReason?: string;
   error?: string;
   blockedTasks: string[];
+  deliveryReport?: FinalDeliveryReportSummary;
 }
 
 export interface OrchestratorOptions {
@@ -147,8 +173,177 @@ export interface OrchestratorOptions {
   maxCorrectionAttempts?: number;
   maxAiCallsPerCycle?: number;
   maxTokensPerCycle?: number;
+  maxParallelWorkers?: number;
   autoRetryOnFailure?: boolean;
   env?: Record<string, string | undefined>;
+}
+
+const PRIORITY_WEIGHT: Record<string, number> = {
+  CRITICAL: 4,
+  HIGH: 3,
+  MEDIUM: 2,
+  LOW: 1
+};
+
+export interface TaskSchedulingMeta {
+  dependsOn: string[];
+  targetFiles: string[];
+  parallelSafe: boolean;
+}
+
+/**
+ * Extracts dependency keys and disjoint file hints from task fields or structured acceptance_criteria tags.
+ */
+export function extractTaskSchedulingMeta(task: Record<string, unknown>): TaskSchedulingMeta {
+  const deps = new Set<string>();
+  const files = new Set<string>();
+  let parallelSafe = task.parallelSafe === true || task.parallel_safe === true;
+
+  const pushCsv = (raw: string, out: Set<string>) => {
+    for (const part of raw.split(',')) {
+      const cleaned = part.trim();
+      if (cleaned) out.add(cleaned);
+    }
+  };
+
+  for (const candidate of [task.depends_on, task.dependsOn]) {
+    if (Array.isArray(candidate)) {
+      for (const item of candidate) {
+        const s = String(item ?? '').trim();
+        if (s) deps.add(s);
+      }
+    } else if (typeof candidate === 'string' && candidate.trim()) {
+      pushCsv(candidate, deps);
+    }
+  }
+
+  for (const candidate of [task.target_files, task.targetFiles]) {
+    if (Array.isArray(candidate)) {
+      for (const item of candidate) {
+        const s = String(item ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+        if (s) files.add(s);
+      }
+    }
+  }
+
+  if (Array.isArray(task.acceptance_criteria)) {
+    for (const entry of task.acceptance_criteria) {
+      const str = String(entry ?? '').trim();
+      const depMatch = /^\[devbridge:deps=([^\]]+)\]$/i.exec(str);
+      if (depMatch) {
+        pushCsv(depMatch[1], deps);
+      }
+      const fileMatch = /^\[devbridge:files=([^\]]+)\]$/i.exec(str);
+      if (fileMatch) {
+        for (const p of fileMatch[1].split(',')) {
+          const norm = p.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+          if (norm) files.add(norm);
+        }
+      }
+      if (/^\[devbridge:parallel=true\]$/i.test(str)) {
+        parallelSafe = true;
+      }
+    }
+  }
+
+  return {
+    dependsOn: Array.from(deps),
+    targetFiles: Array.from(files),
+    parallelSafe
+  };
+}
+
+/**
+ * Selects dependency-satisfied READY tasks that can safely execute concurrently without overlapping targetFiles.
+ */
+export function selectRunnableTaskBatch(
+  allTasks: readonly Record<string, unknown>[],
+  maxBatchSize: number
+): {
+  batch: Record<string, unknown>[];
+  waitingOnDependencies: Record<string, unknown>[];
+  deadlockedTasks: Record<string, unknown>[];
+} {
+  const completedKeys = new Set<string>();
+  const terminalFailedKeys = new Set<string>();
+  const allKeys = new Set<string>();
+
+  for (const t of allTasks) {
+    const id = String(t.id ?? '');
+    const key = String(t.task_key ?? '');
+    const status = String(t.status ?? '');
+    if (id) allKeys.add(id);
+    if (key) allKeys.add(key);
+    if (status === 'COMPLETED') {
+      if (id) completedKeys.add(id);
+      if (key) completedKeys.add(key);
+    } else if (status === 'FAILED' || status === 'BLOCKED' || status === 'CANCELLED') {
+      if (id) terminalFailedKeys.add(id);
+      if (key) terminalFailedKeys.add(key);
+    }
+  }
+
+  const readyTasks = allTasks
+    .filter((t) => String(t.status ?? '') === 'READY')
+    .sort((a, b) => {
+      const pw = (PRIORITY_WEIGHT[String(b.priority ?? 'MEDIUM')] ?? 2) -
+        (PRIORITY_WEIGHT[String(a.priority ?? 'MEDIUM')] ?? 2);
+      if (pw !== 0) return pw;
+      return Date.parse(String(a.created_at ?? 0)) - Date.parse(String(b.created_at ?? 0));
+    });
+
+  const eligible: Array<{ task: Record<string, unknown>; meta: TaskSchedulingMeta }> = [];
+  const waitingOnDependencies: Record<string, unknown>[] = [];
+  const deadlockedTasks: Record<string, unknown>[] = [];
+
+  for (const t of readyTasks) {
+    const meta = extractTaskSchedulingMeta(t);
+    const unmet = meta.dependsOn.filter((dep) => !completedKeys.has(dep));
+    if (unmet.length === 0) {
+      eligible.push({ task: t, meta });
+    } else if (unmet.some((dep) => terminalFailedKeys.has(dep) || !allKeys.has(dep))) {
+      deadlockedTasks.push(t);
+    } else {
+      waitingOnDependencies.push(t);
+    }
+  }
+
+  if (eligible.length === 0 || maxBatchSize <= 1) {
+    return {
+      batch: eligible.slice(0, Math.max(0, maxBatchSize)).map((e) => e.task),
+      waitingOnDependencies,
+      deadlockedTasks
+    };
+  }
+
+  const chosen: Record<string, unknown>[] = [];
+  const claimedFiles = new Set<string>();
+  let batchHasUnscopedTask = false;
+
+  for (const candidate of eligible) {
+    if (chosen.length >= maxBatchSize) break;
+    const files = candidate.meta.targetFiles;
+    if (chosen.length === 0) {
+      chosen.push(candidate.task);
+      for (const f of files) claimedFiles.add(f);
+      if (files.length === 0 && !candidate.meta.parallelSafe) {
+        batchHasUnscopedTask = true;
+      }
+      continue;
+    }
+
+    // Only co-schedule additional tasks when targetFiles are known & disjoint (or explicitly parallelSafe).
+    if (batchHasUnscopedTask || (files.length === 0 && !candidate.meta.parallelSafe)) {
+      continue;
+    }
+    const overlaps = files.some((f) => claimedFiles.has(f));
+    if (overlaps) continue;
+
+    chosen.push(candidate.task);
+    for (const f of files) claimedFiles.add(f);
+  }
+
+  return { batch: chosen, waitingOnDependencies, deadlockedTasks };
 }
 
 export class EngineOrchestrator {
@@ -158,9 +353,11 @@ export class EngineOrchestrator {
   private readonly maxCorrectionAttempts: number;
   private readonly maxAiCallsPerCycle: number;
   private readonly maxTokensPerCycle: number;
+  private readonly maxParallelWorkers: number;
   private readonly autoRetryOnFailure: boolean;
   private readonly env: Record<string, string | undefined>;
   private readonly activeCycles = new Set<string>();
+  private readonly activeTaskIdsByProject = new Map<string, Set<string>>();
 
   public constructor(options: OrchestratorOptions = {}) {
     this.supabaseUrl = (options.supabaseUrl ?? DEFAULT_SUPABASE_URL).replace(/\/+$/, '');
@@ -177,12 +374,16 @@ export class EngineOrchestrator {
       Math.max(1, options.maxCorrectionAttempts ?? DEFAULT_MAX_CORRECTION_ATTEMPTS)
     );
     this.maxAiCallsPerCycle = Math.min(
-      10,
+      20,
       Math.max(1, options.maxAiCallsPerCycle ?? DEFAULT_MAX_AI_CALLS_PER_CYCLE)
     );
     this.maxTokensPerCycle = Math.max(
       1000,
       options.maxTokensPerCycle ?? DEFAULT_MAX_TOKENS_PER_CYCLE
+    );
+    this.maxParallelWorkers = Math.min(
+      4,
+      Math.max(1, options.maxParallelWorkers ?? DEFAULT_MAX_PARALLEL_WORKERS)
     );
     this.autoRetryOnFailure = options.autoRetryOnFailure ?? false;
     this.env = options.env ?? process.env;
@@ -335,6 +536,27 @@ export class EngineOrchestrator {
     return this.activeCycles.has(`${userId}:${projectId}`);
   }
 
+  public getActiveTaskIds(userId: string, projectId: string): string[] {
+    const set = this.activeTaskIdsByProject.get(`${userId}:${projectId}`);
+    return set ? Array.from(set) : [];
+  }
+
+  private setTaskActive(lockKey: string, taskId: string, active: boolean): void {
+    let set = this.activeTaskIdsByProject.get(lockKey);
+    if (active) {
+      if (!set) {
+        set = new Set();
+        this.activeTaskIdsByProject.set(lockKey, set);
+      }
+      set.add(taskId);
+    } else if (set) {
+      set.delete(taskId);
+      if (set.size === 0) {
+        this.activeTaskIdsByProject.delete(lockKey);
+      }
+    }
+  }
+
   private async pauseProjectOnBlockingFailure(
     accessToken: string,
     userId: string,
@@ -370,6 +592,636 @@ export class EngineOrchestrator {
     return isProjectBudgetExceeded(project);
   }
 
+  private async chargeStageCredits(params: {
+    accessToken: string;
+    userId: string;
+    projectId: string;
+    taskId: string | null;
+    creditsUsed?: number;
+    idempotencyKey: string;
+    source: 'codex_exec' | 'antigravity_run';
+    providerName: string;
+    inputTokens?: number;
+    cachedTokens?: number;
+    outputTokens?: number;
+    debitCreditsFn: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
+  }): Promise<{ ok: boolean }> {
+    if ((params.creditsUsed ?? 0) <= 0) {
+      return { ok: true };
+    }
+    const debitRes = await params.debitCreditsFn({
+      userId: params.userId,
+      projectId: params.projectId,
+      taskId: params.taskId,
+      credits: params.creditsUsed!,
+      idempotencyKey: params.idempotencyKey,
+      source: params.source,
+      providerName: params.providerName,
+      inputTokens: params.inputTokens ?? 0,
+      cachedTokens: params.cachedTokens ?? 0,
+      outputTokens: params.outputTokens ?? 0
+    });
+    if (!debitRes.ok) {
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        'Insufficient DevBridge credits remaining.',
+        params.taskId
+      );
+      return { ok: false };
+    }
+    return { ok: true };
+  }
+
+  private async buildAndPersistDeliveryReport(params: {
+    accessToken: string;
+    userId: string;
+    projectId: string;
+    project: Record<string, unknown>;
+    allTasks: readonly Record<string, unknown>[];
+  }): Promise<FinalDeliveryReportSummary> {
+    const completedAt = new Date().toISOString();
+    const [repRes, revRes, ledRes] = await Promise.all([
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reports?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=submitted_at.desc`
+      ).catch(() => ({ ok: false, data: [] })),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reviews?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=created_at.desc`
+      ).catch(() => ({ ok: false, data: [] })),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/token_ledger?project_id=eq.${encodeURIComponent(params.projectId)}&user_id=eq.${encodeURIComponent(params.userId)}&select=delta_tokens`
+      ).catch(() => ({ ok: false, data: [] }))
+    ]);
+
+    const reports = Array.isArray(repRes.data) ? (repRes.data as Record<string, unknown>[]) : [];
+    const reviews = Array.isArray(revRes.data) ? (revRes.data as Record<string, unknown>[]) : [];
+    const ledger = Array.isArray(ledRes.data) ? (ledRes.data as Record<string, unknown>[]) : [];
+
+    // Aggregate latest report per task to avoid double-counting failed earlier attempts
+    const latestReportByTask = new Map<string, Record<string, unknown>>();
+    for (const r of reports) {
+      const tid = String(r.task_id ?? '');
+      if (tid && !latestReportByTask.has(tid)) {
+        latestReportByTask.set(tid, r);
+      }
+    }
+
+    const modifiedFiles = new Set<string>();
+    const commandsExecuted = new Set<string>();
+    let passedTests = 0;
+    let failedTests = 0;
+
+    for (const rep of latestReportByTask.values()) {
+      passedTests += Math.max(0, Number(rep.passed_tests ?? 0));
+      failedTests += Math.max(0, Number(rep.failed_tests ?? 0));
+      if (Array.isArray(rep.modified_files)) {
+        for (const f of rep.modified_files) {
+          const s = String(f ?? '').trim();
+          if (s) modifiedFiles.add(s);
+        }
+      }
+      if (Array.isArray(rep.commands_executed)) {
+        for (const c of rep.commands_executed) {
+          const s = String(c ?? '').trim();
+          if (s) commandsExecuted.add(s);
+        }
+      }
+    }
+
+    const acceptedReviews = reviews.filter((rv) => String(rv.review_decision ?? '') === 'ACCEPTED');
+    const reviewSummaries = acceptedReviews
+      .map((rv) => String(rv.review_summary ?? '').trim())
+      .filter(Boolean)
+      .slice(0, 10);
+
+    const creditsUsed = ledger.reduce((sum, row) => {
+      const d = Number(row.delta_tokens ?? 0);
+      return d < 0 ? sum + Math.abs(d) : sum;
+    }, 0);
+
+    const refreshedProject =
+      (await this.getProject(params.userId, params.projectId, params.accessToken).catch(() => null)) ??
+      params.project;
+
+    const report: FinalDeliveryReportSummary = {
+      projectId: params.projectId,
+      projectName: String(refreshedProject.name ?? params.projectId),
+      status: 'COMPLETED',
+      completedAt,
+      completedTasks: params.allTasks.filter((t) => String(t.status ?? '') === 'COMPLETED').length,
+      totalTasks: params.allTasks.length,
+      passedTests,
+      failedTests,
+      modifiedFiles: Array.from(modifiedFiles),
+      commandsExecuted: Array.from(commandsExecuted),
+      acceptedReviews: acceptedReviews.length,
+      reviewSummaries,
+      elapsedSeconds: Math.max(0, Number(refreshedProject.elapsed_seconds ?? 0)),
+      creditsUsed
+    };
+
+    await this.rest(accessTokenSafe(params.accessToken), '/rest/v1/communication_events', {
+      method: 'POST',
+      body: {
+        project_id: params.projectId,
+        owner_id: params.userId,
+        task_id: null,
+        event_type: 'FINAL_DELIVERY_REPORT',
+        actor_role: 'system',
+        summary: `Project "${report.projectName}" verified and completed (${report.completedTasks}/${report.totalTasks} tasks, ${report.passedTests} passed tests).`,
+        metadata: report
+      }
+    }).catch(() => {});
+
+    return report;
+  }
+
+  private async hasRunnableWorkRemaining(
+    accessToken: string,
+    userId: string,
+    projectId: string
+  ): Promise<boolean> {
+    const [planRes, tasksRes] = await Promise.all([
+      this.rest(
+        accessToken,
+        `/rest/v1/planning_requests?project_id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(userId)}`
+      ),
+      this.rest(
+        accessToken,
+        `/rest/v1/tasks?project_id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(userId)}&order=created_at.asc`
+      )
+    ]);
+    const planRows = Array.isArray(planRes.data) ? (planRes.data as Record<string, unknown>[]) : [];
+    const tasks = Array.isArray(tasksRes.data) ? (tasksRes.data as Record<string, unknown>[]) : [];
+    if (planRows.some((r) => String(r.status ?? '') === 'PENDING')) return true;
+    if (tasks.some((t) => String(t.status ?? '') === 'WAITING_FOR_REVIEW')) return true;
+    if (tasks.some((t) => {
+      const s = String(t.status ?? '');
+      if (!['CLAIMED', 'IN_PROGRESS', 'TESTING'].includes(s)) return false;
+      const exp = t.claim_expiry ? Date.parse(String(t.claim_expiry)) : NaN;
+      return Number.isFinite(exp) && exp <= Date.now();
+    })) return true;
+    return selectRunnableTaskBatch(tasks, 1).batch.length > 0;
+  }
+
+  private async reviewSingleTask(params: {
+    userId: string;
+    accessToken: string;
+    projectId: string;
+    workspacePath: string;
+    task: Record<string, unknown>;
+    adapters: EngineAdapters;
+    debitCreditsFn: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
+    onProcessSpawned?: ProcessSpawnTracker;
+    emitProgress: (event: Omit<WorkerProgressEvent, 'projectId'>) => void;
+  }): Promise<{
+    taskId: string;
+    tokensUsed: number;
+    blocked: boolean;
+    creditExhausted: boolean;
+  }> {
+    const task = params.task;
+    const taskId = String(task.id);
+    const attemptNum = Number(task.attempt_number ?? 1);
+    const repRes = await this.rest(
+      params.accessToken,
+      `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=submitted_at.desc&limit=1`
+    );
+    const report =
+      Array.isArray(repRes.data) && repRes.data[0]
+        ? (repRes.data[0] as Record<string, unknown>)
+        : { id: `rep-missing-${taskId}`, implementation_summary: '' };
+
+    params.emitProgress({
+      taskId,
+      phase: 'reviewing',
+      message: `Codex reviewing attempt ${attemptNum} for "${String(task.title ?? taskId)}"...`
+    });
+    let revOut: ReviewOutput;
+    try {
+      revOut = await params.adapters.runReviewer({
+        userId: params.userId,
+        projectId: params.projectId,
+        task,
+        report,
+        workspacePath: params.workspacePath,
+        onProcessSpawned: params.onProcessSpawned
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      params.emitProgress({ taskId, phase: 'failed', message: errMsg });
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        errMsg,
+        taskId
+      );
+      throw err;
+    }
+
+    const tokensUsed =
+      Number(revOut.providerInputTokens ?? 0) + Number(revOut.providerOutputTokens ?? 0);
+
+    await this.mustRest(
+      params.accessToken,
+      `/rest/v1/reviews?on_conflict=project_id,idempotency_key`,
+      {
+        method: 'POST',
+        prefer: 'resolution=ignore-duplicates,return=representation',
+        body: {
+          review_key: revOut.reviewKey,
+          project_id: params.projectId,
+          owner_id: params.userId,
+          task_id: taskId,
+          report_id: report.id,
+          review_summary: revOut.reviewSummary,
+          requested_corrections: revOut.requestedCorrections ?? [],
+          review_decision: revOut.reviewDecision,
+          idempotency_key: `rev:${taskId}:${attemptNum}:${revOut.reviewKey}`
+        }
+      },
+      'upsert_review'
+    );
+
+    const taskVer = Number(task.version ?? 1);
+    let blocked = false;
+    if (revOut.reviewDecision === 'ACCEPTED') {
+      await this.patchTaskChecked(
+        params.accessToken,
+        params.userId,
+        taskId,
+        taskVer,
+        { status: 'COMPLETED' },
+        'WAITING_FOR_REVIEW->COMPLETED'
+      );
+    } else if (
+      revOut.reviewDecision === 'CHANGES_REQUIRED' &&
+      attemptNum < this.maxCorrectionAttempts
+    ) {
+      await this.patchTaskChecked(
+        params.accessToken,
+        params.userId,
+        taskId,
+        taskVer,
+        { status: 'READY' },
+        'WAITING_FOR_REVIEW->READY'
+      );
+    } else {
+      await this.patchTaskChecked(
+        params.accessToken,
+        params.userId,
+        taskId,
+        taskVer,
+        { status: 'BLOCKED' },
+        'WAITING_FOR_REVIEW->BLOCKED'
+      );
+      blocked = true;
+    }
+
+    const creditRes = await this.chargeStageCredits({
+      accessToken: params.accessToken,
+      userId: params.userId,
+      projectId: params.projectId,
+      taskId,
+      creditsUsed: revOut.creditsUsed,
+      idempotencyKey: `debit:rev:${taskId}:${attemptNum}`,
+      source: 'codex_exec',
+      providerName: 'codex_subscription',
+      inputTokens: revOut.providerInputTokens,
+      cachedTokens: revOut.providerCachedTokens,
+      outputTokens: revOut.providerOutputTokens,
+      debitCreditsFn: params.debitCreditsFn
+    });
+
+    return { taskId, tokensUsed, blocked, creditExhausted: !creditRes.ok };
+  }
+
+  private async executeSingleTask(params: {
+    lockKey: string;
+    userId: string;
+    accessToken: string;
+    projectId: string;
+    workspacePath: string;
+    workspaceApproved?: boolean;
+    task: Record<string, unknown>;
+    sync: SupabaseStoreSync;
+    adapters: EngineAdapters;
+    debitCreditsFn: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
+    onProcessSpawned?: ProcessSpawnTracker;
+    onProgress?: (event: WorkerProgressEvent) => void;
+    emitProgress: (event: Omit<WorkerProgressEvent, 'projectId'>) => void;
+  }): Promise<{
+    ranWorker: boolean;
+    blocked: boolean;
+    tokensUsed: number;
+    verificationOnlyRecovery: boolean;
+    creditExhausted: boolean;
+  }> {
+    const task = params.task;
+    const taskId = String(task.id);
+    const nextAttempt = Number(task.attempt_number ?? 0) + 1;
+    if (nextAttempt > this.maxCorrectionAttempts) {
+      await this.patchTaskChecked(
+        params.accessToken,
+        params.userId,
+        taskId,
+        Number(task.version ?? 1),
+        { status: 'BLOCKED' },
+        'READY->BLOCKED(maxAttempts)'
+      );
+      return {
+        ranWorker: false,
+        blocked: true,
+        tokensUsed: 0,
+        verificationOnlyRecovery: false,
+        creditExhausted: false
+      };
+    }
+
+    const dupRepCheck = await this.rest(
+      params.accessToken,
+      `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&attempt_number=eq.${nextAttempt}&limit=1`
+    );
+    const hasDupReport =
+      Array.isArray(dupRepCheck.data) &&
+      dupRepCheck.data.some(
+        (r) =>
+          String((r as Record<string, unknown>).task_id ?? taskId) === taskId &&
+          Number((r as Record<string, unknown>).attempt_number) === nextAttempt
+      );
+    if (hasDupReport) {
+      const claimDup = await params.sync.claimTask(
+        taskId,
+        Number(task.version ?? 1),
+        `orch-dup-${Date.now()}`
+      );
+      if (claimDup.ok) {
+        let dv = Number(claimDup.task.version ?? 2);
+        const ip = await this.patchTaskChecked(
+          params.accessToken,
+          params.userId,
+          taskId,
+          dv,
+          { status: 'IN_PROGRESS', attempt_number: nextAttempt },
+          'dup CLA->IP'
+        );
+        dv = Number(ip.version ?? dv + 1);
+        const ts = await this.patchTaskChecked(
+          params.accessToken,
+          params.userId,
+          taskId,
+          dv,
+          { status: 'TESTING' },
+          'dup IP->TEST'
+        );
+        dv = Number(ts.version ?? dv + 1);
+        await this.patchTaskChecked(
+          params.accessToken,
+          params.userId,
+          taskId,
+          dv,
+          { status: 'WAITING_FOR_REVIEW', claim_owner: null, claim_session_id: null, claim_expiry: null },
+          'dup TEST->WFR'
+        );
+      }
+      return {
+        ranWorker: false,
+        blocked: false,
+        tokensUsed: 0,
+        verificationOnlyRecovery: false,
+        creditExhausted: false
+      };
+    }
+
+    params.emitProgress({
+      taskId,
+      phase: 'claiming',
+      message: `Claiming "${String(task.title ?? taskId)}" (attempt ${nextAttempt})...`
+    });
+    const claim = await params.sync.claimTask(
+      taskId,
+      Number(task.version ?? 1),
+      `orch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    );
+    if (!claim.ok) {
+      return {
+        ranWorker: false,
+        blocked: false,
+        tokensUsed: 0,
+        verificationOnlyRecovery: false,
+        creditExhausted: false
+      };
+    }
+
+    this.setTaskActive(params.lockKey, taskId, true);
+    let curVer = Number(claim.task.version ?? 2);
+    const inProgressRow = await this.patchTaskChecked(
+      params.accessToken,
+      params.userId,
+      taskId,
+      curVer,
+      { status: 'IN_PROGRESS', attempt_number: nextAttempt },
+      'CLAIMED->IN_PROGRESS'
+    );
+    curVer = Number(inProgressRow.version ?? curVer + 1);
+
+    // On retry attempts, inject compact prior review corrections so the worker fixes exact defects immediately
+    const taskForWorker: Record<string, unknown> = { ...inProgressRow };
+    if (nextAttempt > 1) {
+      const priorRevRes = await this.rest(
+        params.accessToken,
+        `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=created_at.desc&limit=1`
+      ).catch(() => ({ ok: false, data: [] }));
+      if (Array.isArray(priorRevRes.data) && priorRevRes.data[0]) {
+        const rev = priorRevRes.data[0] as Record<string, unknown>;
+        taskForWorker.latest_review_summary = rev.review_summary ?? '';
+        taskForWorker.requested_corrections = Array.isArray(rev.requested_corrections)
+          ? rev.requested_corrections
+          : [];
+      }
+    }
+
+    let leaseQueue: Promise<void> = Promise.resolve();
+    const leaseRenewTimer = setInterval(() => {
+      leaseQueue = leaseQueue
+        .then(async () => {
+          const newExpiry = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+          const renewed = await this.patchTaskChecked(
+            params.accessToken,
+            params.userId,
+            taskId,
+            curVer,
+            { claim_expiry: newExpiry },
+            'renew_lease'
+          );
+          curVer = Number(renewed.version ?? curVer + 1);
+        })
+        .catch(() => {});
+    }, 60_000);
+
+    params.emitProgress({
+      taskId,
+      phase: 'starting',
+      message: `Starting Antigravity AI for "${String(task.title ?? taskId)}" (attempt ${nextAttempt})...`
+    });
+    let workOut: WorkerExecutionOutput;
+    try {
+      workOut = await params.adapters.runWorker({
+        userId: params.userId,
+        projectId: params.projectId,
+        task: taskForWorker,
+        workspacePath: params.workspacePath,
+        attemptNumber: nextAttempt,
+        workspaceApproved: params.workspaceApproved,
+        onProcessSpawned: params.onProcessSpawned,
+        onProgress: params.onProgress
+      });
+    } catch (err) {
+      clearInterval(leaseRenewTimer);
+      await leaseQueue;
+      this.setTaskActive(params.lockKey, taskId, false);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      params.emitProgress({ taskId, phase: 'failed', message: errMsg });
+      if (this.autoRetryOnFailure && nextAttempt < this.maxCorrectionAttempts) {
+        const failedRow = await this.patchTaskChecked(
+          params.accessToken,
+          params.userId,
+          taskId,
+          curVer,
+          {
+            status: 'FAILED',
+            claim_owner: null,
+            claim_session_id: null,
+            claim_expiry: null
+          },
+          'IN_PROGRESS->FAILED'
+        );
+        curVer = Number(failedRow.version ?? curVer + 1);
+        await this.patchTaskChecked(
+          params.accessToken,
+          params.userId,
+          taskId,
+          curVer,
+          { status: 'READY' },
+          'FAILED->READY'
+        );
+      } else {
+        await this.patchTaskChecked(
+          params.accessToken,
+          params.userId,
+          taskId,
+          curVer,
+          {
+            status: 'FAILED',
+            claim_owner: null,
+            claim_session_id: null,
+            claim_expiry: null
+          },
+          'IN_PROGRESS->FAILED(no-auto-retry)'
+        );
+      }
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        errMsg,
+        taskId
+      );
+      throw new DevBridgeDomainError('WORKER_FAILED', errMsg);
+    } finally {
+      clearInterval(leaseRenewTimer);
+      this.setTaskActive(params.lockKey, taskId, false);
+    }
+
+    const tokensUsed =
+      Number(workOut.providerInputTokens ?? 0) + Number(workOut.providerOutputTokens ?? 0);
+    const verificationOnlyRecovery =
+      Array.isArray(workOut.modifiedFiles) &&
+      workOut.modifiedFiles.length === 0 &&
+      tokensUsed === 0 &&
+      workOut.passedTests > 0;
+
+    await leaseQueue;
+    const testingRow = await this.patchTaskChecked(
+      params.accessToken,
+      params.userId,
+      taskId,
+      curVer,
+      { status: 'TESTING' },
+      'IN_PROGRESS->TESTING'
+    );
+    curVer = Number(testingRow.version ?? curVer + 1);
+
+    await this.mustRest(
+      params.accessToken,
+      `/rest/v1/reports?on_conflict=project_id,idempotency_key`,
+      {
+        method: 'POST',
+        prefer: 'resolution=ignore-duplicates,return=representation',
+        body: {
+          report_key: workOut.reportKey,
+          project_id: params.projectId,
+          owner_id: params.userId,
+          task_id: taskId,
+          attempt_number: nextAttempt,
+          implementation_summary: workOut.implementationSummary,
+          modified_files: workOut.modifiedFiles ?? [],
+          commands_executed: workOut.commandsExecuted ?? [],
+          test_results: workOut.testResults ?? '',
+          passed_tests: workOut.passedTests,
+          failed_tests: workOut.failedTests,
+          completion_status: workOut.completionStatus,
+          idempotency_key: `rep:${taskId}:${nextAttempt}:${workOut.reportKey}`
+        }
+      },
+      'upsert_report'
+    );
+
+    const targetTaskStatus =
+      workOut.completionStatus === 'READY_FOR_REVIEW' ? 'WAITING_FOR_REVIEW' : workOut.completionStatus;
+    await this.patchTaskChecked(
+      params.accessToken,
+      params.userId,
+      taskId,
+      curVer,
+      {
+        status: targetTaskStatus,
+        claim_owner: null,
+        claim_session_id: null,
+        claim_expiry: null
+      },
+      `TESTING->${targetTaskStatus}`
+    );
+
+    const creditRes = await this.chargeStageCredits({
+      accessToken: params.accessToken,
+      userId: params.userId,
+      projectId: params.projectId,
+      taskId,
+      creditsUsed: workOut.creditsUsed,
+      idempotencyKey: `debit:work:${taskId}:${nextAttempt}`,
+      source: 'antigravity_run',
+      providerName: 'antigravity_ide',
+      inputTokens: workOut.providerInputTokens,
+      cachedTokens: workOut.providerCachedTokens,
+      outputTokens: workOut.providerOutputTokens,
+      debitCreditsFn: params.debitCreditsFn
+    });
+
+    return {
+      ranWorker: true,
+      blocked: targetTaskStatus === 'BLOCKED' || targetTaskStatus === 'FAILED',
+      tokensUsed,
+      verificationOnlyRecovery,
+      creditExhausted: !creditRes.ok
+    };
+  }
+
   public async runProjectCycle(params: {
     userId: string;
     accessToken: string;
@@ -380,6 +1232,7 @@ export class EngineOrchestrator {
     maxIterations?: number;
     maxAiCallsPerCycle?: number;
     maxTokensPerCycle?: number;
+    maxParallelWorkers?: number;
     onProcessSpawned?: ProcessSpawnTracker;
     onProgress?: (event: WorkerProgressEvent) => void;
   }): Promise<OrchestrationCycleResult> {
@@ -402,9 +1255,12 @@ export class EngineOrchestrator {
     let executedTasks = 0;
     let reviewedTasks = 0;
     let recoveredTasks = 0;
+    let parallelBatches = 0;
+    let verificationOnlyRecoveries = 0;
     const blockedTasks: string[] = [];
-    const maxAiCalls = Math.min(10, Math.max(1, params.maxAiCallsPerCycle ?? this.maxAiCallsPerCycle));
+    const maxAiCalls = Math.min(20, Math.max(1, params.maxAiCallsPerCycle ?? this.maxAiCallsPerCycle));
     const maxTokens = Math.max(1000, params.maxTokensPerCycle ?? this.maxTokensPerCycle);
+    const maxParallel = Math.min(4, Math.max(1, params.maxParallelWorkers ?? this.maxParallelWorkers));
 
     const emitProgress = (event: Omit<WorkerProgressEvent, 'projectId'>) => {
       params.onProgress?.({ projectId: params.projectId, ...event });
@@ -419,10 +1275,15 @@ export class EngineOrchestrator {
       });
       sync.setSession({ userId: params.userId, accessToken: params.accessToken });
 
-      const maxIter = Math.min(10, Math.max(1, params.maxIterations ?? 6));
+      const maxIter = Math.min(12, Math.max(1, params.maxIterations ?? 8));
 
       for (let iter = 0; iter < maxIter; iter += 1) {
         if (aiCalls >= maxAiCalls) {
+          const hasMore = await this.hasRunnableWorkRemaining(
+            params.accessToken,
+            params.userId,
+            params.projectId
+          ).catch(() => false);
           emitProgress({ phase: 'paused', message: `Reached per-cycle AI call cap (${maxAiCalls}).` });
           return {
             ok: true,
@@ -433,12 +1294,20 @@ export class EngineOrchestrator {
             executedTasks,
             reviewedTasks,
             recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
             completedProject: false,
+            hasMoreRunnableWork: hasMore,
             pausedReason: 'MAX_AI_CALLS_REACHED',
             blockedTasks
           };
         }
         if (tokensUsedThisCycle >= maxTokens) {
+          const hasMore = await this.hasRunnableWorkRemaining(
+            params.accessToken,
+            params.userId,
+            params.projectId
+          ).catch(() => false);
           emitProgress({
             phase: 'paused',
             message: `Reached per-cycle token budget (${tokensUsedThisCycle}/${maxTokens}).`
@@ -452,11 +1321,15 @@ export class EngineOrchestrator {
             executedTasks,
             reviewedTasks,
             recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
             completedProject: false,
+            hasMoreRunnableWork: hasMore,
             pausedReason: 'TOKEN_BUDGET_REACHED',
             blockedTasks
           };
         }
+
         const project = await this.getProject(params.userId, params.projectId, params.accessToken);
         if (!project) {
           throw new DevBridgeDomainError('PROJECT_NOT_FOUND', 'Project not found for this account.');
@@ -466,28 +1339,40 @@ export class EngineOrchestrator {
             ok: true,
             idle: aiCalls === 0,
             aiCalls,
+            tokensUsedThisCycle,
             plannedTasks,
             executedTasks,
             reviewedTasks,
+            recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
             completedProject: project.status === 'COMPLETED',
+            hasMoreRunnableWork: false,
             pausedReason: String(project.status),
             blockedTasks
           };
         }
         if (this.isBudgetExceeded(project)) {
-          await this.rest(
+          await this.pauseProjectOnBlockingFailure(
             params.accessToken,
-            `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
-            { method: 'PATCH', body: { status: 'PAUSED' } }
+            params.userId,
+            params.projectId,
+            'Target duration time budget exceeded; project auto-paused.',
+            null
           );
           return {
             ok: true,
             idle: aiCalls === 0,
             aiCalls,
+            tokensUsedThisCycle,
             plannedTasks,
             executedTasks,
             reviewedTasks,
+            recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
             completedProject: false,
+            hasMoreRunnableWork: false,
             pausedReason: 'BUDGET_EXCEEDED',
             blockedTasks
           };
@@ -495,32 +1380,68 @@ export class EngineOrchestrator {
 
         const balance = await this.checkCredits(params.userId, params.accessToken);
         if (balance <= 0) {
-          await this.rest(
+          await this.pauseProjectOnBlockingFailure(
             params.accessToken,
-            `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
-            { method: 'PATCH', body: { status: 'PAUSED' } }
+            params.userId,
+            params.projectId,
+            'Credit balance exhausted; project paused.',
+            null
           );
           return {
             ok: false,
             idle: aiCalls === 0,
             aiCalls,
+            tokensUsedThisCycle,
             plannedTasks,
             executedTasks,
             reviewedTasks,
+            recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
             completedProject: false,
+            hasMoreRunnableWork: false,
             pausedReason: 'CREDIT_EXHAUSTED',
             blockedTasks
           };
         }
 
-        // Step A: Check for PENDING planning_requests (atomic claim)
-        const planReqRes = await this.rest(
-          params.accessToken,
-          `/rest/v1/planning_requests?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&status=eq.PENDING&order=created_at.asc&limit=1`
-        );
-        const pendingPlans = Array.isArray(planReqRes.data)
+        // Single consolidated fetch of planning_requests and project tasks per iteration
+        const [planReqRes, allTasksRes] = await Promise.all([
+          this.rest(
+            params.accessToken,
+            `/rest/v1/planning_requests?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=created_at.asc`
+          ),
+          this.rest(
+            params.accessToken,
+            `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=created_at.asc`
+          )
+        ]);
+        const allPlanReqs = Array.isArray(planReqRes.data)
           ? (planReqRes.data as Record<string, unknown>[])
           : [];
+        const allTasks = Array.isArray(allTasksRes.data)
+          ? (allTasksRes.data as Record<string, unknown>[])
+          : [];
+
+        // Step A: Recover stale orphaned IN_PROGRESS planning_requests or execute PENDING planning_requests
+        if (allTasks.length === 0) {
+          const staleInProgress = allPlanReqs.find((r) => {
+            if (String(r.status ?? '') !== 'IN_PROGRESS') return false;
+            const updMs = r.updated_at ? Date.parse(String(r.updated_at)) : 0;
+            return !Number.isFinite(updMs) || Date.now() - updMs > STALE_PLANNING_MS || iter === 0;
+          });
+          if (staleInProgress) {
+            await this.rest(
+              params.accessToken,
+              `/rest/v1/planning_requests?id=eq.${encodeURIComponent(String(staleInProgress.id))}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+              { method: 'PATCH', body: { status: 'PENDING', updated_at: new Date().toISOString() } }
+            );
+            staleInProgress.status = 'PENDING';
+            recoveredTasks += 1;
+          }
+        }
+
+        const pendingPlans = allPlanReqs.filter((r) => String(r.status ?? '') === 'PENDING');
         if (pendingPlans.length > 0) {
           const preq = pendingPlans[0];
           const claimPlan = await this.rest(
@@ -533,11 +1454,7 @@ export class EngineOrchestrator {
             }
           );
           if (claimPlan.ok && Array.isArray(claimPlan.data) && claimPlan.data.length === 1) {
-            const existingTasksRes = await this.rest(
-              params.accessToken,
-              `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&select=id&limit=1`
-            );
-            if (Array.isArray(existingTasksRes.data) && existingTasksRes.data.length > 0) {
+            if (allTasks.length > 0) {
               await this.mustRest(
                 params.accessToken,
                 `/rest/v1/planning_requests?id=eq.${encodeURIComponent(String(preq.id))}&owner_id=eq.${encodeURIComponent(params.userId)}`,
@@ -559,10 +1476,7 @@ export class EngineOrchestrator {
               });
             } catch (err) {
               const errMsg = err instanceof Error ? err.message : String(err);
-              emitProgress({
-                phase: 'failed',
-                message: errMsg
-              });
+              emitProgress({ phase: 'failed', message: errMsg });
               await this.rest(
                 params.accessToken,
                 `/rest/v1/planning_requests?id=eq.${encodeURIComponent(String(preq.id))}&owner_id=eq.${encodeURIComponent(params.userId)}`,
@@ -597,23 +1511,35 @@ export class EngineOrchestrator {
               'upsert_plan'
             );
             for (const t of planOut.tasks) {
+              const criteriaTags: string[] = [];
+              if (Array.isArray(t.dependsOn) && t.dependsOn.length > 0) {
+                criteriaTags.push(`[devbridge:deps=${t.dependsOn.join(',')}]`);
+              }
+              if (Array.isArray(t.targetFiles) && t.targetFiles.length > 0) {
+                criteriaTags.push(`[devbridge:files=${t.targetFiles.join(',')}]`);
+              }
+              if (t.parallelSafe === true) {
+                criteriaTags.push('[devbridge:parallel=true]');
+              }
+              const taskBody: Record<string, unknown> = {
+                task_key: t.taskKey,
+                project_id: params.projectId,
+                owner_id: params.userId,
+                title: t.title,
+                instructions: t.instructions,
+                priority: t.priority ?? 'MEDIUM',
+                requires_review: t.requiresReview ?? true,
+                status: 'READY',
+                idempotency_key: `task:${params.projectId}:${t.taskKey}`,
+                ...(criteriaTags.length > 0 ? { acceptance_criteria: criteriaTags } : {})
+              };
               await this.mustRest(
                 params.accessToken,
                 `/rest/v1/tasks?on_conflict=project_id,idempotency_key`,
                 {
                   method: 'POST',
                   prefer: 'resolution=ignore-duplicates,return=representation',
-                  body: {
-                    task_key: t.taskKey,
-                    project_id: params.projectId,
-                    owner_id: params.userId,
-                    title: t.title,
-                    instructions: t.instructions,
-                    priority: t.priority ?? 'MEDIUM',
-                    requires_review: t.requiresReview ?? true,
-                    status: 'READY',
-                    idempotency_key: `task:${params.projectId}:${t.taskKey}`
-                  }
+                  body: taskBody
                 },
                 `upsert_task(${t.taskKey})`
               );
@@ -625,163 +1551,99 @@ export class EngineOrchestrator {
               { method: 'PATCH', body: { status: 'COMPLETED', updated_at: new Date().toISOString() } },
               'complete_planning_request'
             );
-            if ((planOut.creditsUsed ?? 0) > 0) {
-              await debitCreditsFn({
-                userId: params.userId,
-                projectId: params.projectId,
-                taskId: null,
-                credits: planOut.creditsUsed!,
-                idempotencyKey: `debit:plan:${preq.id}`,
-                source: 'codex_exec',
-                providerName: 'codex_subscription',
-                inputTokens: planOut.providerInputTokens ?? 0,
-                cachedTokens: planOut.providerCachedTokens ?? 0,
-                outputTokens: planOut.providerOutputTokens ?? 0
-              });
+            const planDebit = await this.chargeStageCredits({
+              accessToken: params.accessToken,
+              userId: params.userId,
+              projectId: params.projectId,
+              taskId: null,
+              creditsUsed: planOut.creditsUsed,
+              idempotencyKey: `debit:plan:${preq.id}`,
+              source: 'codex_exec',
+              providerName: 'codex_subscription',
+              inputTokens: planOut.providerInputTokens,
+              cachedTokens: planOut.providerCachedTokens,
+              outputTokens: planOut.providerOutputTokens,
+              debitCreditsFn
+            });
+            if (!planDebit.ok) {
+              return {
+                ok: false,
+                idle: false,
+                aiCalls,
+                tokensUsedThisCycle,
+                plannedTasks,
+                executedTasks,
+                reviewedTasks,
+                recoveredTasks,
+                parallelBatches,
+                verificationOnlyRecoveries,
+                completedProject: false,
+                hasMoreRunnableWork: false,
+                pausedReason: 'CREDIT_EXHAUSTED',
+                blockedTasks
+              };
             }
             continue;
           }
         }
 
-        // Step B: Check for WAITING_FOR_REVIEW tasks first
-        const reviewTaskRes = await this.rest(
-          params.accessToken,
-          `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&status=eq.WAITING_FOR_REVIEW&order=created_at.asc&limit=1`
-        );
-        const wfrTasks = Array.isArray(reviewTaskRes.data)
-          ? (reviewTaskRes.data as Record<string, unknown>[])
-          : [];
+        // Step B: Review WAITING_FOR_REVIEW tasks (up to maxParallel / remaining AI call budget)
+        const wfrTasks = allTasks.filter((t) => String(t.status ?? '') === 'WAITING_FOR_REVIEW');
         if (wfrTasks.length > 0) {
-          const task = wfrTasks[0];
-          const taskId = String(task.id);
-          const attemptNum = Number(task.attempt_number ?? 1);
-          const repRes = await this.rest(
-            params.accessToken,
-            `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=submitted_at.desc&limit=1`
+          const revCap = Math.max(1, Math.min(maxParallel, maxAiCalls - aiCalls, wfrTasks.length));
+          const revBatch = wfrTasks.slice(0, revCap);
+          aiCalls += revBatch.length;
+          reviewedTasks += revBatch.length;
+          const settledReviews = await Promise.allSettled(
+            revBatch.map((task) =>
+              this.reviewSingleTask({
+                userId: params.userId,
+                accessToken: params.accessToken,
+                projectId: params.projectId,
+                workspacePath: params.workspacePath,
+                task,
+                adapters: params.adapters,
+                debitCreditsFn,
+                onProcessSpawned: params.onProcessSpawned,
+                emitProgress
+              })
+            )
           );
-          const report =
-            Array.isArray(repRes.data) && repRes.data[0]
-              ? (repRes.data[0] as Record<string, unknown>)
-              : { id: `rep-missing-${taskId}`, implementation_summary: '' };
-
-          aiCalls += 1;
-          reviewedTasks += 1;
-          emitProgress({
-            taskId,
-            phase: 'reviewing',
-            message: `Codex reviewing attempt ${attemptNum} for "${String(task.title ?? taskId)}"...`
-          });
-          let revOut: ReviewOutput;
-          try {
-            revOut = await params.adapters.runReviewer({
-              userId: params.userId,
-              projectId: params.projectId,
-              task,
-              report,
-              workspacePath: params.workspacePath,
-              onProcessSpawned: params.onProcessSpawned
-            });
-          } catch (err) {
-            const errMsg = err instanceof Error ? err.message : String(err);
-            emitProgress({
-              taskId,
-              phase: 'failed',
-              message: errMsg
-            });
-            await this.pauseProjectOnBlockingFailure(
-              params.accessToken,
-              params.userId,
-              params.projectId,
-              errMsg,
-              taskId
-            );
-            throw err;
+          let firstRevErr: unknown = null;
+          let creditExhausted = false;
+          for (const outcome of settledReviews) {
+            if (outcome.status === 'fulfilled') {
+              tokensUsedThisCycle += outcome.value.tokensUsed;
+              if (outcome.value.blocked) blockedTasks.push(outcome.value.taskId);
+              if (outcome.value.creditExhausted) creditExhausted = true;
+            } else if (!firstRevErr) {
+              firstRevErr = outcome.reason;
+            }
           }
-          tokensUsedThisCycle +=
-            Number(revOut.providerInputTokens ?? 0) + Number(revOut.providerOutputTokens ?? 0);
-
-          await this.mustRest(
-            params.accessToken,
-            `/rest/v1/reviews?on_conflict=project_id,idempotency_key`,
-            {
-              method: 'POST',
-              prefer: 'resolution=ignore-duplicates,return=representation',
-              body: {
-                review_key: revOut.reviewKey,
-                project_id: params.projectId,
-                owner_id: params.userId,
-                task_id: taskId,
-                report_id: report.id,
-                review_summary: revOut.reviewSummary,
-                requested_corrections: revOut.requestedCorrections ?? [],
-                review_decision: revOut.reviewDecision,
-                idempotency_key: `rev:${taskId}:${attemptNum}:${revOut.reviewKey}`
-              }
-            },
-            'upsert_review'
-          );
-
-          const taskVer = Number(task.version ?? 1);
-          if (revOut.reviewDecision === 'ACCEPTED') {
-            await this.patchTaskChecked(
-              params.accessToken,
-              params.userId,
-              taskId,
-              taskVer,
-              { status: 'COMPLETED' },
-              'WAITING_FOR_REVIEW->COMPLETED'
-            );
-          } else if (
-            revOut.reviewDecision === 'CHANGES_REQUIRED' &&
-            attemptNum < this.maxCorrectionAttempts
-          ) {
-            await this.patchTaskChecked(
-              params.accessToken,
-              params.userId,
-              taskId,
-              taskVer,
-              { status: 'READY' },
-              'WAITING_FOR_REVIEW->READY'
-            );
-          } else {
-            // Prevent unlimited correction loops by escalating to BLOCKED
-            await this.patchTaskChecked(
-              params.accessToken,
-              params.userId,
-              taskId,
-              taskVer,
-              { status: 'BLOCKED' },
-              'WAITING_FOR_REVIEW->BLOCKED'
-            );
-            blockedTasks.push(taskId);
-          }
-
-          if ((revOut.creditsUsed ?? 0) > 0) {
-            await debitCreditsFn({
-              userId: params.userId,
-              projectId: params.projectId,
-              taskId,
-              credits: revOut.creditsUsed!,
-              idempotencyKey: `debit:rev:${taskId}:${attemptNum}`,
-              source: 'codex_exec',
-              providerName: 'codex_subscription',
-              inputTokens: revOut.providerInputTokens ?? 0,
-              cachedTokens: revOut.providerCachedTokens ?? 0,
-              outputTokens: revOut.providerOutputTokens ?? 0
-            });
+          if (firstRevErr) throw firstRevErr;
+          if (creditExhausted) {
+            return {
+              ok: false,
+              idle: false,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              completedProject: false,
+              hasMoreRunnableWork: false,
+              pausedReason: 'CREDIT_EXHAUSTED',
+              blockedTasks
+            };
           }
           continue;
         }
 
-        // Step B.5: Recover ONLY expired CLAIMED/IN_PROGRESS/TESTING task leases (never active claims, never decrement attempt_number)
-        const inFlightRes = await this.rest(
-          params.accessToken,
-          `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&status=in.(CLAIMED,IN_PROGRESS,TESTING)&order=created_at.asc`
-        );
-        const rawInFlight = Array.isArray(inFlightRes.data)
-          ? (inFlightRes.data as Record<string, unknown>[])
-          : [];
-        const inFlightTasks = rawInFlight.filter((t) =>
+        // Step B.5: Recover ONLY expired CLAIMED/IN_PROGRESS/TESTING task leases
+        const inFlightTasks = allTasks.filter((t) =>
           ['CLAIMED', 'IN_PROGRESS', 'TESTING'].includes(String(t.status ?? ''))
         );
         let recoveredAny = false;
@@ -807,7 +1669,30 @@ export class EngineOrchestrator {
                 String((r as Record<string, unknown>).task_id ?? stuckId) === stuckId &&
                 Number((r as Record<string, unknown>).attempt_number ?? stuckAttempt) === stuckAttempt
             );
-          if (stuckStatus === 'TESTING' && hasReport) {
+          if (hasReport) {
+            // Legally advance through IN_PROGRESS -> TESTING -> WAITING_FOR_REVIEW without re-running AI
+            if (stuckStatus === 'CLAIMED') {
+              const r1 = await this.patchTaskChecked(
+                params.accessToken,
+                params.userId,
+                stuckId,
+                stuckVer,
+                { status: 'IN_PROGRESS' },
+                'expired CLAIMED->IN_PROGRESS'
+              );
+              stuckVer = Number(r1.version ?? stuckVer + 1);
+            }
+            if (stuckStatus === 'CLAIMED' || stuckStatus === 'IN_PROGRESS') {
+              const r2 = await this.patchTaskChecked(
+                params.accessToken,
+                params.userId,
+                stuckId,
+                stuckVer,
+                { status: 'TESTING' },
+                'expired IN_PROGRESS->TESTING'
+              );
+              stuckVer = Number(r2.version ?? stuckVer + 1);
+            }
             await this.patchTaskChecked(
               params.accessToken,
               params.userId,
@@ -856,280 +1741,135 @@ export class EngineOrchestrator {
           continue;
         }
 
-        // Step C: Claim and execute next READY task
-        const readyRes = await this.rest(
-          params.accessToken,
-          `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&status=eq.READY&order=created_at.asc&limit=1`
+        // Step C: Dependency-aware parallel selection and execution of READY tasks
+        const remainingCallBudget = Math.max(1, maxAiCalls - aiCalls);
+        const { batch, deadlockedTasks } = selectRunnableTaskBatch(
+          allTasks,
+          Math.min(maxParallel, remainingCallBudget)
         );
-        const readyTasks = Array.isArray(readyRes.data)
-          ? (readyRes.data as Record<string, unknown>[])
-          : [];
-        if (readyTasks.length > 0) {
-          const task = readyTasks[0];
-          const taskId = String(task.id);
-          const nextAttempt = Number(task.attempt_number ?? 0) + 1;
-          if (nextAttempt > this.maxCorrectionAttempts) {
+        if (deadlockedTasks.length > 0 && batch.length === 0) {
+          for (const dt of deadlockedTasks) {
+            const dtId = String(dt.id);
             await this.patchTaskChecked(
               params.accessToken,
               params.userId,
-              taskId,
-              Number(task.version ?? 1),
+              dtId,
+              Number(dt.version ?? 1),
               { status: 'BLOCKED' },
-              'READY->BLOCKED(maxAttempts)'
+              'READY->BLOCKED(unmet-dependency)'
             );
-            blockedTasks.push(taskId);
-            continue;
+            blockedTasks.push(dtId);
           }
-
-          // Duplicate execution guard: if a report already exists for (taskId, nextAttempt), move to review instead of re-running AI
-          const dupRepCheck = await this.rest(
-            params.accessToken,
-            `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&attempt_number=eq.${nextAttempt}&limit=1`
-          );
-          const hasDupReport =
-            Array.isArray(dupRepCheck.data) &&
-            dupRepCheck.data.some(
-              (r) =>
-                String((r as Record<string, unknown>).task_id ?? taskId) === taskId &&
-                Number((r as Record<string, unknown>).attempt_number) === nextAttempt
-            );
-          if (hasDupReport) {
-            const claimDup = await sync.claimTask(
-              taskId,
-              Number(task.version ?? 1),
-              `orch-dup-${Date.now()}`
-            );
-            if (claimDup.ok) {
-              let dv = Number(claimDup.task.version ?? 2);
-              const ip = await this.patchTaskChecked(params.accessToken, params.userId, taskId, dv, { status: 'IN_PROGRESS', attempt_number: nextAttempt }, 'dup CLA->IP');
-              dv = Number(ip.version ?? dv + 1);
-              const ts = await this.patchTaskChecked(params.accessToken, params.userId, taskId, dv, { status: 'TESTING' }, 'dup IP->TEST');
-              dv = Number(ts.version ?? dv + 1);
-              await this.patchTaskChecked(params.accessToken, params.userId, taskId, dv, { status: 'WAITING_FOR_REVIEW', claim_owner: null, claim_session_id: null, claim_expiry: null }, 'dup TEST->WFR');
-            }
-            continue;
-          }
-
-          emitProgress({
-            taskId,
-            phase: 'claiming',
-            message: `Claiming "${String(task.title ?? taskId)}" (attempt ${nextAttempt})...`
+          const deadlockMsg = `Task dependency deadlock: ${deadlockedTasks.length} task(s) blocked on failed or missing prerequisite.`;
+          const activeLeaseRunning = inFlightTasks.some((t) => {
+            const exp = t.claim_expiry ? Date.parse(String(t.claim_expiry)) : NaN;
+            return Number.isFinite(exp) && exp > Date.now();
           });
-          const claim = await sync.claimTask(
-            taskId,
-            Number(task.version ?? 1),
-            `orch-${Date.now()}`
-          );
-          if (!claim.ok) {
-            continue;
-          }
-
-          let curVer = Number(claim.task.version ?? 2);
-          const inProgressRow = await this.patchTaskChecked(
-            params.accessToken,
-            params.userId,
-            taskId,
-            curVer,
-            { status: 'IN_PROGRESS', attempt_number: nextAttempt },
-            'CLAIMED->IN_PROGRESS'
-          );
-          curVer = Number(inProgressRow.version ?? curVer + 1);
-
-          let leaseQueue: Promise<void> = Promise.resolve();
-          const leaseRenewTimer = setInterval(() => {
-            leaseQueue = leaseQueue.then(async () => {
-              const newExpiry = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-              const renewed = await this.patchTaskChecked(
-                params.accessToken,
-                params.userId,
-                taskId,
-                curVer,
-                { claim_expiry: newExpiry },
-                'renew_lease'
-              );
-              curVer = Number(renewed.version ?? curVer + 1);
-            }).catch(() => {});
-          }, 60_000);
-
-          aiCalls += 1;
-          executedTasks += 1;
-          emitProgress({
-            taskId,
-            phase: 'starting',
-            message: `Starting Antigravity AI for "${String(task.title ?? taskId)}" (attempt ${nextAttempt})...`
-          });
-          let workOut: WorkerExecutionOutput;
-          try {
-            workOut = await params.adapters.runWorker({
-              userId: params.userId,
-              projectId: params.projectId,
-              task: inProgressRow,
-              workspacePath: params.workspacePath,
-              attemptNumber: nextAttempt,
-              workspaceApproved: params.workspaceApproved,
-              onProcessSpawned: params.onProcessSpawned,
-              onProgress: params.onProgress
-            });
-          } catch (err) {
-            clearInterval(leaseRenewTimer);
-            await leaseQueue;
-            const errMsg = err instanceof Error ? err.message : String(err);
-            emitProgress({ taskId, phase: 'failed', message: errMsg });
-            if (this.autoRetryOnFailure && nextAttempt < this.maxCorrectionAttempts) {
-              const failedRow = await this.patchTaskChecked(
-                params.accessToken,
-                params.userId,
-                taskId,
-                curVer,
-                {
-                  status: 'FAILED',
-                  claim_owner: null,
-                  claim_session_id: null,
-                  claim_expiry: null
-                },
-                'IN_PROGRESS->FAILED'
-              );
-              curVer = Number(failedRow.version ?? curVer + 1);
-              await this.patchTaskChecked(
-                params.accessToken,
-                params.userId,
-                taskId,
-                curVer,
-                { status: 'READY' },
-                'FAILED->READY'
-              );
-            } else {
-              await this.patchTaskChecked(
-                params.accessToken,
-                params.userId,
-                taskId,
-                curVer,
-                {
-                  status: 'FAILED',
-                  claim_owner: null,
-                  claim_session_id: null,
-                  claim_expiry: null
-                },
-                'IN_PROGRESS->FAILED(no-auto-retry)'
-              );
-              blockedTasks.push(taskId);
-            }
+          if (!activeLeaseRunning) {
             await this.pauseProjectOnBlockingFailure(
               params.accessToken,
               params.userId,
               params.projectId,
-              errMsg,
-              taskId
+              deadlockMsg,
+              String(deadlockedTasks[0].id)
             );
-            throw new DevBridgeDomainError('WORKER_FAILED', errMsg);
-          } finally {
-            clearInterval(leaseRenewTimer);
-          }
-
-          tokensUsedThisCycle +=
-            Number(workOut.providerInputTokens ?? 0) + Number(workOut.providerOutputTokens ?? 0);
-
-          await leaseQueue;
-          const testingRow = await this.patchTaskChecked(
-            params.accessToken,
-            params.userId,
-            taskId,
-            curVer,
-            { status: 'TESTING' },
-            'IN_PROGRESS->TESTING'
-          );
-          curVer = Number(testingRow.version ?? curVer + 1);
-
-          await this.mustRest(
-            params.accessToken,
-            `/rest/v1/reports?on_conflict=project_id,idempotency_key`,
-            {
-              method: 'POST',
-              prefer: 'resolution=ignore-duplicates,return=representation',
-              body: {
-                report_key: workOut.reportKey,
-                project_id: params.projectId,
-                owner_id: params.userId,
-                task_id: taskId,
-                attempt_number: nextAttempt,
-                implementation_summary: workOut.implementationSummary,
-                modified_files: workOut.modifiedFiles ?? [],
-                commands_executed: workOut.commandsExecuted ?? [],
-                test_results: workOut.testResults ?? '',
-                passed_tests: workOut.passedTests,
-                failed_tests: workOut.failedTests,
-                completion_status: workOut.completionStatus,
-                idempotency_key: `rep:${taskId}:${nextAttempt}:${workOut.reportKey}`
-              }
-            },
-            'upsert_report'
-          );
-
-          const targetTaskStatus =
-            workOut.completionStatus === 'READY_FOR_REVIEW'
-              ? 'WAITING_FOR_REVIEW'
-              : workOut.completionStatus;
-          await this.patchTaskChecked(
-            params.accessToken,
-            params.userId,
-            taskId,
-            curVer,
-            {
-              status: targetTaskStatus,
-              claim_owner: null,
-              claim_session_id: null,
-              claim_expiry: null
-            },
-            `TESTING->${targetTaskStatus}`
-          );
-
-          if ((workOut.creditsUsed ?? 0) > 0) {
-            const debitRes = await debitCreditsFn({
-              userId: params.userId,
-              projectId: params.projectId,
-              taskId,
-              credits: workOut.creditsUsed!,
-              idempotencyKey: `debit:work:${taskId}:${nextAttempt}`,
-              source: 'antigravity_run',
-              providerName: 'antigravity_ide',
-              inputTokens: workOut.providerInputTokens ?? 0,
-              cachedTokens: workOut.providerCachedTokens ?? 0,
-              outputTokens: workOut.providerOutputTokens ?? 0
-            });
-            if (!debitRes.ok) {
-              await this.rest(
-                params.accessToken,
-                `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
-                { method: 'PATCH', body: { status: 'PAUSED' } }
-              );
-              return {
-                ok: false,
-                idle: false,
-                aiCalls,
-                tokensUsedThisCycle,
-                plannedTasks,
-                executedTasks,
-                reviewedTasks,
-                recoveredTasks,
-                completedProject: false,
-                pausedReason: 'CREDIT_EXHAUSTED',
-                blockedTasks
-              };
-            }
+            emitProgress({ phase: 'paused', message: deadlockMsg });
+            return {
+              ok: true,
+              idle: aiCalls === 0,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              completedProject: false,
+              hasMoreRunnableWork: false,
+              pausedReason: 'EXECUTION_BLOCKED',
+              blockedTasks
+            };
           }
           continue;
         }
 
-        // Step D: No pending plans, no WFR, no READY tasks -> check completion or idle!
-        const allTasksRes = await this.rest(
-          params.accessToken,
-          `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&select=id,status`
-        );
-        const allTasks = Array.isArray(allTasksRes.data)
-          ? (allTasksRes.data as Array<{ id: string; status: string }>)
-          : [];
+        if (batch.length > 0) {
+          if (batch.length > 1) {
+            parallelBatches += 1;
+            emitProgress({
+              phase: 'running',
+              message: `Running ${batch.length} independent tasks in parallel...`
+            });
+          }
+          const settledWorkers = await Promise.allSettled(
+            batch.map((task) =>
+              this.executeSingleTask({
+                lockKey,
+                userId: params.userId,
+                accessToken: params.accessToken,
+                projectId: params.projectId,
+                workspacePath: params.workspacePath,
+                workspaceApproved: params.workspaceApproved,
+                task,
+                sync,
+                adapters: params.adapters,
+                debitCreditsFn,
+                onProcessSpawned: params.onProcessSpawned,
+                onProgress: params.onProgress,
+                emitProgress
+              })
+            )
+          );
+
+          let firstWorkerErr: unknown = null;
+          let creditExhausted = false;
+          for (const outcome of settledWorkers) {
+            if (outcome.status === 'fulfilled') {
+              if (outcome.value.ranWorker) {
+                executedTasks += 1;
+                if (!outcome.value.verificationOnlyRecovery) {
+                  aiCalls += 1;
+                } else {
+                  verificationOnlyRecoveries += 1;
+                }
+              }
+              tokensUsedThisCycle += outcome.value.tokensUsed;
+              if (outcome.value.blocked) {
+                blockedTasks.push('blocked-in-batch');
+              }
+              if (outcome.value.creditExhausted) {
+                creditExhausted = true;
+              }
+            } else if (!firstWorkerErr) {
+              firstWorkerErr = outcome.reason;
+            }
+          }
+          if (firstWorkerErr) throw firstWorkerErr;
+          if (creditExhausted) {
+            return {
+              ok: false,
+              idle: false,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              completedProject: false,
+              hasMoreRunnableWork: false,
+              pausedReason: 'CREDIT_EXHAUSTED',
+              blockedTasks
+            };
+          }
+          continue;
+        }
+
+        // Step D: Check completion, active non-expired remote leases, or eliminate zombie RUNNING state
         const allCompleted =
-          allTasks.length > 0 && allTasks.every((t) => t.status === 'COMPLETED');
+          allTasks.length > 0 && allTasks.every((t) => String(t.status ?? '') === 'COMPLETED');
         if (allCompleted) {
           await this.mustRest(
             params.accessToken,
@@ -1137,46 +1877,116 @@ export class EngineOrchestrator {
             { method: 'PATCH', body: { status: 'COMPLETED' } },
             'complete_project'
           );
+          const deliveryReport = await this.buildAndPersistDeliveryReport({
+            accessToken: params.accessToken,
+            userId: params.userId,
+            projectId: params.projectId,
+            project,
+            allTasks
+          });
+          emitProgress({
+            phase: 'completed',
+            message: `Project verified and completed (${deliveryReport.completedTasks}/${deliveryReport.totalTasks} tasks).`
+          });
           return {
             ok: true,
             idle: aiCalls === 0,
             aiCalls,
+            tokensUsedThisCycle,
             plannedTasks,
             executedTasks,
             reviewedTasks,
             recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
             completedProject: true,
+            hasMoreRunnableWork: false,
+            blockedTasks,
+            deliveryReport
+          };
+        }
+
+        // Active non-expired claim exists -> worker/claim still in flight externally; stay RUNNING cleanly
+        const hasActiveLease = inFlightTasks.some((t) => {
+          const exp = t.claim_expiry ? Date.parse(String(t.claim_expiry)) : NaN;
+          return Number.isFinite(exp) && exp > Date.now();
+        });
+        if (hasActiveLease) {
+          return {
+            ok: true,
+            idle: aiCalls === 0,
+            aiCalls,
+            tokensUsedThisCycle,
+            plannedTasks,
+            executedTasks,
+            reviewedTasks,
+            recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
+            completedProject: false,
+            hasMoreRunnableWork: false,
             blockedTasks
           };
         }
 
+        // Zero active leases & zero runnable work (blocked/failed/deadlocked/failed-plan): pause clock!
+        const nonCompleteSummary = allTasks.length
+          ? `${allTasks.filter((t) => ['BLOCKED', 'FAILED'].includes(String(t.status ?? ''))).length} task(s) require attention (BLOCKED/FAILED); pausing execution clock.`
+          : 'No runnable tasks or pending plans found; pausing execution clock.';
+        await this.pauseProjectOnBlockingFailure(
+          params.accessToken,
+          params.userId,
+          params.projectId,
+          nonCompleteSummary,
+          allTasks[0] ? String(allTasks[0].id) : null
+        );
+        emitProgress({ phase: 'paused', message: nonCompleteSummary });
         return {
           ok: true,
           idle: aiCalls === 0,
           aiCalls,
+          tokensUsedThisCycle,
           plannedTasks,
           executedTasks,
           reviewedTasks,
           recoveredTasks,
+          parallelBatches,
+          verificationOnlyRecoveries,
           completedProject: false,
+          hasMoreRunnableWork: false,
+          pausedReason: 'EXECUTION_BLOCKED',
           blockedTasks
         };
       }
 
+      const hasMoreAfterMaxIter = await this.hasRunnableWorkRemaining(
+        params.accessToken,
+        params.userId,
+        params.projectId
+      ).catch(() => false);
       return {
         ok: true,
         idle: aiCalls === 0,
         aiCalls,
+        tokensUsedThisCycle,
         plannedTasks,
         executedTasks,
         reviewedTasks,
         recoveredTasks,
+        parallelBatches,
+        verificationOnlyRecoveries,
         completedProject: false,
+        hasMoreRunnableWork: hasMoreAfterMaxIter,
         blockedTasks
       };
     } finally {
       this.activeCycles.delete(lockKey);
+      this.activeTaskIdsByProject.delete(lockKey);
     }
   }
+}
+
+function accessTokenSafe(tok: string): string {
+  return tok;
 }
 

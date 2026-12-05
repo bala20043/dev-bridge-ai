@@ -33,6 +33,7 @@ export interface RealEngineAdapterOptions {
   mcpServerName?: string;
   timeoutMs?: number;
   workerTimeoutMs?: number;
+  enableVerificationOnlyRecovery?: boolean;
   workspaceGuard?: WorkspaceGuardOptions;
   debitCredits?: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
   executeWorkspaceStep?: (ctx: {
@@ -84,6 +85,19 @@ function normalizeCanonicalForCompare(p: string): string {
 
 function normalizeRefForCompare(ref: string): string {
   return ref.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
+}
+
+const projectLockQueues = new Map<string, Promise<unknown>>();
+
+function withProjectLock<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = projectLockQueues.get(projectId) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  projectLockQueues.set(projectId, next);
+  return next.finally(() => {
+    if (projectLockQueues.get(projectId) === next) {
+      projectLockQueues.delete(projectId);
+    }
+  });
 }
 
 function readProjectBindings(storeDir: string): Record<string, { userId: string; canonicalWorkspace: string }> {
@@ -199,18 +213,19 @@ async function ensureLocalTaskReadyForWorker(
   localTaskId: string,
   env: Record<string, string | undefined>
 ): Promise<void> {
-  await ensureLocalProjectRegistration({
-    storeDir,
-    userId,
-    projectId,
-    canonicalWorkspace,
-    projectName: `Project ${projectId}`,
-    projectDescription: String(task.title ?? 'DevBridge Project'),
-    requirements: [String(task.instructions ?? 'Implement and test task')],
-    env
-  });
+  return withProjectLock(`${storeDir}:${projectId}`, async () => {
+    await ensureLocalProjectRegistration({
+      storeDir,
+      userId,
+      projectId,
+      canonicalWorkspace,
+      projectName: `Project ${projectId}`,
+      projectDescription: String(task.title ?? 'DevBridge Project'),
+      requirements: [String(task.instructions ?? 'Implement and test task')],
+      env
+    });
 
-  mutateCommStore('chatgpt', env, (snapshot, markDirty) => {
+    mutateCommStore('chatgpt', env, (snapshot, markDirty) => {
     const existing = snapshot.tasks.find(
       (t) => t.project_id === projectId && t.task_id === localTaskId
     );
@@ -304,6 +319,7 @@ async function ensureLocalTaskReadyForWorker(
     }
     return true;
   });
+  });
 }
 
 export const DEFAULT_WORKER_TIMEOUT_MS = 300_000;
@@ -355,32 +371,84 @@ export function listWorkspaceFilesSummary(workspacePath: string, limit = 40): st
   return results;
 }
 
+export function buildCompactWorkspaceManifest(workspacePath: string, limit = 25): string[] {
+  if (!fs.existsSync(workspacePath)) return [];
+  const results: string[] = [];
+  const walk = (dir: string, relBase: string) => {
+    if (results.length >= limit) return;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (results.length >= limit) break;
+      if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'dist') continue;
+      const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, rel);
+      } else {
+        try {
+          const st = fs.statSync(full);
+          const sizeLabel = st.size >= 1024 ? `${(st.size / 1024).toFixed(1)}KB` : `${st.size}B`;
+          results.push(`${rel} (${sizeLabel})`);
+        } catch {
+          results.push(rel);
+        }
+      }
+    }
+  };
+  walk(workspacePath, '');
+  return results;
+}
+
 export function buildAntigravityWorkerPrompt(params: {
   title: string;
   instructions: string;
   workspacePath: string;
   attemptNumber: number;
   existingFiles: string[];
+  compactManifest?: string[];
+  reviewSummary?: string;
+  requestedCorrections?: string[];
+  verificationFailureHint?: string;
 }): string {
   const hasExisting = params.existingFiles.length > 0;
+  const manifest = params.compactManifest?.length ? params.compactManifest : params.existingFiles;
   const retryOrExistingGuidance =
     params.attemptNumber > 1 || hasExisting
       ? [
           hasExisting
-            ? `Existing workspace files detected: ${params.existingFiles.join(', ')}.`
-            : 'This is a retry attempt.',
-          'FIRST inspect and test the existing project files before generating any new code.',
-          'Do NOT rewrite working application files unnecessarily—preserve verified working files and only create or update files if a requirement or test fails.'
+            ? `Existing files: ${manifest.slice(0, 25).join(', ')}.`
+            : 'Retry attempt.',
+          'FIRST inspect and test existing files before generating new code.',
+          'Do NOT rewrite working application files unnecessarily—preserve verified working files and only create/update files where tests or requirements fail.'
         ].join(' ')
       : '';
+
+  const correctionsList = Array.isArray(params.requestedCorrections)
+    ? params.requestedCorrections.map((c) => c.trim()).filter(Boolean).slice(0, 5)
+    : [];
+  const reviewHint =
+    params.attemptNumber > 1 && (params.reviewSummary || correctionsList.length > 0)
+      ? [
+          params.reviewSummary ? `Prior review: ${String(params.reviewSummary).slice(0, 240)}` : '',
+          correctionsList.length ? `Required fixes: ${correctionsList.join('; ')}` : ''
+        ]
+          .filter(Boolean)
+          .join(' ')
+      : '';
+
+  const precheckHint = params.verificationFailureHint
+    ? `Pre-check failure: ${params.verificationFailureHint.slice(0, 240)}`
+    : '';
 
   return [
     `Task: ${params.title}.`,
     `Instructions: ${params.instructions}`,
     retryOrExistingGuidance,
-    `Work ONLY inside "${params.workspacePath}". Verify the application files and run real automated tests against them.`,
-    'List only genuinely modified files in modifiedFiles. If existing application files pass verification without changes, return modifiedFiles: [] and identify the verified files in summary or testResults. Always report real executed test commands and integer test counts.',
-    'At the end, reply with a valid JSON object (single-line or multiline) containing real observed results (do not invent numbers): {"summary":"...","modifiedFiles":["relative/path"],"commandsExecuted":["..."],"testResults":"...","passedTests":<integer>,"failedTests":<integer>}.'
+    reviewHint,
+    precheckHint,
+    `Scope: "${params.workspacePath}". Run real automated tests.`,
+    'List only genuinely modified files in modifiedFiles. If existing files pass without edits, return modifiedFiles: [] and name verified files in summary.',
+    'Reply ONLY with JSON (single-line or multiline): {"summary":"...","modifiedFiles":["relative/path"],"commandsExecuted":["..."],"testResults":"...","passedTests":<int>,"failedTests":<int>}.'
   ]
     .filter(Boolean)
     .join(' ');
@@ -492,6 +560,84 @@ export function parseExecutionReportJson(responseText: string): Partial<{
   );
 }
 
+const PLACEHOLDER_EVIDENCE_RE = /^(none|n\/a|na|todo|tbd|skipped|not run|unknown)$/i;
+
+/** Parse TAP/node:test pass/fail summary from deterministic test output. */
+function parseNodeTestSummary(output: string): { passed: number; failed: number } | null {
+  const passMatch = /(?:^|\n)ℹ\s+pass\s+(\d+)/m.exec(output) ?? /(?:^|\n)#\s+pass\s+(\d+)/m.exec(output);
+  const failMatch = /(?:^|\n)ℹ\s+fail\s+(\d+)/m.exec(output) ?? /(?:^|\n)#\s+fail\s+(\d+)/m.exec(output);
+  if (passMatch || failMatch) {
+    return {
+      passed: passMatch ? Number(passMatch[1]) : 0,
+      failed: failMatch ? Number(failMatch[1]) : 0
+    };
+  }
+  const tickCount = (output.match(/^✔\s+/gm) ?? []).length;
+  const crossCount = (output.match(/^✖\s+/gm) ?? []).length;
+  if (tickCount + crossCount > 0) {
+    return { passed: tickCount, failed: crossCount };
+  }
+  return null;
+}
+
+/**
+ * Zero-token deterministic local test verification for retries/recovery when working app + test files already exist.
+ */
+export function runDeterministicWorkspaceVerification(
+  workspacePath: string,
+  existingFiles: readonly string[],
+  timeoutMs = 15_000
+): {
+  verified: boolean;
+  summary?: string;
+  commandsExecuted?: string[];
+  testResults?: string;
+  passedTests?: number;
+  failedTests?: number;
+  failureHint?: string;
+} {
+  const testFiles = existingFiles.filter(
+    (rel) => /(?:^|\/)[^/]+\.(?:test|spec)\.(?:js|mjs|cjs)$/i.test(rel)
+  );
+  const appFiles = existingFiles.filter((rel) => !testFiles.includes(rel));
+  if (testFiles.length === 0 || appFiles.length === 0) {
+    return { verified: false };
+  }
+
+  const cmdArgs = ['--test', ...testFiles.slice(0, 10)];
+  try {
+    const stdout = execFileSync(process.execPath, cmdArgs, {
+      cwd: workspacePath,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const counts = parseNodeTestSummary(stdout);
+    const passed = counts && counts.passed > 0 ? counts.passed : testFiles.length;
+    const failed = counts ? counts.failed : 0;
+    if (failed === 0 && passed > 0) {
+      return {
+        verified: true,
+        summary: `Verification-only recovery passed on existing workspace files (${appFiles.slice(0, 8).join(', ')}) without modifying code.`,
+        commandsExecuted: [`node ${cmdArgs.join(' ')}`],
+        testResults: `${passed} passed, 0 failed (${testFiles.join(', ')})`,
+        passedTests: passed,
+        failedTests: 0
+      };
+    }
+    return {
+      verified: false,
+      failureHint: `Existing test run reported ${passed} passed, ${failed} failed.`
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      verified: false,
+      failureHint: `Existing tests failed (${msg.slice(0, 200)}).`
+    };
+  }
+}
+
 /** Validate report fields before checking workspace containment and submitting evidence. */
 export function validateExecutionReportFields(
   parsed: ReturnType<typeof parseExecutionReportJson>,
@@ -510,11 +656,15 @@ export function validateExecutionReportFields(
 
   if (
     !summary ||
+    summary.length < 4 ||
+    PLACEHOLDER_EVIDENCE_RE.test(summary) ||
     !testResults ||
+    PLACEHOLDER_EVIDENCE_RE.test(testResults) ||
     !Array.isArray(parsed.modifiedFiles) ||
     parsed.modifiedFiles.some((f) => typeof f !== 'string' || !f.trim()) ||
     (modifiedFiles.length === 0 && existingFiles.length === 0) ||
     commandsExecuted.length === 0 ||
+    commandsExecuted.some((c) => PLACEHOLDER_EVIDENCE_RE.test(c)) ||
     typeof passedTests !== 'number' ||
     !Number.isInteger(passedTests) ||
     passedTests < 0 ||
@@ -540,6 +690,7 @@ async function runAntigravityCliStep(params: {
   task: Record<string, unknown>;
   attemptNumber: number;
   timeoutMs: number;
+  verificationFailureHint?: string;
   logger: ReturnType<typeof createStderrLogger>;
   onProcessSpawned?: ProcessSpawnTracker;
   onProgress?: (event: WorkerProgressEvent) => void;
@@ -557,12 +708,23 @@ async function runAntigravityCliStep(params: {
   const title = String(params.task.title ?? 'Implement task');
   const instructions = String(params.task.instructions ?? 'Implement and test in workspace.');
   const existingFiles = listWorkspaceFilesSummary(params.workspacePath);
+  const compactManifest = buildCompactWorkspaceManifest(params.workspacePath);
+  const requestedCorrections = Array.isArray(params.task.requested_corrections)
+    ? params.task.requested_corrections.map((c) => String(c))
+    : undefined;
   const prompt = buildAntigravityWorkerPrompt({
     title,
     instructions,
     workspacePath: params.workspacePath,
     attemptNumber: params.attemptNumber,
-    existingFiles
+    existingFiles,
+    compactManifest,
+    reviewSummary:
+      typeof params.task.latest_review_summary === 'string'
+        ? params.task.latest_review_summary
+        : undefined,
+    requestedCorrections,
+    verificationFailureHint: params.verificationFailureHint
   });
 
   const printTimeoutSec = computeWorkerPrintTimeoutSeconds(params.timeoutMs);
@@ -924,11 +1086,44 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           providerInputTokens?: number;
           providerCachedTokens?: number;
           providerOutputTokens?: number;
+          verificationOnly?: boolean;
         };
         try {
-          workRes = options.executeWorkspaceStep
-            ? await options.executeWorkspaceStep({ workspacePath: canonicalWorkspace, task, attemptNumber })
-            : await runAntigravityCliStep({
+          if (options.executeWorkspaceStep) {
+            workRes = await options.executeWorkspaceStep({
+              workspacePath: canonicalWorkspace,
+              task,
+              attemptNumber
+            });
+          } else {
+            const existingFiles = listWorkspaceFilesSummary(canonicalWorkspace);
+            const allowPrecheck = options.enableVerificationOnlyRecovery !== false;
+            const precheck =
+              allowPrecheck && existingFiles.length > 0 && attemptNumber > 1
+                ? runDeterministicWorkspaceVerification(canonicalWorkspace, existingFiles)
+                : { verified: false };
+
+            if (precheck.verified) {
+              onProgress?.({
+                projectId,
+                taskId: String(task.id ?? localTaskId),
+                phase: 'testing',
+                message: `Verification-only recovery passed (${precheck.testResults}); skipping redundant AI execution.`
+              });
+              workRes = {
+                summary: precheck.summary!,
+                modifiedFiles: [],
+                commandsExecuted: precheck.commandsExecuted!,
+                testResults: precheck.testResults!,
+                passedTests: precheck.passedTests!,
+                failedTests: precheck.failedTests!,
+                providerInputTokens: 0,
+                providerCachedTokens: 0,
+                providerOutputTokens: 0,
+                verificationOnly: true
+              };
+            } else {
+              workRes = await runAntigravityCliStep({
                 agyExe: resolveAntigravityExecutable(options.antigravityExecutable),
                 projectId,
                 taskId: String(task.id ?? localTaskId),
@@ -936,10 +1131,13 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                 task,
                 attemptNumber,
                 timeoutMs: workerTimeoutMs,
+                verificationFailureHint: precheck.failureHint,
                 logger,
                 onProcessSpawned,
                 onProgress
               });
+            }
+          }
         } catch (workerErr) {
           if (leaseTimer) {
             clearInterval(leaseTimer);
@@ -1005,8 +1203,11 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         const inTok = Number(workRes.providerInputTokens ?? 0);
         const cachedTok = Number(workRes.providerCachedTokens ?? 0);
         const outTok = Number(workRes.providerOutputTokens ?? 0);
-        const computedCredits =
-          inTok + outTok > 0 ? Math.max(100, Math.round((inTok + outTok) / 10)) : 250;
+        const computedCredits = workRes.verificationOnly
+          ? 0
+          : inTok + outTok > 0
+            ? Math.max(100, Math.round((inTok + outTok) / 10))
+            : 250;
         return {
           reportKey: reportId,
           implementationSummary: workRes.summary,

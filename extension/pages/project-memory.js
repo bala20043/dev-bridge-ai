@@ -48,6 +48,8 @@
 
     const mem = s.memoryByProject[project.id] || {};
 
+    const signedIn = Boolean(s.auth && s.auth.status === 'signed_in');
+
     return el('div', { className: 'stack' }, [
       el('div', { className: 'page-header' }, [
         el('div', {}, [
@@ -81,11 +83,17 @@
           )
         ])
       ]),
-      banner(
-        'info',
-        'Cloud Sync Status: Local Demo Storage Only',
-        'Memory entries are saved locally in your browser during Phase 1. Automatic cloud synchronization across devices via Supabase connects in Phase 2.'
-      ),
+      signedIn
+        ? banner(
+            'success',
+            'Cloud Sync Status: Active Supabase Sync',
+            'Structured project memory is synchronized automatically from your plans, tasks, execution reports, and Codex reviews.'
+          )
+        : banner(
+            'info',
+            'Cloud Sync Status: Local Demo Storage Only',
+            'Sign in to synchronize structured project memory across sessions via Supabase.'
+          ),
       el(
         'div',
         { className: 'stack-sm' },

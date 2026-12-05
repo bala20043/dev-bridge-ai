@@ -208,10 +208,12 @@ try {
   assert.equal(expiredRes.recoveredTasks, 1);
   assert.equal(expiredRes.aiCalls, 0, 'Expired lease recovery must not auto-launch AI');
   assert.equal(db.tasks[0].status, 'BLOCKED');
+  assert.equal(db.project.status, 'PAUSED', 'Clock must pause when zero runnable tasks remain after BLOCKED recovery');
   assert.deepEqual(transitionLog, ['TESTING->BLOCKED']);
 
-  // 3b. Explicit user retry to READY, then worker failure -> IN_PROGRESS -> FAILED (no automatic retry!)
+  // 3b. Explicit user retry to READY + resume RUNNING, then worker failure -> IN_PROGRESS -> FAILED (no automatic retry!)
   transitionLog.length = 0;
+  db.project.status = 'RUNNING';
   db.tasks[0].status = 'READY';
   await assert.rejects(
     () =>

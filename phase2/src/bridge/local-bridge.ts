@@ -21,10 +21,12 @@ import {
   DEFAULT_SUPABASE_URL
 } from '../storage/supabase-store-sync.js';
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
-import { computeAuthoritativeElapsedSeconds } from './elapsed-time.js';
+import { computeAuthoritativeElapsedSeconds, isProjectBudgetExceeded } from './elapsed-time.js';
 import {
   EngineOrchestrator,
   type EngineAdapters,
+  type FinalDeliveryReportSummary,
+  type OrchestrationCycleResult,
   type WorkerProgressEvent
 } from './orchestrator.js';
 import {
@@ -103,6 +105,8 @@ export interface LocalBridgeOptions {
   env?: Record<string, string | undefined>;
   logger?: StderrLogger;
   engineAdapters?: EngineAdapters;
+  autoOrchestrateDelayMs?: number;
+  maxParallelWorkers?: number;
   verifyProviderOverride?: (
     provider: 'chatgpt' | 'antigravity',
     userId: string
@@ -113,6 +117,20 @@ export interface ManagedWorkerProcess {
   id: string;
   pid?: number;
   kill: (signal?: NodeJS.Signals) => boolean | void;
+}
+
+interface ScheduledProjectJob {
+  userId: string;
+  projectId: string;
+  accessToken: string;
+  workspacePath: string;
+  state: 'scheduled' | 'running' | 'idle' | 'paused' | 'completed';
+  timer: NodeJS.Timeout | null;
+  watchdogTimer: NodeJS.Timeout | null;
+  nextScheduledAt: string | null;
+  inFlightPromise: Promise<OrchestrationCycleResult> | null;
+  lastResult: OrchestrationCycleResult | null;
+  lastDeliveryReport: FinalDeliveryReportSummary | null;
 }
 
 export class LocalBridgeServer {
@@ -126,6 +144,7 @@ export class LocalBridgeServer {
   private readonly logger: StderrLogger;
   private readonly orchestrator: EngineOrchestrator;
   private readonly engineAdapters?: EngineAdapters;
+  private readonly autoOrchestrateDelayMs: number;
   private readonly verifyProviderOverride?: LocalBridgeOptions['verifyProviderOverride'];
 
   private server: http.Server | null = null;
@@ -137,6 +156,7 @@ export class LocalBridgeServer {
   private readonly jwtCache = new Map<string, VerifiedJwt>();
   private readonly activeProcesses = new Map<string, Set<ManagedWorkerProcess>>();
   private readonly liveProgress = new Map<string, WorkerProgressEvent & { updatedAt: string }>();
+  private readonly scheduledJobs = new Map<string, ScheduledProjectJob>();
 
   public constructor(options: LocalBridgeOptions = {}) {
     this.requestedPort = options.port ?? DEFAULT_BRIDGE_PORT;
@@ -154,11 +174,13 @@ export class LocalBridgeServer {
     this.env = options.env ?? process.env;
     this.logger = options.logger ?? createStderrLogger('devbridge-local-bridge');
     this.engineAdapters = options.engineAdapters;
+    this.autoOrchestrateDelayMs = Math.max(20, options.autoOrchestrateDelayMs ?? 250);
     this.verifyProviderOverride = options.verifyProviderOverride;
     this.orchestrator = new EngineOrchestrator({
       supabaseUrl: this.supabaseUrl,
       publishableKey: this.publishableKey,
       fetchFn: this.fetchFn,
+      maxParallelWorkers: options.maxParallelWorkers,
       env: this.env
     });
   }
@@ -175,6 +197,7 @@ export class LocalBridgeServer {
     if (this.server) {
       return this.getAddress();
     }
+    this.cleanupDeadInflightMarkersOnStartup();
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
@@ -191,6 +214,36 @@ export class LocalBridgeServer {
       port: this.boundPort
     });
     return this.getAddress();
+  }
+
+  private cleanupDeadInflightMarkersOnStartup(): void {
+    const paths = getCommStorePaths(this.env);
+    if (!fs.existsSync(paths.commDir)) return;
+    let cleaned = 0;
+    for (const entry of fs.readdirSync(paths.commDir)) {
+      if (!entry.startsWith('inflight.') || !entry.endsWith('.json')) continue;
+      const full = path.join(paths.commDir, entry);
+      try {
+        const raw = JSON.parse(fs.readFileSync(full, 'utf8')) as { pid?: number };
+        if (typeof raw.pid === 'number' && raw.pid > 0) {
+          let alive = true;
+          try {
+            process.kill(raw.pid, 0);
+          } catch {
+            alive = false;
+          }
+          if (!alive) {
+            fs.rmSync(full, { force: true });
+            cleaned += 1;
+          }
+        }
+      } catch {
+        // leave unparseable marker alone for explicit recovery
+      }
+    }
+    if (cleaned > 0) {
+      this.logger.info('bridge_startup_cleaned_dead_markers', { cleaned });
+    }
   }
 
   public registerActiveProcess(
@@ -211,6 +264,7 @@ export class LocalBridgeServer {
       userId,
       projectId,
       processId: proc.id,
+      pid: proc.pid ?? null,
       startedAt: new Date().toISOString()
     });
 
@@ -281,8 +335,249 @@ export class LocalBridgeServer {
     }
   }
 
+  private cancelProjectScheduler(
+    userId: string,
+    projectId: string,
+    nextState: ScheduledProjectJob['state'] = 'paused'
+  ): void {
+    const key = `${userId}:${projectId}`;
+    const job = this.scheduledJobs.get(key);
+    if (!job) return;
+    if (job.timer) {
+      clearTimeout(job.timer);
+      job.timer = null;
+    }
+    if (job.watchdogTimer) {
+      clearInterval(job.watchdogTimer);
+      job.watchdogTimer = null;
+    }
+    job.nextScheduledAt = null;
+    job.state = nextState;
+    job.accessToken = '';
+  }
+
+  private scheduleProjectOrchestration(params: {
+    userId: string;
+    projectId: string;
+    accessToken: string;
+    workspacePath: string;
+    delayMs?: number;
+  }): void {
+    if (!this.engineAdapters || !this.server) return;
+    const key = `${params.userId}:${params.projectId}`;
+    let job = this.scheduledJobs.get(key);
+    if (!job) {
+      job = {
+        userId: params.userId,
+        projectId: params.projectId,
+        accessToken: params.accessToken,
+        workspacePath: params.workspacePath,
+        state: 'scheduled',
+        timer: null,
+        watchdogTimer: null,
+        nextScheduledAt: null,
+        inFlightPromise: null,
+        lastResult: null,
+        lastDeliveryReport: null
+      };
+      this.scheduledJobs.set(key, job);
+    }
+    job.accessToken = params.accessToken;
+    job.workspacePath = params.workspacePath;
+
+    if (job.inFlightPromise || this.orchestrator.isCycleActive(params.userId, params.projectId)) {
+      return;
+    }
+    if (job.timer) {
+      clearTimeout(job.timer);
+      job.timer = null;
+    }
+    const delay = Math.max(0, params.delayMs ?? this.autoOrchestrateDelayMs);
+    job.state = 'scheduled';
+    job.nextScheduledAt = new Date(Date.now() + delay).toISOString();
+    job.timer = setTimeout(() => {
+      job!.timer = null;
+      job!.nextScheduledAt = null;
+      void this.executeScheduledCycle(job!).catch(() => {});
+    }, delay);
+    job.timer.unref?.();
+  }
+
+  private async executeScheduledCycle(job: ScheduledProjectJob): Promise<OrchestrationCycleResult> {
+    if (!this.engineAdapters) {
+      throw new DevBridgeDomainError(
+        'ENGINE_ADAPTERS_NOT_CONFIGURED',
+        'No AI execution adapters configured on local bridge.'
+      );
+    }
+    const key = `${job.userId}:${job.projectId}`;
+    if (job.timer) {
+      clearTimeout(job.timer);
+      job.timer = null;
+      job.nextScheduledAt = null;
+    }
+    if (job.inFlightPromise) {
+      return job.inFlightPromise;
+    }
+
+    const canonicalWorkspace = validateAndAuthorizeWorkspacePath(
+      job.workspacePath,
+      this.workspaceGuard
+    );
+
+    job.state = 'running';
+    let budgetAborted = false;
+    job.watchdogTimer = setInterval(() => {
+      if (!job.accessToken || budgetAborted) return;
+      void this.fetchFn(
+        `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(job.projectId)}&owner_id=eq.${encodeURIComponent(job.userId)}`,
+        {
+          method: 'GET',
+          headers: {
+            apikey: this.publishableKey,
+            Authorization: `Bearer ${job.accessToken}`
+          }
+        }
+      )
+        .then(async (r) => {
+          if (!r.ok) return;
+          const rows = (await r.json().catch(() => [])) as Record<string, unknown>[];
+          const p = rows[0];
+          if (!p) return;
+          if (p.status !== 'RUNNING') {
+            this.cancelProjectScheduler(job.userId, job.projectId, p.status === 'COMPLETED' ? 'completed' : 'paused');
+            this.terminateProjectProcesses(job.userId, job.projectId);
+            return;
+          }
+          if (isProjectBudgetExceeded(p)) {
+            budgetAborted = true;
+            this.terminateProjectProcesses(job.userId, job.projectId);
+            await this.fetchFn(
+              `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(job.projectId)}&owner_id=eq.${encodeURIComponent(job.userId)}&status=eq.RUNNING`,
+              {
+                method: 'PATCH',
+                headers: {
+                  apikey: this.publishableKey,
+                  Authorization: `Bearer ${job.accessToken}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ status: 'PAUSED' })
+              }
+            ).catch(() => {});
+            this.cancelProjectScheduler(job.userId, job.projectId, 'paused');
+          }
+        })
+        .catch(() => {});
+    }, 5000);
+    job.watchdogTimer.unref?.();
+
+    const runPromise = (async () => {
+      try {
+        const result = await this.orchestrator.runProjectCycle({
+          userId: job.userId,
+          accessToken: job.accessToken,
+          projectId: job.projectId,
+          workspacePath: canonicalWorkspace,
+          workspaceApproved: true,
+          adapters: this.engineAdapters!,
+          onProcessSpawned: (proc) => this.registerActiveProcess(job.userId, job.projectId, proc),
+          onProgress: (ev) => {
+            this.liveProgress.set(key, {
+              ...ev,
+              updatedAt: new Date().toISOString()
+            });
+          }
+        });
+        job.lastResult = result;
+        if (result.deliveryReport) {
+          job.lastDeliveryReport = result.deliveryReport;
+        }
+        this.liveProgress.set(key, {
+          projectId: job.projectId,
+          phase: result.completedProject
+            ? 'completed'
+            : result.hasMoreRunnableWork
+              ? 'running'
+              : result.pausedReason
+                ? 'paused'
+                : result.idle
+                  ? 'idle'
+                  : 'paused',
+          message: result.completedProject
+            ? `Completed (${result.deliveryReport?.completedTasks ?? 0} tasks verified).`
+            : result.hasMoreRunnableWork
+              ? `Scheduling next automatic cycle (${result.pausedReason || 'continuing'})...`
+              : result.idle
+                ? 'Bridge idle (0 AI calls, 0 tokens).'
+                : `Cycle finished: aiCalls=${result.aiCalls}, tokens=${result.tokensUsedThisCycle ?? 0}, completed=${result.completedProject}.`,
+          updatedAt: new Date().toISOString()
+        });
+        this.appendProjectLog(job.userId, job.projectId, {
+          eventType: result.idle ? 'ORCHESTRATION_IDLE' : 'ORCHESTRATION_CYCLE',
+          summary: `Orchestration cycle finished (aiCalls=${result.aiCalls}, completed=${result.completedProject}).`,
+          metadata: result as unknown as Record<string, unknown>
+        });
+
+        const blockingStopReasons = new Set([
+          'CREDIT_EXHAUSTED',
+          'BUDGET_EXCEEDED',
+          'PAUSED',
+          'CANCELLED',
+          'EXECUTION_BLOCKED'
+        ]);
+        if (result.completedProject) {
+          job.state = 'completed';
+          job.accessToken = '';
+        } else if (result.pausedReason && blockingStopReasons.has(result.pausedReason)) {
+          job.state = 'paused';
+          job.accessToken = '';
+        } else if (result.hasMoreRunnableWork && job.accessToken && this.server) {
+          // Schedule continuation cycle automatically even if extension UI closed
+          job.inFlightPromise = null;
+          this.scheduleProjectOrchestration({
+            userId: job.userId,
+            projectId: job.projectId,
+            accessToken: job.accessToken,
+            workspacePath: canonicalWorkspace,
+            delayMs: 50
+          });
+        } else {
+          job.state = 'idle';
+          job.accessToken = '';
+        }
+        return result;
+      } catch (err) {
+        this.liveProgress.set(key, {
+          projectId: job.projectId,
+          phase: 'failed',
+          message: err instanceof Error ? err.message : String(err),
+          updatedAt: new Date().toISOString()
+        });
+        job.state = 'paused';
+        job.accessToken = '';
+        throw err;
+      } finally {
+        if (job.watchdogTimer) {
+          clearInterval(job.watchdogTimer);
+          job.watchdogTimer = null;
+        }
+        job.inFlightPromise = null;
+      }
+    })();
+
+    job.inFlightPromise = runPromise;
+    return runPromise;
+  }
+
   public async stop(): Promise<void> {
     if (!this.server) return;
+    for (const key of Array.from(this.scheduledJobs.keys())) {
+      const [uid, pid] = key.split(':');
+      if (uid && pid) {
+        this.cancelProjectScheduler(uid, pid, 'paused');
+      }
+    }
+    this.scheduledJobs.clear();
     for (const key of Array.from(this.activeProcesses.keys())) {
       const [uid, pid] = key.split(':');
       if (uid && pid) {
@@ -878,15 +1173,16 @@ export class LocalBridgeServer {
           throw new DevBridgeDomainError('INVALID_ACTION', 'action must be start, pause, resume, or tick.');
         }
 
+        let authorizedEntry: { projectId: string; workspacePath: string; authorizedAt: string } | undefined;
         if (action === 'start' || action === 'resume') {
-          const authEntry = this.readUserWorkspaces(verified.userId)[projectId];
-          if (!authEntry) {
+          authorizedEntry = this.readUserWorkspaces(verified.userId)[projectId];
+          if (!authorizedEntry) {
             throw new DevBridgeDomainError(
               'WORKSPACE_NOT_AUTHORIZED',
               'Local workspace folder must be explicitly authorized before starting execution.'
             );
           }
-          validateAndAuthorizeWorkspacePath(authEntry.workspacePath, this.workspaceGuard);
+          validateAndAuthorizeWorkspacePath(authorizedEntry.workspacePath, this.workspaceGuard);
         }
 
         const bearer = String(req.headers.authorization ?? '');
@@ -969,7 +1265,26 @@ export class LocalBridgeServer {
         const updatedProj = Array.isArray(updatedRows) && updatedRows[0] ? updatedRows[0] : currentProj;
         let terminatedProcesses = 0;
         if (nextStatus === 'PAUSED' || budgetExceeded) {
+          this.cancelProjectScheduler(verified.userId, projectId, 'paused');
           terminatedProcesses = this.terminateProjectProcesses(verified.userId, projectId);
+        } else if (
+          updatedProj.status === 'RUNNING' &&
+          (action === 'start' || action === 'resume') &&
+          authorizedEntry &&
+          this.engineAdapters &&
+          body.autoOrchestrate !== false
+        ) {
+          const rawAccessToken = bearer.toLowerCase().startsWith('bearer ')
+            ? bearer.slice(7).trim()
+            : '';
+          if (rawAccessToken) {
+            this.scheduleProjectOrchestration({
+              userId: verified.userId,
+              projectId,
+              accessToken: rawAccessToken,
+              workspacePath: authorizedEntry.workspacePath
+            });
+          }
         }
         const eventType = budgetExceeded ? 'BUDGET_AUTO_PAUSE' : `PROJECT_${action.toUpperCase()}`;
         const summary = budgetExceeded
@@ -1018,6 +1333,7 @@ export class LocalBridgeServer {
         if (!projectId) {
           throw new DevBridgeDomainError('PROJECT_ID_REQUIRED', 'projectId is required.');
         }
+        this.cancelProjectScheduler(verified.userId, projectId, 'paused');
         const terminatedProcesses = this.terminateProjectProcesses(verified.userId, projectId);
         const bearer = String(req.headers.authorization ?? '');
         const rpcRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/cancel_project_safe`, {
@@ -1189,51 +1505,39 @@ export class LocalBridgeServer {
         }
         const rawBearer = String(req.headers.authorization ?? '').trim();
         const accessToken = rawBearer.slice(7).trim();
-        let result: Awaited<ReturnType<EngineOrchestrator['runProjectCycle']>>;
-        try {
-          result = await this.orchestrator.runProjectCycle({
+        const key = `${verified.userId}:${projectId}`;
+        let job = this.scheduledJobs.get(key);
+        if (!job) {
+          job = {
             userId: verified.userId,
+            projectId,
             accessToken,
-            projectId,
             workspacePath: canonicalWorkspace,
-            workspaceApproved: true,
-            adapters: this.engineAdapters,
-            onProcessSpawned: (proc) => this.registerActiveProcess(verified.userId, projectId, proc),
-            onProgress: (ev) => {
-              this.liveProgress.set(`${verified.userId}:${projectId}`, {
-                ...ev,
-                updatedAt: new Date().toISOString()
-              });
-            }
-          });
-        } catch (err) {
-          this.liveProgress.set(`${verified.userId}:${projectId}`, {
-            projectId,
-            phase: 'failed',
-            message: err instanceof Error ? err.message : String(err),
-            updatedAt: new Date().toISOString()
-          });
-          throw err;
+            state: 'idle',
+            timer: null,
+            watchdogTimer: null,
+            nextScheduledAt: null,
+            inFlightPromise: null,
+            lastResult: null,
+            lastDeliveryReport: null
+          };
+          this.scheduledJobs.set(key, job);
+        } else {
+          job.accessToken = accessToken;
+          job.workspacePath = canonicalWorkspace;
         }
-        this.liveProgress.set(`${verified.userId}:${projectId}`, {
-          projectId,
-          phase: result.completedProject
-            ? 'completed'
-            : result.pausedReason
-              ? 'paused'
-              : result.idle
-                ? 'idle'
-                : 'paused',
-          message: result.idle
-            ? 'Bridge idle (0 AI calls, 0 tokens).'
-            : `Cycle finished: aiCalls=${result.aiCalls}, tokens=${result.tokensUsedThisCycle ?? 0}, completed=${result.completedProject}.`,
-          updatedAt: new Date().toISOString()
-        });
-        this.appendProjectLog(verified.userId, projectId, {
-          eventType: result.idle ? 'ORCHESTRATION_IDLE' : 'ORCHESTRATION_CYCLE',
-          summary: `Orchestration cycle finished (aiCalls=${result.aiCalls}, completed=${result.completedProject}).`,
-          metadata: result as unknown as Record<string, unknown>
-        });
+        if (body.background === true) {
+          this.scheduleProjectOrchestration({
+            userId: verified.userId,
+            projectId,
+            accessToken,
+            workspacePath: canonicalWorkspace,
+            delayMs: 0
+          });
+          this.writeJson(res, 202, { ok: true, scheduled: true, projectId }, origin);
+          return;
+        }
+        const result = await this.executeScheduledCycle(job);
         this.writeJson(res, 200, result as unknown as Record<string, unknown>, origin);
         return;
       }
@@ -1246,13 +1550,21 @@ export class LocalBridgeServer {
         }
         const key = `${verified.userId}:${projectId}`;
         const activeCount = this.activeProcesses.get(key)?.size ?? 0;
+        const job = this.scheduledJobs.get(key);
+        const orchestratorActive = this.orchestrator.isCycleActive(verified.userId, projectId);
+        const activeTaskIds = this.orchestrator.getActiveTaskIds(verified.userId, projectId);
         this.writeJson(
           res,
           200,
           {
             ok: true,
             progress: this.liveProgress.get(key) ?? null,
-            activeProcessCount: activeCount
+            activeProcessCount: activeCount,
+            orchestratorActive,
+            schedulerState: orchestratorActive ? 'running' : job?.state ?? 'idle',
+            nextScheduledAt: job?.nextScheduledAt ?? null,
+            activeTaskIds,
+            deliveryReport: job?.lastDeliveryReport ?? null
           },
           origin
         );

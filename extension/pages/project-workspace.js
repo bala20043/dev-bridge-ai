@@ -7,6 +7,7 @@
   let lastErrorByProject = {};
   let liveProgressByProject = {};
   let startingByProject = {};
+  let recoveryNudgeByProject = {};
   let pollTimer = null;
 
   function ensurePollForRunning(project) {
@@ -30,12 +31,35 @@
         await DevBridge.ProjectService.syncFromSupabase().catch(() => {});
         if (typeof DevBridge.ProjectService.getWorkerProgress === 'function') {
           const pRes = await DevBridge.ProjectService.getWorkerProgress(project.id).catch(() => null);
-          if (pRes && pRes.ok && pRes.progress) {
+          if (pRes && pRes.ok) {
             const prev = liveProgressByProject[project.id];
-            const changed = !prev || prev.updatedAt !== pRes.progress.updatedAt || prev.message !== pRes.progress.message;
-            liveProgressByProject[project.id] = pRes.progress;
+            const prevProg = prev && prev.progress;
+            const nextProg = pRes.progress;
+            const changed =
+              !prev ||
+              prev.schedulerState !== pRes.schedulerState ||
+              prev.activeProcessCount !== pRes.activeProcessCount ||
+              (prevProg && prevProg.updatedAt) !== (nextProg && nextProg.updatedAt) ||
+              (prevProg && prevProg.message) !== (nextProg && nextProg.message);
+            liveProgressByProject[project.id] = pRes;
             if (changed && DevBridge.Router && typeof DevBridge.Router.rerender === 'function') {
               DevBridge.Router.rerender();
+            }
+
+            // Recover automatically if DB still says RUNNING but bridge scheduler is completely idle (e.g. bridge restarted)
+            if (
+              !pRes.orchestratorActive &&
+              pRes.schedulerState === 'idle' &&
+              Number(pRes.activeProcessCount || 0) === 0 &&
+              !recoveryNudgeByProject[project.id] &&
+              !startingByProject[project.id]
+            ) {
+              recoveryNudgeByProject[project.id] = Date.now();
+              void DevBridge.ProjectService.runOrchestrationCycle(project.id)
+                .catch(() => {})
+                .finally(() => {
+                  delete recoveryNudgeByProject[project.id];
+                });
             }
           }
         }
@@ -43,7 +67,7 @@
       if (DevBridge.TokenService) {
         await DevBridge.TokenService.syncWalletAndLedger().catch(() => {});
       }
-    }, 5000);
+    }, 4000);
   }
 
   DevBridge.Pages.ProjectWorkspace = function renderProjectWorkspace(navigate) {
@@ -225,7 +249,17 @@
       ])
     ]);
 
-    const liveProg = liveProgressByProject[project.id];
+    const liveSnap = liveProgressByProject[project.id] || null;
+    const liveProg = liveSnap && liveSnap.progress ? liveSnap.progress : liveSnap;
+    const activeWorkers =
+      (liveSnap && typeof liveSnap.activeProcessCount === 'number' && liveSnap.activeProcessCount > 0)
+        ? liveSnap.activeProcessCount
+        : Number(project.activeWorkersCount || 0);
+    const schedulerBadge = liveSnap && liveSnap.schedulerState
+      ? String(liveSnap.schedulerState).toUpperCase()
+      : project.dbStatus === 'RUNNING'
+        ? 'RUNNING'
+        : String(project.status || 'READY').toUpperCase();
     const effectiveError =
       lastErrorByProject[project.id] ||
       (project.dbStatus !== 'COMPLETED' && project.dbStatus !== 'RUNNING' ? project.lastBlockingError : null);
@@ -233,7 +267,11 @@
       effectiveError
         ? banner('error', 'Execution Blocked', effectiveError)
         : liveProg && project.dbStatus === 'RUNNING'
-          ? banner('info', `Live Worker: ${String(liveProg.phase || 'running').toUpperCase()}`, liveProg.message || '')
+          ? banner(
+              'info',
+              `Live Worker: ${String(liveProg.phase || 'running').toUpperCase()} (${activeWorkers} active · Scheduler ${schedulerBadge})`,
+              liveProg.message || ''
+            )
           : s.auth && s.auth.status === 'signed_in'
             ? null
             : banner(
@@ -251,7 +289,10 @@
       el('div', { className: 'stat-card' }, [
         el('div', { className: 'stat-label', text: 'Tasks Status' }),
         el('div', { className: 'stat-value', text: `${completedCount} / ${totalCount}` }),
-        el('div', { className: 'stat-note', text: `${remainingCount} remaining` })
+        el('div', {
+          className: 'stat-note',
+          text: activeWorkers > 0 ? `${activeWorkers} worker active · ${remainingCount} remaining` : `${remainingCount} remaining`
+        })
       ]),
       el('div', { className: 'stat-card' }, [
         el('div', { className: 'stat-label', text: 'Time vs Target' }),

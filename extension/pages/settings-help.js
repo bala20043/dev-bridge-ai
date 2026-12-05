@@ -431,6 +431,25 @@
     const completed = projectTasks.filter((t) => t.status === 'Completed');
     const incomplete = projectTasks.filter((t) => t.status !== 'Completed');
     const rpt = s.reports.find((r) => r.projectId === project.id);
+    const dr = project.deliveryReport || null;
+    const isVerifiedComplete =
+      Boolean(dr) ||
+      (project.status === 'Completed' && projectTasks.length > 0 && incomplete.length === 0);
+
+    const passedTotal = dr ? Number(dr.passedTests || 0) : rpt ? Number(rpt.passedTests || 0) : 0;
+    const failedTotal = dr ? Number(dr.failedTests || 0) : rpt ? Number(rpt.failedTests || 0) : 0;
+    const allModifiedFiles =
+      dr && Array.isArray(dr.modifiedFiles)
+        ? dr.modifiedFiles
+        : rpt && Array.isArray(rpt.modifiedFiles)
+          ? rpt.modifiedFiles
+          : [];
+    const allCommands =
+      dr && Array.isArray(dr.commandsExecuted)
+        ? dr.commandsExecuted
+        : rpt && Array.isArray(rpt.commandsExecuted)
+          ? rpt.commandsExecuted
+          : [];
 
     const reportText = [
       `Final Project Delivery Report — ${project.name}`,
@@ -438,11 +457,16 @@
       `Requirements: ${project.description}`,
       `Features: ${project.features}`,
       `Technologies: ${project.languages}`,
-      `Completed Tasks: ${completed.length}`,
+      `Completed Tasks: ${completed.length}/${projectTasks.length}`,
       `Incomplete Tasks: ${incomplete.length}`,
+      `Test Results: ${passedTotal} passed, ${failedTotal} failed`,
+      `Modified Files: ${allModifiedFiles.length ? allModifiedFiles.join(', ') : 'None modified (verification-only or pending)'}`,
+      `Commands Executed: ${allCommands.length ? allCommands.join('; ') : 'Not reported yet'}`,
       `Development Duration: ${project.elapsedMinutes} min (Target: ${project.targetDuration})`,
       `Tokens Consumed: ${project.tokensUsed}`,
-      'Note: Phase 1 UI preview — actual project completion requires verified acceptance tests.'
+      isVerifiedComplete
+        ? 'Verification Gate: PASSED — All tasks accepted with real test evidence.'
+        : 'Verification Gate: PENDING — Project completion requires verified acceptance tests and review sign-off.'
     ].join('\n');
 
     return el('div', { className: 'stack' }, [
@@ -489,11 +513,17 @@
         ])
       ]),
 
-      banner(
-        'warning',
-        'Verification Gate',
-        'Actual project completion depends on verified acceptance tests and implementation evidence. Unverified Phase 1 projects cannot be marked genuinely complete.'
-      ),
+      isVerifiedComplete
+        ? banner(
+            'success',
+            'Verified Delivery Complete',
+            `All ${completed.length} task(s) passed implementation reports (${passedTotal} passed, ${failedTotal} failed tests) and Codex review acceptance.`
+          )
+        : banner(
+            'warning',
+            'Verification Gate',
+            'Actual project completion depends on verified acceptance tests and implementation evidence. Incomplete or unreviewed tasks cannot be marked genuinely complete.'
+          ),
 
       el('div', { className: 'grid grid-2' }, [
         el('section', { className: 'card stack-sm' }, [
@@ -524,7 +554,10 @@
             el('div', { className: 'meta-label', text: 'Testing Results' }),
             el('div', {
               className: 'meta-value',
-              text: rpt ? `${rpt.passedTests} passed, ${rpt.failedTests} failed (${rpt.testEvidence})` : 'No tests run yet in Phase 1.'
+              text:
+                passedTotal + failedTotal > 0
+                  ? `${passedTotal} passed, ${failedTotal} failed${rpt && rpt.testEvidence ? ` (${rpt.testEvidence})` : ''}`
+                  : 'Not reported yet.'
             })
           ])
         ]),
@@ -544,20 +577,26 @@
             el('div', { className: 'meta-label', text: 'Modified Files' }),
             el('div', {
               className: 'meta-value mono text-small',
-              text: rpt && rpt.modifiedFiles ? rpt.modifiedFiles.join(', ') : 'No local files modified in Phase 1'
+              text: allModifiedFiles.length ? allModifiedFiles.join(', ') : 'None modified (verification-only or pending)'
             })
           ]),
           el('div', { className: 'meta-item' }, [
-            el('div', { className: 'meta-label', text: 'Installation & How to Run' }),
-            el('div', { className: 'meta-value text-small', text: 'Follow generated project README instructions once Antigravity builds files in Phase 2.' })
+            el('div', { className: 'meta-label', text: 'Commands & Tests Executed' }),
+            el('div', {
+              className: 'meta-value mono text-small',
+              text: allCommands.length ? allCommands.join('; ') : 'Not reported yet.'
+            })
           ]),
           el('div', { className: 'meta-item' }, [
-            el('div', { className: 'meta-label', text: 'Database Setup Instructions' }),
-            el('div', { className: 'meta-value text-small', text: 'If database tables are needed, Google Antigravity configures Supabase through its supported integration.' })
-          ]),
-          el('div', { className: 'meta-item' }, [
-            el('div', { className: 'meta-label', text: 'Known Limitations' }),
-            el('div', { className: 'meta-value text-small', text: 'Phase 1 Frontend Preview only; live AI code execution and test runs connect in Phase 2.' })
+            el('div', { className: 'meta-label', text: 'Accepted Codex Reviews' }),
+            el('div', {
+              className: 'meta-value text-small',
+              text: dr && dr.acceptedReviews
+                ? `${dr.acceptedReviews} accepted review(s)${dr.reviewSummaries && dr.reviewSummaries.length ? ` — ${dr.reviewSummaries.join('; ')}` : ''}`
+                : completed.length > 0
+                  ? `${completed.length} verified task(s) accepted`
+                  : 'Pending review acceptance.'
+            })
           ])
         ])
       ])
