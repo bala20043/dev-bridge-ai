@@ -963,10 +963,13 @@ export class LocalBridgeServer {
         this.writeJson(res, status, { ok: false, code: err.code, message: err.message }, origin);
         return;
       }
+      this.logger.error('local_bridge_internal_error', {
+        message: err instanceof Error ? err.message : String(err)
+      });
       this.writeJson(
         res,
         500,
-        { ok: false, code: 'INTERNAL_ERROR', message: 'Unexpected bridge error.' },
+        { ok: false, code: 'INTERNAL_ERROR', message: err instanceof Error ? err.message : 'Unexpected bridge error.' },
         origin
       );
     }
