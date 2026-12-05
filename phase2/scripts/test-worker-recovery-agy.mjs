@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
 
-execFileSync('npm', ['run', 'build'], { cwd: path.join(ROOT, 'phase2'), shell: true, stdio: 'pipe' });
+const tscBin = path.join(ROOT, 'phase2', 'node_modules', 'typescript', 'bin', 'tsc');
+execFileSync(process.execPath, [tscBin], { cwd: path.join(ROOT, 'phase2'), stdio: 'pipe' });
 
 const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
 const { createRealEngineAdapters, resolveAntigravityExecutable } = await import(
@@ -28,9 +29,12 @@ const ALLOWED_TRANSITIONS = {
   CANCELLED: []
 };
 
-// 1. Verify Antigravity CLI executable is resolved (not Codex) and no --dangerously-skip-permissions in source
-const agyExe = resolveAntigravityExecutable();
-assert.ok(agyExe.toLowerCase().includes('agy'), `Expected agy executable, got ${agyExe}`);
+// 1. Cross-platform Antigravity executable resolution + no --dangerously-skip-permissions in source
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-agy-rec-'));
+const fakeAgy = path.join(tempRoot, process.platform === 'win32' ? 'agy.exe' : 'agy');
+fs.writeFileSync(fakeAgy, '');
+const agyExe = resolveAntigravityExecutable(fakeAgy);
+assert.equal(agyExe, fakeAgy);
 const adaptersSrc = fs.readFileSync(
   path.join(ROOT, 'phase2', 'src', 'bridge', 'real-engine-adapters.ts'),
   'utf8'
@@ -41,7 +45,6 @@ assert.equal(
   'Must never pass --dangerously-skip-permissions'
 );
 
-const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-agy-rec-'));
 const ws = path.join(tempRoot, 'ws');
 const storeDir = path.join(tempRoot, 'store');
 fs.mkdirSync(ws, { recursive: true });

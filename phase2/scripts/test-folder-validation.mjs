@@ -10,7 +10,8 @@ import vm from 'node:vm';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
 
-execFileSync('npm', ['run', 'build'], { cwd: path.join(ROOT, 'phase2'), shell: true, stdio: 'pipe' });
+const tscBin = path.join(ROOT, 'phase2', 'node_modules', 'typescript', 'bin', 'tsc');
+execFileSync(process.execPath, [tscBin], { cwd: path.join(ROOT, 'phase2'), stdio: 'pipe' });
 
 const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
 const { validateOrCreateWorkspacePath } = await import('../dist/src/bridge/workspace-guard.js');
@@ -23,7 +24,7 @@ const storeDir = path.join(tempRoot, 'store');
 fs.mkdirSync(existingWorkspace, { recursive: true });
 fs.mkdirSync(storeDir, { recursive: true });
 
-// 1. Direct workspace-guard checks
+// 1. Direct workspace-guard checks (cross-platform)
 assert.throws(
   () => validateOrCreateWorkspacePath('relative/folder', { allowedRoots: [allowedRoot] }),
   { code: 'RELATIVE_PATH_FORBIDDEN' }
@@ -33,11 +34,17 @@ assert.throws(
   { code: 'INVALID_WORKSPACE_REF' }
 );
 assert.throws(
-  () => validateOrCreateWorkspacePath('\\\\server\\share\\folder', { allowedRoots: [allowedRoot] }),
+  () =>
+    validateOrCreateWorkspacePath(
+      process.platform === 'win32' ? '\\\\server\\share\\folder' : '//server/share/folder',
+      { allowedRoots: [allowedRoot] }
+    ),
   { code: 'UNC_PATH_FORBIDDEN' }
 );
+const sensitiveTarget = process.platform === 'win32' ? 'C:\\Windows\\System32' : '/etc';
+const sensitiveAllowed = process.platform === 'win32' ? 'C:\\Windows' : '/etc';
 assert.throws(
-  () => validateOrCreateWorkspacePath('C:\\Windows\\System32', { allowedRoots: [allowedRoot, 'C:\\Windows'] }),
+  () => validateOrCreateWorkspacePath(sensitiveTarget, { allowedRoots: [allowedRoot, sensitiveAllowed] }),
   { code: 'SENSITIVE_PATH_FORBIDDEN' }
 );
 assert.throws(

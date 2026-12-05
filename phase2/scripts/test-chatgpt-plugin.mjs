@@ -35,6 +35,7 @@ function getDirStats(dir) {
 }
 
 function getProcessMemory(pid) {
+  if (process.platform !== 'win32') return null;
   const out = execFileSync(
     'powershell.exe',
     [

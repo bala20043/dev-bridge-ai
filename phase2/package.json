@@ -11,13 +11,14 @@
   },
   "scripts": {
     "build": "tsc",
+    "build:bundles": "node scripts/build-mcp-bundles.mjs",
     "test:unit": "node --test dist/tests/unit.test.js",
     "test:comm": "node --test dist/tests/communication.test.js",
     "test:mcp": "node --test dist/tests/mcp-integration.test.js",
     "test:watcher": "node --test dist/tests/watcher.test.js",
     "test:resilience": "node --test dist/tests/resilience.test.js",
     "test:bundles": "node scripts/test-mcp-bundles.mjs",
-    "test": "npm run build && npm run test:unit && npm run test:comm && npm run test:mcp && npm run test:watcher && npm run test:resilience && npm run test:bundles",
+    "test": "npm run build && npm run build:bundles && npm run test:unit && npm run test:comm && npm run test:mcp && npm run test:watcher && npm run test:resilience && npm run test:bundles",
     "measure": "node scripts/measure-runtime.mjs"
   },
   "engines": {

@@ -5,17 +5,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PHASE2_ROOT = path.resolve(__dirname, '..');
+import { PHASE2_ROOT, bundlePluginServer } from './lib/bundle-plugin.mjs';
 
 const BUNDLES = [
   {
     role: 'antigravity',
+    distEntry: path.join('dist', 'src', 'mcp', 'antigravity-server.js'),
+    bundleOut: path.join(PHASE2_ROOT, 'plugins', 'antigravity', 'server', 'devbridge-antigravity.mjs'),
     entry: path.join(PHASE2_ROOT, 'plugins', 'antigravity', 'server', 'launcher.mjs')
   },
   {
     role: 'chatgpt',
+    distEntry: path.join('dist', 'src', 'mcp', 'chatgpt-server.js'),
+    bundleOut: path.join(PHASE2_ROOT, 'plugins', 'chatgpt', 'server', 'devbridge-chatgpt.mjs'),
     entry: path.join(PHASE2_ROOT, 'plugins', 'chatgpt', 'server', 'launcher.mjs')
   },
   {
@@ -29,6 +31,17 @@ const BUNDLES = [
     entry: path.join(PHASE2_ROOT, 'dist', 'src', 'mcp', 'chatgpt-server.js')
   }
 ];
+
+// Clean-checkout safety: ensure standalone plugin MCP bundles are built before stdio verification
+for (const item of BUNDLES) {
+  if (item.distEntry && item.bundleOut) {
+    await bundlePluginServer({
+      label: item.role,
+      entryRelativeJs: item.distEntry,
+      bundleOutPath: item.bundleOut
+    });
+  }
+}
 
 async function verifyEntry(item, protocolVersion) {
   assert.equal(fs.existsSync(item.entry), true, `Missing MCP bundle entrypoint: ${item.entry}`);
@@ -72,4 +85,3 @@ for (const item of BUNDLES) {
 }
 
 console.log(JSON.stringify({ mcpBundlesOfflineTest: 'PASS', verifiedCount: results.length, results }));
-
