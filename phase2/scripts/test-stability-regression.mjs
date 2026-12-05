@@ -25,7 +25,8 @@ const {
   ensureLocalProjectRegistration,
   listWorkspaceFilesSummary,
   parseAntigravityCliJson,
-  parseExecutionReportJson
+  parseExecutionReportJson,
+  validateExecutionReportFields
 } = await import('../dist/src/bridge/real-engine-adapters.js');
 const { registerAuthorizedProject } = await import('../dist/src/communication/project-service.js');
 const { readCommStoreSnapshot } = await import('../dist/src/storage/shared-store.js');
@@ -667,6 +668,28 @@ try {
     assert.equal(parsedRep.passedTests, 4);
     assert.equal(parsedRep.failedTests, 0);
     assert.deepEqual(parsedRep.modifiedFiles, ['calc.js', 'index.html']);
+    // A verification-only retry may report zero changed files, but not zero tests.
+    assert.ok(retryPrompt.includes('return modifiedFiles: []'));
+    const verificationOnly = { ...parsedRep, modifiedFiles: [] };
+    assert.deepEqual(validateExecutionReportFields(verificationOnly, existingFiles).modifiedFiles, []);
+    assert.deepEqual(validateExecutionReportFields(parsedRep, []).modifiedFiles, ['calc.js', 'index.html']);
+    for (const rejected of [
+      { report: verificationOnly, files: [] },
+      { report: { ...verificationOnly, modifiedFiles: undefined }, files: existingFiles },
+      { report: { ...verificationOnly, modifiedFiles: ['   '] }, files: existingFiles },
+      { report: { ...verificationOnly, modifiedFiles: [42] }, files: existingFiles },
+      { report: { ...verificationOnly, commandsExecuted: [] }, files: existingFiles },
+      { report: { ...verificationOnly, passedTests: 0, failedTests: 0 }, files: existingFiles },
+      { report: { ...verificationOnly, summary: '' }, files: existingFiles },
+      { report: { ...verificationOnly, testResults: '' }, files: existingFiles }
+    ]) {
+      assert.throws(
+        () => validateExecutionReportFields(rejected.report, rejected.files),
+        { code: 'MISSING_EXECUTION_EVIDENCE' }
+      );
+    }
+    assert.deepEqual(validateExecutionReportFields(verificationOnly, existingFiles).commandsExecuted, ['node --test']);
+
 
     console.log(
       JSON.stringify({
@@ -680,6 +703,8 @@ try {
         workerTimeout300sAnd285sPrint: true,
         multilineJsonAccepted: true,
         retryPreservesExistingFiles: true,
+        verificationOnlyReportAccepted: true,
+        incompleteEvidenceStillRejected: true,
         persistedFailureReasonLoaded: true
       })
     );

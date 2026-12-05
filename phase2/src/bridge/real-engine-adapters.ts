@@ -379,6 +379,7 @@ export function buildAntigravityWorkerPrompt(params: {
     `Instructions: ${params.instructions}`,
     retryOrExistingGuidance,
     `Work ONLY inside "${params.workspacePath}". Verify the application files and run real automated tests against them.`,
+    'List only genuinely modified files in modifiedFiles. If existing application files pass verification without changes, return modifiedFiles: [] and identify the verified files in summary or testResults. Always report real executed test commands and integer test counts.',
     'At the end, reply with a valid JSON object (single-line or multiline) containing real observed results (do not invent numbers): {"summary":"...","modifiedFiles":["relative/path"],"commandsExecuted":["..."],"testResults":"...","passedTests":<integer>,"failedTests":<integer>}.'
   ]
     .filter(Boolean)
@@ -489,6 +490,46 @@ export function parseExecutionReportJson(responseText: string): Partial<{
     'MISSING_EXECUTION_EVIDENCE',
     `Antigravity AI response did not include valid structured JSON execution evidence: ${responseText.slice(0, 240)}`
   );
+}
+
+/** Validate report fields before checking workspace containment and submitting evidence. */
+export function validateExecutionReportFields(
+  parsed: ReturnType<typeof parseExecutionReportJson>,
+  existingFiles: readonly string[]
+) {
+  const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
+  const testResults = typeof parsed.testResults === 'string' ? parsed.testResults.trim() : '';
+  const modifiedFiles = Array.isArray(parsed.modifiedFiles)
+    ? parsed.modifiedFiles.map((f) => String(f).trim()).filter(Boolean)
+    : [];
+  const commandsExecuted = Array.isArray(parsed.commandsExecuted)
+    ? parsed.commandsExecuted.map((c) => String(c).trim()).filter(Boolean)
+    : [];
+  const passedTests = parsed.passedTests;
+  const failedTests = parsed.failedTests;
+
+  if (
+    !summary ||
+    !testResults ||
+    !Array.isArray(parsed.modifiedFiles) ||
+    parsed.modifiedFiles.some((f) => typeof f !== 'string' || !f.trim()) ||
+    (modifiedFiles.length === 0 && existingFiles.length === 0) ||
+    commandsExecuted.length === 0 ||
+    typeof passedTests !== 'number' ||
+    !Number.isInteger(passedTests) ||
+    passedTests < 0 ||
+    typeof failedTests !== 'number' ||
+    !Number.isInteger(failedTests) ||
+    failedTests < 0 ||
+    passedTests + failedTests === 0
+  ) {
+    throw new DevBridgeDomainError(
+      'MISSING_EXECUTION_EVIDENCE',
+      'Antigravity AI did not return complete verified execution and test evidence (summary, modifiedFiles, commandsExecuted, testResults, passedTests, failedTests with >= 1 executed test).'
+    );
+  }
+
+  return { summary, modifiedFiles, commandsExecuted, testResults, passedTests, failedTests };
 }
 
 async function runAntigravityCliStep(params: {
@@ -653,35 +694,8 @@ async function runAntigravityCliStep(params: {
   const responseText = String(cliResult.response ?? '');
   const parsed = parseExecutionReportJson(responseText);
 
-  const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
-  const testResults = typeof parsed.testResults === 'string' ? parsed.testResults.trim() : '';
-  const modifiedFiles = Array.isArray(parsed.modifiedFiles)
-    ? parsed.modifiedFiles.map((f) => String(f).trim()).filter(Boolean)
-    : [];
-  const commandsExecuted = Array.isArray(parsed.commandsExecuted)
-    ? parsed.commandsExecuted.map((c) => String(c).trim()).filter(Boolean)
-    : [];
-  const passedTests = parsed.passedTests;
-  const failedTests = parsed.failedTests;
-
-  if (
-    !summary ||
-    !testResults ||
-    modifiedFiles.length === 0 ||
-    commandsExecuted.length === 0 ||
-    typeof passedTests !== 'number' ||
-    !Number.isInteger(passedTests) ||
-    passedTests < 0 ||
-    typeof failedTests !== 'number' ||
-    !Number.isInteger(failedTests) ||
-    failedTests < 0 ||
-    passedTests + failedTests === 0
-  ) {
-    throw new DevBridgeDomainError(
-      'MISSING_EXECUTION_EVIDENCE',
-      'Antigravity AI did not return complete verified execution and test evidence (summary, modifiedFiles, commandsExecuted, testResults, passedTests, failedTests with >= 1 executed test).'
-    );
-  }
+  const { summary, modifiedFiles, commandsExecuted, testResults, passedTests, failedTests } =
+    validateExecutionReportFields(parsed, existingFiles);
 
   const resolvedRoot = fs.realpathSync(params.workspacePath);
   const invalidOrMissing = modifiedFiles.filter((rel) => {
