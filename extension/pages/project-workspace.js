@@ -4,6 +4,32 @@
   const DevBridge = (global.DevBridge = global.DevBridge || {});
   DevBridge.Pages = DevBridge.Pages || {};
 
+  let lastErrorByProject = {};
+  let pollTimer = null;
+
+  function ensurePollForRunning(project) {
+    if (pollTimer) {
+      global.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (!project || project.dbStatus !== 'RUNNING') return;
+    pollTimer = global.setInterval(async () => {
+      const cur = DevBridge.State.get();
+      const active = cur && cur.projects ? cur.projects.find((p) => p.id === project.id) : null;
+      if (!active || active.dbStatus !== 'RUNNING') {
+        global.clearInterval(pollTimer);
+        pollTimer = null;
+        return;
+      }
+      if (DevBridge.ProjectService) {
+        await DevBridge.ProjectService.syncFromSupabase().catch(() => {});
+      }
+      if (DevBridge.TokenService) {
+        await DevBridge.TokenService.syncWalletAndLedger().catch(() => {});
+      }
+    }, 4000);
+  }
+
   DevBridge.Pages.ProjectWorkspace = function renderProjectWorkspace(navigate) {
     const { el, banner, statusBadge, progressBar, formatNumber, formatDate, emptyState, toast } =
       DevBridge.UI;
@@ -42,24 +68,83 @@
     const projectApprovals = s.approvals.filter((a) => a.projectId === project.id && a.status === 'Pending');
     const projectActivities = s.activities.filter((a) => a.projectId === project.id);
 
+    ensurePollForRunning(project);
+
     const handleControl = async (action, fallbackStatus, note) => {
       if (s.auth && s.auth.status === 'signed_in') {
+        delete lastErrorByProject[project.id];
         if (action === 'stop') {
           const res = await DevBridge.ProjectService.cancelProject(project.id, note);
           if (!res.ok) {
-            toast(res.message || 'Could not cancel project.');
+            lastErrorByProject[project.id] = res.message || 'Could not cancel project.';
+            toast(lastErrorByProject[project.id]);
+            DevBridge.Router.rerender();
             return;
           }
           toast('Project and active tasks cancelled.');
           return;
         }
-        if (['start', 'pause', 'resume'].includes(action)) {
-          const res = await DevBridge.ProjectService.controlLifecycle(project.id, action);
+        if (action === 'pause') {
+          const res = await DevBridge.ProjectService.controlLifecycle(project.id, 'pause');
           if (!res.ok) {
-            toast(res.message || `Could not ${action} project.`);
+            lastErrorByProject[project.id] = res.message || 'Could not pause project.';
+            toast(lastErrorByProject[project.id]);
+            DevBridge.Router.rerender();
             return;
           }
-          toast(res.budgetExceeded ? 'Time budget reached — project auto-paused.' : note);
+          toast('Project paused.');
+          return;
+        }
+        if (action === 'start' || action === 'resume') {
+          let pairing =
+            DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getActivePairing === 'function'
+              ? DevBridge.ConnectionService.getActivePairing()
+              : null;
+          if (!pairing || pairing.userId !== (s.auth.user && s.auth.user.id)) {
+            const pairRes = await DevBridge.ConnectionService.testConnection('antigravity');
+            if (!pairRes.ok && !pairRes.pairedLocalBridge) {
+              lastErrorByProject[project.id] = pairRes.message || 'Local bridge is offline on 127.0.0.1:43117.';
+              toast(lastErrorByProject[project.id]);
+              DevBridge.Router.rerender();
+              return;
+            }
+          }
+
+          const wsRes = await DevBridge.ConnectionService.authorizeWorkspace(project.id, project.folderRef, true);
+          if (!wsRes.ok) {
+            lastErrorByProject[project.id] = wsRes.message || `Workspace folder error: ${project.folderRef}`;
+            toast(lastErrorByProject[project.id]);
+            DevBridge.Router.rerender();
+            return;
+          }
+
+          const res = await DevBridge.ProjectService.controlLifecycle(project.id, action);
+          if (!res.ok) {
+            lastErrorByProject[project.id] = res.message || `Could not ${action} project.`;
+            toast(lastErrorByProject[project.id]);
+            DevBridge.Router.rerender();
+            return;
+          }
+          if (res.budgetExceeded) {
+            toast('Time budget reached — project auto-paused.');
+            return;
+          }
+          toast('Started AI orchestration (Codex planning + Antigravity execution)...');
+          void DevBridge.ProjectService.runOrchestrationCycle(project.id)
+            .then((orchRes) => {
+              if (orchRes && orchRes.ok === false) {
+                lastErrorByProject[project.id] = orchRes.message || orchRes.pausedReason || 'Orchestration stopped.';
+                toast(lastErrorByProject[project.id]);
+                DevBridge.Router.rerender();
+              } else if (orchRes && orchRes.completedProject) {
+                toast('Project completed (100%)!');
+              }
+            })
+            .catch((err) => {
+              lastErrorByProject[project.id] = err instanceof Error ? err.message : String(err);
+              toast(lastErrorByProject[project.id]);
+              DevBridge.Router.rerender();
+            });
           return;
         }
       }
@@ -103,13 +188,15 @@
     ]);
 
     const phaseNotice =
-      s.auth && s.auth.status === 'signed_in'
-        ? null
-        : banner(
-            'warning',
-            'Sign In for Live Execution',
-            'Sign in with Google or Email to pair your local bridge and run Codex + Antigravity orchestration.'
-          );
+      lastErrorByProject[project.id]
+        ? banner('error', 'Execution Blocked', lastErrorByProject[project.id])
+        : s.auth && s.auth.status === 'signed_in'
+          ? null
+          : banner(
+              'warning',
+              'Sign In for Live Execution',
+              'Sign in with Google or Email to pair your local bridge and run Codex + Antigravity orchestration.'
+            );
 
     const kpis = el('section', { className: 'grid grid-4' }, [
       el('div', { className: 'stat-card' }, [
@@ -227,9 +314,9 @@
         el('p', {
           className: 'text-muted',
           text:
-            s.connections.chatgpt.previewConnected
-              ? 'Demo UI Preview active. In Phase 2, ChatGPT generates task plans and checks finished work.'
-              : 'Not connected in Phase 1. When connected in Phase 2, ChatGPT plans requirements and reviews test results.'
+            s.connections.chatgpt.status === 'Connected'
+              ? 'Connected via Codex CLI + devbridge_chatgpt MCP v0.2.2 for planning and review.'
+              : s.connections.chatgpt.error || 'Click Connect ChatGPT in Connections to verify Codex CLI and MCP.'
         })
       ]),
       el('section', { className: 'card stack-sm' }, [
@@ -240,9 +327,9 @@
         el('p', {
           className: 'text-muted',
           text:
-            s.connections.antigravity.previewConnected
-              ? 'Demo UI Preview active. In Phase 2, Antigravity writes code, runs tests, and manages project databases.'
-              : 'Not connected in Phase 1. No files on your device are being modified.'
+            s.connections.antigravity.status === 'Connected'
+              ? 'Connected via Antigravity MCP v0.2.2 for code generation, testing, and implementation reports.'
+              : s.connections.antigravity.error || 'Click Connect Antigravity in Connections to verify MCP v0.2.2 and IDE.'
         })
       ])
     ]);
@@ -261,7 +348,7 @@
             ])
           : el('p', {
               className: 'text-muted',
-              text: 'No tasks queued yet. In Phase 2, ChatGPT will break your requirements into tasks automatically.'
+              text: 'No tasks queued yet. Click Start or Resume to run Codex planning and Antigravity execution.'
             }),
         el('h3', { className: 'card-title mt-4', text: 'Pending Approval Requests' }),
         projectApprovals.length

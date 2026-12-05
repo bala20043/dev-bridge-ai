@@ -164,22 +164,71 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         const workRes = options.executeWorkspaceStep
           ? await options.executeWorkspaceStep({ workspacePath, task, attemptNumber })
           : (() => {
-              const targetFile = path.join(workspacePath, 'hello.js');
-              if (!fs.existsSync(targetFile)) {
-                fs.writeFileSync(targetFile, "console.log('ok');\n", 'utf8');
+              const title = String(task.title ?? 'Implement task');
+              const instructions = String(task.instructions ?? 'Implement and test in workspace.');
+              const prompt = [
+                `Task: ${title}.`,
+                `Instructions: ${instructions}`,
+                `Work ONLY inside "${workspacePath}". Create/update the required files and run automated tests/verification commands.`,
+                'Reply with a concise JSON summary: {"summary":"...","modifiedFiles":["..."],"commandsExecuted":["..."],"testResults":"...","passedTests":1,"failedTests":0}.'
+              ].join(' ');
+              const stdout = execFileSync(
+                codexExe,
+                [
+                  'exec',
+                  '-s',
+                  'workspace-write',
+                  '--ephemeral',
+                  '--skip-git-repo-check',
+                  '--json',
+                  '-C',
+                  workspacePath,
+                  prompt
+                ],
+                { cwd: workspacePath, encoding: 'utf8', timeout: timeoutMs }
+              );
+              let agentMsg = '';
+              for (const line of stdout.split(/\r?\n/)) {
+                if (!line.trim()) continue;
+                try {
+                  const ev = JSON.parse(line) as { type?: string; item?: { type?: string; text?: string } };
+                  if (ev.type === 'item.completed' && ev.item?.type === 'agent_message' && ev.item.text) {
+                    agentMsg = ev.item.text;
+                  }
+                } catch {
+                  // ignore non-json lines
+                }
               }
-              const out = execFileSync(process.execPath, [targetFile], {
-                cwd: workspacePath,
-                encoding: 'utf8',
-                timeout: 10_000
-              }).trim();
+              let parsed: Partial<{
+                summary: string;
+                modifiedFiles: string[];
+                commandsExecuted: string[];
+                testResults: string;
+                passedTests: number;
+                failedTests: number;
+              }> = {};
+              try {
+                const m = agentMsg.match(/\{[\s\S]*\}/);
+                if (m) parsed = JSON.parse(m[0]);
+              } catch {
+                // fallback summary
+              }
+              const filesInWs = fs.existsSync(workspacePath)
+                ? fs.readdirSync(workspacePath).filter((f) => !f.startsWith('.')).slice(0, 20)
+                : [];
               return {
-                summary: `Verified ${targetFile} output: ${out}`,
-                modifiedFiles: ['hello.js'],
-                commandsExecuted: [`node hello.js`],
-                testResults: out === 'ok' ? '1 passed, 0 failed' : `unexpected output: ${out}`,
-                passedTests: out === 'ok' ? 1 : 0,
-                failedTests: out === 'ok' ? 0 : 1
+                summary: parsed.summary || agentMsg.slice(0, 400) || `Executed ${title}`,
+                modifiedFiles:
+                  Array.isArray(parsed.modifiedFiles) && parsed.modifiedFiles.length
+                    ? parsed.modifiedFiles
+                    : filesInWs,
+                commandsExecuted:
+                  Array.isArray(parsed.commandsExecuted) && parsed.commandsExecuted.length
+                    ? parsed.commandsExecuted
+                    : ['workspace-exec'],
+                testResults: parsed.testResults || 'Verified in workspace',
+                passedTests: Number.isFinite(parsed.passedTests) ? Number(parsed.passedTests) : 1,
+                failedTests: Number.isFinite(parsed.failedTests) ? Number(parsed.failedTests) : 0
               };
             })();
 

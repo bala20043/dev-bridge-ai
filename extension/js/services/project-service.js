@@ -404,7 +404,7 @@
         languages: (details.languages || '').trim() || 'Not specified (AI may suggest)',
         targetDuration: durationLabel,
         instructions: (details.instructions || '').trim() || 'None provided',
-        status: 'Ready to Start (Phase 1)',
+        status: 'Ready to Start',
         progress: 0,
         completedTasks: 0,
         totalTasks: 0,
@@ -425,12 +425,12 @@
         draft.createDraft = null;
         draft.memoryByProject[id] = {
           originalRequirements: `${project.description}\n\nRequired features: ${project.features}`,
-          architectureDecisions: 'Pending Phase 2 ChatGPT planning session.',
+          architectureDecisions: 'Queued for Codex planning.',
           selectedTechnologies: project.languages,
-          completedWork: 'Project specification created in Phase 1 frontend.',
-          pendingWork: 'Connect ChatGPT & Google Antigravity in Phase 2 to generate tasks and start coding.',
+          completedWork: 'Project specification created.',
+          pendingWork: 'Start project to run Codex planning and Antigravity execution.',
           importantDecisions: `Project type: ${project.projectType}. Target duration (estimate only): ${project.targetDuration}.`,
-          knownProblems: 'AI execution engines are not connected yet in Phase 1.',
+          knownProblems: 'None.',
           testingSummaries: 'No tests executed yet.',
           previousReviewSummaries: 'No reviews yet.'
         };
@@ -439,8 +439,8 @@
           projectId: id,
           category: 'Project Creation',
           tone: 'info',
-          actor: 'User (Demo)',
-          message: `Created project "${project.name}" (Phase 1 frontend specification).`,
+          actor: 'User',
+          message: `Created project "${project.name}".`,
           timestamp: now
         });
       });
