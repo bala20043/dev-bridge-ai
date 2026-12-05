@@ -21,7 +21,11 @@ import {
   DEFAULT_SUPABASE_URL
 } from '../storage/supabase-store-sync.js';
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
-import { EngineOrchestrator, type EngineAdapters } from './orchestrator.js';
+import {
+  EngineOrchestrator,
+  type EngineAdapters,
+  type WorkerProgressEvent
+} from './orchestrator.js';
 import {
   validateAndAuthorizeWorkspacePath,
   validateOrCreateWorkspacePath,
@@ -131,6 +135,7 @@ export class LocalBridgeServer {
   private readonly seenNonces = new Map<string, number>();
   private readonly jwtCache = new Map<string, VerifiedJwt>();
   private readonly activeProcesses = new Map<string, Set<ManagedWorkerProcess>>();
+  private readonly liveProgress = new Map<string, WorkerProgressEvent & { updatedAt: string }>();
 
   public constructor(options: LocalBridgeOptions = {}) {
     this.requestedPort = options.port ?? DEFAULT_BRIDGE_PORT;
@@ -1152,7 +1157,21 @@ export class LocalBridgeServer {
           workspacePath: canonicalWorkspace,
           workspaceApproved: true,
           adapters: this.engineAdapters,
-          onProcessSpawned: (proc) => this.registerActiveProcess(verified.userId, projectId, proc)
+          onProcessSpawned: (proc) => this.registerActiveProcess(verified.userId, projectId, proc),
+          onProgress: (ev) => {
+            this.liveProgress.set(`${verified.userId}:${projectId}`, {
+              ...ev,
+              updatedAt: new Date().toISOString()
+            });
+          }
+        });
+        this.liveProgress.set(`${verified.userId}:${projectId}`, {
+          projectId,
+          phase: result.completedProject ? 'completed' : result.pausedReason ? 'paused' : 'completed',
+          message: result.idle
+            ? 'Bridge idle (0 AI calls, 0 tokens).'
+            : `Cycle finished: aiCalls=${result.aiCalls}, tokens=${result.tokensUsedThisCycle ?? 0}, completed=${result.completedProject}.`,
+          updatedAt: new Date().toISOString()
         });
         this.appendProjectLog(verified.userId, projectId, {
           eventType: result.idle ? 'ORCHESTRATION_IDLE' : 'ORCHESTRATION_CYCLE',
@@ -1160,6 +1179,27 @@ export class LocalBridgeServer {
           metadata: result as unknown as Record<string, unknown>
         });
         this.writeJson(res, 200, result as unknown as Record<string, unknown>, origin);
+        return;
+      }
+
+      if (req.method === 'GET' && urlPath === '/v1/project/progress') {
+        const u = new URL(req.url ?? '/', `http://${DEFAULT_BRIDGE_HOST}:${this.boundPort}`);
+        const projectId = String(u.searchParams.get('projectId') ?? '').trim();
+        if (!projectId) {
+          throw new DevBridgeDomainError('PROJECT_ID_REQUIRED', 'projectId is required.');
+        }
+        const key = `${verified.userId}:${projectId}`;
+        const activeCount = this.activeProcesses.get(key)?.size ?? 0;
+        this.writeJson(
+          res,
+          200,
+          {
+            ok: true,
+            progress: this.liveProgress.get(key) ?? null,
+            activeProcessCount: activeCount
+          },
+          origin
+        );
         return;
       }
 

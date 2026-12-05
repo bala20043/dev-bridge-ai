@@ -19,7 +19,8 @@ import type {
   PlannerOutput,
   ProcessSpawnTracker,
   ReviewOutput,
-  WorkerExecutionOutput
+  WorkerExecutionOutput,
+  WorkerProgressEvent
 } from './orchestrator.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -163,12 +164,15 @@ async function ensureLocalTaskReadyForWorker(
 
 async function runAntigravityCliStep(params: {
   agyExe: string;
+  projectId: string;
+  taskId?: string;
   workspacePath: string;
   task: Record<string, unknown>;
   attemptNumber: number;
   timeoutMs: number;
   logger: ReturnType<typeof createStderrLogger>;
   onProcessSpawned?: ProcessSpawnTracker;
+  onProgress?: (event: WorkerProgressEvent) => void;
 }): Promise<{
   summary: string;
   modifiedFiles: string[];
@@ -231,6 +235,25 @@ async function runAntigravityCliStep(params: {
     let out = '';
     let err = '';
     let settled = false;
+    const startedAt = Date.now();
+    let lastProgressAt = 0;
+
+    const emitRunning = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastProgressAt < 1500) return;
+      lastProgressAt = now;
+      params.onProgress?.({
+        projectId: params.projectId,
+        taskId: params.taskId,
+        phase: 'running',
+        message: `Antigravity AI running (pid=${child.pid ?? 'unknown'}, ${Math.round((now - startedAt) / 1000)}s, ${out.length}B stdout)`,
+        pid: child.pid,
+        elapsedMs: now - startedAt,
+        stdoutBytes: out.length,
+        stderrBytes: err.length
+      });
+    };
+    emitRunning(true);
 
     const cleanup = () => {
       if (unregister) unregister();
@@ -258,9 +281,11 @@ async function runAntigravityCliStep(params: {
 
     child.stdout?.on('data', (chunk: Buffer) => {
       out += chunk.toString('utf8');
+      emitRunning();
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       err += chunk.toString('utf8');
+      emitRunning();
     });
     child.on('error', (spawnErr) => {
       if (settled) return;
@@ -400,8 +425,8 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
     ? ''
     : resolveAntigravityExecutable(options.antigravityExecutable);
   const mcpServerName = options.mcpServerName ?? 'devbridge_chatgpt';
-  const timeoutMs = options.timeoutMs ?? 90_000;
-  const workerTimeoutMs = options.workerTimeoutMs ?? 180_000;
+  const timeoutMs = Math.min(180_000, Math.max(10_000, options.timeoutMs ?? 90_000));
+  const workerTimeoutMs = Math.min(300_000, Math.max(10_000, options.workerTimeoutMs ?? 120_000));
   const env = { ...process.env, DEVBRIDGE_STORE_DIR: options.storeDir };
   const logger = createStderrLogger('devbridge-real-adapters');
 
@@ -479,7 +504,8 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       workspacePath,
       attemptNumber,
       workspaceApproved,
-      onProcessSpawned
+      onProcessSpawned,
+      onProgress
     }): Promise<WorkerExecutionOutput> {
       if (workspaceApproved === false) {
         throw new DevBridgeDomainError(
@@ -552,12 +578,15 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           ? await options.executeWorkspaceStep({ workspacePath: canonicalWorkspace, task, attemptNumber })
           : await runAntigravityCliStep({
               agyExe,
+              projectId,
+              taskId: String(task.id ?? localTaskId),
               workspacePath: canonicalWorkspace,
               task,
               attemptNumber,
               timeoutMs: workerTimeoutMs,
               logger,
-              onProcessSpawned
+              onProcessSpawned,
+              onProgress
             });
 
         if (leaseTimer) {

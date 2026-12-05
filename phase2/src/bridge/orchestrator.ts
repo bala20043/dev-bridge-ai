@@ -5,7 +5,9 @@ import {
   SupabaseStoreSync
 } from '../storage/supabase-store-sync.js';
 
-export const DEFAULT_MAX_CORRECTION_ATTEMPTS = 3;
+export const DEFAULT_MAX_CORRECTION_ATTEMPTS = 2;
+export const DEFAULT_MAX_AI_CALLS_PER_CYCLE = 6;
+export const DEFAULT_MAX_TOKENS_PER_CYCLE = 120_000;
 
 export interface CreditDebitInput {
   userId: string;
@@ -71,6 +73,27 @@ export interface TrackedProcessHandle {
 
 export type ProcessSpawnTracker = (proc: TrackedProcessHandle) => () => void;
 
+export interface WorkerProgressEvent {
+  projectId: string;
+  taskId?: string;
+  phase:
+    | 'planning'
+    | 'claiming'
+    | 'starting'
+    | 'running'
+    | 'testing'
+    | 'reporting'
+    | 'reviewing'
+    | 'completed'
+    | 'failed'
+    | 'paused';
+  message: string;
+  pid?: number;
+  elapsedMs?: number;
+  stdoutBytes?: number;
+  stderrBytes?: number;
+}
+
 export interface EngineAdapters {
   runPlanner: (ctx: {
     userId: string;
@@ -87,6 +110,7 @@ export interface EngineAdapters {
     attemptNumber: number;
     workspaceApproved?: boolean;
     onProcessSpawned?: ProcessSpawnTracker;
+    onProgress?: (event: WorkerProgressEvent) => void;
   }) => Promise<WorkerExecutionOutput>;
   runReviewer: (ctx: {
     userId: string;
@@ -103,6 +127,7 @@ export interface OrchestrationCycleResult {
   ok: boolean;
   idle: boolean;
   aiCalls: number;
+  tokensUsedThisCycle?: number;
   plannedTasks: number;
   executedTasks: number;
   reviewedTasks: number;
@@ -118,6 +143,9 @@ export interface OrchestratorOptions {
   publishableKey?: string;
   fetchFn?: typeof fetch;
   maxCorrectionAttempts?: number;
+  maxAiCallsPerCycle?: number;
+  maxTokensPerCycle?: number;
+  autoRetryOnFailure?: boolean;
   env?: Record<string, string | undefined>;
 }
 
@@ -126,6 +154,9 @@ export class EngineOrchestrator {
   private readonly publishableKey: string;
   private readonly fetchFn: typeof fetch;
   private readonly maxCorrectionAttempts: number;
+  private readonly maxAiCallsPerCycle: number;
+  private readonly maxTokensPerCycle: number;
+  private readonly autoRetryOnFailure: boolean;
   private readonly env: Record<string, string | undefined>;
   private readonly activeCycles = new Set<string>();
 
@@ -139,8 +170,19 @@ export class EngineOrchestrator {
       );
     }
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
-    this.maxCorrectionAttempts =
-      options.maxCorrectionAttempts ?? DEFAULT_MAX_CORRECTION_ATTEMPTS;
+    this.maxCorrectionAttempts = Math.min(
+      3,
+      Math.max(1, options.maxCorrectionAttempts ?? DEFAULT_MAX_CORRECTION_ATTEMPTS)
+    );
+    this.maxAiCallsPerCycle = Math.min(
+      10,
+      Math.max(1, options.maxAiCallsPerCycle ?? DEFAULT_MAX_AI_CALLS_PER_CYCLE)
+    );
+    this.maxTokensPerCycle = Math.max(
+      1000,
+      options.maxTokensPerCycle ?? DEFAULT_MAX_TOKENS_PER_CYCLE
+    );
+    this.autoRetryOnFailure = options.autoRetryOnFailure ?? false;
     this.env = options.env ?? process.env;
   }
 
@@ -296,7 +338,10 @@ export class EngineOrchestrator {
     workspaceApproved?: boolean;
     adapters: EngineAdapters;
     maxIterations?: number;
+    maxAiCallsPerCycle?: number;
+    maxTokensPerCycle?: number;
     onProcessSpawned?: ProcessSpawnTracker;
+    onProgress?: (event: WorkerProgressEvent) => void;
   }): Promise<OrchestrationCycleResult> {
     const lockKey = `${params.userId}:${params.projectId}`;
     if (this.activeCycles.has(lockKey)) {
@@ -312,11 +357,18 @@ export class EngineOrchestrator {
       ((input: CreditDebitInput) => this.debitCreditsViaRpc(params.accessToken, input));
 
     let aiCalls = 0;
+    let tokensUsedThisCycle = 0;
     let plannedTasks = 0;
     let executedTasks = 0;
     let reviewedTasks = 0;
     let recoveredTasks = 0;
     const blockedTasks: string[] = [];
+    const maxAiCalls = Math.min(10, Math.max(1, params.maxAiCallsPerCycle ?? this.maxAiCallsPerCycle));
+    const maxTokens = Math.max(1000, params.maxTokensPerCycle ?? this.maxTokensPerCycle);
+
+    const emitProgress = (event: Omit<WorkerProgressEvent, 'projectId'>) => {
+      params.onProgress?.({ projectId: params.projectId, ...event });
+    };
 
     try {
       const sync = new SupabaseStoreSync({
@@ -327,9 +379,44 @@ export class EngineOrchestrator {
       });
       sync.setSession({ userId: params.userId, accessToken: params.accessToken });
 
-      const maxIter = params.maxIterations ?? 10;
+      const maxIter = Math.min(10, Math.max(1, params.maxIterations ?? 6));
 
       for (let iter = 0; iter < maxIter; iter += 1) {
+        if (aiCalls >= maxAiCalls) {
+          emitProgress({ phase: 'paused', message: `Reached per-cycle AI call cap (${maxAiCalls}).` });
+          return {
+            ok: true,
+            idle: aiCalls === 0,
+            aiCalls,
+            tokensUsedThisCycle,
+            plannedTasks,
+            executedTasks,
+            reviewedTasks,
+            recoveredTasks,
+            completedProject: false,
+            pausedReason: 'MAX_AI_CALLS_REACHED',
+            blockedTasks
+          };
+        }
+        if (tokensUsedThisCycle >= maxTokens) {
+          emitProgress({
+            phase: 'paused',
+            message: `Reached per-cycle token budget (${tokensUsedThisCycle}/${maxTokens}).`
+          });
+          return {
+            ok: true,
+            idle: aiCalls === 0,
+            aiCalls,
+            tokensUsedThisCycle,
+            plannedTasks,
+            executedTasks,
+            reviewedTasks,
+            recoveredTasks,
+            completedProject: false,
+            pausedReason: 'TOKEN_BUDGET_REACHED',
+            blockedTasks
+          };
+        }
         const project = await this.getProject(params.userId, params.projectId, params.accessToken);
         if (!project) {
           throw new DevBridgeDomainError('PROJECT_NOT_FOUND', 'Project not found for this account.');
@@ -407,6 +494,7 @@ export class EngineOrchestrator {
           );
           if (claimPlan.ok && Array.isArray(claimPlan.data) && claimPlan.data.length === 1) {
             aiCalls += 1;
+            emitProgress({ phase: 'planning', message: 'Codex planner generating tasks...' });
             let planOut: PlannerOutput;
             try {
               planOut = await params.adapters.runPlanner({
@@ -417,6 +505,10 @@ export class EngineOrchestrator {
                 onProcessSpawned: params.onProcessSpawned
               });
             } catch (err) {
+              emitProgress({
+                phase: 'failed',
+                message: err instanceof Error ? err.message : String(err)
+              });
               await this.rest(
                 params.accessToken,
                 `/rest/v1/planning_requests?id=eq.${encodeURIComponent(String(preq.id))}&owner_id=eq.${encodeURIComponent(params.userId)}`,
@@ -424,6 +516,8 @@ export class EngineOrchestrator {
               );
               throw err;
             }
+            tokensUsedThisCycle +=
+              Number(planOut.providerInputTokens ?? 0) + Number(planOut.providerOutputTokens ?? 0);
             await this.mustRest(
               params.accessToken,
               `/rest/v1/plans?on_conflict=project_id,idempotency_key`,
@@ -511,6 +605,11 @@ export class EngineOrchestrator {
 
           aiCalls += 1;
           reviewedTasks += 1;
+          emitProgress({
+            taskId,
+            phase: 'reviewing',
+            message: `Codex reviewing attempt ${attemptNum} for "${String(task.title ?? taskId)}"...`
+          });
           const revOut = await params.adapters.runReviewer({
             userId: params.userId,
             projectId: params.projectId,
@@ -519,6 +618,8 @@ export class EngineOrchestrator {
             workspacePath: params.workspacePath,
             onProcessSpawned: params.onProcessSpawned
           });
+          tokensUsedThisCycle +=
+            Number(revOut.providerInputTokens ?? 0) + Number(revOut.providerOutputTokens ?? 0);
 
           await this.mustRest(
             params.accessToken,
@@ -620,7 +721,13 @@ export class EngineOrchestrator {
             params.accessToken,
             `/rest/v1/reports?task_id=eq.${encodeURIComponent(stuckId)}&project_id=eq.${encodeURIComponent(params.projectId)}&attempt_number=eq.${stuckAttempt}&limit=1`
           );
-          const hasReport = Array.isArray(repCheck.data) && repCheck.data.length > 0;
+          const hasReport =
+            Array.isArray(repCheck.data) &&
+            repCheck.data.some(
+              (r) =>
+                String((r as Record<string, unknown>).task_id ?? stuckId) === stuckId &&
+                Number((r as Record<string, unknown>).attempt_number ?? stuckAttempt) === stuckAttempt
+            );
           if (stuckStatus === 'TESTING' && hasReport) {
             await this.patchTaskChecked(
               params.accessToken,
@@ -650,7 +757,7 @@ export class EngineOrchestrator {
               `expired ${stuckStatus}->BLOCKED`
             );
             stuckVer = Number(blockedRow.version ?? stuckVer + 1);
-            if (stuckAttempt < this.maxCorrectionAttempts) {
+            if (this.autoRetryOnFailure && stuckAttempt < this.maxCorrectionAttempts) {
               await this.patchTaskChecked(
                 params.accessToken,
                 params.userId,
@@ -682,6 +789,53 @@ export class EngineOrchestrator {
           const task = readyTasks[0];
           const taskId = String(task.id);
           const nextAttempt = Number(task.attempt_number ?? 0) + 1;
+          if (nextAttempt > this.maxCorrectionAttempts) {
+            await this.patchTaskChecked(
+              params.accessToken,
+              params.userId,
+              taskId,
+              Number(task.version ?? 1),
+              { status: 'BLOCKED' },
+              'READY->BLOCKED(maxAttempts)'
+            );
+            blockedTasks.push(taskId);
+            continue;
+          }
+
+          // Duplicate execution guard: if a report already exists for (taskId, nextAttempt), move to review instead of re-running AI
+          const dupRepCheck = await this.rest(
+            params.accessToken,
+            `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&attempt_number=eq.${nextAttempt}&limit=1`
+          );
+          const hasDupReport =
+            Array.isArray(dupRepCheck.data) &&
+            dupRepCheck.data.some(
+              (r) =>
+                String((r as Record<string, unknown>).task_id ?? taskId) === taskId &&
+                Number((r as Record<string, unknown>).attempt_number) === nextAttempt
+            );
+          if (hasDupReport) {
+            const claimDup = await sync.claimTask(
+              taskId,
+              Number(task.version ?? 1),
+              `orch-dup-${Date.now()}`
+            );
+            if (claimDup.ok) {
+              let dv = Number(claimDup.task.version ?? 2);
+              const ip = await this.patchTaskChecked(params.accessToken, params.userId, taskId, dv, { status: 'IN_PROGRESS', attempt_number: nextAttempt }, 'dup CLA->IP');
+              dv = Number(ip.version ?? dv + 1);
+              const ts = await this.patchTaskChecked(params.accessToken, params.userId, taskId, dv, { status: 'TESTING' }, 'dup IP->TEST');
+              dv = Number(ts.version ?? dv + 1);
+              await this.patchTaskChecked(params.accessToken, params.userId, taskId, dv, { status: 'WAITING_FOR_REVIEW', claim_owner: null, claim_session_id: null, claim_expiry: null }, 'dup TEST->WFR');
+            }
+            continue;
+          }
+
+          emitProgress({
+            taskId,
+            phase: 'claiming',
+            message: `Claiming "${String(task.title ?? taskId)}" (attempt ${nextAttempt})...`
+          });
           const claim = await sync.claimTask(
             taskId,
             Number(task.version ?? 1),
@@ -720,6 +874,11 @@ export class EngineOrchestrator {
 
           aiCalls += 1;
           executedTasks += 1;
+          emitProgress({
+            taskId,
+            phase: 'starting',
+            message: `Starting Antigravity AI for "${String(task.title ?? taskId)}" (attempt ${nextAttempt})...`
+          });
           let workOut: WorkerExecutionOutput;
           try {
             workOut = await params.adapters.runWorker({
@@ -729,12 +888,15 @@ export class EngineOrchestrator {
               workspacePath: params.workspacePath,
               attemptNumber: nextAttempt,
               workspaceApproved: params.workspaceApproved,
-              onProcessSpawned: params.onProcessSpawned
+              onProcessSpawned: params.onProcessSpawned,
+              onProgress: params.onProgress
             });
           } catch (err) {
             clearInterval(leaseRenewTimer);
             await leaseQueue;
-            if (nextAttempt < this.maxCorrectionAttempts) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            emitProgress({ taskId, phase: 'failed', message: errMsg });
+            if (this.autoRetryOnFailure && nextAttempt < this.maxCorrectionAttempts) {
               const failedRow = await this.patchTaskChecked(
                 params.accessToken,
                 params.userId,
@@ -764,22 +926,22 @@ export class EngineOrchestrator {
                 taskId,
                 curVer,
                 {
-                  status: 'BLOCKED',
+                  status: 'FAILED',
                   claim_owner: null,
                   claim_session_id: null,
                   claim_expiry: null
                 },
-                'IN_PROGRESS->BLOCKED'
+                'IN_PROGRESS->FAILED(no-auto-retry)'
               );
               blockedTasks.push(taskId);
             }
-            throw new DevBridgeDomainError(
-              'WORKER_FAILED',
-              err instanceof Error ? err.message : String(err)
-            );
+            throw new DevBridgeDomainError('WORKER_FAILED', errMsg);
           } finally {
             clearInterval(leaseRenewTimer);
           }
+
+          tokensUsedThisCycle +=
+            Number(workOut.providerInputTokens ?? 0) + Number(workOut.providerOutputTokens ?? 0);
 
           await leaseQueue;
           const testingRow = await this.patchTaskChecked(

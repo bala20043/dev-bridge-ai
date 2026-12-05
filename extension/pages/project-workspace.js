@@ -5,6 +5,7 @@
   DevBridge.Pages = DevBridge.Pages || {};
 
   let lastErrorByProject = {};
+  let liveProgressByProject = {};
   let pollTimer = null;
 
   function ensurePollForRunning(project) {
@@ -23,6 +24,12 @@
       }
       if (DevBridge.ProjectService) {
         await DevBridge.ProjectService.syncFromSupabase().catch(() => {});
+        if (typeof DevBridge.ProjectService.getWorkerProgress === 'function') {
+          const pRes = await DevBridge.ProjectService.getWorkerProgress(project.id).catch(() => null);
+          if (pRes && pRes.ok && pRes.progress) {
+            liveProgressByProject[project.id] = pRes.progress;
+          }
+        }
       }
       if (DevBridge.TokenService) {
         await DevBridge.TokenService.syncWalletAndLedger().catch(() => {});
@@ -187,16 +194,19 @@
       ])
     ]);
 
+    const liveProg = liveProgressByProject[project.id];
     const phaseNotice =
       lastErrorByProject[project.id]
         ? banner('error', 'Execution Blocked', lastErrorByProject[project.id])
-        : s.auth && s.auth.status === 'signed_in'
-          ? null
-          : banner(
-              'warning',
-              'Sign In for Live Execution',
-              'Sign in with Google or Email to pair your local bridge and run Codex + Antigravity orchestration.'
-            );
+        : liveProg && project.dbStatus === 'RUNNING'
+          ? banner('info', `Live Worker: ${String(liveProg.phase || 'running').toUpperCase()}`, liveProg.message || '')
+          : s.auth && s.auth.status === 'signed_in'
+            ? null
+            : banner(
+                'warning',
+                'Sign In for Live Execution',
+                'Sign in with Google or Email to pair your local bridge and run Codex + Antigravity orchestration.'
+              );
 
     const kpis = el('section', { className: 'grid grid-4' }, [
       el('div', { className: 'stat-card' }, [

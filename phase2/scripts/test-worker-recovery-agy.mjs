@@ -184,8 +184,28 @@ try {
   assert.equal(activeRes.recoveredTasks, 0);
   assert.equal(db.tasks[0].status, 'TESTING', 'Active non-expired claim must not be touched');
 
-  // 3. Expired TESTING lease recovers legally (TESTING -> BLOCKED -> READY) without decrementing attempt_number
+  // 3. Expired TESTING lease transitions legally TESTING -> BLOCKED without auto-retry loop
   db.tasks[0].claim_expiry = new Date(Date.now() - 60_000).toISOString();
+  const expiredRes = await orchestrator.runProjectCycle({
+    userId: 'user-1',
+    accessToken: 'tok-1',
+    projectId: 'proj-stuck-1',
+    workspacePath: ws,
+    workspaceApproved: true,
+    adapters: {
+      async runPlanner() { throw new Error('unused'); },
+      async runWorker() { throw new Error('must not auto-retry expired lease'); },
+      async runReviewer() { throw new Error('unused'); }
+    }
+  });
+  assert.equal(expiredRes.recoveredTasks, 1);
+  assert.equal(expiredRes.aiCalls, 0, 'Expired lease recovery must not auto-launch AI');
+  assert.equal(db.tasks[0].status, 'BLOCKED');
+  assert.deepEqual(transitionLog, ['TESTING->BLOCKED']);
+
+  // 3b. Explicit user retry to READY, then worker failure -> IN_PROGRESS -> FAILED (no automatic retry!)
+  transitionLog.length = 0;
+  db.tasks[0].status = 'READY';
   await assert.rejects(
     () =>
       orchestrator.runProjectCycle({
@@ -202,30 +222,31 @@ try {
       }),
     { code: 'WORKER_FAILED' }
   );
-  assert.equal(db.tasks[0].status, 'READY', 'Failed worker must transition IN_PROGRESS -> FAILED -> READY');
+  assert.equal(db.tasks[0].status, 'FAILED', 'Failed worker must stay FAILED (no automatic retry)');
   assert.equal(db.tasks[0].attempt_number, 2, 'attempt_number must NEVER be decremented');
   assert.equal(db.tasks[0].claim_owner, null);
   assert.deepEqual(transitionLog, [
-    'TESTING->BLOCKED',
-    'BLOCKED->READY',
     'READY->CLAIMED',
     'CLAIMED->IN_PROGRESS',
-    'IN_PROGRESS->FAILED',
-    'FAILED->READY'
+    'IN_PROGRESS->FAILED'
   ]);
 
-  // 4. Resume from READY -> full completion + trusted RPC credit accounting
+  // 4. Explicit retry -> token budget cap pauses before reviewer if cycle token budget exceeded
   transitionLog.length = 0;
-  const res = await orchestrator.runProjectCycle({
+  db.tasks[0].status = 'READY';
+  db.tasks[0].attempt_number = 0;
+  const progressEvents = [];
+  const budgetCapRes = await orchestrator.runProjectCycle({
     userId: 'user-1',
     accessToken: 'tok-1',
     projectId: 'proj-stuck-1',
     workspacePath: ws,
     workspaceApproved: true,
+    maxTokensPerCycle: 1200,
+    onProgress: (ev) => progressEvents.push(ev.phase),
     adapters: {
       async runPlanner() { throw new Error('unused'); },
       async runWorker({ attemptNumber }) {
-        assert.equal(attemptNumber, 3);
         return {
           reportKey: `REP-${attemptNumber}`,
           implementationSummary: 'Built by Antigravity AI',
@@ -241,6 +262,25 @@ try {
         };
       },
       async runReviewer() {
+        throw new Error('Reviewer must not run when cycle token budget is exceeded');
+      }
+    }
+  });
+  assert.equal(budgetCapRes.pausedReason, 'TOKEN_BUDGET_REACHED');
+  assert.equal(budgetCapRes.tokensUsedThisCycle, 1500);
+  assert.ok(progressEvents.includes('claiming') && progressEvents.includes('starting'));
+
+  // 4b. Next cycle reviews WAITING_FOR_REVIEW -> COMPLETED + trusted RPC credit accounting, then idle=0 tokens
+  const res = await orchestrator.runProjectCycle({
+    userId: 'user-1',
+    accessToken: 'tok-1',
+    projectId: 'proj-stuck-1',
+    workspacePath: ws,
+    workspaceApproved: true,
+    adapters: {
+      async runPlanner() { throw new Error('unused'); },
+      async runWorker() { throw new Error('unused'); },
+      async runReviewer() {
         return {
           reviewKey: 'REV-1',
           reviewSummary: 'Accepted',
@@ -254,7 +294,7 @@ try {
   });
 
   assert.equal(res.ok, true);
-  assert.equal(res.executedTasks, 1);
+  assert.equal(res.executedTasks, 0);
   assert.equal(res.reviewedTasks, 1);
   assert.equal(res.completedProject, true);
   assert.equal(db.tasks[0].status, 'COMPLETED');
@@ -268,6 +308,21 @@ try {
     'TESTING->WAITING_FOR_REVIEW',
     'WAITING_FOR_REVIEW->COMPLETED'
   ]);
+
+  const idleRes = await orchestrator.runProjectCycle({
+    userId: 'user-1',
+    accessToken: 'tok-1',
+    projectId: 'proj-stuck-1',
+    workspacePath: ws,
+    workspaceApproved: true,
+    adapters: {
+      async runPlanner() { throw new Error('idle must not call planner'); },
+      async runWorker() { throw new Error('idle must not call worker'); },
+      async runReviewer() { throw new Error('idle must not call reviewer'); }
+    }
+  });
+  assert.equal(idleRes.idle, true);
+  assert.equal(idleRes.aiCalls, 0);
 
   // 5. Real adapter enforces workspaceApproved !== false
   const realAdapters = createRealEngineAdapters({ storeDir, workspaceGuard: { allowedRoots: [tempRoot] } });

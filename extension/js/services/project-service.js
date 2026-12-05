@@ -880,6 +880,39 @@
       return data;
     },
 
+    async getWorkerProgress(projectId) {
+      if (!isSignedIn()) return { ok: false, progress: null };
+      const session = await DevBridge.AuthService.ensureValidSession();
+      if (!session.ok) return { ok: false, progress: null };
+      const pairing =
+        DevBridge.ConnectionService &&
+        typeof DevBridge.ConnectionService.getActivePairing === 'function'
+          ? DevBridge.ConnectionService.getActivePairing()
+          : null;
+      if (!pairing || pairing.userId !== session.userId) {
+        return { ok: false, progress: null };
+      }
+      const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
+      const nonce =
+        global.crypto && typeof global.crypto.randomUUID === 'function'
+          ? global.crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const res = await global.fetch(
+        `${bridgeUrl}/v1/project/progress?projectId=${encodeURIComponent(projectId)}`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${session.accessToken}`,
+            'X-DevBridge-Pairing': pairing.pairingToken,
+            'X-DevBridge-Nonce': nonce,
+            'X-DevBridge-Timestamp': String(Date.now())
+          }
+        }
+      );
+      if (!res.ok) return { ok: false, progress: null };
+      return res.json().catch(() => ({ ok: false, progress: null }));
+    },
+
     async deleteProject(projectId) {
       await DevBridge.State.update((draft) => {
         draft.projects = draft.projects.filter((p) => p.id !== projectId);
