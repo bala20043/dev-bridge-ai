@@ -278,6 +278,86 @@
       return this.testConnection(provider);
     },
 
+    async ensureBridgePairing() {
+      const s = DevBridge.State.get();
+      if (!s || !s.auth || s.auth.status !== 'signed_in' || !DevBridge.AuthService) {
+        return { ok: false, code: 'NOT_SIGNED_IN', message: 'Sign in before accessing local workspace folders.' };
+      }
+      const session = await DevBridge.AuthService.ensureValidSession();
+      if (!session.ok) {
+        return { ok: false, code: session.code || 'SESSION_EXPIRED', message: session.message || 'Sign in again.' };
+      }
+      if (activePairing && activePairing.userId === session.userId && activePairing.expiresAt > Date.now() + 10_000) {
+        return { ok: true, session, pairing: activePairing };
+      }
+      try {
+        const res = await pairWithLocalBridge(session.accessToken, session.userId);
+        if (!res.ok) {
+          return { ok: false, code: res.code, message: res.message };
+        }
+        return { ok: true, session, pairing: res.pairing };
+      } catch (err) {
+        return {
+          ok: false,
+          code: 'BRIDGE_OFFLINE',
+          message:
+            (err && err.message) ||
+            'Local bridge is offline on 127.0.0.1:43117. Start: node phase2/dist/src/bridge/cli.js'
+        };
+      }
+    },
+
+    async validateWorkspaceFolder(workspacePath, options) {
+      const opts = options || {};
+      if (opts.approvedByUser !== true) {
+        return { ok: false, code: 'EXPLICIT_APPROVAL_REQUIRED', message: 'Explicit user approval is required.' };
+      }
+      const paired = await this.ensureBridgePairing();
+      if (!paired.ok) {
+        return paired;
+      }
+      const res = await global.fetch(`${getBridgeUrl()}/v1/workspace/validate`, {
+        method: 'POST',
+        headers: buildPairedHeaders(paired.session.accessToken, paired.pairing.pairingToken),
+        body: JSON.stringify({
+          workspacePath,
+          createIfMissing: Boolean(opts.createIfMissing),
+          approvedByUser: true
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        return {
+          ok: false,
+          code: data.code || 'WORKSPACE_INVALID',
+          message: data.message || 'Local workspace folder validation failed.'
+        };
+      }
+      return {
+        ok: true,
+        valid: true,
+        canonicalPath: data.canonicalPath,
+        created: Boolean(data.created)
+      };
+    },
+
+    async browseWorkspaceFolder() {
+      const paired = await this.ensureBridgePairing();
+      if (!paired.ok) {
+        return paired;
+      }
+      const res = await global.fetch(`${getBridgeUrl()}/v1/workspace/browse`, {
+        method: 'POST',
+        headers: buildPairedHeaders(paired.session.accessToken, paired.pairing.pairingToken),
+        body: JSON.stringify({ approvedByUser: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, code: data.code || 'BROWSE_FAILED', message: data.message || 'Folder selection failed.' };
+      }
+      return data;
+    },
+
     async authorizeWorkspace(projectId, workspacePath, approvedByUser) {
       if (approvedByUser !== true) {
         return { ok: false, code: 'EXPLICIT_APPROVAL_REQUIRED', message: 'Explicit user approval is required.' };

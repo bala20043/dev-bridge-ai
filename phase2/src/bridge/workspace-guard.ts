@@ -129,3 +129,86 @@ export function validateAndAuthorizeWorkspacePath(
   return canonical;
 }
 
+export function validateOrCreateWorkspacePath(
+  rawPath: string,
+  options: WorkspaceGuardOptions & { createIfMissing?: boolean } = {}
+): { canonicalPath: string; created: boolean } {
+  const trimmed = String(rawPath ?? '').trim();
+  if (!trimmed || /[\x00-\x1f]/.test(trimmed) || trimmed.includes('..')) {
+    throw new DevBridgeDomainError(
+      'INVALID_WORKSPACE_REF',
+      'Workspace path must be a clean absolute path without traversal.'
+    );
+  }
+  if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
+    throw new DevBridgeDomainError(
+      'UNC_PATH_FORBIDDEN',
+      'Network UNC paths are not allowed for local workspace authorization.'
+    );
+  }
+  if (!path.isAbsolute(trimmed)) {
+    throw new DevBridgeDomainError(
+      'RELATIVE_PATH_FORBIDDEN',
+      'Workspace path must be an absolute local directory path.'
+    );
+  }
+
+  const resolved = path.resolve(trimmed);
+  if (fs.existsSync(resolved)) {
+    return {
+      canonicalPath: validateAndAuthorizeWorkspacePath(resolved, options),
+      created: false
+    };
+  }
+
+  if (!options.createIfMissing) {
+    throw new DevBridgeDomainError(
+      'WORKSPACE_NOT_FOUND',
+      'Approved workspace directory does not exist.'
+    );
+  }
+
+  if (isSensitiveSystemPath(resolved)) {
+    throw new DevBridgeDomainError(
+      'SENSITIVE_PATH_FORBIDDEN',
+      'System and credential directories cannot be created as workspaces.'
+    );
+  }
+
+  // Verify existing ancestor chain has no symlinks/junctions before creating
+  let cursor = path.dirname(resolved);
+  while (cursor && !fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  if (cursor && fs.existsSync(cursor)) {
+    assertNoSymlinkOrJunctionInChain(cursor);
+  }
+
+  if (options.allowedRoots && options.allowedRoots.length > 0) {
+    let withinRoot = false;
+    const normTarget = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    for (const root of options.allowedRoots) {
+      const canonicalRoot = fs.realpathSync(path.resolve(root));
+      const cRoot = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot;
+      if (normTarget === cRoot || normTarget.startsWith(`${cRoot}${path.sep}`)) {
+        withinRoot = true;
+        break;
+      }
+    }
+    if (!withinRoot) {
+      throw new DevBridgeDomainError(
+        'OUTSIDE_ALLOWED_ROOT',
+        'Workspace path is outside the allowed local workspace roots.'
+      );
+    }
+  }
+
+  fs.mkdirSync(resolved, { recursive: true });
+  return {
+    canonicalPath: validateAndAuthorizeWorkspacePath(resolved, options),
+    created: true
+  };
+}
+

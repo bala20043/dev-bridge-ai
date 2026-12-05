@@ -64,6 +64,9 @@ function createBackendFetch(actorUid) {
     if (u.includes('/v1/connections/verify')) {
       return new Response(JSON.stringify({ ok: true, connected: true, status: 'Connected', version: 'v0.2.2', checks: { bridgeHealthy: true, mcpInstalled: true, mcpReachable: true, ideDetected: true } }), { status: 200 });
     }
+    if (u.includes('/v1/workspace/validate')) {
+      return new Response(JSON.stringify({ ok: true, valid: true, canonicalPath: body?.workspacePath || '', created: false }), { status: 200 });
+    }
     if (u.includes('/rest/v1/rpc/register_active_session')) {
       db.activeSessions.add(`${actorUid}:${body.p_session_key}`);
       return new Response(JSON.stringify({ ok: true, active_sessions: 1, active_sessions_limit: 3 }), {

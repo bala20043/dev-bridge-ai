@@ -144,6 +144,10 @@ for (const inp of inputs) {
   if (inp.attrs.id === 'prj-name' && inp.listeners.input) inp.listeners.input[0]({ target: { value: 'Calculator App' } });
   if (inp.attrs.id === 'prj-folder' && inp.listeners.input) inp.listeners.input[0]({ target: { value: 'C:/workspaces/calculator' } });
 }
+const checkboxes = inputs.filter((inp) => inp.attrs.type === 'checkbox' && inp.listeners.change);
+if (checkboxes.length >= 2) {
+  checkboxes[1].listeners.change[0]({ target: { checked: true } });
+}
 for (const ta of textareas) {
   if (ta.attrs.id === 'prj-desc' && ta.listeners.input) ta.listeners.input[0]({ target: { value: 'Build a simple web calculator app.' } });
   if (ta.attrs.id === 'prj-features' && ta.listeners.input) ta.listeners.input[0]({ target: { value: 'Addition, Subtraction, Multiplication' } });
@@ -151,7 +155,7 @@ for (const ta of textareas) {
 
 const form = findByTag(appRoot, 'FORM')[0];
 assert.ok(form, 'Step 1 form must render');
-form.listeners.submit[0]({ preventDefault() {} });
+await form.listeners.submit[0]({ preventDefault() {} });
 
 // Step 2 rendered cleanly without ReferenceError: s is not defined
 const buttons = findByTag(appRoot, 'BUTTON');

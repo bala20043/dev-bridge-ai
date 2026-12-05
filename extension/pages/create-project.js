@@ -14,6 +14,8 @@
       draft = {
         name: '',
         folderRef: '',
+        createFolderIfMissing: false,
+        folderApproved: false,
         description: '',
         features: '',
         projectType: s.settings?.defaults?.projectType || 'Website',
@@ -161,13 +163,37 @@
       {
         className: 'card stack',
         noValidate: true,
-        onSubmit: (e) => {
+        onSubmit: async (e) => {
           e.preventDefault();
           const result = DevBridge.Validation.validateProjectStep1(data);
           if (!result.valid) {
             formErrors = result.errors;
             DevBridge.Router.rerender();
             return;
+          }
+          if (s.auth && s.auth.status === 'signed_in') {
+            if (!data.folderApproved) {
+              formErrors = { folderRef: 'Please confirm explicit approval for this local workspace folder.' };
+              DevBridge.Router.rerender();
+              return;
+            }
+            if (
+              DevBridge.ConnectionService &&
+              typeof DevBridge.ConnectionService.validateWorkspaceFolder === 'function'
+            ) {
+              const valRes = await DevBridge.ConnectionService.validateWorkspaceFolder(data.folderRef, {
+                createIfMissing: Boolean(data.createFolderIfMissing),
+                approvedByUser: true
+              });
+              if (!valRes.ok) {
+                formErrors = { folderRef: valRes.message || 'Local folder validation failed.' };
+                DevBridge.Router.rerender();
+                return;
+              }
+              if (valRes.canonicalPath) {
+                data.folderRef = valRes.canonicalPath;
+              }
+            }
           }
           formErrors = {};
           step = 2;
@@ -199,23 +225,75 @@
           ]),
           el('div', { className: 'form-field' }, [
             el('label', { className: 'form-label', for: 'prj-folder' }, [
-              'Project Folder Reference',
+              'Project Folder Path',
               el('span', { className: 'form-required', text: '*' })
             ]),
-            el('input', {
-              id: 'prj-folder',
-              type: 'text',
-              className: `input${formErrors.folderRef ? ' is-invalid' : ''}`,
-              placeholder: 'e.g., Projects/homework-tracker',
-              value: data.folderRef,
-              onInput: (e) => {
-                data.folderRef = e.target.value;
-              }
-            }),
-            el('div', {
-              className: 'form-hint',
-              text: 'Reference name only. This extension does not have unrestricted access to local folders; real folder access uses supported local integration in Phase 2.'
-            }),
+            el('div', { className: 'row' }, [
+              el('input', {
+                id: 'prj-folder',
+                type: 'text',
+                className: `input${formErrors.folderRef ? ' is-invalid' : ''}`,
+                placeholder: 'e.g., C:\\Users\\name\\Projects\\calculator',
+                value: data.folderRef,
+                onInput: (e) => {
+                  data.folderRef = e.target.value;
+                }
+              }),
+              s.auth && s.auth.status === 'signed_in'
+                ? el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn-outline btn-sm',
+                      onClick: async () => {
+                        if (!DevBridge.ConnectionService || typeof DevBridge.ConnectionService.browseWorkspaceFolder !== 'function') {
+                          return;
+                        }
+                        const res = await DevBridge.ConnectionService.browseWorkspaceFolder();
+                        if (res.ok && res.selectedPath) {
+                          data.folderRef = res.selectedPath;
+                          data.folderApproved = true;
+                          delete formErrors.folderRef;
+                          toast(`Selected folder: ${res.selectedPath}`, 'success');
+                          DevBridge.Router.rerender();
+                        } else if (!res.cancelled) {
+                          formErrors.folderRef = res.message || 'Could not browse folders.';
+                          toast(formErrors.folderRef);
+                          DevBridge.Router.rerender();
+                        }
+                      }
+                    },
+                    'Browse Folder'
+                  )
+                : null
+            ]),
+            s.auth && s.auth.status === 'signed_in'
+              ? el('div', { className: 'stack-sm mt-2' }, [
+                  el('label', { className: 'row text-small' }, [
+                    el('input', {
+                      type: 'checkbox',
+                      checked: Boolean(data.createFolderIfMissing),
+                      onChange: (e) => {
+                        data.createFolderIfMissing = e.target.checked;
+                      }
+                    }),
+                    el('span', { text: 'Create folder automatically if it does not exist yet' })
+                  ]),
+                  el('label', { className: 'row text-small' }, [
+                    el('input', {
+                      type: 'checkbox',
+                      checked: Boolean(data.folderApproved),
+                      onChange: (e) => {
+                        data.folderApproved = e.target.checked;
+                      }
+                    }),
+                    el('span', { text: 'I explicitly approve DevBridge AI to read/write files inside this folder' })
+                  ])
+                ])
+              : el('div', {
+                  className: 'form-hint',
+                  text: 'Enter an absolute local workspace path (sign in to browse or create folders on disk).'
+                }),
             fieldError('folderRef')
           ])
         ]),

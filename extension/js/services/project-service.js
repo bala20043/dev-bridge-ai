@@ -286,6 +286,28 @@
         if (!session.ok) {
           return { ok: false, reason: session.code || 'SESSION_EXPIRED' };
         }
+
+        let validatedFolder = folderRef;
+        if (
+          DevBridge.ConnectionService &&
+          typeof DevBridge.ConnectionService.validateWorkspaceFolder === 'function'
+        ) {
+          const valRes = await DevBridge.ConnectionService.validateWorkspaceFolder(folderRef, {
+            createIfMissing: Boolean(details.createFolderIfMissing),
+            approvedByUser: details.folderApproved !== false
+          });
+          if (!valRes.ok) {
+            return {
+              ok: false,
+              reason: valRes.code || 'INVALID_WORKSPACE_REF',
+              message: valRes.message || 'Invalid local workspace folder.'
+            };
+          }
+          if (valRes.canonicalPath) {
+            validatedFolder = valRes.canonicalPath;
+          }
+        }
+
         const projectKey = `PRJ-${Date.now().toString(36).toUpperCase()}`;
         const reqs = String(details.features || '')
           .split(/[\n,;]+/)
@@ -299,7 +321,7 @@
             p_name: details.name.trim(),
             p_description: details.description.trim(),
             p_requirements: reqs,
-            p_approved_workspace_ref: folderRef
+            p_approved_workspace_ref: validatedFolder
           }
         });
         if (!rpcRes.ok || !rpcRes.data || !rpcRes.data.id) {

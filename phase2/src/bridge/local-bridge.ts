@@ -24,6 +24,7 @@ import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
 import { EngineOrchestrator, type EngineAdapters } from './orchestrator.js';
 import {
   validateAndAuthorizeWorkspacePath,
+  validateOrCreateWorkspacePath,
   type WorkspaceGuardOptions
 } from './workspace-guard.js';
 
@@ -771,6 +772,63 @@ export class LocalBridgeServer {
           },
           origin
         );
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/v1/workspace/validate') {
+        const body = await this.readJsonBody(req);
+        if (body.approvedByUser !== true) {
+          throw new DevBridgeDomainError(
+            'EXPLICIT_APPROVAL_REQUIRED',
+            'Explicit user approval (approvedByUser=true) is required.'
+          );
+        }
+        const rawWorkspace = String(body.workspacePath ?? '');
+        const createIfMissing = body.createIfMissing === true;
+        const result = validateOrCreateWorkspacePath(rawWorkspace, {
+          ...this.workspaceGuard,
+          createIfMissing
+        });
+        this.writeJson(
+          res,
+          200,
+          { ok: true, valid: true, canonicalPath: result.canonicalPath, created: result.created },
+          origin
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/v1/workspace/browse') {
+        const body = await this.readJsonBody(req);
+        if (body.approvedByUser !== true) {
+          throw new DevBridgeDomainError(
+            'EXPLICIT_APPROVAL_REQUIRED',
+            'Explicit user approval (approvedByUser=true) is required.'
+          );
+        }
+        if (process.platform !== 'win32') {
+          throw new DevBridgeDomainError(
+            'BROWSE_UNSUPPORTED',
+            'Native folder picker is only supported on Windows hosts; enter an absolute path.'
+          );
+        }
+        const psScript = [
+          'Add-Type -AssemblyName System.Windows.Forms;',
+          '$d = New-Object System.Windows.Forms.FolderBrowserDialog;',
+          "$d.Description = 'Select DevBridge Project Workspace Folder';",
+          '$d.ShowNewFolderButton = $true;',
+          'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }'
+        ].join(' ');
+        const chosen = execFileSync('powershell.exe', ['-NoProfile', '-STA', '-Command', psScript], {
+          encoding: 'utf8',
+          timeout: 120_000
+        }).trim();
+        if (!chosen) {
+          this.writeJson(res, 200, { ok: false, cancelled: true }, origin);
+          return;
+        }
+        const canonical = validateAndAuthorizeWorkspacePath(chosen, this.workspaceGuard);
+        this.writeJson(res, 200, { ok: true, selectedPath: canonical }, origin);
         return;
       }
 
