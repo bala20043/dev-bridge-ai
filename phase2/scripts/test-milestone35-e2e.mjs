@@ -61,6 +61,9 @@ function createBackendFetch(actorUid) {
     if (u.includes('/v1/status')) {
       return new Response(JSON.stringify({ ok: true, userId: actorUid, pairingId: 'pair-1' }), { status: 200 });
     }
+    if (u.includes('/v1/connections/verify')) {
+      return new Response(JSON.stringify({ ok: true, connected: true, status: 'Connected', version: 'v0.2.2', checks: { bridgeHealthy: true, mcpInstalled: true, mcpReachable: true, ideDetected: true } }), { status: 200 });
+    }
     if (u.includes('/rest/v1/rpc/register_active_session')) {
       db.activeSessions.add(`${actorUid}:${body.p_session_key}`);
       return new Response(JSON.stringify({ ok: true, active_sessions: 1, active_sessions_limit: 3 }), {
@@ -231,9 +234,9 @@ const pairRes = await extSandbox.DevBridge.ConnectionService.testConnection('ant
 assert.equal(pairRes.ok, true);
 assert.equal(
   extSandbox.DevBridge.State.get().connections.antigravity.status,
-  'Connected (Paired Local Bridge + Supabase)'
+  'Connected'
 );
-assert.equal((await extSandbox.DevBridge.ConnectionService.togglePreviewState('antigravity')).code, 'DEMO_DISABLED_WHEN_SIGNED_IN');
+assert.equal(typeof extSandbox.DevBridge.ConnectionService.togglePreviewState, 'undefined');
 
 // Extension creates project -> Supabase -> planning_request queued
 const created = await extSandbox.DevBridge.ProjectService.createProject({

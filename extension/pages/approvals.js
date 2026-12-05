@@ -102,11 +102,13 @@
         ])
       ]),
 
-      banner(
-        'warning',
-        'Phase 1 Interface Demonstration',
-        'Approving or denying here updates the demo queue only. Real command, file, and database permissions are enforced at the execution layer in Phase 2.'
-      ),
+      s.auth && s.auth.status === 'signed_in'
+        ? null
+        : banner(
+            'warning',
+            'Demo Approval Queue',
+            'Sign in to bind approvals to real tasks, attempts, and action digests.'
+          ),
 
       el('div', { className: 'tabs', role: 'tablist' }, [
         el(

@@ -43,7 +43,7 @@
           el('div', { className: 'meta-value', text: task.testResult || 'Not run yet' })
         ]),
         el('div', { className: 'form-field mt-4' }, [
-          el('label', { className: 'form-label', for: 'task-demo-status-select', text: 'Preview Task State (Demo UI Testing)' }),
+          el('label', { className: 'form-label', for: 'task-demo-status-select', text: 'Update Task Status' }),
           el(
             'select',
             {
@@ -82,12 +82,16 @@
             type: 'button',
             className: 'btn btn-primary',
             onClick: async () => {
-              await DevBridge.TaskService.updateTaskStatus(task.id, selectedPreviewStatus);
+              const res = await DevBridge.TaskService.updateTaskStatus(task.id, selectedPreviewStatus);
+              if (res && res.ok === false) {
+                toast(res.message || 'Transition rejected by server.');
+                return;
+              }
               closeModal();
-              toast(`Task state updated to ${selectedPreviewStatus} (demo preview).`);
+              toast(`Task state updated to ${selectedPreviewStatus}.`);
             }
           },
-          'Apply Preview State'
+          'Apply Status'
         )
       ]
     });

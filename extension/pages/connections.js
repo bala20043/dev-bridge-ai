@@ -4,59 +4,96 @@
   const DevBridge = (global.DevBridge = global.DevBridge || {});
   DevBridge.Pages = DevBridge.Pages || {};
 
-  function openSetupGuideModal(provider) {
-    const { el, closeModal } = DevBridge.UI;
-    const isChatGPT = provider === 'chatgpt';
+  function openSetupModal(provider) {
+    const { el, closeModal, toast } = DevBridge.UI;
+    const info = DevBridge.ConnectionService.getSetupInfo(provider);
     DevBridge.UI.openModal({
-      title: isChatGPT ? 'Connect ChatGPT (Phase 1 Guide)' : 'Connect Google Antigravity (Phase 1 Guide)',
+      title: info.title,
       body: [
-        el('div', { className: 'alert alert-info' }, [
-          el('div', {
-            text: 'DevBridge AI will provide two dedicated MCP integration packages in Phase 2. No MCP server or external plugin is installed in Phase 1.'
-          })
-        ]),
-        el('ol', {}, [
-          el('li', {
-            text: isChatGPT
-              ? 'Open ChatGPT Connectors / Apps once the official DevBridge ChatGPT MCP package is released in Phase 2.'
-              : 'Install the official DevBridge Antigravity MCP connector in Google Antigravity during Phase 2.'
-          }),
-          el('li', {
-            text: isChatGPT
-              ? 'Authorize ChatGPT to share project plans and review checklists with DevBridge.'
-              : 'Authorize your project folder inside Antigravity so Antigravity can edit files, run tests, and manage project databases (including Supabase via its built-in integration).'
-          }),
-          el('li', {
-            text: 'Return here and click Test Connection to verify the live bridge.'
-          })
+        el('div', { className: 'alert alert-info' }, [el('div', { text: info.summary })]),
+        el(
+          'ol',
+          {},
+          info.steps.map((step) => el('li', { text: step }))
+        ),
+        el('div', { className: 'meta-item' }, [
+          el('div', { className: 'meta-label', text: 'Local Bridge Startup Command' }),
+          el('div', { className: 'meta-value mono text-small', text: info.command })
         ])
       ],
       footerButtons: [
-        el('button', { type: 'button', className: 'btn btn-primary', onClick: closeModal }, 'Got It')
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-outline',
+            onClick: async () => {
+              if (global.navigator && global.navigator.clipboard) {
+                await global.navigator.clipboard.writeText(info.command).catch(() => {});
+                toast('Bridge command copied.');
+              }
+            }
+          },
+          'Copy Command'
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-primary',
+            onClick: async () => {
+              closeModal();
+              const res = await DevBridge.ConnectionService.testConnection(provider);
+              toast(res.message);
+            }
+          },
+          'Verify Now'
+        ),
+        el('button', { type: 'button', className: 'btn btn-ghost', onClick: closeModal }, 'Close')
       ]
     });
   }
 
+  function renderChecksSummary(checks) {
+    const { el } = DevBridge.UI;
+    if (!checks || typeof checks !== 'object') return null;
+    const labels = [
+      ['bridgeHealthy', 'Bridge'],
+      ['codexInstalled', 'Codex CLI'],
+      ['codexAuthenticated', 'Codex Auth'],
+      ['mcpInstalled', 'MCP v0.2.2'],
+      ['mcpReachable', 'MCP Ping'],
+      ['ideDetected', 'Antigravity IDE']
+    ];
+    const items = labels
+      .filter(([k]) => k in checks)
+      .map(([k, label]) =>
+        el('span', {
+          className: `badge ${checks[k] ? 'badge-success' : 'badge-error'}`,
+          text: `${label}: ${checks[k] ? 'OK' : 'Missing'}`
+        })
+      );
+    return items.length ? el('div', { className: 'row' }, items) : null;
+  }
+
   DevBridge.Pages.Connections = function renderConnections() {
-    const { el, banner, statusBadge, formatDate, toast } = DevBridge.UI;
+    const { el, statusBadge, formatDate, toast } = DevBridge.UI;
     const s = DevBridge.State.get();
 
     const cards = [
       {
         key: 'chatgpt',
-        title: 'ChatGPT',
-        role: 'Planning & Quality Review',
-        guide: 'ChatGPT helps turn your plain-language idea into clear tasks and reviews completed test evidence before delivery.',
-        conn: s.connections.chatgpt,
-        showVersion: false
+        title: 'ChatGPT / Codex',
+        role: 'Planning & Quality Review (MCP v0.2.2)',
+        guide: 'Verifies OpenAI Codex CLI subscription login and the devbridge_chatgpt MCP server.',
+        conn: s.connections.chatgpt
       },
       {
         key: 'antigravity',
         title: 'Google Antigravity',
-        role: 'Coding, Testing & Project Database',
-        guide: 'Antigravity writes project files, runs real tests, and manages project databases (including Supabase through Antigravity’s supported integration — no custom Supabase MCP is built by DevBridge).',
-        conn: s.connections.antigravity,
-        showVersion: true
+        role: 'Coding, Testing & Local Execution (MCP v0.2.2)',
+        guide: 'Verifies Antigravity MCP stdio ping, IDE installation, and authorized project folders.',
+        conn: s.connections.antigravity
       }
     ];
 
@@ -64,21 +101,19 @@
       el('div', { className: 'page-header' }, [
         el('div', {}, [
           el('h1', { className: 'page-heading', text: 'Connections' }),
-          el('p', { className: 'page-description', text: 'Manage your links to ChatGPT and Google Antigravity.' })
+          el('p', {
+            className: 'page-description',
+            text: 'Independently verify Codex CLI authentication, MCP v0.2.2 availability, Antigravity IDE connectivity, and loopback bridge health.'
+          })
         ])
       ]),
-
-      banner(
-        'info',
-        'How ChatGPT and Antigravity work together',
-        'ChatGPT handles planning and reviewing, while Google Antigravity handles coding, testing, and project database setup. Both integrations connect via two Phase 2 MCP packages and start as Not Connected in Phase 1.'
-      ),
 
       el(
         'div',
         { className: 'grid grid-2' },
-        cards.map((item) =>
-          el('section', { className: 'card stack' }, [
+        cards.map((item) => {
+          const isConnected = item.conn.status === 'Connected';
+          return el('section', { className: 'card stack' }, [
             el('div', { className: 'row-between' }, [
               el('div', {}, [
                 el('h2', { className: 'card-title', text: item.title }),
@@ -87,23 +122,19 @@
               statusBadge(item.conn.status)
             ]),
             el('p', { className: 'text-muted', text: item.guide }),
+            renderChecksSummary(item.conn.checks),
             el('div', { className: 'meta-list' }, [
               el('div', { className: 'meta-item' }, [
                 el('div', { className: 'meta-label', text: 'Last Verified' }),
                 el('div', { className: 'meta-value', text: formatDate(item.conn.lastVerified) })
               ]),
-              item.showVersion
-                ? el('div', { className: 'meta-item' }, [
-                    el('div', { className: 'meta-label', text: 'Version Information' }),
-                    el('div', { className: 'meta-value', text: item.conn.version || 'Not detected' })
-                  ])
-                : el('div', { className: 'meta-item' }, [
-                    el('div', { className: 'meta-label', text: 'Connector Package' }),
-                    el('div', { className: 'meta-value', text: 'Phase 2 MCP Bridge' })
-                  ])
+              el('div', { className: 'meta-item' }, [
+                el('div', { className: 'meta-label', text: 'Detected Version' }),
+                el('div', { className: 'meta-value', text: item.conn.version || 'Not detected' })
+              ])
             ]),
             item.conn.error
-              ? el('div', { className: `alert ${item.conn.previewConnected ? 'alert-warning' : 'alert-info'}` }, [
+              ? el('div', { className: 'alert alert-warning' }, [
                   el('div', { text: item.conn.error })
                 ])
               : null,
@@ -113,9 +144,12 @@
                 {
                   type: 'button',
                   className: 'btn btn-primary btn-sm',
-                  onClick: () => openSetupGuideModal(item.key)
+                  onClick: async () => {
+                    const res = await DevBridge.ConnectionService.reconnect(item.key);
+                    toast(res.message);
+                  }
                 },
-                `Connect ${item.title === 'Google Antigravity' ? 'Antigravity' : 'ChatGPT'}`
+                isConnected ? 'Reconnect' : `Connect ${item.key === 'chatgpt' ? 'ChatGPT' : 'Antigravity'}`
               ),
               el(
                 'button',
@@ -134,14 +168,11 @@
                 {
                   type: 'button',
                   className: 'btn btn-secondary btn-sm',
-                  onClick: async () => {
-                    await DevBridge.ConnectionService.togglePreviewState(item.key);
-                    toast(`Toggled ${item.title} UI preview badge.`);
-                  }
+                  onClick: () => openSetupModal(item.key)
                 },
-                item.conn.previewConnected ? 'Exit Demo Connected UI' : 'Preview Connected UI'
+                'Setup Guide'
               ),
-              item.conn.previewConnected
+              isConnected || DevBridge.ConnectionService.getActivePairing()
                 ? el(
                     'button',
                     {
@@ -156,10 +187,9 @@
                   )
                 : null
             ])
-          ])
-        )
+          ]);
+        })
       )
     ]);
   };
 })(window);
-

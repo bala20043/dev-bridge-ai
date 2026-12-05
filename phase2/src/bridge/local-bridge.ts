@@ -1,9 +1,14 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { SERVICE_VERSION } from '../common/config.js';
 import { createStderrLogger, type StderrLogger } from '../common/logger.js';
 import { DevBridgeDomainError } from '../communication/schemas.js';
 import {
@@ -15,11 +20,16 @@ import {
   DEFAULT_SUPABASE_PUBLISHABLE_KEY,
   DEFAULT_SUPABASE_URL
 } from '../storage/supabase-store-sync.js';
+import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
 import { EngineOrchestrator, type EngineAdapters } from './orchestrator.js';
 import {
   validateAndAuthorizeWorkspacePath,
   type WorkspaceGuardOptions
 } from './workspace-guard.js';
+
+const __bridgeDirname = path.dirname(fileURLToPath(import.meta.url));
+const PHASE2_DIST_ROOT = path.resolve(__bridgeDirname, '..');
+const PHASE2_PROJECT_ROOT = path.resolve(__bridgeDirname, '..', '..', '..');
 
 export const DEFAULT_BRIDGE_HOST = '127.0.0.1';
 export const DEFAULT_BRIDGE_PORT = 43117;
@@ -67,6 +77,16 @@ interface VerifiedJwt {
   cachedUntil: number;
 }
 
+export interface ProviderVerificationResult {
+  ok: boolean;
+  provider: 'chatgpt' | 'antigravity';
+  connected: boolean;
+  status: string;
+  version: string;
+  error: string;
+  checks: Record<string, boolean | string>;
+}
+
 export interface LocalBridgeOptions {
   port?: number;
   supabaseUrl?: string;
@@ -77,6 +97,10 @@ export interface LocalBridgeOptions {
   env?: Record<string, string | undefined>;
   logger?: StderrLogger;
   engineAdapters?: EngineAdapters;
+  verifyProviderOverride?: (
+    provider: 'chatgpt' | 'antigravity',
+    userId: string
+  ) => Promise<ProviderVerificationResult>;
 }
 
 export interface ManagedWorkerProcess {
@@ -96,6 +120,7 @@ export class LocalBridgeServer {
   private readonly logger: StderrLogger;
   private readonly orchestrator: EngineOrchestrator;
   private readonly engineAdapters?: EngineAdapters;
+  private readonly verifyProviderOverride?: LocalBridgeOptions['verifyProviderOverride'];
 
   private server: http.Server | null = null;
   private boundPort = 0;
@@ -122,6 +147,7 @@ export class LocalBridgeServer {
     this.env = options.env ?? process.env;
     this.logger = options.logger ?? createStderrLogger('devbridge-local-bridge');
     this.engineAdapters = options.engineAdapters;
+    this.verifyProviderOverride = options.verifyProviderOverride;
     this.orchestrator = new EngineOrchestrator({
       supabaseUrl: this.supabaseUrl,
       publishableKey: this.publishableKey,
@@ -487,6 +513,142 @@ export class LocalBridgeServer {
       authorizedAt: new Date().toISOString()
     };
     writeJsonAtomicWithBackup(primary, backup, { userId, workspaces: current });
+  }
+
+  private async verifyProviderLive(
+    provider: 'chatgpt' | 'antigravity',
+    userId: string
+  ): Promise<ProviderVerificationResult> {
+    if (provider === 'chatgpt') {
+      let codexExe = '';
+      let codexInstalled = false;
+      let codexVersion = 'Not found';
+      let codexAuthenticated = false;
+      let authDetail = 'Not logged in';
+
+      try {
+        codexExe = resolveCodexExecutable();
+        codexInstalled = Boolean(codexExe && fs.existsSync(codexExe));
+      } catch {
+        codexInstalled = false;
+      }
+
+      if (codexInstalled) {
+        try {
+          codexVersion = execFileSync(codexExe, ['--version'], {
+            encoding: 'utf8',
+            timeout: 8000
+          }).trim() || 'Installed';
+        } catch {
+          codexVersion = 'Installed (version check failed)';
+        }
+        const loginRes = spawnSync(codexExe, ['login', 'status'], {
+          encoding: 'utf8',
+          timeout: 8000
+        });
+        const loginOut = `${loginRes.stdout ?? ''} ${loginRes.stderr ?? ''}`.trim();
+        codexAuthenticated = /logged in/i.test(loginOut);
+        authDetail = loginOut || 'Not logged in';
+      }
+
+      const codexConfigPath = path.join(os.homedir(), '.codex', 'config.toml');
+      const configHasMcp =
+        fs.existsSync(codexConfigPath) &&
+        /\[mcp_servers\.devbridge_chatgpt\]/.test(fs.readFileSync(codexConfigPath, 'utf8'));
+      const chatgptServerPath = path.join(
+        PHASE2_PROJECT_ROOT,
+        'plugins',
+        'chatgpt-automation',
+        'server',
+        'devbridge-chatgpt.mjs'
+      );
+      const mcpInstalled = configHasMcp && fs.existsSync(chatgptServerPath);
+
+      const connected = codexInstalled && codexAuthenticated && mcpInstalled;
+      const error = !codexInstalled
+        ? 'Codex CLI (codex.exe) was not found. Install OpenAI Codex or set CODEX_CLI_PATH.'
+        : !codexAuthenticated
+          ? `Codex CLI is not authenticated (${authDetail}). Run: codex login`
+          : !mcpInstalled
+            ? 'devbridge_chatgpt MCP v0.2.2 is missing from ~/.codex/config.toml.'
+            : '';
+
+      return {
+        ok: connected,
+        provider: 'chatgpt',
+        connected,
+        status: connected ? 'Connected' : !codexAuthenticated && codexInstalled ? 'Auth Required' : 'Not Connected',
+        version: `${codexVersion} · MCP v${SERVICE_VERSION}`,
+        error,
+        checks: {
+          bridgeHealthy: true,
+          codexInstalled,
+          codexAuthenticated,
+          mcpInstalled
+        }
+      };
+    }
+
+    // Antigravity verification: MCP v0.2.2 binary + real stdio devbridge_ping + Antigravity IDE config
+    const agServerEntry = path.join(PHASE2_DIST_ROOT, 'mcp', 'antigravity-server.js');
+    const mcpInstalled = fs.existsSync(agServerEntry);
+    let mcpReachable = false;
+    let mcpVersion = SERVICE_VERSION;
+    let pingError = '';
+
+    if (mcpInstalled) {
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [agServerEntry],
+        env: { ...this.env } as Record<string, string>,
+        stderr: 'pipe'
+      });
+      const client = new Client({ name: 'devbridge-bridge-verify', version: SERVICE_VERSION }, { capabilities: {} });
+      try {
+        await client.connect(transport);
+        const pingRes = (await client.callTool({
+          name: 'devbridge_ping',
+          arguments: { note: 'bridge-verify' }
+        })) as { isError?: boolean; structuredContent?: { server_version?: string } };
+        mcpReachable = !pingRes.isError;
+        if (pingRes.structuredContent?.server_version) {
+          mcpVersion = pingRes.structuredContent.server_version;
+        }
+      } catch (err) {
+        mcpReachable = false;
+        pingError = err instanceof Error ? err.message : String(err);
+      } finally {
+        await client.close().catch(() => {});
+      }
+    }
+
+    const agHomeDir = path.join(os.homedir(), '.gemini', 'antigravity');
+    const ideDetected = fs.existsSync(agHomeDir);
+    const authorizedWorkspaces = Object.keys(this.readUserWorkspaces(userId)).length;
+    const connected = mcpInstalled && mcpReachable && ideDetected;
+    const error = !mcpInstalled
+      ? 'Antigravity MCP server build missing (phase2/dist/src/mcp/antigravity-server.js). Run: npm run build'
+      : !mcpReachable
+        ? `Antigravity MCP v${mcpVersion} ping failed: ${pingError || 'no response'}`
+        : !ideDetected
+          ? 'Google Antigravity IDE directory (~/.gemini/antigravity) was not detected on this device.'
+          : '';
+
+    return {
+      ok: connected,
+      provider: 'antigravity',
+      connected,
+      status: connected ? 'Connected' : mcpReachable ? 'IDE Not Detected' : 'Not Connected',
+      version: `Antigravity MCP v${mcpVersion}`,
+      error,
+      checks: {
+        bridgeHealthy: true,
+        mcpInstalled,
+        mcpReachable,
+        ideDetected,
+        authorizedWorkspaces: String(authorizedWorkspaces)
+      }
+    };
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -938,6 +1100,19 @@ export class LocalBridgeServer {
           metadata: result as unknown as Record<string, unknown>
         });
         this.writeJson(res, 200, result as unknown as Record<string, unknown>, origin);
+        return;
+      }
+
+      if (req.method === 'GET' && urlPath === '/v1/connections/verify') {
+        const u = new URL(req.url ?? '/', `http://${DEFAULT_BRIDGE_HOST}:${this.boundPort}`);
+        const provider = String(u.searchParams.get('provider') ?? '').trim().toLowerCase();
+        if (provider !== 'chatgpt' && provider !== 'antigravity') {
+          throw new DevBridgeDomainError('INVALID_PROVIDER', 'provider must be chatgpt or antigravity.');
+        }
+        const verification = this.verifyProviderOverride
+          ? await this.verifyProviderOverride(provider, verified.userId)
+          : await this.verifyProviderLive(provider, verified.userId);
+        this.writeJson(res, 200, verification as unknown as Record<string, unknown>, origin);
         return;
       }
 

@@ -1,10 +1,17 @@
 #!/usr/bin/env node
+import os from 'node:os';
+import path from 'node:path';
 import { createStderrLogger } from '../common/logger.js';
 import { LocalBridgeServer } from './local-bridge.js';
+import { createRealEngineAdapters } from './real-engine-adapters.js';
 
 const logger = createStderrLogger('devbridge-local-bridge-cli');
 const port = process.env.DEVBRIDGE_BRIDGE_PORT ? Number(process.env.DEVBRIDGE_BRIDGE_PORT) : undefined;
-const server = new LocalBridgeServer({ port, logger });
+const storeDir =
+  process.env.DEVBRIDGE_STORE_DIR?.trim() || path.join(os.homedir(), '.devbridge-ai', 'shared-store');
+
+const engineAdapters = createRealEngineAdapters({ storeDir });
+const server = new LocalBridgeServer({ port, logger, engineAdapters });
 
 let shuttingDown = false;
 async function shutdown(signal: string) {
@@ -24,4 +31,3 @@ server.start().catch((err) => {
   });
   process.exit(1);
 });
-

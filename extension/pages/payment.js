@@ -25,20 +25,24 @@
   DevBridge.Pages.UpiPayment = function renderUpiPayment(navigate) {
     const { el, banner } = DevBridge.UI;
     const { MERCHANT, PLANS } = DevBridge.Config;
+    const s = DevBridge.State.get();
+    const signedIn = Boolean(s && s.auth && s.auth.status === 'signed_in');
 
     return el('div', { className: 'stack' }, [
       el('div', { className: 'page-header' }, [
         el('div', {}, [
-          el('h1', { className: 'page-heading', text: 'UPI Payment Checkout (Demo Preview)' }),
-          el('p', { className: 'page-description', text: 'Demonstration-only Premium upgrade checkout using any UPI app.' })
+          el('h1', { className: 'page-heading', text: signedIn ? 'UPI Payment Checkout' : 'UPI Payment Checkout (Demo)' }),
+          el('p', { className: 'page-description', text: 'Upgrade to DevBridge Premium (₹199/month) via UPI and submit your UTR proof for admin verification.' })
         ])
       ]),
 
-      banner(
-        'warning',
-        'Phase 1 Checkout Preview',
-        'The QR code below is a clearly labelled non-scannable placeholder until the project owner uploads the genuine UPI QR image. Do not send real money in Phase 1 preview.'
-      ),
+      signedIn
+        ? null
+        : banner(
+            'warning',
+            'Sign In Required for Real Payments',
+            'Sign in before submitting a real UPI UTR payment proof.'
+          ),
 
       el('div', { className: 'grid grid-2' }, [
         el('section', { className: 'card stack' }, [

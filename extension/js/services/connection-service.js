@@ -66,15 +66,6 @@
       return { ok: false, code: verifyData.code || 'VERIFY_FAILED', message: verifyData.message || 'Pairing verification failed.' };
     }
 
-    const statusRes = await global.fetch(`${base}/v1/status`, {
-      method: 'GET',
-      headers: buildPairedHeaders(accessToken, verifyData.pairingToken)
-    });
-    const statusData = await statusRes.json().catch(() => ({}));
-    if (!statusRes.ok) {
-      return { ok: false, code: statusData.code || 'STATUS_FAILED', message: statusData.message || 'Paired status check failed.' };
-    }
-
     activePairing = {
       userId,
       pairingId: verifyData.pairingId,
@@ -82,7 +73,7 @@
       expiresAt: verifyData.expiresAt
     };
 
-    return { ok: true, pairing: activePairing, status: statusData };
+    return { ok: true, pairing: activePairing };
   }
 
   DevBridge.ConnectionService = {
@@ -94,108 +85,179 @@
       activePairing = null;
     },
 
+    getSetupInfo(provider) {
+      const bridgeCmd = 'node "c:\\Users\\balam\\Downloads\\devbridge ai\\phase2\\dist\\src\\bridge\\cli.js"';
+      if (provider === 'chatgpt') {
+        return {
+          title: 'ChatGPT & Codex Setup (MCP v0.2.2)',
+          summary: 'DevBridge verifies your OpenAI Codex CLI subscription login and the devbridge_chatgpt MCP v0.2.2 server.',
+          steps: [
+            'Sign in to OpenAI Codex CLI using your ChatGPT subscription: codex login',
+            'Ensure [mcp_servers.devbridge_chatgpt] is configured in ~/.codex/config.toml pointing to phase2/plugins/chatgpt-automation/server/devbridge-chatgpt.mjs.',
+            `Start the local DevBridge bridge: ${bridgeCmd}`,
+            'Click Test Connection or Reconnect to run independent Codex auth & MCP checks.'
+          ],
+          command: bridgeCmd
+        };
+      }
+      return {
+        title: 'Google Antigravity Setup (MCP v0.2.2)',
+        summary: 'DevBridge verifies the local Antigravity MCP v0.2.2 server via stdio ping and detects your Antigravity IDE configuration.',
+        steps: [
+          'Ensure phase2 is built (npm run build) so dist/src/mcp/antigravity-server.js (v0.2.2) is available.',
+          'Ensure Google Antigravity IDE (~/.gemini/antigravity) is installed on this machine.',
+          `Start the local DevBridge bridge: ${bridgeCmd}`,
+          'Click Test Connection or Reconnect to verify Antigravity MCP ping and IDE connectivity.'
+        ],
+        command: bridgeCmd
+      };
+    },
+
     async testConnection(provider) {
       const now = new Date().toISOString();
       const s = DevBridge.State.get();
       const label = provider === 'chatgpt' ? 'ChatGPT' : 'Google Antigravity';
 
-      if (s && s.auth && s.auth.status === 'signed_in' && DevBridge.AuthService) {
-        const session = await DevBridge.AuthService.ensureValidSession();
-        if (!session.ok) {
-          activePairing = null;
-          await DevBridge.State.update((draft) => {
-            draft.connections[provider].lastVerified = now;
-            draft.connections[provider].status = 'Not Connected';
-            draft.connections[provider].error = session.message || 'Sign in again to verify pairing.';
-          });
-          return { ok: false, code: session.code || 'SESSION_EXPIRED' };
-        }
-
-        if (activePairing && activePairing.userId !== session.userId) {
-          activePairing = null;
-        }
-
-        const cfg = getSupabaseConfig();
-        const sessionKey = `ext-${provider}-${session.userId.slice(0, 8)}`;
-        const res = await global.fetch(`${cfg.URL}/rest/v1/rpc/register_active_session`, {
-          method: 'POST',
-          headers: {
-            apikey: cfg.PUBLISHABLE_KEY,
-            Authorization: `Bearer ${session.accessToken}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            p_session_key: sessionKey,
-            p_client_type: 'extension',
-            p_ttl_seconds: 1800
-          })
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          const msg = (data && data.message) || `${label} pairing rejected by Supabase.`;
-          await DevBridge.State.update((draft) => {
-            draft.connections[provider].lastVerified = now;
-            draft.connections[provider].status = 'Not Connected';
-            draft.connections[provider].error = msg;
-          });
-          return { ok: false, message: msg };
-        }
-
-        let bridgeRes;
-        try {
-          bridgeRes = await pairWithLocalBridge(session.accessToken, session.userId);
-        } catch (err) {
-          bridgeRes = {
-            ok: false,
-            code: 'BRIDGE_OFFLINE',
-            message: err && err.message ? err.message : 'Local loopback bridge is not running on 127.0.0.1:43117.'
-          };
-        }
-
-        if (!bridgeRes.ok) {
-          await DevBridge.State.update((draft) => {
-            draft.connections[provider].lastVerified = now;
-            draft.connections[provider].status = 'Supabase Active; Local Bridge Offline';
-            draft.connections[provider].error = bridgeRes.message;
-          });
-          return {
-            ok: false,
-            code: bridgeRes.code,
-            supabaseConnected: true,
-            pairedLocalBridge: false,
-            message: bridgeRes.message
-          };
-        }
-
+      if (!s || !s.auth || s.auth.status !== 'signed_in' || !DevBridge.AuthService) {
+        const msg = `Sign in with Google or Email before connecting ${label}.`;
         await DevBridge.State.update((draft) => {
           draft.connections[provider].lastVerified = now;
-          draft.connections[provider].status = 'Connected (Paired Local Bridge + Supabase)';
-          draft.connections[provider].error = '';
-          if (provider === 'antigravity') {
-            draft.connections[provider].version = 'v0.2.2 (Paired Local Bridge)';
-          }
+          draft.connections[provider].status = 'Not Connected';
+          draft.connections[provider].error = msg;
+          draft.connections[provider].checks = null;
         });
-        return {
-          ok: true,
-          supabaseConnected: true,
-          pairedLocalBridge: true,
-          pairingId: bridgeRes.pairing.pairingId,
-          activeSessions: data.active_sessions,
-          limit: data.active_sessions_limit
+        return { ok: false, code: 'NOT_SIGNED_IN', message: msg };
+      }
+
+      const session = await DevBridge.AuthService.ensureValidSession();
+      if (!session.ok) {
+        activePairing = null;
+        const msg = session.message || 'Session expired. Sign in again.';
+        await DevBridge.State.update((draft) => {
+          draft.connections[provider].lastVerified = now;
+          draft.connections[provider].status = 'Not Connected';
+          draft.connections[provider].error = msg;
+          draft.connections[provider].checks = null;
+        });
+        return { ok: false, code: session.code || 'SESSION_EXPIRED', message: msg };
+      }
+
+      if (activePairing && activePairing.userId !== session.userId) {
+        activePairing = null;
+      }
+
+      const cfg = getSupabaseConfig();
+      const sessionKey = `ext-${provider}-${session.userId.slice(0, 8)}`;
+      const regRes = await global.fetch(`${cfg.URL}/rest/v1/rpc/register_active_session`, {
+        method: 'POST',
+        headers: {
+          apikey: cfg.PUBLISHABLE_KEY,
+          Authorization: `Bearer ${session.accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          p_session_key: sessionKey,
+          p_client_type: 'extension',
+          p_ttl_seconds: 1800
+        })
+      });
+      const regData = await regRes.json().catch(() => ({}));
+      if (!regRes.ok) {
+        const msg = (regData && regData.message) || `${label} session registration failed.`;
+        await DevBridge.State.update((draft) => {
+          draft.connections[provider].lastVerified = now;
+          draft.connections[provider].status = 'Not Connected';
+          draft.connections[provider].error = msg;
+        });
+        return { ok: false, message: msg };
+      }
+
+      let bridgeRes;
+      try {
+        bridgeRes = await pairWithLocalBridge(session.accessToken, session.userId);
+      } catch (err) {
+        bridgeRes = {
+          ok: false,
+          code: 'BRIDGE_OFFLINE',
+          message:
+            (err && err.message) ||
+            'Local bridge is offline on 127.0.0.1:43117. Start: node phase2/dist/src/bridge/cli.js'
         };
       }
 
-      await new Promise((resolve) => global.setTimeout(resolve, 150));
-      const msg = `${label} cloud sync and local pairing require signing in first.`;
+      if (!bridgeRes.ok) {
+        await DevBridge.State.update((draft) => {
+          draft.connections[provider].lastVerified = now;
+          draft.connections[provider].status = 'Bridge Offline';
+          draft.connections[provider].error = bridgeRes.message;
+          draft.connections[provider].checks = { bridgeHealthy: false };
+        });
+        return {
+          ok: false,
+          code: bridgeRes.code,
+          supabaseConnected: true,
+          pairedLocalBridge: false,
+          message: bridgeRes.message
+        };
+      }
+
+      // Independent verification of Codex auth / MCP / Antigravity IDE (never assume connected from pairing alone)
+      const verifyRes = await global.fetch(
+        `${getBridgeUrl()}/v1/connections/verify?provider=${encodeURIComponent(provider)}`,
+        {
+          method: 'GET',
+          headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken)
+        }
+      );
+      const verifyData = await verifyRes.json().catch(() => ({}));
+
+      if (!verifyRes.ok || !verifyData.connected) {
+        const errMsg =
+          (verifyData && verifyData.error) ||
+          (verifyData && verifyData.message) ||
+          `${label} verification failed.`;
+        const nextStatus = (verifyData && verifyData.status) || 'Not Connected';
+        await DevBridge.State.update((draft) => {
+          draft.connections[provider].lastVerified = now;
+          draft.connections[provider].status = nextStatus;
+          draft.connections[provider].version = (verifyData && verifyData.version) || 'Not detected';
+          draft.connections[provider].error = errMsg;
+          draft.connections[provider].checks = (verifyData && verifyData.checks) || { bridgeHealthy: true };
+        });
+        return {
+          ok: false,
+          connected: false,
+          pairedLocalBridge: true,
+          status: nextStatus,
+          version: verifyData && verifyData.version,
+          checks: verifyData && verifyData.checks,
+          message: errMsg
+        };
+      }
 
       await DevBridge.State.update((draft) => {
         draft.connections[provider].lastVerified = now;
-        draft.connections[provider].error = msg;
-        draft.connections[provider].status = 'Not Connected';
-        draft.connections[provider].previewConnected = false;
+        draft.connections[provider].status = 'Connected';
+        draft.connections[provider].version = verifyData.version || 'v0.2.2';
+        draft.connections[provider].error = '';
+        draft.connections[provider].checks = verifyData.checks || { bridgeHealthy: true };
       });
 
-      return { ok: false, message: msg };
+      return {
+        ok: true,
+        connected: true,
+        pairedLocalBridge: true,
+        status: 'Connected',
+        version: verifyData.version,
+        checks: verifyData.checks,
+        pairingId: activePairing.pairingId,
+        message: `${label} verified and connected (${verifyData.version}).`
+      };
+    },
+
+    reconnect(provider) {
+      activePairing = null;
+      return this.testConnection(provider);
     },
 
     async authorizeWorkspace(projectId, workspacePath, approvedByUser) {
@@ -230,27 +292,6 @@
       return { ok: true, authorizedPath: data.authorizedPath };
     },
 
-    async togglePreviewState(provider) {
-      const s = DevBridge.State.get();
-      if (s && s.auth && s.auth.status === 'signed_in') {
-        return { ok: false, code: 'DEMO_DISABLED_WHEN_SIGNED_IN' };
-      }
-      const now = new Date().toISOString();
-      await DevBridge.State.update((draft) => {
-        const current = draft.connections[provider];
-        const nextPreview = !current.previewConnected;
-        current.previewConnected = nextPreview;
-        current.status = nextPreview ? 'Preview Connected (Demo)' : 'Not Connected';
-        current.lastVerified = nextPreview ? now : current.lastVerified;
-        current.error = nextPreview
-          ? 'UI Preview Mode only — no live AI connection is open.'
-          : 'Disconnected in demo UI.';
-        if (provider === 'antigravity') {
-          current.version = nextPreview ? 'Preview UI (Demo)' : 'Not detected (Phase 1)';
-        }
-      });
-    },
-
     async disconnect(provider) {
       const s = DevBridge.State.get();
       if (s && s.auth && s.auth.status === 'signed_in' && DevBridge.AuthService) {
@@ -281,11 +322,9 @@
       activePairing = null;
       await DevBridge.State.update((draft) => {
         draft.connections[provider].previewConnected = false;
-        draft.connections[provider].status = 'Not Connected';
-        draft.connections[provider].error = 'Disconnected by user.';
-        if (provider === 'antigravity') {
-          draft.connections[provider].version = 'Not detected';
-        }
+        draft.connections[provider].status = 'Disconnected';
+        draft.connections[provider].error = '';
+        draft.connections[provider].checks = null;
       });
     }
   };

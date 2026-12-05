@@ -102,11 +102,14 @@
       ])
     ]);
 
-    const phaseNotice = banner(
-      'warning',
-      'AI Execution Not Connected (Phase 1 Preview)',
-      'ChatGPT and Google Antigravity MCP bridges are not connected yet. Control buttons below demonstrate the interface safely without generating or changing real files.'
-    );
+    const phaseNotice =
+      s.auth && s.auth.status === 'signed_in'
+        ? null
+        : banner(
+            'warning',
+            'Sign In for Live Execution',
+            'Sign in with Google or Email to pair your local bridge and run Codex + Antigravity orchestration.'
+          );
 
     const kpis = el('section', { className: 'grid grid-4' }, [
       el('div', { className: 'stat-card' }, [
@@ -127,13 +130,13 @@
       el('div', { className: 'stat-card' }, [
         el('div', { className: 'stat-label', text: 'Tokens Consumed' }),
         el('div', { className: 'stat-value', text: formatNumber(project.tokensUsed) }),
-        el('div', { className: 'stat-note', text: 'Demo coordination counter' })
+        el('div', { className: 'stat-note', text: s.auth && s.auth.status === 'signed_in' ? 'DevBridge credits' : 'Demo counter' })
       ])
     ]);
 
     const controlsBar = el('section', { className: 'card card-compact' }, [
       el('div', { className: 'row-between' }, [
-        el('strong', { text: 'Workspace Controls (Demo UI Preview)' }),
+        el('strong', { text: s.auth && s.auth.status === 'signed_in' ? 'Workspace Execution Controls' : 'Workspace Controls (Demo)' }),
         el('div', { className: 'row' }, [
           el(
             'button',

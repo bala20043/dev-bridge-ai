@@ -65,11 +65,17 @@
           ])
         ]),
         renderStepper(),
-        banner(
-          'info',
-          'Phase 1 Workspace Notice',
-          'Clicking Start Building creates your project in local demo storage and opens the monitoring workspace. Live AI execution is not connected in Phase 1.'
-        ),
+        s.auth && s.auth.status === 'signed_in'
+          ? banner(
+              'info',
+              'Cloud Sync & MCP Planning',
+              'Clicking Start Building registers this project in Supabase and queues an MCP planning request for your paired local bridge.'
+            )
+          : banner(
+              'info',
+              'Local Demo Workspace',
+              'Sign in to register projects in Supabase and run live Codex + Antigravity orchestration.'
+            ),
         el('section', { className: 'card stack' }, [
           el('h2', { className: 'card-title', text: data.name }),
           el('div', { className: 'meta-list' }, [

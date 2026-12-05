@@ -279,7 +279,7 @@ try {
   assert.equal(connRes.pairedLocalBridge, true);
   assert.equal(
     extSandbox.DevBridge.State.get().connections.antigravity.status,
-    'Connected (Paired Local Bridge + Supabase)'
+    'Connected'
   );
 
   const authWsRes = await extSandbox.DevBridge.ConnectionService.authorizeWorkspace(

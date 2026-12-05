@@ -91,44 +91,46 @@
           summary.percentUsed,
           summary.isExhausted ? 'error' : summary.isLow ? 'warning' : 'success'
         ),
-        el('div', { className: 'row' }, [
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'btn btn-outline btn-sm',
-              onClick: async () => {
-                await DevBridge.TokenService.previewLowTokens();
-                toast('Low-token warning preview enabled (88% used).');
-              }
-            },
-            'Preview Low Tokens'
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'btn btn-outline btn-sm',
-              onClick: async () => {
-                await DevBridge.TokenService.previewTokenExhaustion();
-                navigate('token-limit');
-              }
-            },
-            'Preview Token Exhaustion'
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'btn btn-secondary btn-sm',
-              onClick: async () => {
-                await DevBridge.TokenService.resetDemoUsage();
-                toast('Demo token usage reset to plan default.', 'success');
-              }
-            },
-            'Reset Demo Usage'
-          )
-        ])
+        s.auth && s.auth.status === 'signed_in'
+          ? null
+          : el('div', { className: 'row' }, [
+              el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn btn-outline btn-sm',
+                  onClick: async () => {
+                    await DevBridge.TokenService.previewLowTokens();
+                    toast('Low-token warning preview enabled (88% used).');
+                  }
+                },
+                'Preview Low Tokens'
+              ),
+              el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn btn-outline btn-sm',
+                  onClick: async () => {
+                    await DevBridge.TokenService.previewTokenExhaustion();
+                    navigate('token-limit');
+                  }
+                },
+                'Preview Token Exhaustion'
+              ),
+              el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn btn-secondary btn-sm',
+                  onClick: async () => {
+                    await DevBridge.TokenService.resetDemoUsage();
+                    toast('Demo token usage reset to plan default.', 'success');
+                  }
+                },
+                'Reset Demo Usage'
+              )
+            ])
       ]),
 
       el('div', { className: 'grid grid-2' }, [
