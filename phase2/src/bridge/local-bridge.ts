@@ -1150,7 +1150,9 @@ export class LocalBridgeServer {
           accessToken,
           projectId,
           workspacePath: canonicalWorkspace,
-          adapters: this.engineAdapters
+          workspaceApproved: true,
+          adapters: this.engineAdapters,
+          onProcessSpawned: (proc) => this.registerActiveProcess(verified.userId, projectId, proc)
         });
         this.appendProjectLog(verified.userId, projectId, {
           eventType: result.idle ? 'ORCHESTRATION_IDLE' : 'ORCHESTRATION_CYCLE',

@@ -7,14 +7,17 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { fileURLToPath } from 'node:url';
 import { createStderrLogger } from '../common/logger.js';
 import { registerAuthorizedProject } from '../communication/project-service.js';
+import { DevBridgeDomainError } from '../communication/schemas.js';
 import { mutateCommStore, readCommStoreSnapshot } from '../storage/shared-store.js';
 import { CodexPlannerRunner } from '../watcher/codex-planner-runner.js';
 import { CodexReviewRunner } from '../watcher/codex-review-runner.js';
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
+import { validateAndAuthorizeWorkspacePath, type WorkspaceGuardOptions } from './workspace-guard.js';
 import type {
   CreditDebitInput,
   EngineAdapters,
   PlannerOutput,
+  ProcessSpawnTracker,
   ReviewOutput,
   WorkerExecutionOutput
 } from './orchestrator.js';
@@ -29,6 +32,7 @@ export interface RealEngineAdapterOptions {
   mcpServerName?: string;
   timeoutMs?: number;
   workerTimeoutMs?: number;
+  workspaceGuard?: WorkspaceGuardOptions;
   debitCredits?: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
   executeWorkspaceStep?: (ctx: {
     workspacePath: string;
@@ -164,6 +168,7 @@ async function runAntigravityCliStep(params: {
   attemptNumber: number;
   timeoutMs: number;
   logger: ReturnType<typeof createStderrLogger>;
+  onProcessSpawned?: ProcessSpawnTracker;
 }): Promise<{
   summary: string;
   modifiedFiles: string[];
@@ -180,8 +185,8 @@ async function runAntigravityCliStep(params: {
   const prompt = [
     `Task: ${title}.`,
     `Instructions: ${instructions}`,
-    `Work ONLY inside "${params.workspacePath}". Create/update the required application files and run real automated verification/tests (or Node/browser checks) against the files you created.`,
-    'At the end, reply with a concise JSON object: {"summary":"...","modifiedFiles":["..."],"commandsExecuted":["..."],"testResults":"...","passedTests":1,"failedTests":0}.'
+    `Work ONLY inside "${params.workspacePath}". Create/update the required application files and run real automated verification/tests against the files you created.`,
+    'At the end, reply ONLY with a valid JSON object containing real observed results (do not invent numbers): {"summary":"...","modifiedFiles":["relative/path"],"commandsExecuted":["..."],"testResults":"...","passedTests":<integer>,"failedTests":<integer>}.'
   ].join(' ');
 
   const timeoutSec = Math.max(30, Math.ceil(params.timeoutMs / 1000));
@@ -192,7 +197,6 @@ async function runAntigravityCliStep(params: {
     params.workspacePath,
     '--mode',
     'auto',
-    '--dangerously-skip-permissions',
     '--output-format',
     'json',
     '--print-timeout',
@@ -218,9 +222,19 @@ async function runAntigravityCliStep(params: {
       windowsHide: true
     });
 
+    const unregister = params.onProcessSpawned?.({
+      id: `agy-${Date.now()}-${child.pid ?? 'unknown'}`,
+      pid: child.pid,
+      kill: (sig) => child.kill(sig)
+    });
+
     let out = '';
     let err = '';
     let settled = false;
+
+    const cleanup = () => {
+      if (unregister) unregister();
+    };
 
     const timer = setTimeout(() => {
       if (settled) return;
@@ -234,6 +248,7 @@ async function runAntigravityCliStep(params: {
       } catch {
         // ignore kill error
       }
+      cleanup();
       reject(
         new Error(
           `Antigravity CLI timed out after ${params.timeoutMs}ms in ${params.workspacePath}. stderr=${err.slice(-300)}`
@@ -251,12 +266,14 @@ async function runAntigravityCliStep(params: {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      cleanup();
       reject(spawnErr);
     });
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      cleanup();
       resolve({ stdout: out, stderr: err, exitCode: code });
     });
   });
@@ -311,26 +328,66 @@ async function runAntigravityCliStep(params: {
     const m = responseText.match(/\{[\s\S]*\}/);
     if (m) parsed = JSON.parse(m[0]);
   } catch {
-    // fallback to workspace inspection below
+    throw new DevBridgeDomainError(
+      'MISSING_EXECUTION_EVIDENCE',
+      `Antigravity AI response did not include valid structured JSON execution evidence: ${responseText.slice(0, 240)}`
+    );
   }
 
-  const filesInWs = fs.existsSync(params.workspacePath)
-    ? fs.readdirSync(params.workspacePath).filter((f) => !f.startsWith('.')).slice(0, 30)
+  const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
+  const testResults = typeof parsed.testResults === 'string' ? parsed.testResults.trim() : '';
+  const modifiedFiles = Array.isArray(parsed.modifiedFiles)
+    ? parsed.modifiedFiles.map((f) => String(f).trim()).filter(Boolean)
     : [];
+  const commandsExecuted = Array.isArray(parsed.commandsExecuted)
+    ? parsed.commandsExecuted.map((c) => String(c).trim()).filter(Boolean)
+    : [];
+  const passedTests = parsed.passedTests;
+  const failedTests = parsed.failedTests;
+
+  if (
+    !summary ||
+    !testResults ||
+    modifiedFiles.length === 0 ||
+    commandsExecuted.length === 0 ||
+    typeof passedTests !== 'number' ||
+    !Number.isInteger(passedTests) ||
+    passedTests < 0 ||
+    typeof failedTests !== 'number' ||
+    !Number.isInteger(failedTests) ||
+    failedTests < 0
+  ) {
+    throw new DevBridgeDomainError(
+      'MISSING_EXECUTION_EVIDENCE',
+      'Antigravity AI did not return complete verified execution and test evidence (summary, modifiedFiles, commandsExecuted, testResults, passedTests, failedTests).'
+    );
+  }
+
+  const resolvedRoot = fs.realpathSync(params.workspacePath);
+  const existingOnDisk = modifiedFiles.filter((rel) => {
+    const candidate = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(resolvedRoot, rel);
+    const cNorm = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+    const rNorm = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+    if (cNorm !== rNorm && !cNorm.startsWith(`${rNorm}${path.sep}`)) {
+      return false;
+    }
+    return fs.existsSync(candidate);
+  });
+
+  if (existingOnDisk.length === 0) {
+    throw new DevBridgeDomainError(
+      'MISSING_EXECUTION_EVIDENCE',
+      `None of the reported modifiedFiles exist inside workspace ${params.workspacePath}.`
+    );
+  }
 
   return {
-    summary: parsed.summary || responseText.slice(0, 400) || `Executed ${title}`,
-    modifiedFiles:
-      Array.isArray(parsed.modifiedFiles) && parsed.modifiedFiles.length
-        ? parsed.modifiedFiles
-        : filesInWs,
-    commandsExecuted:
-      Array.isArray(parsed.commandsExecuted) && parsed.commandsExecuted.length
-        ? parsed.commandsExecuted
-        : ['antigravity-cli'],
-    testResults: parsed.testResults || 'Verified in workspace by Antigravity AI',
-    passedTests: Number.isFinite(parsed.passedTests) ? Number(parsed.passedTests) : 1,
-    failedTests: Number.isFinite(parsed.failedTests) ? Number(parsed.failedTests) : 0,
+    summary,
+    modifiedFiles,
+    commandsExecuted,
+    testResults,
+    passedTests,
+    failedTests,
     providerInputTokens: Number(cliResult.usage?.input_tokens ?? 0),
     providerCachedTokens: Number(cliResult.usage?.cache_read_tokens ?? 0),
     providerOutputTokens: Number(cliResult.usage?.output_tokens ?? 0)
@@ -416,9 +473,23 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       };
     },
 
-    async runWorker({ projectId, task, workspacePath, attemptNumber }): Promise<WorkerExecutionOutput> {
+    async runWorker({
+      projectId,
+      task,
+      workspacePath,
+      attemptNumber,
+      workspaceApproved,
+      onProcessSpawned
+    }): Promise<WorkerExecutionOutput> {
+      if (workspaceApproved === false) {
+        throw new DevBridgeDomainError(
+          'WORKSPACE_APPROVAL_REQUIRED',
+          'Explicit user workspace approval is required before AI execution.'
+        );
+      }
+      const canonicalWorkspace = validateAndAuthorizeWorkspacePath(workspacePath, options.workspaceGuard);
       const localTaskId = String(task.task_key ?? task.id);
-      await ensureLocalTaskReadyForWorker(projectId, workspacePath, task, localTaskId, env);
+      await ensureLocalTaskReadyForWorker(projectId, canonicalWorkspace, task, localTaskId, env);
 
       const transport = new StdioClientTransport({
         command: process.execPath,
@@ -478,14 +549,15 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         }, 60_000);
 
         const workRes = options.executeWorkspaceStep
-          ? await options.executeWorkspaceStep({ workspacePath, task, attemptNumber })
+          ? await options.executeWorkspaceStep({ workspacePath: canonicalWorkspace, task, attemptNumber })
           : await runAntigravityCliStep({
               agyExe,
-              workspacePath,
+              workspacePath: canonicalWorkspace,
               task,
               attemptNumber,
               timeoutMs: workerTimeoutMs,
-              logger
+              logger,
+              onProcessSpawned
             });
 
         if (leaseTimer) {
