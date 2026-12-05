@@ -22,6 +22,7 @@ import {
 } from '../storage/supabase-store-sync.js';
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
 import { computeAuthoritativeElapsedSeconds, isProjectBudgetExceeded } from './elapsed-time.js';
+import { resolveAntigravityExecutable } from './real-engine-adapters.js';
 import {
   EngineOrchestrator,
   type EngineAdapters,
@@ -872,6 +873,73 @@ export class LocalBridgeServer {
     writeJsonAtomicWithBackup(primary, backup, { userId, workspaces: current });
   }
 
+  private async pingMcpRoleServer(
+    serverEntry: string
+  ): Promise<{ reachable: boolean; version: string; error: string }> {
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [serverEntry],
+      env: { ...this.env } as Record<string, string>,
+      stderr: 'pipe'
+    });
+    const client = new Client({ name: 'devbridge-bridge-verify', version: SERVICE_VERSION }, { capabilities: {} });
+    try {
+      await client.connect(transport);
+      const pingRes = (await client.callTool({
+        name: 'devbridge_ping',
+        arguments: { note: 'bridge-verify' }
+      })) as { isError?: boolean; structuredContent?: { server_version?: string } };
+      return {
+        reachable: !pingRes.isError,
+        version: pingRes.structuredContent?.server_version ?? SERVICE_VERSION,
+        error: ''
+      };
+    } catch (err) {
+      return {
+        reachable: false,
+        version: SERVICE_VERSION,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    } finally {
+      await client.close().catch(() => {});
+    }
+  }
+
+  public async checkExecutionReadiness(userId: string): Promise<{
+    ok: boolean;
+    missingProviders: Array<'chatgpt' | 'antigravity'>;
+    message: string;
+    checks: {
+      chatgpt: ProviderVerificationResult;
+      antigravity: ProviderVerificationResult;
+    };
+  }> {
+    const verify = (provider: 'chatgpt' | 'antigravity') =>
+      this.verifyProviderOverride
+        ? this.verifyProviderOverride(provider, userId)
+        : this.verifyProviderLive(provider, userId);
+    const [chatgpt, antigravity] = await Promise.all([verify('chatgpt'), verify('antigravity')]);
+    const missingProviders: Array<'chatgpt' | 'antigravity'> = [];
+    const details: string[] = [];
+    if (!chatgpt.ok || !chatgpt.connected) {
+      missingProviders.push('chatgpt');
+      details.push(`ChatGPT / Codex: ${chatgpt.error || chatgpt.status || 'Not connected'}`);
+    }
+    if (!antigravity.ok || !antigravity.connected) {
+      missingProviders.push('antigravity');
+      details.push(`Google Antigravity: ${antigravity.error || antigravity.status || 'Not connected'}`);
+    }
+    return {
+      ok: missingProviders.length === 0,
+      missingProviders,
+      message:
+        missingProviders.length === 0
+          ? 'Both ChatGPT / Codex and Google Antigravity are verified and ready.'
+          : `Cannot start execution until AI connections are ready: ${details.join(' | ')}`,
+      checks: { chatgpt, antigravity }
+    };
+  }
+
   private async verifyProviderLive(
     provider: 'chatgpt' | 'antigravity',
     userId: string
@@ -912,41 +980,63 @@ export class LocalBridgeServer {
       const configHasMcp =
         fs.existsSync(codexConfigPath) &&
         /\[mcp_servers\.devbridge_chatgpt\]/.test(fs.readFileSync(codexConfigPath, 'utf8'));
-      const chatgptServerPath = path.join(
+      const chatgptBundlePath = path.join(
+        PHASE2_PROJECT_ROOT,
+        'plugins',
+        'chatgpt',
+        'server',
+        'devbridge-chatgpt.mjs'
+      );
+      const legacyChatgptBundlePath = path.join(
         PHASE2_PROJECT_ROOT,
         'plugins',
         'chatgpt-automation',
         'server',
         'devbridge-chatgpt.mjs'
       );
-      const mcpInstalled = configHasMcp && fs.existsSync(chatgptServerPath);
+      const chatgptDistEntry = path.join(PHASE2_DIST_ROOT, 'mcp', 'chatgpt-server.js');
+      const hasServerBundle =
+        fs.existsSync(chatgptBundlePath) || fs.existsSync(legacyChatgptBundlePath) || fs.existsSync(chatgptDistEntry);
+      const mcpInstalled = configHasMcp && hasServerBundle;
+      let mcpReachable = false;
+      let pingError = '';
+      if (mcpInstalled && fs.existsSync(chatgptDistEntry)) {
+        const ping = await this.pingMcpRoleServer(chatgptDistEntry);
+        mcpReachable = ping.reachable;
+        pingError = ping.error;
+      } else {
+        mcpReachable = mcpInstalled;
+      }
 
-      const connected = codexInstalled && codexAuthenticated && mcpInstalled;
+      const connected = codexInstalled && codexAuthenticated && mcpInstalled && mcpReachable;
       const error = !codexInstalled
         ? 'Codex CLI (codex.exe) was not found. Install OpenAI Codex or set CODEX_CLI_PATH.'
         : !codexAuthenticated
           ? `Codex CLI is not authenticated (${authDetail}). Run: codex login`
           : !mcpInstalled
-            ? 'devbridge_chatgpt MCP v0.2.2 is missing from ~/.codex/config.toml.'
-            : '';
+            ? 'devbridge_chatgpt MCP v0.2.2 is missing from ~/.codex/config.toml or plugin build.'
+            : !mcpReachable
+              ? `ChatGPT MCP v${SERVICE_VERSION} ping failed: ${pingError || 'no response'}`
+              : '';
 
       return {
         ok: connected,
         provider: 'chatgpt',
         connected,
-        status: connected ? 'Connected' : !codexAuthenticated && codexInstalled ? 'Auth Required' : 'Not Connected',
+        status: connected ? 'Connected' : !codexAuthenticated && codexInstalled ? 'Auth Required' : 'Disconnected',
         version: `${codexVersion} · MCP v${SERVICE_VERSION}`,
         error,
         checks: {
           bridgeHealthy: true,
           codexInstalled,
           codexAuthenticated,
-          mcpInstalled
+          mcpInstalled,
+          mcpReachable
         }
       };
     }
 
-    // Antigravity verification: MCP v0.2.2 binary + real stdio devbridge_ping + Antigravity IDE config
+    // Antigravity verification: MCP v0.2.2 binary + real stdio devbridge_ping + CLI/IDE detection
     const agServerEntry = path.join(PHASE2_DIST_ROOT, 'mcp', 'antigravity-server.js');
     const mcpInstalled = fs.existsSync(agServerEntry);
     let mcpReachable = false;
@@ -954,54 +1044,40 @@ export class LocalBridgeServer {
     let pingError = '';
 
     if (mcpInstalled) {
-      const transport = new StdioClientTransport({
-        command: process.execPath,
-        args: [agServerEntry],
-        env: { ...this.env } as Record<string, string>,
-        stderr: 'pipe'
-      });
-      const client = new Client({ name: 'devbridge-bridge-verify', version: SERVICE_VERSION }, { capabilities: {} });
-      try {
-        await client.connect(transport);
-        const pingRes = (await client.callTool({
-          name: 'devbridge_ping',
-          arguments: { note: 'bridge-verify' }
-        })) as { isError?: boolean; structuredContent?: { server_version?: string } };
-        mcpReachable = !pingRes.isError;
-        if (pingRes.structuredContent?.server_version) {
-          mcpVersion = pingRes.structuredContent.server_version;
-        }
-      } catch (err) {
-        mcpReachable = false;
-        pingError = err instanceof Error ? err.message : String(err);
-      } finally {
-        await client.close().catch(() => {});
-      }
+      const ping = await this.pingMcpRoleServer(agServerEntry);
+      mcpReachable = ping.reachable;
+      mcpVersion = ping.version;
+      pingError = ping.error;
     }
 
     const agHomeDir = path.join(os.homedir(), '.gemini', 'antigravity');
+    const agyExe = resolveAntigravityExecutable();
+    const cliInstalled = Boolean(agyExe && fs.existsSync(agyExe));
     const ideDetected = fs.existsSync(agHomeDir);
     const authorizedWorkspaces = Object.keys(this.readUserWorkspaces(userId)).length;
-    const connected = mcpInstalled && mcpReachable && ideDetected;
+    const connected = mcpInstalled && mcpReachable && ideDetected && cliInstalled;
     const error = !mcpInstalled
       ? 'Antigravity MCP server build missing (phase2/dist/src/mcp/antigravity-server.js). Run: npm run build'
       : !mcpReachable
         ? `Antigravity MCP v${mcpVersion} ping failed: ${pingError || 'no response'}`
-        : !ideDetected
-          ? 'Google Antigravity IDE directory (~/.gemini/antigravity) was not detected on this device.'
-          : '';
+        : !cliInstalled
+          ? 'Antigravity CLI (agy) was not found in ~/.gemini/bin or DEVBRIDGE_AGY_PATH.'
+          : !ideDetected
+            ? 'Google Antigravity IDE directory (~/.gemini/antigravity) was not detected on this device.'
+            : '';
 
     return {
       ok: connected,
       provider: 'antigravity',
       connected,
-      status: connected ? 'Connected' : mcpReachable ? 'IDE Not Detected' : 'Not Connected',
+      status: connected ? 'Connected' : mcpReachable ? 'IDE Not Detected' : 'Disconnected',
       version: `Antigravity MCP v${mcpVersion}`,
       error,
       checks: {
         bridgeHealthy: true,
         mcpInstalled,
         mcpReachable,
+        cliInstalled,
         ideDetected,
         authorizedWorkspaces: String(authorizedWorkspaces)
       }
@@ -1283,6 +1359,15 @@ export class LocalBridgeServer {
           return;
         }
 
+        if ((action === 'start' || action === 'resume') && !budgetExceeded) {
+          const readiness = await this.checkExecutionReadiness(verified.userId);
+          if (!readiness.ok) {
+            throw new DevBridgeDomainError('PROVIDER_NOT_READY', readiness.message, {
+              missingProviders: readiness.missingProviders
+            });
+          }
+        }
+
         let nextStatus = currentStatus;
         if (action === 'pause' || budgetExceeded) {
           nextStatus = 'PAUSED';
@@ -1561,6 +1646,29 @@ export class LocalBridgeServer {
         const rawBearer = String(req.headers.authorization ?? '').trim();
         const accessToken = rawBearer.slice(7).trim();
         const key = `${verified.userId}:${projectId}`;
+        const existingJob = this.scheduledJobs.get(key);
+        if (existingJob?.timer) {
+          clearTimeout(existingJob.timer);
+          existingJob.timer = null;
+          existingJob.nextScheduledAt = null;
+        }
+        if (existingJob?.inFlightPromise) {
+          const inFlightResult = await existingJob.inFlightPromise;
+          this.writeJson(res, 200, inFlightResult as unknown as Record<string, unknown>, origin);
+          return;
+        }
+        const readiness = await this.checkExecutionReadiness(verified.userId);
+        if (!readiness.ok) {
+          await this.pauseDatabaseProjectOnSchedulerFailure(
+            verified.userId,
+            projectId,
+            accessToken,
+            readiness.message
+          );
+          throw new DevBridgeDomainError('PROVIDER_NOT_READY', readiness.message, {
+            missingProviders: readiness.missingProviders
+          });
+        }
         let job = this.scheduledJobs.get(key);
         if (!job) {
           job = {
@@ -1657,8 +1765,20 @@ export class LocalBridgeServer {
                 err.code === 'OUTSIDE_ALLOWED_ROOT' ||
                 err.code === 'WORKSPACE_NOT_AUTHORIZED'
               ? 403
+            : err.code === 'PROVIDER_NOT_READY'
+              ? 424
               : 400;
-        this.writeJson(res, status, { ok: false, code: err.code, message: err.message }, origin);
+        this.writeJson(
+          res,
+          status,
+          {
+            ok: false,
+            code: err.code,
+            message: err.message,
+            ...(err.details ? err.details : {})
+          },
+          origin
+        );
         return;
       }
       this.logger.error('local_bridge_internal_error', {

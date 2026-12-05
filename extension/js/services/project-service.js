@@ -3,6 +3,9 @@
 
   const DevBridge = (global.DevBridge = global.DevBridge || {});
 
+  const MIN_CREDITS_TO_CREATE = 500;
+  const inFlightCreatesByKey = new Map();
+
   function getSupabaseConfig() {
     return (DevBridge.Config && DevBridge.Config.SUPABASE) || null;
   }
@@ -106,36 +109,76 @@
     if (options && options.prefer) {
       headers.Prefer = options.prefer;
     }
-    const res = await global.fetch(`${cfg.URL}${path}`, {
-      method: (options && options.method) || 'GET',
-      headers,
-      body: options && options.body !== undefined ? JSON.stringify(options.body) : undefined
-    });
-    const text = await res.text();
-    let data = {};
+    const controller =
+      options && options.timeoutMs && typeof AbortController !== 'undefined'
+        ? new AbortController()
+        : null;
+    const timer =
+      controller && options && options.timeoutMs
+        ? global.setTimeout(() => controller.abort(), options.timeoutMs)
+        : null;
     try {
-      data = text ? JSON.parse(text) : {};
-    } catch {
-      data = { message: text };
+      const res = await global.fetch(`${cfg.URL}${path}`, {
+        method: (options && options.method) || 'GET',
+        headers,
+        body: options && options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: controller ? controller.signal : undefined
+      });
+      const text = await res.text();
+      let data = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = { message: text };
+      }
+      return { ok: res.ok, status: res.status, data };
+    } catch (err) {
+      const isAbort = Boolean(err && err.name === 'AbortError');
+      return {
+        ok: false,
+        status: 0,
+        networkError: true,
+        timedOut: isAbort,
+        data: {
+          message: isAbort
+            ? 'Request timed out while waiting for Supabase response.'
+            : (err && err.message) || 'Network connection error while contacting Supabase.'
+        }
+      };
+    } finally {
+      if (timer) global.clearTimeout(timer);
     }
-    return { ok: res.ok, status: res.status, data };
   }
 
   DevBridge.ProjectService = {
+    MIN_CREDITS_TO_CREATE,
+
     checkCreationEligibility() {
       const s = DevBridge.State.get();
-      const remainingTokens = Math.max(0, (s.tokens.allocated || 0) - (s.tokens.used || 0));
-      if (remainingTokens <= 0) {
-        return { allowed: false, reason: 'TOKEN_LIMIT_REACHED' };
+      const remainingCredits =
+        typeof s.tokens.remaining === 'number'
+          ? Math.max(0, Number(s.tokens.remaining || 0))
+          : Math.max(0, Number(s.tokens.allocated || 0) - Number(s.tokens.used || 0));
+      if (remainingCredits < MIN_CREDITS_TO_CREATE) {
+        return {
+          allowed: false,
+          reason: 'INSUFFICIENT_DEVBRIDGE_CREDITS',
+          remainingCredits,
+          requiredCredits: MIN_CREDITS_TO_CREATE,
+          message: `You have ${remainingCredits.toLocaleString('en-US')} DevBridge credits remaining. At least ${MIN_CREDITS_TO_CREATE} DevBridge credits are required to create and plan a project.`
+        };
       }
       const planCfg = DevBridge.Config.PLANS[s.plan] || DevBridge.Config.PLANS.free;
-      if (s.plan === 'free' && s.lifetimeProjectsCreated >= planCfg.projectsLimit) {
-        return { allowed: false, reason: 'FREE_PROJECT_LIMIT_REACHED' };
+      if (s.plan === 'premium' && (s.monthlyProjectsCreated || 0) >= (planCfg.projectsLimit || 10)) {
+        return {
+          allowed: false,
+          reason: 'MONTHLY_PROJECT_LIMIT_REACHED',
+          monthlyProjectsCreated: s.monthlyProjectsCreated || 0,
+          projectsLimit: planCfg.projectsLimit || 10,
+          message: `You have created ${s.monthlyProjectsCreated || 0} of ${planCfg.projectsLimit || 10} monthly projects allowed on Premium.`
+        };
       }
-      if (s.plan === 'premium' && (s.monthlyProjectsCreated || 0) >= planCfg.projectsLimit) {
-        return { allowed: false, reason: 'MONTHLY_PROJECT_LIMIT_REACHED' };
-      }
-      return { allowed: true, reason: null };
+      return { allowed: true, reason: null, remainingCredits };
     },
 
     async syncFromSupabase() {
@@ -454,10 +497,10 @@
       return { ok: true, projects: uiProjects.length, tasks: uiTasks.length, reports: uiReports.length };
     },
 
-    async createProject(details) {
+    async createProject(details, options) {
       const eligibility = this.checkCreationEligibility();
       if (!eligibility.allowed) {
-        return { ok: false, reason: eligibility.reason };
+        return { ok: false, reason: eligibility.reason, message: eligibility.message };
       }
 
       const folderRef = String(details.folderRef || '').trim();
@@ -472,137 +515,257 @@
           : details.targetDuration || 'Let AI recommend';
 
       if (isSignedIn()) {
-        const session = await DevBridge.AuthService.ensureValidSession();
-        if (!session.ok) {
-          return { ok: false, reason: session.code || 'SESSION_EXPIRED' };
+        if (!details._pendingProjectKey) {
+          const suffix =
+            global.crypto && typeof global.crypto.randomUUID === 'function'
+              ? global.crypto.randomUUID().slice(0, 8).toUpperCase()
+              : Math.random().toString(36).slice(2, 10).toUpperCase();
+          details._pendingProjectKey = `PRJ-${Date.now().toString(36).toUpperCase()}-${suffix}`;
+        }
+        const projectKey = details._pendingProjectKey;
+        if (inFlightCreatesByKey.has(projectKey)) {
+          return inFlightCreatesByKey.get(projectKey);
         }
 
-        let validatedFolder = folderRef;
-        if (
-          DevBridge.ConnectionService &&
-          typeof DevBridge.ConnectionService.validateWorkspaceFolder === 'function'
-        ) {
-          const valRes = await DevBridge.ConnectionService.validateWorkspaceFolder(folderRef, {
-            createIfMissing: Boolean(details.createFolderIfMissing),
-            approvedByUser: details.folderApproved !== false
-          });
-          if (!valRes.ok) {
+        const runCreate = (async () => {
+          const session = await DevBridge.AuthService.ensureValidSession();
+          if (!session.ok) {
             return {
               ok: false,
-              reason: valRes.code || 'INVALID_WORKSPACE_REF',
-              message: valRes.message || 'Invalid local workspace folder.'
+              reason: session.code || 'SESSION_EXPIRED',
+              message: session.message || 'Your sign-in session expired. Sign in again to continue.'
             };
           }
-          if (valRes.canonicalPath) {
-            validatedFolder = valRes.canonicalPath;
-          }
-        }
 
-        const projectKey = `PRJ-${Date.now().toString(36).toUpperCase()}`;
-        const reqs = String(details.features || '')
-          .split(/[\n,;]+/)
-          .map((item) => item.trim())
-          .filter(Boolean);
-
-        const rpcRes = await supabaseRequest('/rest/v1/rpc/create_project_safe', session.accessToken, {
-          method: 'POST',
-          body: {
-            p_project_key: projectKey,
-            p_name: details.name.trim(),
-            p_description: details.description.trim(),
-            p_requirements: reqs,
-            p_approved_workspace_ref: validatedFolder
-          }
-        });
-        if (!rpcRes.ok || !rpcRes.data || !rpcRes.data.id) {
-          const msg = (rpcRes.data && rpcRes.data.message) || 'Project creation failed.';
-          const reason = /FREE_LIFETIME_PROJECT_LIMIT_REACHED/i.test(msg)
-            ? 'FREE_PROJECT_LIMIT_REACHED'
-            : /PREMIUM_PROJECT_LIMIT_REACHED/i.test(msg)
-              ? 'MONTHLY_PROJECT_LIMIT_REACHED'
-              : 'PROJECT_CREATE_FAILED';
-          return { ok: false, reason, message: msg };
-        }
-
-        const createdRow = rpcRes.data;
-        const targetMinutes = parseTargetDurationMinutes(durationLabel);
-        if (targetMinutes > 0) {
-          await supabaseRequest(
-            `/rest/v1/projects?id=eq.${encodeURIComponent(createdRow.id)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
-            session.accessToken,
-            {
-              method: 'PATCH',
-              body: { target_duration_minutes: targetMinutes }
+          let validatedFolder = folderRef;
+          if (
+            DevBridge.ConnectionService &&
+            typeof DevBridge.ConnectionService.validateWorkspaceFolder === 'function'
+          ) {
+            const valRes = await DevBridge.ConnectionService.validateWorkspaceFolder(folderRef, {
+              createIfMissing: Boolean(details.createFolderIfMissing),
+              approvedByUser: details.folderApproved !== false
+            });
+            if (!valRes.ok) {
+              return {
+                ok: false,
+                reason: valRes.code || 'INVALID_WORKSPACE_REF',
+                message: valRes.message || 'Invalid local workspace folder.'
+              };
             }
-          );
-        }
-        const planReqIdempotency = `plan-req:${createdRow.id}`;
-        await supabaseRequest('/rest/v1/planning_requests?on_conflict=project_id,idempotency_key', session.accessToken, {
-          method: 'POST',
-          prefer: 'resolution=ignore-duplicates,return=representation',
-          body: {
-            project_id: createdRow.id,
-            owner_id: session.userId,
-            request_key: `REQ-${Date.now().toString(36).toUpperCase()}`,
-            goal_summary: `${details.name.trim()}: ${details.description.trim()}`.slice(0, 500),
-            status: 'PENDING',
-            idempotency_key: planReqIdempotency
+            if (valRes.canonicalPath) {
+              validatedFolder = valRes.canonicalPath;
+            }
           }
-        });
 
-        const project = {
-          id: createdRow.id,
-          projectKey: createdRow.project_key,
-          name: createdRow.name,
-          folderRef: createdRow.approved_workspace_ref,
-          description: createdRow.description || '',
-          features: details.features.trim(),
-          projectType: details.projectType,
-          languages: (details.languages || '').trim() || 'Not specified (AI may suggest)',
-          targetDuration: durationLabel,
-          instructions: (details.instructions || '').trim() || 'None provided',
-          status: 'Planning Queued (MCP)',
-          version: Number(createdRow.version || 1),
-          progress: 0,
-          completedTasks: 0,
-          totalTasks: 0,
-          elapsedMinutes: 0,
-          tokensUsed: 0,
-          currentStageIndex: 0,
-          createdAt: createdRow.created_at || now,
-          updatedAt: createdRow.updated_at || now,
-          archived: false
-        };
+          const reqs = String(details.features || '')
+            .split(/[\n,;]+/)
+            .map((item) => item.trim())
+            .filter(Boolean);
+          const timeoutMs = (options && options.timeoutMs) || 20000;
 
-        await DevBridge.State.update((draft) => {
-          draft.projects.unshift(project);
-          draft.activeProjectId = project.id;
-          draft.lifetimeProjectsCreated += 1;
-          draft.monthlyProjectsCreated = (draft.monthlyProjectsCreated || 0) + 1;
-          draft.createDraft = null;
-          draft.memoryByProject[project.id] = {
-            originalRequirements: `${project.description}\n\nRequired features: ${project.features}`,
-            architectureDecisions: 'Queued for local MCP ChatGPT planning.',
-            selectedTechnologies: project.languages,
-            completedWork: 'Project registered in Supabase and planning request queued.',
-            pendingWork: 'Local MCP planner will generate plan and tasks.',
-            importantDecisions: `Workspace: ${project.folderRef}.`,
-            knownProblems: 'None.',
-            testingSummaries: 'No tests executed yet.',
-            previousReviewSummaries: 'No reviews yet.'
-          };
-          draft.activities.unshift({
-            id: `ACT-${Date.now()}`,
-            projectId: project.id,
-            category: 'Project Creation',
-            tone: 'info',
-            actor: session.email || 'Owner',
-            message: `Created "${project.name}" and queued MCP planning request.`,
-            timestamp: now
+          let createdRow = details._recoveredProjectRow && details._recoveredProjectRow.id ? details._recoveredProjectRow : null;
+          let recoveredExisting = Boolean(createdRow);
+
+          if (!createdRow) {
+            const rpcRes = await supabaseRequest('/rest/v1/rpc/create_project_safe', session.accessToken, {
+              method: 'POST',
+              timeoutMs,
+              body: {
+                p_project_key: projectKey,
+                p_name: details.name.trim(),
+                p_description: details.description.trim(),
+                p_requirements: reqs,
+                p_approved_workspace_ref: validatedFolder
+              }
+            });
+
+            if (rpcRes.networkError || rpcRes.timedOut) {
+              const lookupRes = await supabaseRequest(
+                `/rest/v1/projects?owner_id=eq.${encodeURIComponent(session.userId)}&project_key=eq.${encodeURIComponent(projectKey)}&limit=1`,
+                session.accessToken,
+                { method: 'GET', timeoutMs: 10000 }
+              );
+              const existingRow = lookupRes.ok && Array.isArray(lookupRes.data) ? lookupRes.data[0] : null;
+              if (existingRow && existingRow.id) {
+                createdRow = existingRow;
+                details._recoveredProjectRow = existingRow;
+                recoveredExisting = true;
+              } else {
+                return {
+                  ok: false,
+                  reason: rpcRes.timedOut ? 'REQUEST_TIMEOUT' : 'NETWORK_ERROR',
+                  canRetry: true,
+                  message: rpcRes.data.message || 'Network or timeout error while creating project. Retry safely without duplicating.'
+                };
+              }
+            } else if (!rpcRes.ok || !rpcRes.data || !rpcRes.data.id) {
+              const rawMsg = (rpcRes.data && rpcRes.data.message) || 'Project creation failed.';
+              if (rpcRes.status === 401 || /AUTHENTICATION_REQUIRED|JWT/i.test(rawMsg)) {
+                return {
+                  ok: false,
+                  reason: 'SESSION_EXPIRED',
+                  message: 'Your sign-in session expired. Sign in again to continue.'
+                };
+              }
+              if (/INSUFFICIENT_DEVBRIDGE_CREDITS/i.test(rawMsg)) {
+                return {
+                  ok: false,
+                  reason: 'INSUFFICIENT_DEVBRIDGE_CREDITS',
+                  message: 'Insufficient DevBridge credits (at least 500 DevBridge credits required to create and plan a project).'
+                };
+              }
+              if (/PREMIUM_PROJECT_LIMIT_REACHED/i.test(rawMsg)) {
+                return {
+                  ok: false,
+                  reason: 'MONTHLY_PROJECT_LIMIT_REACHED',
+                  message: 'You have reached your monthly Premium project limit.'
+                };
+              }
+              if (/FREE_LIFETIME_PROJECT_LIMIT_REACHED/i.test(rawMsg)) {
+                return {
+                  ok: false,
+                  reason: 'FREE_ENTITLEMENT_MIGRATION_REQUIRED',
+                  message: 'The server database still enforces the legacy Free 1-project limit. Apply forward migration 20261205190000_free_plan_credits_based_creation.sql.'
+                };
+              }
+              if (/INVALID_WORKSPACE_REF/i.test(rawMsg)) {
+                return { ok: false, reason: 'INVALID_WORKSPACE_REF', message: rawMsg };
+              }
+              return {
+                ok: false,
+                reason: rpcRes.status >= 500 || rpcRes.status === 0 ? 'SERVER_ERROR' : 'PROJECT_CREATE_FAILED',
+                canRetry: rpcRes.status >= 500 || rpcRes.status === 0,
+                message: rawMsg
+              };
+            } else {
+              createdRow = rpcRes.data;
+              details._recoveredProjectRow = createdRow;
+            }
+          }
+
+          const targetMinutes = parseTargetDurationMinutes(durationLabel);
+          if (targetMinutes > 0) {
+            const patchRes = await supabaseRequest(
+              `/rest/v1/projects?id=eq.${encodeURIComponent(createdRow.id)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
+              session.accessToken,
+              {
+                method: 'PATCH',
+                timeoutMs,
+                body: { target_duration_minutes: targetMinutes }
+              }
+            );
+            if (!patchRes.ok && (patchRes.networkError || patchRes.status >= 500)) {
+              return {
+                ok: false,
+                reason: patchRes.timedOut ? 'REQUEST_TIMEOUT' : patchRes.networkError ? 'NETWORK_ERROR' : 'SERVER_ERROR',
+                canRetry: true,
+                projectCreated: true,
+                projectId: createdRow.id,
+                message: 'Project saved, but updating target duration failed. Click Retry Creating Project to finish without duplicating.'
+              };
+            }
+          }
+
+          const planReqIdempotency = `plan-req:${createdRow.id}`;
+          const planReqRes = await supabaseRequest('/rest/v1/planning_requests?on_conflict=project_id,idempotency_key', session.accessToken, {
+            method: 'POST',
+            prefer: 'resolution=ignore-duplicates,return=representation',
+            timeoutMs,
+            body: {
+              project_id: createdRow.id,
+              owner_id: session.userId,
+              request_key: `REQ-${String(createdRow.id).slice(0, 8).toUpperCase()}`,
+              goal_summary: `${details.name.trim()}: ${details.description.trim()}`.slice(0, 500),
+              status: 'PENDING',
+              idempotency_key: planReqIdempotency
+            }
           });
-        });
+          if (!planReqRes.ok) {
+            const planMsg = (planReqRes.data && planReqRes.data.message) || 'Could not queue MCP planning request.';
+            return {
+              ok: false,
+              reason: planReqRes.timedOut
+                ? 'REQUEST_TIMEOUT'
+                : planReqRes.networkError
+                  ? 'NETWORK_ERROR'
+                  : planReqRes.status === 401
+                    ? 'SESSION_EXPIRED'
+                    : 'PLANNING_QUEUE_FAILED',
+              canRetry: true,
+              projectCreated: true,
+              projectId: createdRow.id,
+              message: `Project record saved, but server did not confirm planning queue: ${planMsg}`
+            };
+          }
 
-        return { ok: true, project, planningQueued: true };
+          const project = {
+            id: createdRow.id,
+            projectKey: createdRow.project_key,
+            name: createdRow.name,
+            folderRef: createdRow.approved_workspace_ref,
+            description: createdRow.description || '',
+            features: details.features.trim(),
+            projectType: details.projectType,
+            languages: (details.languages || '').trim() || 'Not specified (AI may suggest)',
+            targetDuration: durationLabel,
+            targetDurationMinutes: targetMinutes,
+            instructions: (details.instructions || '').trim() || 'None provided',
+            status: 'Planning Queued (MCP)',
+            version: Number(createdRow.version || 1),
+            progress: 0,
+            completedTasks: 0,
+            totalTasks: 0,
+            elapsedMinutes: 0,
+            tokensUsed: 0,
+            currentStageIndex: 0,
+            createdAt: createdRow.created_at || now,
+            updatedAt: createdRow.updated_at || now,
+            archived: false
+          };
+
+          await DevBridge.State.update((draft) => {
+            if (!draft.projects.some((p) => p.id === project.id)) {
+              draft.projects.unshift(project);
+              if (draft.plan === 'premium') {
+                draft.monthlyProjectsCreated = (draft.monthlyProjectsCreated || 0) + 1;
+              } else {
+                draft.lifetimeProjectsCreated += 1;
+              }
+            }
+            draft.activeProjectId = project.id;
+            draft.createDraft = null;
+            draft.memoryByProject[project.id] = {
+              originalRequirements: `${project.description}\n\nRequired features: ${project.features}`,
+              architectureDecisions: 'Queued for local MCP ChatGPT planning.',
+              selectedTechnologies: project.languages,
+              completedWork: 'Project registered in Supabase and planning request queued.',
+              pendingWork: 'Local MCP planner will generate plan and tasks.',
+              importantDecisions: `Workspace: ${project.folderRef}.`,
+              knownProblems: 'None.',
+              testingSummaries: 'Not reported yet.',
+              previousReviewSummaries: 'No reviews yet.'
+            };
+            draft.activities.unshift({
+              id: `ACT-${Date.now()}`,
+              projectId: project.id,
+              category: 'Project Creation',
+              tone: 'info',
+              actor: session.email || 'Owner',
+              message: `${recoveredExisting ? 'Recovered' : 'Created'} "${project.name}" and queued MCP planning request.`,
+              timestamp: now
+            });
+          });
+
+          return { ok: true, project, planningQueued: true, recoveredExisting };
+        })();
+
+        inFlightCreatesByKey.set(projectKey, runCreate);
+        try {
+          return await runCreate;
+        } finally {
+          inFlightCreatesByKey.delete(projectKey);
+        }
       }
 
       const id = `PRJ-${Date.now().toString(36).toUpperCase()}`;
@@ -633,7 +796,9 @@
         draft.activeProjectId = id;
         // Both lifetime and monthly creation counters are monotonic and never reset on delete/archive
         draft.lifetimeProjectsCreated += 1;
-        draft.monthlyProjectsCreated = (draft.monthlyProjectsCreated || 0) + 1;
+        if (draft.plan === 'premium') {
+          draft.monthlyProjectsCreated = (draft.monthlyProjectsCreated || 0) + 1;
+        }
         draft.createDraft = null;
         draft.memoryByProject[id] = {
           originalRequirements: `${project.description}\n\nRequired features: ${project.features}`,
@@ -643,7 +808,7 @@
           pendingWork: 'Start project to run Codex planning and Antigravity execution.',
           importantDecisions: `Project type: ${project.projectType}. Target duration (estimate only): ${project.targetDuration}.`,
           knownProblems: 'None.',
-          testingSummaries: 'No tests executed yet.',
+          testingSummaries: 'Not reported yet.',
           previousReviewSummaries: 'No reviews yet.'
         };
         draft.activities.unshift({
@@ -663,7 +828,7 @@
     async importProject(data) {
       const eligibility = this.checkCreationEligibility();
       if (!eligibility.allowed) {
-        return { ok: false, reason: eligibility.reason };
+        return { ok: false, reason: eligibility.reason, message: eligibility.message };
       }
 
       const now = new Date().toISOString();
@@ -672,13 +837,13 @@
         id,
         name: data.name.trim(),
         folderRef: data.folderRef.trim(),
-        description: (data.description || 'Imported existing project reference for Phase 1 UI preview.').trim(),
+        description: (data.description || 'Imported existing project reference.').trim(),
         features: 'Existing repository improvement and review',
         projectType: 'Existing project improvement',
-        languages: (data.languages || '').trim() || 'Detected in Phase 2',
+        languages: (data.languages || '').trim() || 'Auto-detected on local check',
         targetDuration: 'Let AI recommend',
         instructions: 'Imported project reference.',
-        status: 'Ready to Start (Phase 1)',
+        status: 'Ready to Start',
         progress: 0,
         completedTasks: 0,
         totalTasks: 0,
@@ -694,24 +859,26 @@
         draft.projects.unshift(project);
         draft.activeProjectId = id;
         draft.lifetimeProjectsCreated += 1;
-        draft.monthlyProjectsCreated = (draft.monthlyProjectsCreated || 0) + 1;
+        if (draft.plan === 'premium') {
+          draft.monthlyProjectsCreated = (draft.monthlyProjectsCreated || 0) + 1;
+        }
         draft.memoryByProject[id] = {
           originalRequirements: project.description,
-          architectureDecisions: 'Existing folder reference attached for future local authorization.',
+          architectureDecisions: 'Existing folder reference attached for local authorization.',
           selectedTechnologies: project.languages,
-          completedWork: 'Project imported to demo workspace.',
-          pendingWork: 'Connect Antigravity local integration in Phase 2 to inspect actual files.',
-          importantDecisions: 'Extension does not read local disk folders directly in Phase 1.',
+          completedWork: 'Project reference imported.',
+          pendingWork: 'Authorize folder and start orchestration to inspect local files.',
+          importantDecisions: 'Local disk access requires explicit user folder authorization.',
           knownProblems: 'None recorded.',
-          testingSummaries: 'Not yet analyzed.',
-          previousReviewSummaries: 'None yet.'
+          testingSummaries: 'Not reported yet.',
+          previousReviewSummaries: 'No reviews yet.'
         };
         draft.activities.unshift({
           id: `ACT-${Date.now()}`,
           projectId: id,
           category: 'Project Creation',
           tone: 'info',
-          actor: 'User (Demo)',
+          actor: 'User',
           message: `Imported project reference "${project.name}" (${project.folderRef}).`,
           timestamp: now
         });

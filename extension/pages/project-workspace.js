@@ -144,17 +144,28 @@
           }
           startingByProject[project.id] = true;
           try {
-            let pairing =
-              DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getActivePairing === 'function'
-                ? DevBridge.ConnectionService.getActivePairing()
-                : null;
-            if (!pairing || pairing.userId !== (s.auth.user && s.auth.user.id)) {
-              const pairRes = await DevBridge.ConnectionService.testConnection('antigravity');
-              if (!pairRes.ok && !pairRes.pairedLocalBridge) {
-                lastErrorByProject[project.id] = pairRes.message || 'Local bridge is offline on 127.0.0.1:43117.';
-                toast(lastErrorByProject[project.id]);
+            if (DevBridge.ConnectionService && typeof DevBridge.ConnectionService.verifyAllConnectionsReady === 'function') {
+              const readyRes = await DevBridge.ConnectionService.verifyAllConnectionsReady();
+              if (!readyRes.ok) {
+                lastErrorByProject[project.id] =
+                  readyRes.message || 'Paired local bridge, ChatGPT / Codex, and Google Antigravity must all be connected.';
+                toast(lastErrorByProject[project.id], 'error');
                 DevBridge.Router.rerender();
                 return;
+              }
+            } else {
+              let pairing =
+                DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getActivePairing === 'function'
+                  ? DevBridge.ConnectionService.getActivePairing()
+                  : null;
+              if (!pairing || pairing.userId !== (s.auth.user && s.auth.user.id)) {
+                const pairRes = await DevBridge.ConnectionService.testConnection('antigravity');
+                if (!pairRes.ok && !pairRes.pairedLocalBridge) {
+                  lastErrorByProject[project.id] = pairRes.message || 'Local bridge is offline on 127.0.0.1:43117.';
+                  toast(lastErrorByProject[project.id]);
+                  DevBridge.Router.rerender();
+                  return;
+                }
               }
             }
 
@@ -390,31 +401,43 @@
       )
     ]);
 
+    const getConnDisplay = (key) =>
+      DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getDisplayState === 'function'
+        ? DevBridge.ConnectionService.getDisplayState(s, key)
+        : (s.connections && s.connections[key]) || { status: 'Unknown', error: 'Not checked yet.' };
+    const wsBridgeConn = getConnDisplay('bridge');
+    const wsChatGptConn = getConnDisplay('chatgpt');
+    const wsAgyConn = getConnDisplay('antigravity');
+
     const aiActivityGrid = el('div', { className: 'grid grid-2' }, [
       el('section', { className: 'card stack-sm' }, [
         el('div', { className: 'row-between' }, [
           el('h2', { className: 'card-title', text: 'ChatGPT Activity (Planning & Review)' }),
-          statusBadge(s.connections.chatgpt.status)
+          statusBadge(wsBridgeConn.status === 'Connected' ? wsChatGptConn.status : wsBridgeConn.status)
         ]),
         el('p', {
           className: 'text-muted',
           text:
-            s.connections.chatgpt.status === 'Connected'
-              ? 'Connected via Codex CLI + devbridge_chatgpt MCP v0.2.2 for planning and review.'
-              : s.connections.chatgpt.error || 'Click Connect ChatGPT in Connections to verify Codex CLI and MCP.'
+            wsBridgeConn.status !== 'Connected'
+              ? wsBridgeConn.error || 'Local bridge is not connected. Open Connections to pair the local bridge.'
+              : wsChatGptConn.status === 'Connected'
+                ? 'Connected via Codex CLI + devbridge_chatgpt MCP v0.2.2 for planning and review.'
+                : wsChatGptConn.error || 'Open Connections to verify Codex CLI and MCP v0.2.2.'
         })
       ]),
       el('section', { className: 'card stack-sm' }, [
         el('div', { className: 'row-between' }, [
           el('h2', { className: 'card-title', text: 'Google Antigravity Activity (Coding & Testing)' }),
-          statusBadge(s.connections.antigravity.status)
+          statusBadge(wsBridgeConn.status === 'Connected' ? wsAgyConn.status : wsBridgeConn.status)
         ]),
         el('p', {
           className: 'text-muted',
           text:
-            s.connections.antigravity.status === 'Connected'
-              ? 'Connected via Antigravity MCP v0.2.2 for code generation, testing, and implementation reports.'
-              : s.connections.antigravity.error || 'Click Connect Antigravity in Connections to verify MCP v0.2.2 and IDE.'
+            wsBridgeConn.status !== 'Connected'
+              ? wsBridgeConn.error || 'Local bridge is not connected. Open Connections to pair the local bridge.'
+              : wsAgyConn.status === 'Connected'
+                ? 'Connected via Antigravity MCP v0.2.2 for code generation, testing, and implementation reports.'
+                : wsAgyConn.error || 'Open Connections to verify Antigravity MCP v0.2.2 and IDE.'
         })
       ])
     ]);

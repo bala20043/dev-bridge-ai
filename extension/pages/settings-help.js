@@ -306,7 +306,7 @@
               )
             )
           ])
-        : banner('info', 'No fabricated diagnostics', 'Click "Run Diagnostic Check" to inspect your actual browser connectivity, storage mode, and Phase 1 bridge states.'),
+        : banner('info', 'No fabricated diagnostics', 'Click "Run Diagnostic Check" to inspect your actual browser connectivity, storage mode, and live bridge states.'),
 
       el('section', { className: 'stack-sm' }, [
         el('h2', { className: 'card-title', text: 'Common Troubleshooting Topics' }),

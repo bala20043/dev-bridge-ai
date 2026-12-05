@@ -110,7 +110,7 @@
                 className: `plan-pill${s.plan === 'premium' ? ' is-premium' : ''}`,
                 text: s.plan === 'premium' ? 'Premium Plan' : 'Free Plan'
               }),
-              el('span', { text: `${formatNumber(remainingTokens)} tokens` })
+              el('span', { text: `${formatNumber(remainingTokens)} DevBridge credits` })
             ])
           ]),
           el(

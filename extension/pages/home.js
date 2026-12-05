@@ -53,7 +53,7 @@
       el('div', { className: 'stat-card' }, [
         el('div', { className: 'stat-label', text: 'Active Projects' }),
         el('div', { className: 'stat-value', text: String(activeProjects.length) }),
-        el('div', { className: 'stat-note', text: s.projects.length ? 'In your demo workspace' : 'No active projects yet' })
+        el('div', { className: 'stat-note', text: s.projects.length ? (s.auth && s.auth.status === 'signed_in' ? 'In your cloud workspace' : 'In your local workspace') : 'No active projects yet' })
       ]),
       el('div', { className: 'stat-card' }, [
         el('div', { className: 'stat-label', text: 'Completed Projects' }),
@@ -66,9 +66,9 @@
         el('div', { className: 'stat-note', text: `${s.tasks.length} total tasks recorded` })
       ]),
       el('div', { className: 'stat-card' }, [
-        el('div', { className: 'stat-label', text: 'Remaining Tokens' }),
+        el('div', { className: 'stat-label', text: 'DevBridge Credits' }),
         el('div', { className: 'stat-value', text: formatNumber(tokenSummary.remaining) }),
-        el('div', { className: 'stat-note', text: `${100 - tokenSummary.percentUsed}% of ${formatNumber(tokenSummary.allocated)} left` })
+        el('div', { className: 'stat-note', text: `${100 - tokenSummary.percentUsed}% of ${formatNumber(tokenSummary.allocated)} credits left` })
       ])
     ]);
 
@@ -107,36 +107,96 @@
       ])
     ]);
 
+    const getConnDisplay = (key) =>
+      DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getDisplayState === 'function'
+        ? DevBridge.ConnectionService.getDisplayState(s, key)
+        : (s.connections && s.connections[key]) || { status: 'Unknown', error: 'Not checked yet.' };
+
+    const bridgeState = getConnDisplay('bridge');
+    const cgState = getConnDisplay('chatgpt');
+    const agState = getConnDisplay('antigravity');
+    const allLiveReady =
+      bridgeState.status === 'Connected' && cgState.status === 'Connected' && agState.status === 'Connected';
+
     const connectionsCard = el('section', { className: 'card' }, [
       el('div', { className: 'card-header' }, [
         el('div', {}, [
           el('h2', { className: 'card-title', text: 'AI Connection Status' }),
-          el('p', { className: 'card-subtitle', text: 'Honest live status — Phase 2 MCP bridges pending' })
+          el('p', {
+            className: 'card-subtitle',
+            text:
+              s.auth && s.auth.status === 'signed_in'
+                ? allLiveReady
+                  ? 'Live bridge, ChatGPT / Codex, and Google Antigravity verified for this account'
+                  : 'Live status for paired local bridge, ChatGPT / Codex, and Google Antigravity'
+                : 'Sign in to verify live local bridge, ChatGPT / Codex, and Google Antigravity status'
+          })
         ]),
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'btn btn-outline btn-sm',
-            onClick: () => navigate('connections')
-          },
-          'Open Connections'
-        )
+        el('div', { className: 'row' }, [
+          DevBridge.ConnectionService && typeof DevBridge.ConnectionService.refreshAllConnections === 'function'
+            ? el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn btn-secondary btn-sm',
+                  onClick: async () => {
+                    const res = await DevBridge.ConnectionService.refreshAllConnections();
+                    toast(res.message, res.ok ? 'success' : 'error');
+                  }
+                },
+                'Check Live Status'
+              )
+            : null,
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-outline btn-sm',
+              onClick: () => navigate('connections')
+            },
+            'Open Connections'
+          )
+        ])
       ]),
       el('div', { className: 'stack-sm' }, [
         el('div', { className: 'row-between meta-item' }, [
           el('div', {}, [
-            el('strong', { text: 'ChatGPT' }),
-            el('div', { className: 'text-small text-muted', text: 'Planning and final review partner' })
+            el('strong', { text: 'Local Bridge' }),
+            el('div', {
+              className: 'text-small text-muted',
+              text:
+                bridgeState.status === 'Connected'
+                  ? 'Paired on 127.0.0.1:43117'
+                  : bridgeState.error || 'Localhost execution bridge status'
+            })
           ]),
-          statusBadge(s.connections.chatgpt.status)
+          statusBadge(bridgeState.status)
+        ]),
+        el('div', { className: 'row-between meta-item' }, [
+          el('div', {}, [
+            el('strong', { text: 'ChatGPT' }),
+            el('div', {
+              className: 'text-small text-muted',
+              text:
+                cgState.status === 'Connected'
+                  ? 'Planning and final review partner'
+                  : cgState.error || 'Planning and final review partner'
+            })
+          ]),
+          statusBadge(cgState.status)
         ]),
         el('div', { className: 'row-between meta-item' }, [
           el('div', {}, [
             el('strong', { text: 'Google Antigravity' }),
-            el('div', { className: 'text-small text-muted', text: 'Coding, testing, and project database' })
+            el('div', {
+              className: 'text-small text-muted',
+              text:
+                agState.status === 'Connected'
+                  ? 'Coding, testing, and project database'
+                  : agState.error || 'Coding, testing, and project database'
+            })
           ]),
-          statusBadge(s.connections.antigravity.status)
+          statusBadge(agState.status)
         ])
       ])
     ]);
@@ -181,7 +241,7 @@
       s.projects.length === 0
         ? emptyState(
             'No projects yet — ready to build your first one?',
-            'You have 1 free trial project and 100,000 trial tokens waiting. Create your first project to get started.',
+            `You have ${formatNumber(tokenSummary.remaining)} DevBridge credits available. Free accounts can create projects whenever sufficient DevBridge credits are available.`,
             [
               el(
                 'button',

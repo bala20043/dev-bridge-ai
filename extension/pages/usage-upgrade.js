@@ -21,28 +21,30 @@
       byOperation[opName] = (byOperation[opName] || 0) + usedVal;
     }
 
-    const warningBanner = summary.isExhausted
+    const warningBanner = summary.isExhausted || summary.remaining < 500
       ? banner(
           'error',
-          'Your development tokens have been used',
-          'Remaining tokens are 0. New development operations pause safely until you reset demo usage or upgrade to Premium.',
+          summary.remaining <= 0
+            ? 'Your DevBridge credits have been exhausted'
+            : 'Insufficient DevBridge credits to start new planning',
+          `You have ${formatNumber(summary.remaining)} DevBridge credits remaining. At least 500 DevBridge credits are required to create and plan a project.`,
           [
-            el('button', { type: 'button', className: 'btn btn-primary btn-sm', onClick: () => navigate('token-limit') }, 'Open Limit Screen')
+            el('button', { type: 'button', className: 'btn btn-primary btn-sm', onClick: () => navigate('upgrade') }, 'View Plans')
           ]
         )
       : summary.isLow
         ? banner(
             'warning',
-            'Low-token warning',
-            `You have used ${summary.percentUsed}% of your available DevBridge tokens (${formatNumber(summary.remaining)} remaining).`
+            'Low DevBridge credits warning',
+            `You have used ${summary.percentUsed}% of your allocated DevBridge credits (${formatNumber(summary.remaining)} DevBridge credits remaining).`
           )
         : null;
 
     return el('div', { className: 'stack' }, [
       el('div', { className: 'page-header' }, [
         el('div', {}, [
-          el('h1', { className: 'page-heading', text: 'Usage & Token Management' }),
-          el('p', { className: 'page-description', text: 'Track your DevBridge coordination token allowance and preview plan limits.' })
+          el('h1', { className: 'page-heading', text: 'Usage & DevBridge Credits' }),
+          el('p', { className: 'page-description', text: 'Track your DevBridge credit balance, plan limits, and AI provider telemetry.' })
         ]),
         el('div', { className: 'page-actions' }, [
           el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('upgrade') }, 'Upgrade to Premium')
@@ -51,7 +53,7 @@
 
       banner(
         'info',
-        signedIn ? 'About DevBridge Credits' : 'About DevBridge Tokens (Configurable Demo Model)',
+        signedIn ? 'About DevBridge Credits' : 'About DevBridge Credits (Demo Preview)',
         'DevBridge credits track platform coordination, planning, execution, and review stages. They are separate from your external ChatGPT and Google Antigravity subscriptions.'
       ),
 
@@ -60,29 +62,32 @@
 
       el('section', { className: 'grid grid-4' }, [
         el('div', { className: 'stat-card' }, [
-          el('div', { className: 'stat-label', text: 'Total Allocated' }),
+          el('div', { className: 'stat-label', text: 'Plan Allowance' }),
           el('div', { className: 'stat-value', text: formatNumber(summary.allocated) }),
-          el('div', { className: 'stat-note', text: `${planCfg.name} (${planCfg.autoRefill ? 'Monthly refill' : 'No auto refill'})` })
+          el('div', { className: 'stat-note', text: `${planCfg.name} (${planCfg.autoRefill ? 'Monthly refill' : 'Credit-based'})` })
         ]),
         el('div', { className: 'stat-card' }, [
-          el('div', { className: 'stat-label', text: 'Used Tokens' }),
+          el('div', { className: 'stat-label', text: 'DevBridge Credits Used' }),
           el('div', { className: 'stat-value', text: formatNumber(summary.used) }),
           el('div', { className: 'stat-note', text: `${summary.percentUsed}% consumed` })
         ]),
         el('div', { className: 'stat-card' }, [
-          el('div', { className: 'stat-label', text: 'Remaining Tokens' }),
+          el('div', { className: 'stat-label', text: 'Remaining DevBridge Credits' }),
           el('div', { className: 'stat-value', text: formatNumber(summary.remaining) }),
-          el('div', { className: 'stat-note', text: summary.isExhausted ? 'Paused safely' : 'Available for coordination' })
+          el('div', { className: 'stat-note', text: summary.remaining < 500 ? 'Below 500-credit planning minimum' : 'Available for projects' })
         ]),
         el('div', { className: 'stat-card' }, [
           el('div', { className: 'stat-label', text: 'Projects & Sessions' }),
           el('div', {
             className: 'stat-value',
-            text: `${s.plan === 'premium' ? (s.monthlyProjectsCreated || 0) : s.lifetimeProjectsCreated} / ${planCfg.projectsLimit}`
+            text:
+              s.plan === 'premium'
+                ? `${s.monthlyProjectsCreated || 0} / ${planCfg.projectsLimit}`
+                : `${s.lifetimeProjectsCreated || 0} created`
           }),
           el('div', {
             className: 'stat-note',
-            text: `${s.plan === 'premium' ? 'Monthly creations' : 'Lifetime creations'} · Max ${planCfg.activeSessionsLimit} active session${planCfg.activeSessionsLimit > 1 ? 's' : ''}`
+            text: `${s.plan === 'premium' ? 'Monthly creations' : 'Lifetime history (unlimited while credits remain)'} · Max ${planCfg.activeSessionsLimit} active session${planCfg.activeSessionsLimit > 1 ? 's' : ''}`
           })
         ])
       ]),
@@ -202,7 +207,7 @@
 
     const comparisonRows = [
       ['Price', free.priceLabel, premium.priceLabel],
-      ['DevBridge tokens', '100,000 trial', '1,000,000/month'],
+      ['DevBridge credits', '100,000 starting credits', '1,000,000/month'],
       ['Projects', free.projectAllowanceLabel, premium.projectAllowanceLabel],
       ['Active sessions', String(free.activeSessionsLimit), String(premium.activeSessionsLimit)],
       ['ChatGPT integration', 'Included', 'Included'],
@@ -233,8 +238,8 @@
           el('div', { className: 'price-figure', text: free.priceLabel }),
           el('p', { className: 'text-muted', text: 'Great for trying your first software idea safely.' }),
           el('ul', { className: 'feature-list' }, [
-            el('li', { text: '• 100,000 trial DevBridge tokens' }),
-            el('li', { text: '• 1 lifetime project' }),
+            el('li', { text: '• 100,000 starting DevBridge credits' }),
+            el('li', { text: '• Create projects while DevBridge credits remain' }),
             el('li', { text: '• 1 active development session' }),
             el('li', { text: '• ChatGPT & Antigravity integration' }),
             el('li', { text: '• Full project reports included' })
@@ -311,58 +316,73 @@
   };
 
   DevBridge.Pages.FreeProjectLimit = function renderFreeProjectLimit(navigate) {
-    const { el, banner } = DevBridge.UI;
+    const { el, banner, formatNumber } = DevBridge.UI;
     const s = DevBridge.State.get();
     const isPremium = s.plan === 'premium';
     const planCfg = DevBridge.Config.PLANS[s.plan] || DevBridge.Config.PLANS.free;
+    const summary = DevBridge.TokenService.getSummary();
+
+    if (!isPremium && summary.remaining >= 500) {
+      return el('div', { className: 'status-hero-card' }, [
+        el('span', { className: 'badge badge-success', text: 'Free Plan Eligible' }),
+        el('h1', { className: 'page-heading', text: 'You can create another project.' }),
+        el('p', {
+          className: 'text-muted',
+          text: `You have ${formatNumber(summary.remaining)} DevBridge credits remaining (${s.lifetimeProjectsCreated || 0} lifetime project${(s.lifetimeProjectsCreated || 0) === 1 ? '' : 's'} created so far).`
+        }),
+        el('div', { className: 'row' }, [
+          el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('create-project', { bypassLimits: true }) }, 'Create New Project'),
+          el('button', { type: 'button', className: 'btn btn-secondary', onClick: () => navigate('projects') }, 'View My Projects')
+        ])
+      ]);
+    }
 
     return el('div', { className: 'status-hero-card' }, [
       el('span', {
         className: 'badge badge-warning',
-        text: isPremium ? 'Monthly Project Allowance Reached (Demo)' : 'Free Plan Limit Reached'
+        text: isPremium ? 'Monthly Project Allowance Reached' : 'Insufficient DevBridge Credits'
       }),
       el('h1', {
         className: 'page-heading',
         text: isPremium
           ? 'You have used your monthly project allowance.'
-          : 'You have used your free project.'
+          : 'Insufficient DevBridge credits to start a new project.'
       }),
       el('p', {
         className: 'text-muted',
         text: isPremium
-          ? `You have created ${s.monthlyProjectsCreated || 0} of ${planCfg.projectsLimit} monthly projects allowed on the demo Premium plan. Archiving or deleting a project does not restore your monthly creation allowance.`
-          : 'Upgrade to Premium to start another project. You can continue your existing project while tokens remain, and all your reports stay accessible.'
+          ? `You have created ${s.monthlyProjectsCreated || 0} of ${planCfg.projectsLimit} monthly projects allowed on the Premium plan. Archiving or deleting a project does not restore your monthly creation allowance.`
+          : `You have ${formatNumber(summary.remaining)} DevBridge credits remaining. At least 500 DevBridge credits are needed to create and plan a project.`
       }),
       banner(
         'info',
         'Existing projects & reports stay open',
-        isPremium
-          ? 'Your existing projects and downloadable reports remain accessible until your next monthly cycle.'
-          : 'Your existing project and downloadable reports are never locked or deleted when you reach the 1-project free allowance.'
+        'Your existing projects and downloadable reports remain accessible and are never locked or deleted.'
       ),
       el('div', { className: 'row' }, [
         !isPremium
           ? el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('upgrade') }, 'Upgrade to Premium')
           : null,
         el('button', { type: 'button', className: 'btn btn-secondary', onClick: () => navigate('projects') }, 'Continue Existing Project'),
-        el('button', { type: 'button', className: 'btn btn-outline', onClick: () => navigate('usage') }, 'View Usage')
+        el('button', { type: 'button', className: 'btn btn-outline', onClick: () => navigate('usage') }, 'View Credits & Usage')
       ])
     ]);
   };
 
   DevBridge.Pages.TokenLimit = function renderTokenLimit(navigate) {
-    const { el, banner } = DevBridge.UI;
+    const { el, banner, formatNumber } = DevBridge.UI;
+    const summary = DevBridge.TokenService.getSummary();
     return el('div', { className: 'status-hero-card' }, [
-      el('span', { className: 'badge badge-error', text: '0 Tokens Remaining' }),
-      el('h1', { className: 'page-heading', text: 'Your development tokens have been used.' }),
+      el('span', { className: 'badge badge-error', text: `${formatNumber(summary.remaining)} DevBridge Credits Remaining` }),
+      el('h1', { className: 'page-heading', text: 'Insufficient DevBridge credits.' }),
       el('p', {
         className: 'text-muted',
-        text: 'New development operations must pause safely until additional tokens are available. No work has been lost.'
+        text: `You currently have ${formatNumber(summary.remaining)} DevBridge credits. At least 500 DevBridge credits are needed to plan a new project, and development pauses safely when credits run out.`
       }),
       banner(
         'warning',
-        'Paused safely — no fake activation',
-        'You can still inspect existing projects and export all your reports. Upgrading to Premium requires manual payment verification.'
+        'Paused safely — no work lost',
+        'You can still inspect existing projects and export all your reports. Upgrading to Premium provides additional monthly DevBridge credits after payment verification.'
       ),
       el('div', { className: 'row' }, [
         el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('upgrade') }, 'Upgrade to Premium'),

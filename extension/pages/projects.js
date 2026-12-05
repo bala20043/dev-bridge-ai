@@ -55,7 +55,7 @@
       body: [
         el('div', { className: 'alert alert-info' }, [
           el('div', {
-            text: 'In Phase 1, the extension stores only your folder reference label. Actual local folder access is handled securely in Phase 2.'
+            text: 'In demo mode, the extension saves your folder label only. When signed in, local folder access requires explicit user approval and local bridge verification.'
           })
         ]),
         errBox,
@@ -101,7 +101,13 @@
               });
               closeModal();
               if (!res.ok) {
-                navigate(res.reason === 'TOKEN_LIMIT_REACHED' ? 'token-limit' : 'free-project-limit');
+                if (res.reason === 'MONTHLY_PROJECT_LIMIT_REACHED') {
+                  navigate('free-project-limit');
+                } else if (res.reason === 'INSUFFICIENT_DEVBRIDGE_CREDITS' || res.reason === 'TOKEN_LIMIT_REACHED') {
+                  navigate('token-limit');
+                } else {
+                  toast(res.message || 'Could not import project.', 'error');
+                }
                 return;
               }
               toast('Existing project reference imported.', 'success');
@@ -353,21 +359,39 @@
       return true;
     });
 
+    const tokenSummary = DevBridge.TokenService && typeof DevBridge.TokenService.getSummary === 'function'
+      ? DevBridge.TokenService.getSummary()
+      : { remaining: Math.max(0, Number(s.tokensAllocated || 0) - Number(s.tokensUsed || 0)) };
     const usedAllowanceCount =
-      s.plan === 'premium' ? s.monthlyProjectsCreated || 0 : s.lifetimeProjectsCreated;
+      s.plan === 'premium' ? s.monthlyProjectsCreated || 0 : s.lifetimeProjectsCreated || 0;
+    const minCredits =
+      (DevBridge.ProjectService && DevBridge.ProjectService.MIN_CREDITS_TO_CREATE) || 500;
+    const hasEnoughCredits = Number(tokenSummary.remaining || 0) >= minCredits;
+
     const allowanceBanner =
       s.plan === 'free'
         ? banner(
-            usedAllowanceCount >= planCfg.projectsLimit ? 'warning' : 'info',
-            `Free Plan Allowance: ${usedAllowanceCount} of ${planCfg.projectsLimit} lifetime project used`,
-            'Deleting or archiving a project does not reset your free trial project counter. You can continue existing projects anytime while tokens remain.',
-            usedAllowanceCount >= planCfg.projectsLimit
+            hasEnoughCredits ? 'info' : 'warning',
+            `Free Plan (Credit-based): ${formatNumber(tokenSummary.remaining)} DevBridge credits available · ${usedAllowanceCount} lifetime project(s) created`,
+            hasEnoughCredits
+              ? `Free accounts can create another project while at least ${formatNumber(minCredits)} DevBridge credits remain. Archiving or deleting a project preserves lifetime project history.`
+              : `At least ${formatNumber(minCredits)} DevBridge credits are required to start planning a new project. Existing projects remain accessible.`,
+            !hasEnoughCredits
               ? [
                   el(
                     'button',
                     {
                       type: 'button',
                       className: 'btn btn-primary btn-sm',
+                      onClick: () => navigate('usage')
+                    },
+                    'View Credits & Usage'
+                  ),
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn-outline btn-sm',
                       onClick: () => navigate('upgrade')
                     },
                     'Upgrade to Premium'
@@ -376,8 +400,8 @@
               : null
           )
         : banner(
-            usedAllowanceCount >= planCfg.projectsLimit ? 'warning' : 'info',
-            `Premium Monthly Allowance (Demo): ${usedAllowanceCount} of ${planCfg.projectsLimit} projects created this month`,
+            usedAllowanceCount >= (planCfg.projectsLimit || 10) ? 'warning' : 'info',
+            `Premium Monthly Allowance: ${usedAllowanceCount} of ${planCfg.projectsLimit || 10} projects created this month`,
             'Archiving or deleting a project does not restore your monthly project creation allowance.'
           );
 

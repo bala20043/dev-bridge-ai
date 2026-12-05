@@ -19,7 +19,7 @@
         el('p', {
           text: isPrivacy
             ? 'DevBridge AI authenticates via Supabase Auth (Google OAuth PKCE or email/password). Passwords are never stored in browser extension storage.'
-            : 'Free accounts receive 100,000 trial tokens and 1 lifetime project. Premium plans (₹199/month) provide 1,000,000 monthly tokens, 10 projects, and 3 active sessions.'
+            : 'Free accounts receive 100,000 starting DevBridge credits and can create projects while sufficient DevBridge credits remain. Premium plans (₹199/month) provide 1,000,000 monthly DevBridge credits, up to 10 monthly projects, and 3 active sessions.'
         })
       ],
       footerButtons: [

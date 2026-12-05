@@ -39,14 +39,14 @@
     applyBadge(
       cgEl,
       s.connections.chatgpt.status,
-      s.connections.chatgpt.previewConnected ? 'warning' : 'neutral'
+      DevBridge.Config.STATUS_BADGE_MAP[s.connections.chatgpt.status] || 'neutral'
     );
 
     const agEl = document.getElementById('popup-antigravity-status');
     applyBadge(
       agEl,
       s.connections.antigravity.status,
-      s.connections.antigravity.previewConnected ? 'warning' : 'neutral'
+      DevBridge.Config.STATUS_BADGE_MAP[s.connections.antigravity.status] || 'neutral'
     );
 
     const activeProject =

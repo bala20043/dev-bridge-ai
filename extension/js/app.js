@@ -20,6 +20,9 @@
           syncJobs.push(DevBridge.PaymentService.refreshPaymentStatus());
         }
         await Promise.allSettled(syncJobs);
+        if (DevBridge.ConnectionService && typeof DevBridge.ConnectionService.refreshAllConnections === 'function') {
+          void DevBridge.ConnectionService.refreshAllConnections().catch(() => {});
+        }
       }
     }
     DevBridge.Router.init();

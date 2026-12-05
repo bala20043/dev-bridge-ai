@@ -136,16 +136,13 @@
   function navigate(nextRoute, options) {
     let target = PAGE_RENDERERS[nextRoute] ? nextRoute : 'home';
 
-    // Guard create-project entry when free limit, monthly limit, or token limit reached
+    // Guard create-project entry when insufficient DevBridge credits or monthly Premium limit reached
     if (target === 'create-project' && !options?.bypassLimits) {
       const check = DevBridge.ProjectService.checkCreationEligibility();
       if (!check.allowed) {
-        if (check.reason === 'TOKEN_LIMIT_REACHED') {
+        if (check.reason === 'TOKEN_LIMIT_REACHED' || check.reason === 'INSUFFICIENT_DEVBRIDGE_CREDITS') {
           target = 'token-limit';
-        } else if (
-          check.reason === 'FREE_PROJECT_LIMIT_REACHED' ||
-          check.reason === 'MONTHLY_PROJECT_LIMIT_REACHED'
-        ) {
+        } else if (check.reason === 'MONTHLY_PROJECT_LIMIT_REACHED') {
           target = 'free-project-limit';
         }
       }

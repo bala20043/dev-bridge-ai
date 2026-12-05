@@ -7,15 +7,42 @@
   let step = 1; // 1 = details, 2 = review
   let formErrors = {};
   let draft = null;
+  let draftOwnerKey = null;
+  let submitting = false;
+  let submitPhase = 'idle'; // 'idle' | 'checking-connections' | 'creating-project' | 'planning-queued'
+  let submitError = null;
+  let statusAnnouncement = '';
+
+  function getAccountScopeKey(s) {
+    if (!s || !s.auth || s.auth.status !== 'signed_in') {
+      return (s && s.auth && s.auth.status) || 'signed_out';
+    }
+    return ((s.auth.user && s.auth.user.id) || s.auth.userId || 'signed_in');
+  }
 
   function ensureDraft() {
     const s = DevBridge.State.get();
+    const acctKey = getAccountScopeKey(s);
+    if (draftOwnerKey !== null && draftOwnerKey !== acctKey) {
+      draft = null;
+      step = 1;
+      formErrors = {};
+      submitting = false;
+      submitPhase = 'idle';
+      submitError = null;
+      statusAnnouncement = '';
+    }
+    draftOwnerKey = acctKey;
+
     if (!draft) {
       draft = {
         name: '',
         folderRef: '',
         createFolderIfMissing: false,
         folderApproved: false,
+        _folderValidatedOnServer: false,
+        _pendingProjectKey: null,
+        _recoveredProjectRow: null,
         description: '',
         features: '',
         projectType: s.settings?.defaults?.projectType || 'Website',
@@ -46,39 +73,371 @@
     ]);
   }
 
+  function renderSubmitErrorBanner(errObj, navigate, onRetryStart, onCheckAgain) {
+    const { el, banner } = DevBridge.UI;
+    if (!errObj) return null;
+
+    const reason = errObj.reason || 'SERVER_ERROR';
+    let title = 'Could Not Start Project';
+    const actions = [];
+
+    if (reason === 'BRIDGE_OFFLINE' || reason === 'BRIDGE_PAIRING_REQUIRED' || reason === 'BRIDGE_UNHEALTHY' || reason === 'PROVIDER_NOT_READY') {
+      title =
+        reason === 'BRIDGE_OFFLINE' || reason === 'BRIDGE_PAIRING_REQUIRED'
+          ? 'Local Bridge Attention Needed'
+          : 'AI Connection Attention Needed';
+      actions.push(
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'btn-open-connections',
+            className: 'btn btn-primary btn-sm',
+            disabled: submitting,
+            onClick: () => navigate('connections')
+          },
+          'Open Connections'
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'btn-check-connections-again',
+            className: 'btn btn-outline btn-sm',
+            disabled: submitting,
+            onClick: () => onCheckAgain()
+          },
+          'Check Again'
+        )
+      );
+    } else if (reason === 'SESSION_EXPIRED' || reason === 'NOT_SIGNED_IN') {
+      title = 'Sign-In Session Expired';
+      actions.push(
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'btn-signin-again',
+            className: 'btn btn-primary btn-sm',
+            onClick: () => navigate('login')
+          },
+          'Sign In Again'
+        )
+      );
+    } else if (reason === 'INSUFFICIENT_DEVBRIDGE_CREDITS' || reason === 'TOKEN_LIMIT_REACHED') {
+      title = 'Insufficient DevBridge Credits';
+      actions.push(
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'btn-view-usage-credits',
+            className: 'btn btn-outline btn-sm',
+            onClick: () => navigate('usage')
+          },
+          'View Credits & Usage'
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'btn-upgrade-credits',
+            className: 'btn btn-primary btn-sm',
+            onClick: () => navigate('upgrade')
+          },
+          'Upgrade to Premium'
+        )
+      );
+    } else if (reason === 'MONTHLY_PROJECT_LIMIT_REACHED') {
+      title = 'Premium Monthly Project Limit Reached';
+      actions.push(
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-outline btn-sm',
+            onClick: () => navigate('projects')
+          },
+          'My Projects'
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-primary btn-sm',
+            onClick: () => navigate('upgrade')
+          },
+          'View Plan Details'
+        )
+      );
+    } else if (reason === 'FREE_ENTITLEMENT_MIGRATION_REQUIRED') {
+      title = 'Server Database Migration Required';
+    } else if (
+      reason === 'REQUEST_TIMEOUT' ||
+      reason === 'NETWORK_ERROR' ||
+      reason === 'PLANNING_QUEUE_FAILED' ||
+      reason === 'SERVER_ERROR'
+    ) {
+      title =
+        reason === 'REQUEST_TIMEOUT' || reason === 'NETWORK_ERROR'
+          ? 'Network Timeout — Draft Preserved'
+          : reason === 'PLANNING_QUEUE_FAILED'
+            ? 'Planning Queue Failed'
+            : 'Server Error';
+      if (errObj.canRetry !== false) {
+        actions.push(
+          el(
+            'button',
+            {
+              type: 'button',
+              id: 'btn-retry-create-project',
+              className: 'btn btn-primary btn-sm',
+              disabled: submitting,
+              onClick: () => onRetryStart()
+            },
+            'Retry Creating Project'
+          )
+        );
+      }
+    } else {
+      title = 'Folder or Validation Error';
+      actions.push(
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-outline btn-sm',
+            onClick: () => {
+              step = 1;
+              submitError = null;
+              DevBridge.Router.rerender();
+            }
+          },
+          'Edit Details'
+        )
+      );
+    }
+
+    return banner('error', title, errObj.message || 'Could not complete project creation.', actions);
+  }
+
   DevBridge.Pages.CreateProject = function renderCreateProject(navigate) {
     const { el, banner, toast } = DevBridge.UI;
     const s = DevBridge.State.get();
     const data = ensureDraft();
 
     const eligibility = DevBridge.ProjectService.checkCreationEligibility();
-    if (!eligibility.allowed) {
-      if (eligibility.reason === 'TOKEN_LIMIT_REACHED') {
+    if (!eligibility.allowed && step === 1 && !submitting && !submitError) {
+      if (eligibility.reason === 'MONTHLY_PROJECT_LIMIT_REACHED') {
+        return DevBridge.Pages.FreeProjectLimit(navigate);
+      }
+      if (eligibility.reason === 'INSUFFICIENT_DEVBRIDGE_CREDITS' || eligibility.reason === 'TOKEN_LIMIT_REACHED') {
         return DevBridge.Pages.TokenLimit(navigate);
       }
-      return DevBridge.Pages.FreeProjectLimit(navigate);
     }
 
+    const setStatus = (phase, announcement) => {
+      submitPhase = phase;
+      statusAnnouncement = announcement;
+      if (DevBridge.Router && typeof DevBridge.Router.rerender === 'function') {
+        DevBridge.Router.rerender();
+      }
+    };
+
+    const runCheckAgain = async () => {
+      if (submitting) return;
+      submitting = true;
+      submitError = null;
+      setStatus('checking-connections', 'Checking connections…');
+      try {
+        const curState = DevBridge.State.get();
+        const signedIn = Boolean(curState && curState.auth && curState.auth.status === 'signed_in');
+        if (signedIn && DevBridge.ConnectionService && typeof DevBridge.ConnectionService.verifyAllConnectionsReady === 'function') {
+          const connCheck = await DevBridge.ConnectionService.verifyAllConnectionsReady();
+          submitting = false;
+          submitPhase = 'idle';
+          if (!connCheck.ok) {
+            submitError = {
+              reason: connCheck.reason || 'PROVIDER_NOT_READY',
+              missingProviders: connCheck.missingProviders || [],
+              message: connCheck.message || 'Verify local bridge, ChatGPT / Codex, and Google Antigravity before starting.'
+            };
+            statusAnnouncement = submitError.message;
+          } else {
+            submitError = null;
+            statusAnnouncement = 'Connections verified. Ready to start building.';
+            toast('Local bridge, ChatGPT, and Google Antigravity are ready.', 'success');
+          }
+          DevBridge.Router.rerender();
+          return;
+        }
+        submitting = false;
+        submitPhase = 'idle';
+        DevBridge.Router.rerender();
+      } catch (err) {
+        submitting = false;
+        submitPhase = 'idle';
+        submitError = {
+          reason: 'BRIDGE_OFFLINE',
+          message: (err && err.message) || 'Could not reach local bridge.'
+        };
+        statusAnnouncement = submitError.message;
+        DevBridge.Router.rerender();
+      }
+    };
+
+    const runStartBuilding = async () => {
+      if (submitting) return;
+      submitting = true;
+      submitError = null;
+      setStatus('checking-connections', 'Checking connections…');
+
+      try {
+        const curState = DevBridge.State.get();
+        const signedIn = Boolean(curState && curState.auth && curState.auth.status === 'signed_in');
+
+        if (signedIn && DevBridge.ConnectionService && typeof DevBridge.ConnectionService.verifyAllConnectionsReady === 'function') {
+          const connCheck = await DevBridge.ConnectionService.verifyAllConnectionsReady();
+          if (!connCheck.ok) {
+            submitting = false;
+            submitPhase = 'idle';
+            submitError = {
+              reason: connCheck.reason || 'PROVIDER_NOT_READY',
+              missingProviders: connCheck.missingProviders || [],
+              message: connCheck.message || 'Verify local bridge, ChatGPT / Codex, and Google Antigravity before starting.'
+            };
+            statusAnnouncement = submitError.message;
+            DevBridge.Router.rerender();
+            return;
+          }
+
+          if (!data._folderValidatedOnServer && typeof DevBridge.ConnectionService.validateWorkspaceFolder === 'function') {
+            const valRes = await DevBridge.ConnectionService.validateWorkspaceFolder(data.folderRef, {
+              createIfMissing: Boolean(data.createFolderIfMissing),
+              approvedByUser: Boolean(data.folderApproved)
+            });
+            if (!valRes.ok) {
+              submitting = false;
+              submitPhase = 'idle';
+              submitError = {
+                reason: valRes.code || 'INVALID_WORKSPACE_REF',
+                message: valRes.message || 'Local workspace folder validation failed.'
+              };
+              statusAnnouncement = submitError.message;
+              DevBridge.Router.rerender();
+              return;
+            }
+            if (valRes.canonicalPath) {
+              data.folderRef = valRes.canonicalPath;
+            }
+            data._folderValidatedOnServer = true;
+          }
+        }
+
+        setStatus('creating-project', 'Creating project…');
+        const res = await DevBridge.ProjectService.createProject(data);
+        if (!res.ok) {
+          submitting = false;
+          submitPhase = 'idle';
+          submitError = {
+            reason: res.reason || 'SERVER_ERROR',
+            canRetry: Boolean(res.canRetry),
+            message: res.message || 'Project creation failed.'
+          };
+          statusAnnouncement = submitError.message;
+          DevBridge.Router.rerender();
+          return;
+        }
+
+        submitting = false;
+        submitPhase = 'planning-queued';
+        statusAnnouncement = res.planningQueued ? 'Planning queued' : 'Project created';
+        draft = null;
+        draftOwnerKey = null;
+        step = 1;
+        formErrors = {};
+        submitError = null;
+        toast(res.planningQueued ? 'Planning queued' : 'Project created. Opening workspace...', 'success');
+        navigate('project-workspace');
+      } catch (err) {
+        submitting = false;
+        submitPhase = 'idle';
+        submitError = {
+          reason: 'NETWORK_ERROR',
+          canRetry: true,
+          message: (err && err.message) || 'Unexpected error while creating project. Your draft has been preserved.'
+        };
+        statusAnnouncement = submitError.message;
+        DevBridge.Router.rerender();
+      }
+    };
+
+    const liveSrRegion = el('div', {
+      id: 'create-project-sr-status',
+      className: 'sr-only',
+      role: 'status',
+      'aria-live': 'polite',
+      'aria-atomic': 'true',
+      text: statusAnnouncement
+    });
+
     if (step === 2) {
+      const phaseLabel =
+        submitPhase === 'checking-connections'
+          ? 'Checking connections…'
+          : submitPhase === 'creating-project'
+            ? 'Creating project…'
+            : submitPhase === 'planning-queued'
+              ? 'Planning queued'
+              : null;
+
+      const loadingBanner =
+        submitting && phaseLabel
+          ? el(
+              'div',
+              {
+                id: 'create-project-loading-banner',
+                className: 'alert alert-info',
+                role: 'status',
+                'aria-live': 'polite'
+              },
+              [
+                el('div', { className: 'loading-status' }, [
+                  el('span', { className: 'loading-spinner', 'aria-hidden': 'true' }),
+                  el('span', { text: phaseLabel })
+                ])
+              ]
+            )
+          : null;
+
+      const primaryBtnText = submitting
+        ? phaseLabel
+        : submitError && submitError.canRetry
+          ? 'Retry Creating Project'
+          : 'Start Building';
+
       return el('div', { className: 'stack' }, [
+        liveSrRegion,
         el('div', { className: 'page-header' }, [
           el('div', {}, [
             el('h1', { className: 'page-heading', text: 'Review Your Project' }),
-            el('p', { className: 'page-description', text: 'Check your project details carefully before opening the workspace.' })
+            el('p', { className: 'page-description', text: 'Check your project details carefully before verifying connections and creating the workspace.' })
           ])
         ]),
         renderStepper(),
         s.auth && s.auth.status === 'signed_in'
           ? banner(
               'info',
-              'Cloud Sync & MCP Planning',
-              'Clicking Start Building registers this project in Supabase and queues an MCP planning request for your paired local bridge.'
+              'Live Connection Check & MCP Planning',
+              'Start Building verifies your paired local bridge, ChatGPT / Codex, and Google Antigravity before registering the project and queuing planning.'
             )
           : banner(
               'info',
               'Local Demo Workspace',
               'Sign in to register projects in Supabase and run live Codex + Antigravity orchestration.'
             ),
+        loadingBanner,
+        renderSubmitErrorBanner(submitError, navigate, runStartBuilding, runCheckAgain),
         el('section', { className: 'card stack' }, [
           el('h2', { className: 'card-title', text: data.name }),
           el('div', { className: 'meta-list' }, [
@@ -122,8 +481,10 @@
               {
                 type: 'button',
                 className: 'btn btn-outline',
+                disabled: submitting,
                 onClick: () => {
                   step = 1;
+                  submitError = null;
                   DevBridge.Router.rerender();
                 }
               },
@@ -135,20 +496,12 @@
                 type: 'button',
                 className: 'btn btn-primary btn-lg',
                 id: 'btn-confirm-start-building',
-                onClick: async () => {
-                  const res = await DevBridge.ProjectService.createProject(data);
-                  if (!res.ok) {
-                    navigate(res.reason === 'TOKEN_LIMIT_REACHED' ? 'token-limit' : 'free-project-limit');
-                    return;
-                  }
-                  draft = null;
-                  step = 1;
-                  formErrors = {};
-                  toast('Project created. Opening workspace...', 'success');
-                  navigate('project-workspace');
-                }
+                disabled: submitting,
+                'aria-disabled': submitting ? 'true' : null,
+                'aria-busy': submitting ? 'true' : null,
+                onClick: runStartBuilding
               },
-              'Start Building'
+              primaryBtnText
             )
           ])
         ])
@@ -185,17 +538,26 @@
                 createIfMissing: Boolean(data.createFolderIfMissing),
                 approvedByUser: true
               });
-              if (!valRes.ok) {
+              const isBridgeOfflineDuringDraft =
+                !valRes.ok &&
+                ['BRIDGE_OFFLINE', 'BRIDGE_PAIRING_REQUIRED', 'BRIDGE_UNHEALTHY', 'NOT_PAIRED'].includes(valRes.code);
+              if (!valRes.ok && !isBridgeOfflineDuringDraft) {
                 formErrors = { folderRef: valRes.message || 'Local folder validation failed.' };
                 DevBridge.Router.rerender();
                 return;
               }
-              if (valRes.canonicalPath) {
-                data.folderRef = valRes.canonicalPath;
+              if (valRes.ok) {
+                if (valRes.canonicalPath) {
+                  data.folderRef = valRes.canonicalPath;
+                }
+                data._folderValidatedOnServer = true;
+              } else {
+                data._folderValidatedOnServer = false;
               }
             }
           }
           formErrors = {};
+          submitError = null;
           step = 2;
           DevBridge.Router.rerender();
         }
@@ -237,6 +599,7 @@
                 value: data.folderRef,
                 onInput: (e) => {
                   data.folderRef = e.target.value;
+                  data._folderValidatedOnServer = false;
                 }
               }),
               s.auth && s.auth.status === 'signed_in'
@@ -253,6 +616,7 @@
                         if (res.ok && res.selectedPath) {
                           data.folderRef = res.selectedPath;
                           data.folderApproved = true;
+                          data._folderValidatedOnServer = true;
                           delete formErrors.folderRef;
                           toast(`Selected folder: ${res.selectedPath}`, 'success');
                           DevBridge.Router.rerender();
@@ -275,6 +639,7 @@
                       checked: Boolean(data.createFolderIfMissing),
                       onChange: (e) => {
                         data.createFolderIfMissing = e.target.checked;
+                        data._folderValidatedOnServer = false;
                       }
                     }),
                     el('span', { text: 'Create folder automatically if it does not exist yet' })
@@ -440,6 +805,7 @@
     );
 
     return el('div', { className: 'stack' }, [
+      liveSrRegion,
       el('div', { className: 'page-header' }, [
         el('div', {}, [
           el('h1', { className: 'page-heading', text: 'Create Project' }),
@@ -451,4 +817,3 @@
     ]);
   };
 })(window);
-

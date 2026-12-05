@@ -14,7 +14,7 @@
         projectsCreated: 1,
         tokensAllocated: 100000,
         tokensConsumed: 24500,
-        validity: 'Trial (1 lifetime project)'
+        validity: 'Credit-based Free Plan'
       },
       {
         id: 'USR-1002',
@@ -214,7 +214,7 @@
         user.validity = `${state.plansConfig.subscriptionDays} days (Demo)`;
       } else {
         user.tokensAllocated = state.plansConfig.freeTokens;
-        user.validity = 'Trial (1 lifetime project)';
+        user.validity = 'Credit-based Free Plan';
       }
       this.recordAudit('Change Plan (Demo)', user.email, prev, nextPlan, 'Success (Demo)');
       this.notify();
@@ -272,7 +272,7 @@
           projectsCreated: Number(sub.free_projects_created || 0),
           tokensAllocated: Number(sub.monthly_token_limit || 100000),
           tokensConsumed: Number(wal.lifetime_consumed || 0),
-          validity: sub.period_end ? `Valid until ${String(sub.period_end).slice(0, 10)}` : 'Trial (1 lifetime project)'
+          validity: sub.period_end ? `Valid until ${String(sub.period_end).slice(0, 10)}` : 'Credit-based Free Plan'
         };
       });
 

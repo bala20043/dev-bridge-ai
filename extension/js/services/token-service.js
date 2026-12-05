@@ -76,7 +76,7 @@
       try {
         [walletRes, subRes, ledgerRes] = await Promise.all([
           supabaseGet(`/rest/v1/token_wallets?user_id=eq.${uid}&select=balance,lifetime_granted,lifetime_consumed`, session.accessToken),
-          supabaseGet(`/rest/v1/subscriptions?user_id=eq.${uid}&select=plan_tier,status,monthly_token_limit,project_limit,active_sessions_limit,free_projects_created,period_end`, session.accessToken),
+          supabaseGet(`/rest/v1/subscriptions?user_id=eq.${uid}&select=plan_tier,status,monthly_token_limit,project_limit,active_sessions_limit,free_projects_created,premium_projects_created_in_period,period_end`, session.accessToken),
           supabaseGet(`/rest/v1/token_ledger?user_id=eq.${uid}&select=id,project_id,task_id,source,delta_tokens,input_tokens,cached_input_tokens,output_tokens,provider_name,created_at&order=created_at.desc&limit=50`, session.accessToken)
         ]);
       } catch (err) {
@@ -128,8 +128,14 @@
         if (sub) {
           draft.plan = sub.plan_tier || 'free';
           draft.lifetimeProjectsCreated = Number(sub.free_projects_created || 0);
+          draft.monthlyProjectsCreated = Number(sub.premium_projects_created_in_period || 0);
           if (sub.period_end) {
             draft.subscriptionValidity = `Valid until ${String(sub.period_end).slice(0, 10)}`;
+          } else {
+            draft.subscriptionValidity =
+              draft.plan === 'free'
+                ? 'Credit-based (Free tier: active while DevBridge credits remain)'
+                : 'Active';
           }
         }
         if (wallet) {

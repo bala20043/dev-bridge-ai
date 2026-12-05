@@ -79,21 +79,26 @@
   DevBridge.Pages.Connections = function renderConnections() {
     const { el, statusBadge, formatDate, toast } = DevBridge.UI;
     const s = DevBridge.State.get();
+    const getDisplay = (key) =>
+      DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getDisplayState === 'function'
+        ? DevBridge.ConnectionService.getDisplayState(s, key)
+        : (s.connections && s.connections[key]) || { status: 'Unknown', version: 'Not checked yet', error: 'Not checked yet.' };
 
+    const bridgeConn = getDisplay('bridge');
     const cards = [
       {
         key: 'chatgpt',
         title: 'ChatGPT / Codex',
         role: 'Planning & Quality Review (MCP v0.2.2)',
         guide: 'Verifies OpenAI Codex CLI subscription login and the devbridge_chatgpt MCP server.',
-        conn: s.connections.chatgpt
+        conn: getDisplay('chatgpt')
       },
       {
         key: 'antigravity',
         title: 'Google Antigravity',
         role: 'Coding, Testing & Local Execution (MCP v0.2.2)',
         guide: 'Verifies Antigravity MCP stdio ping, IDE installation, and authorized project folders.',
-        conn: s.connections.antigravity
+        conn: getDisplay('antigravity')
       }
     ];
 
@@ -103,8 +108,37 @@
           el('h1', { className: 'page-heading', text: 'Connections' }),
           el('p', {
             className: 'page-description',
-            text: 'Independently verify Codex CLI authentication, MCP v0.2.2 availability, Antigravity IDE connectivity, and loopback bridge health.'
+            text: 'Live status for your paired local bridge, OpenAI Codex CLI + MCP v0.2.2, and Google Antigravity IDE + MCP v0.2.2.'
           })
+        ]),
+        DevBridge.ConnectionService && typeof DevBridge.ConnectionService.refreshAllConnections === 'function'
+          ? el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn-outline btn-sm',
+                onClick: async () => {
+                  const res = await DevBridge.ConnectionService.refreshAllConnections();
+                  toast(res.message, res.ok ? 'success' : 'error');
+                }
+              },
+              'Refresh All Connections'
+            )
+          : null
+      ]),
+      el('section', { className: 'card stack-sm' }, [
+        el('div', { className: 'row-between' }, [
+          el('div', {}, [
+            el('h2', { className: 'card-title', text: 'Local Execution Bridge (127.0.0.1:43117)' }),
+            el('div', {
+              className: 'card-subtitle',
+              text:
+                bridgeConn.status === 'Connected'
+                  ? 'Paired and reachable for the currently signed-in account.'
+                  : bridgeConn.error || 'Run node phase2/dist/src/bridge/cli.js and click Refresh All Connections.'
+            })
+          ]),
+          statusBadge(bridgeConn.status)
         ])
       ]),
 

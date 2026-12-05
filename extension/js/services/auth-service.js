@@ -59,7 +59,7 @@
       supabaseRequest(`/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=id,email,display_name,avatar_url,role`, {
         headers: authHeaders
       }),
-      supabaseRequest(`/rest/v1/subscriptions?user_id=eq.${encodeURIComponent(userId)}&select=plan_tier,status,project_limit,monthly_token_limit,active_sessions_limit,free_projects_created`, {
+      supabaseRequest(`/rest/v1/subscriptions?user_id=eq.${encodeURIComponent(userId)}&select=plan_tier,status,project_limit,monthly_token_limit,active_sessions_limit,free_projects_created,premium_projects_created_in_period`, {
         headers: authHeaders
       }),
       supabaseRequest(`/rest/v1/token_wallets?user_id=eq.${encodeURIComponent(userId)}&select=balance,lifetime_granted,lifetime_consumed`, {
@@ -81,9 +81,14 @@
     const prevState = DevBridge.State.get();
     const prevUserId = prevState && prevState.auth && prevState.auth.userId;
 
-    // Cross-account isolation: wipe cached workspace state whenever switching accounts
-    if (prevUserId && user.id && prevUserId !== user.id && DevBridge.State.resetForAuthBoundary) {
-      await DevBridge.State.resetForAuthBoundary();
+    // Cross-account isolation: wipe cached workspace state and pairing whenever switching accounts
+    if (prevUserId && user.id && prevUserId !== user.id) {
+      if (DevBridge.ConnectionService && typeof DevBridge.ConnectionService.clearLocalPairing === 'function') {
+        DevBridge.ConnectionService.clearLocalPairing();
+      }
+      if (DevBridge.State.resetForAuthBoundary) {
+        await DevBridge.State.resetForAuthBoundary();
+      }
     }
 
     const accountData = user.id
@@ -117,6 +122,7 @@
       if (accountData.subscription) {
         draft.plan = accountData.subscription.plan_tier || 'free';
         draft.lifetimeProjectsCreated = Number(accountData.subscription.free_projects_created || 0);
+        draft.monthlyProjectsCreated = Number(accountData.subscription.premium_projects_created_in_period || 0);
       }
       const allocated =
         (accountData.subscription && Number(accountData.subscription.monthly_token_limit)) ||
@@ -390,6 +396,9 @@
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` }
         }).catch(() => {});
+      }
+      if (DevBridge.ConnectionService && typeof DevBridge.ConnectionService.clearLocalPairing === 'function') {
+        DevBridge.ConnectionService.clearLocalPairing();
       }
       if (DevBridge.State.resetForAuthBoundary) {
         await DevBridge.State.resetForAuthBoundary({

@@ -15,7 +15,7 @@
           signedInAt: null
         },
         plan: 'free',
-        subscriptionValidity: 'Trial (No expiry on first free project)',
+        subscriptionValidity: 'Credit-based (Free tier: active while DevBridge credits remain)',
         lifetimeProjectsCreated: 0,
         monthlyProjectsCreated: 0,
         tokens: {
@@ -23,17 +23,28 @@
           used: 0
         },
         connections: {
-          chatgpt: {
-            status: 'Not Connected',
+          bridge: {
+            status: 'Unknown',
             lastVerified: null,
-            error: 'Phase 1 preview: ChatGPT MCP bridge will be added in Phase 2.',
+            error: 'Not checked yet.',
+            verifiedUserId: null
+          },
+          chatgpt: {
+            status: 'Unknown',
+            version: 'Not checked yet',
+            lastVerified: null,
+            error: 'Not checked yet.',
+            checks: null,
+            verifiedUserId: null,
             previewConnected: false
           },
           antigravity: {
-            status: 'Not Connected',
-            version: 'Not detected (Phase 1)',
+            status: 'Unknown',
+            version: 'Not checked yet',
             lastVerified: null,
-            error: 'Phase 1 preview: Google Antigravity MCP bridge will be added in Phase 2.',
+            error: 'Not checked yet.',
+            checks: null,
+            verifiedUserId: null,
             previewConnected: false
           }
         },
