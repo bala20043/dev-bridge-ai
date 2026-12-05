@@ -815,6 +815,49 @@
       });
     },
 
+    async runOrchestrationCycle(projectId) {
+      if (!isSignedIn()) {
+        return { ok: false, code: 'NOT_SIGNED_IN' };
+      }
+      const session = await DevBridge.AuthService.ensureValidSession();
+      if (!session.ok) {
+        return { ok: false, code: session.code || 'SESSION_EXPIRED' };
+      }
+      const pairing =
+        DevBridge.ConnectionService &&
+        typeof DevBridge.ConnectionService.getActivePairing === 'function'
+          ? DevBridge.ConnectionService.getActivePairing()
+          : null;
+      if (!pairing || pairing.userId !== session.userId) {
+        return { ok: false, code: 'BRIDGE_PAIRING_REQUIRED', message: 'Pair local bridge before orchestration.' };
+      }
+      const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
+      const nonce =
+        global.crypto && typeof global.crypto.randomUUID === 'function'
+          ? global.crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const res = await global.fetch(`${bridgeUrl}/v1/project/orchestrate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.accessToken}`,
+          'Content-Type': 'application/json',
+          'X-DevBridge-Pairing': pairing.pairingToken,
+          'X-DevBridge-Nonce': nonce,
+          'X-DevBridge-Timestamp': String(Date.now())
+        },
+        body: JSON.stringify({ projectId })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, code: data.code || 'ORCHESTRATION_FAILED', message: data.message };
+      }
+      await this.syncFromSupabase();
+      if (DevBridge.TokenService && typeof DevBridge.TokenService.syncWalletAndLedger === 'function') {
+        await DevBridge.TokenService.syncWalletAndLedger();
+      }
+      return data;
+    },
+
     async deleteProject(projectId) {
       await DevBridge.State.update((draft) => {
         draft.projects = draft.projects.filter((p) => p.id !== projectId);

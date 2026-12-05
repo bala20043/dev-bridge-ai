@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -14,6 +15,7 @@ import {
   DEFAULT_SUPABASE_PUBLISHABLE_KEY,
   DEFAULT_SUPABASE_URL
 } from '../storage/supabase-store-sync.js';
+import { EngineOrchestrator, type EngineAdapters } from './orchestrator.js';
 import {
   validateAndAuthorizeWorkspacePath,
   type WorkspaceGuardOptions
@@ -74,10 +76,12 @@ export interface LocalBridgeOptions {
   workspaceGuard?: WorkspaceGuardOptions;
   env?: Record<string, string | undefined>;
   logger?: StderrLogger;
+  engineAdapters?: EngineAdapters;
 }
 
 export interface ManagedWorkerProcess {
   id: string;
+  pid?: number;
   kill: (signal?: NodeJS.Signals) => boolean | void;
 }
 
@@ -90,6 +94,8 @@ export class LocalBridgeServer {
   private readonly workspaceGuard: WorkspaceGuardOptions;
   private readonly env: Record<string, string | undefined>;
   private readonly logger: StderrLogger;
+  private readonly orchestrator: EngineOrchestrator;
+  private readonly engineAdapters?: EngineAdapters;
 
   private server: http.Server | null = null;
   private boundPort = 0;
@@ -115,6 +121,13 @@ export class LocalBridgeServer {
     this.workspaceGuard = options.workspaceGuard ?? {};
     this.env = options.env ?? process.env;
     this.logger = options.logger ?? createStderrLogger('devbridge-local-bridge');
+    this.engineAdapters = options.engineAdapters;
+    this.orchestrator = new EngineOrchestrator({
+      supabaseUrl: this.supabaseUrl,
+      publishableKey: this.publishableKey,
+      fetchFn: this.fetchFn,
+      env: this.env
+    });
   }
 
   public getAddress(): { host: string; port: number; url: string } {
@@ -184,6 +197,23 @@ export class LocalBridgeServer {
     if (set) {
       for (const proc of set) {
         try {
+          if (typeof proc.pid === 'number' && proc.pid > 0) {
+            if (process.platform === 'win32') {
+              try {
+                execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+                  stdio: 'ignore'
+                });
+              } catch {
+                // process tree may have already exited
+              }
+            } else {
+              try {
+                process.kill(-proc.pid, 'SIGTERM');
+              } catch {
+                // fallback to direct kill
+              }
+            }
+          }
           proc.kill('SIGTERM');
           killed += 1;
         } catch {
@@ -867,6 +897,47 @@ export class LocalBridgeServer {
         }
         const logs = this.readProjectLogs(verified.userId, projectId);
         this.writeJson(res, 200, { ok: true, projectId, logs }, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/v1/project/orchestrate') {
+        const body = await this.readJsonBody(req);
+        const projectId = String(body.projectId ?? '').trim();
+        if (!projectId) {
+          throw new DevBridgeDomainError('PROJECT_ID_REQUIRED', 'projectId is required.');
+        }
+        const authEntry = this.readUserWorkspaces(verified.userId)[projectId];
+        if (!authEntry) {
+          throw new DevBridgeDomainError(
+            'WORKSPACE_NOT_AUTHORIZED',
+            'Local workspace folder must be authorized before orchestration.'
+          );
+        }
+        const canonicalWorkspace = validateAndAuthorizeWorkspacePath(
+          authEntry.workspacePath,
+          this.workspaceGuard
+        );
+        if (!this.engineAdapters) {
+          throw new DevBridgeDomainError(
+            'ENGINE_ADAPTERS_NOT_CONFIGURED',
+            'No AI execution adapters configured on local bridge.'
+          );
+        }
+        const rawBearer = String(req.headers.authorization ?? '').trim();
+        const accessToken = rawBearer.slice(7).trim();
+        const result = await this.orchestrator.runProjectCycle({
+          userId: verified.userId,
+          accessToken,
+          projectId,
+          workspacePath: canonicalWorkspace,
+          adapters: this.engineAdapters
+        });
+        this.appendProjectLog(verified.userId, projectId, {
+          eventType: result.idle ? 'ORCHESTRATION_IDLE' : 'ORCHESTRATION_CYCLE',
+          summary: `Orchestration cycle finished (aiCalls=${result.aiCalls}, completed=${result.completedProject}).`,
+          metadata: result as unknown as Record<string, unknown>
+        });
+        this.writeJson(res, 200, result as unknown as Record<string, unknown>, origin);
         return;
       }
 
