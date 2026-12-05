@@ -53,16 +53,62 @@
       if (!s || !s.auth || s.auth.status !== 'signed_in') {
         return { ok: false, code: 'NOT_SIGNED_IN' };
       }
+      const myGen =
+        DevBridge.State && typeof DevBridge.State.getAuthGeneration === 'function'
+          ? DevBridge.State.getAuthGeneration()
+          : 0;
       const session = await DevBridge.AuthService.ensureValidSession();
       if (!session.ok) {
         return { ok: false, code: session.code || 'SESSION_EXPIRED' };
       }
+      const activeUid = session.userId;
+      const isSameAccountSession = () => {
+        const cur = DevBridge.State.get();
+        const curGen =
+          DevBridge.State && typeof DevBridge.State.getAuthGeneration === 'function'
+            ? DevBridge.State.getAuthGeneration()
+            : myGen;
+        const curUid = cur && cur.auth && ((cur.auth.user && cur.auth.user.id) || cur.auth.userId);
+        return cur && cur.auth && cur.auth.status === 'signed_in' && curUid === activeUid && curGen === myGen;
+      };
       const uid = encodeURIComponent(session.userId);
-      const [walletRes, subRes, ledgerRes] = await Promise.all([
-        supabaseGet(`/rest/v1/token_wallets?user_id=eq.${uid}&select=balance,lifetime_granted,lifetime_consumed`, session.accessToken),
-        supabaseGet(`/rest/v1/subscriptions?user_id=eq.${uid}&select=plan_tier,status,monthly_token_limit,project_limit,active_sessions_limit,free_projects_created,period_end`, session.accessToken),
-        supabaseGet(`/rest/v1/token_ledger?user_id=eq.${uid}&select=id,source,delta_tokens,input_tokens,cached_input_tokens,output_tokens,provider_name,created_at&order=created_at.desc&limit=20`, session.accessToken)
-      ]);
+      let walletRes, subRes, ledgerRes;
+      try {
+        [walletRes, subRes, ledgerRes] = await Promise.all([
+          supabaseGet(`/rest/v1/token_wallets?user_id=eq.${uid}&select=balance,lifetime_granted,lifetime_consumed`, session.accessToken),
+          supabaseGet(`/rest/v1/subscriptions?user_id=eq.${uid}&select=plan_tier,status,monthly_token_limit,project_limit,active_sessions_limit,free_projects_created,period_end`, session.accessToken),
+          supabaseGet(`/rest/v1/token_ledger?user_id=eq.${uid}&select=id,project_id,task_id,source,delta_tokens,input_tokens,cached_input_tokens,output_tokens,provider_name,created_at&order=created_at.desc&limit=50`, session.accessToken)
+        ]);
+      } catch (err) {
+        if (isSameAccountSession()) {
+          await DevBridge.State.update((draft) => {
+            const prevSuccess = draft.syncStatus && draft.syncStatus.lastSuccessAt ? draft.syncStatus.lastSuccessAt : null;
+            draft.syncStatus = {
+              stale: true,
+              lastError: err instanceof Error ? err.message : 'Failed to refresh wallet ledger',
+              lastAttemptAt: new Date().toISOString(),
+              lastSuccessAt: prevSuccess
+            };
+          });
+        }
+        return { ok: false, stale: true, code: 'WALLET_SYNC_FAILED' };
+      }
+
+      if (!isSameAccountSession()) {
+        return { ok: false, code: 'STALE_ACCOUNT_RESPONSE' };
+      }
+      if (!walletRes.ok) {
+        await DevBridge.State.update((draft) => {
+          const prevSuccess = draft.syncStatus && draft.syncStatus.lastSuccessAt ? draft.syncStatus.lastSuccessAt : null;
+          draft.syncStatus = {
+            stale: true,
+            lastError: 'Could not refresh DevBridge credit wallet.',
+            lastAttemptAt: new Date().toISOString(),
+            lastSuccessAt: prevSuccess
+          };
+        });
+        return { ok: false, stale: true, code: 'WALLET_SYNC_FAILED' };
+      }
 
       const wallet = Array.isArray(walletRes.data) ? walletRes.data[0] : null;
       const sub = Array.isArray(subRes.data) ? subRes.data[0] : null;
@@ -95,15 +141,30 @@
           };
         }
         draft.providerTokens = providerTotals;
-        draft.tokenHistory = ledger.map((row) => ({
-          id: row.id,
-          source: row.source,
-          creditsDelta: Number(row.delta_tokens || 0),
-          providerName: row.provider_name || 'devbridge_system',
-          providerInputTokens: Number(row.input_tokens || 0),
-          providerOutputTokens: Number(row.output_tokens || 0),
-          createdAt: row.created_at
-        }));
+        draft.tokenHistory = ledger.map((row) => {
+          const proj = (draft.projects || []).find((p) => p.id === row.project_id);
+          const creditsDelta = Number(row.delta_tokens || 0);
+          const opLabel =
+            row.source === 'antigravity_run'
+              ? 'Antigravity Execution'
+              : row.source === 'codex_exec'
+                ? 'Codex Planning / Review'
+                : String(row.source || 'Credit Adjustment');
+          return {
+            id: row.id,
+            projectId: row.project_id || null,
+            projectName: proj ? proj.name : row.project_id || 'Account Wallet',
+            operation: opLabel,
+            tokensUsed: creditsDelta < 0 ? Math.abs(creditsDelta) : 0,
+            source: row.source,
+            creditsDelta,
+            providerName: row.provider_name || 'devbridge_system',
+            providerInputTokens: Number(row.input_tokens || 0),
+            providerOutputTokens: Number(row.output_tokens || 0),
+            createdAt: row.created_at,
+            timestamp: row.created_at
+          };
+        });
       });
 
       return { ok: true, wallet, subscription: sub, ledgerCount: ledger.length };

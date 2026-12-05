@@ -77,23 +77,138 @@ export function resolveAntigravityExecutable(explicitPath?: string): string {
   );
 }
 
-async function ensureLocalTaskReadyForWorker(
+function normalizeCanonicalForCompare(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function normalizeRefForCompare(ref: string): string {
+  return ref.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
+}
+
+function readProjectBindings(storeDir: string): Record<string, { userId: string; canonicalWorkspace: string }> {
+  const file = path.join(storeDir, 'project-bindings.json');
+  if (!fs.existsSync(file)) return {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeProjectBinding(
+  storeDir: string,
   projectId: string,
-  workspacePath: string,
+  binding: { userId: string; canonicalWorkspace: string }
+): void {
+  fs.mkdirSync(storeDir, { recursive: true });
+  const file = path.join(storeDir, 'project-bindings.json');
+  const bindings = readProjectBindings(storeDir);
+  bindings[projectId] = binding;
+  fs.writeFileSync(file, JSON.stringify(bindings, null, 2), 'utf8');
+}
+
+export async function ensureLocalProjectRegistration(params: {
+  storeDir: string;
+  userId: string;
+  projectId: string;
+  canonicalWorkspace: string;
+  projectName: string;
+  projectDescription: string;
+  requirements: string[];
+  env: Record<string, string | undefined>;
+}): Promise<{ reused: boolean }> {
+  const targetRef = `phase2/test-workspace/${params.projectId.replace(/[^a-zA-Z0-9_-]/g, '_')}/`;
+  const normalizedTargetRef = normalizeRefForCompare(targetRef);
+  const normWs = normalizeCanonicalForCompare(params.canonicalWorkspace);
+
+  const bindings = readProjectBindings(params.storeDir);
+  const existingBinding = bindings[params.projectId];
+  if (existingBinding) {
+    if (existingBinding.userId !== params.userId) {
+      throw new DevBridgeDomainError(
+        'PROJECT_ACCOUNT_MISMATCH',
+        `Project "${params.projectId}" is bound to a different account.`
+      );
+    }
+    if (normalizeCanonicalForCompare(existingBinding.canonicalWorkspace) !== normWs) {
+      throw new DevBridgeDomainError(
+        'PROJECT_WORKSPACE_CONFLICT',
+        `Project "${params.projectId}" is already bound to a different local workspace folder.`
+      );
+    }
+  }
+
+  for (const [otherProjId, b] of Object.entries(bindings)) {
+    if (otherProjId !== params.projectId && normalizeCanonicalForCompare(b.canonicalWorkspace) === normWs) {
+      throw new DevBridgeDomainError(
+        'PROJECT_WORKSPACE_CONFLICT',
+        `Local workspace "${params.canonicalWorkspace}" is already bound to project "${otherProjId}".`
+      );
+    }
+  }
+
+  const { snapshot } = await readCommStoreSnapshot('chatgpt', params.env);
+  const existing = snapshot.projects.find((p) => p.project_id === params.projectId);
+  if (existing) {
+    if (normalizeRefForCompare(existing.approved_workspace_ref) !== normalizedTargetRef) {
+      throw new DevBridgeDomainError(
+        'PROJECT_WORKSPACE_CONFLICT',
+        `Authorized project "${params.projectId}" has a conflicting workspace reference.`
+      );
+    }
+    if (existing.project_status !== 'ACTIVE') {
+      throw new DevBridgeDomainError(
+        'PROJECT_NOT_ACTIVE',
+        `Authorized project "${params.projectId}" is not ACTIVE.`
+      );
+    }
+    if (!existingBinding) {
+      writeProjectBinding(params.storeDir, params.projectId, {
+        userId: params.userId,
+        canonicalWorkspace: params.canonicalWorkspace
+      });
+    }
+    return { reused: true };
+  }
+
+  await registerAuthorizedProject(
+    {
+      project_id: params.projectId,
+      project_name: params.projectName,
+      project_description: params.projectDescription,
+      requirements: params.requirements,
+      approved_workspace_ref: targetRef
+    },
+    params.env
+  );
+  writeProjectBinding(params.storeDir, params.projectId, {
+    userId: params.userId,
+    canonicalWorkspace: params.canonicalWorkspace
+  });
+  return { reused: false };
+}
+
+async function ensureLocalTaskReadyForWorker(
+  storeDir: string,
+  userId: string,
+  projectId: string,
+  canonicalWorkspace: string,
   task: Record<string, unknown>,
   localTaskId: string,
   env: Record<string, string | undefined>
 ): Promise<void> {
-  await registerAuthorizedProject(
-    {
-      project_id: projectId,
-      project_name: `Project ${projectId}`,
-      project_description: String(task.title ?? 'DevBridge Project'),
-      requirements: [String(task.instructions ?? 'Implement and test task')],
-      approved_workspace_ref: `phase2/test-workspace/${projectId.replace(/[^a-zA-Z0-9_-]/g, '_')}/`
-    },
+  await ensureLocalProjectRegistration({
+    storeDir,
+    userId,
+    projectId,
+    canonicalWorkspace,
+    projectName: `Project ${projectId}`,
+    projectDescription: String(task.title ?? 'DevBridge Project'),
+    requirements: [String(task.instructions ?? 'Implement and test task')],
     env
-  );
+  });
 
   mutateCommStore('chatgpt', env, (snapshot, markDirty) => {
     const existing = snapshot.tasks.find(
@@ -459,48 +574,58 @@ async function runAntigravityCliStep(params: {
 }
 
 export function createRealEngineAdapters(options: RealEngineAdapterOptions): EngineAdapters {
-  const codexExe = options.codexExecutable ?? resolveCodexExecutable();
-  const agyExe = options.executeWorkspaceStep
-    ? ''
-    : resolveAntigravityExecutable(options.antigravityExecutable);
   const mcpServerName = options.mcpServerName ?? 'devbridge_chatgpt';
   const timeoutMs = Math.min(180_000, Math.max(10_000, options.timeoutMs ?? 90_000));
   const workerTimeoutMs = Math.min(300_000, Math.max(10_000, options.workerTimeoutMs ?? 120_000));
   const env = { ...process.env, DEVBRIDGE_STORE_DIR: options.storeDir };
   const logger = createStderrLogger('devbridge-real-adapters');
 
-  const planner = new CodexPlannerRunner({
-    codexExecutable: codexExe,
-    mcpServerName,
-    storeDirOverride: options.storeDir,
-    dedupStatePath: path.join(options.storeDir, 'planner-dedup.json'),
-    timeoutMs,
-    logger
-  });
-
-  const reviewer = new CodexReviewRunner({
-    codexExecutable: codexExe,
-    mcpServerName,
-    storeDirOverride: options.storeDir,
-    dedupStatePath: path.join(options.storeDir, 'review-dedup.json'),
-    timeoutMs,
-    logger
-  });
+  let cachedPlanner: CodexPlannerRunner | null = null;
+  let cachedReviewer: CodexReviewRunner | null = null;
+  const getPlanner = () => {
+    if (!cachedPlanner) {
+      const codexExe = options.codexExecutable ?? resolveCodexExecutable();
+      cachedPlanner = new CodexPlannerRunner({
+        codexExecutable: codexExe,
+        mcpServerName,
+        storeDirOverride: options.storeDir,
+        dedupStatePath: path.join(options.storeDir, 'planner-dedup.json'),
+        timeoutMs,
+        logger
+      });
+    }
+    return cachedPlanner;
+  };
+  const getReviewer = () => {
+    if (!cachedReviewer) {
+      const codexExe = options.codexExecutable ?? resolveCodexExecutable();
+      cachedReviewer = new CodexReviewRunner({
+        codexExecutable: codexExe,
+        mcpServerName,
+        storeDirOverride: options.storeDir,
+        dedupStatePath: path.join(options.storeDir, 'review-dedup.json'),
+        timeoutMs,
+        logger
+      });
+    }
+    return cachedReviewer;
+  };
 
   return {
-    async runPlanner({ projectId, goalSummary, workspacePath }): Promise<PlannerOutput> {
-      await registerAuthorizedProject(
-        {
-          project_id: projectId,
-          project_name: `Project ${projectId}`,
-          project_description: goalSummary,
-          requirements: [goalSummary],
-          approved_workspace_ref: `phase2/test-workspace/${projectId.replace(/[^a-zA-Z0-9_-]/g, '_')}/`
-        },
+    async runPlanner({ userId, projectId, goalSummary, workspacePath }): Promise<PlannerOutput> {
+      const canonicalWorkspace = validateAndAuthorizeWorkspacePath(workspacePath, options.workspaceGuard);
+      await ensureLocalProjectRegistration({
+        storeDir: options.storeDir,
+        userId,
+        projectId,
+        canonicalWorkspace,
+        projectName: `Project ${projectId}`,
+        projectDescription: goalSummary,
+        requirements: [goalSummary],
         env
-      );
+      });
 
-      const res = await planner.handlePlanningEvent({
+      const res = await getPlanner().handlePlanningEvent({
         request_id: `req_${Date.now()}`,
         project_id: projectId,
         goal_summary: goalSummary
@@ -538,6 +663,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
     },
 
     async runWorker({
+      userId,
       projectId,
       task,
       workspacePath,
@@ -554,7 +680,15 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       }
       const canonicalWorkspace = validateAndAuthorizeWorkspacePath(workspacePath, options.workspaceGuard);
       const localTaskId = String(task.task_key ?? task.id);
-      await ensureLocalTaskReadyForWorker(projectId, canonicalWorkspace, task, localTaskId, env);
+      await ensureLocalTaskReadyForWorker(
+        options.storeDir,
+        userId,
+        projectId,
+        canonicalWorkspace,
+        task,
+        localTaskId,
+        env
+      );
 
       const transport = new StdioClientTransport({
         command: process.execPath,
@@ -628,7 +762,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           workRes = options.executeWorkspaceStep
             ? await options.executeWorkspaceStep({ workspacePath: canonicalWorkspace, task, attemptNumber })
             : await runAntigravityCliStep({
-                agyExe,
+                agyExe: resolveAntigravityExecutable(options.antigravityExecutable),
                 projectId,
                 taskId: String(task.id ?? localTaskId),
                 workspacePath: canonicalWorkspace,
@@ -732,7 +866,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       const attemptNum = Number(task.attempt_number ?? 1);
 
       const nowIso = new Date().toISOString();
-      const res = await reviewer.handleNotification({
+      const res = await getReviewer().handleNotification({
         notification_id: `notif-${localTaskId}-${attemptNum}`,
         notification_type: 'TASK_WAITING_FOR_REVIEW',
         target_role: 'chatgpt',

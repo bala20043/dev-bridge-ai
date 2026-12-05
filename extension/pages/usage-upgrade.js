@@ -5,16 +5,20 @@
   DevBridge.Pages = DevBridge.Pages || {};
 
   DevBridge.Pages.Usage = function renderUsage(navigate) {
-    const { el, banner, progressBar, formatNumber, formatDate, toast } = DevBridge.UI;
+    const { el, banner, staleBanner, progressBar, formatNumber, formatDate, toast } = DevBridge.UI;
     const s = DevBridge.State.get();
+    const signedIn = Boolean(s.auth && s.auth.status === 'signed_in');
     const planCfg = DevBridge.Config.PLANS[s.plan] || DevBridge.Config.PLANS.free;
     const summary = DevBridge.TokenService.getSummary();
 
     const byProject = {};
     const byOperation = {};
     for (const entry of s.tokenHistory) {
-      byProject[entry.projectName] = (byProject[entry.projectName] || 0) + entry.tokensUsed;
-      byOperation[entry.operation] = (byOperation[entry.operation] || 0) + entry.tokensUsed;
+      const pName = entry.projectName || 'Account Wallet';
+      const opName = entry.operation || entry.source || 'Coordination';
+      const usedVal = Number(entry.tokensUsed || 0);
+      byProject[pName] = (byProject[pName] || 0) + usedVal;
+      byOperation[opName] = (byOperation[opName] || 0) + usedVal;
     }
 
     const warningBanner = summary.isExhausted
@@ -47,10 +51,11 @@
 
       banner(
         'info',
-        'About DevBridge Tokens (Configurable Demo Model)',
-        'DevBridge tokens track platform coordination steps only. They are separate from your ChatGPT and Google Antigravity usage, and DevBridge does not claim to measure exact external ChatGPT conversation tokens.'
+        signedIn ? 'About DevBridge Credits' : 'About DevBridge Tokens (Configurable Demo Model)',
+        'DevBridge credits track platform coordination, planning, execution, and review stages. They are separate from your external ChatGPT and Google Antigravity subscriptions.'
       ),
 
+      staleBanner(s.syncStatus),
       warningBanner,
 
       el('section', { className: 'grid grid-4' }, [
@@ -159,7 +164,7 @@
       ]),
 
       el('section', { className: 'card stack-sm' }, [
-        el('h2', { className: 'card-title', text: 'Token Usage History (Demo Log)' }),
+        el('h2', { className: 'card-title', text: signedIn ? 'Credit Usage History' : 'Token Usage History (Demo Log)' }),
         s.tokenHistory.length
           ? el('div', { className: 'table-wrap' }, [
               el('table', { className: 'table' }, [
@@ -168,7 +173,7 @@
                     el('th', { text: 'Date & Time' }),
                     el('th', { text: 'Project' }),
                     el('th', { text: 'Operation' }),
-                    el('th', { text: 'Tokens Used' })
+                    el('th', { text: 'Credits / Tokens' })
                   ])
                 ]),
                 el(
@@ -176,10 +181,10 @@
                   {},
                   s.tokenHistory.map((item) =>
                     el('tr', {}, [
-                      el('td', { text: formatDate(item.timestamp) }),
-                      el('td', { text: item.projectName }),
-                      el('td', { text: item.operation }),
-                      el('td', { className: 'mono', text: formatNumber(item.tokensUsed) })
+                      el('td', { text: formatDate(item.timestamp || item.createdAt) }),
+                      el('td', { text: item.projectName || 'Account Wallet' }),
+                      el('td', { text: item.operation || item.source || 'Coordination' }),
+                      el('td', { className: 'mono', text: formatNumber(item.tokensUsed || 0) })
                     ])
                   )
                 )

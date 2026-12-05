@@ -240,6 +240,7 @@ try {
 
   // 4. Explicit retry -> token budget cap pauses before reviewer if cycle token budget exceeded
   transitionLog.length = 0;
+  db.project.status = 'RUNNING';
   db.tasks[0].status = 'READY';
   db.tasks[0].attempt_number = 0;
   const progressEvents = [];

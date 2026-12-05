@@ -9,6 +9,7 @@
 
   let state = DevBridge.DemoData.createEmptyState();
   const listeners = new Set();
+  let authGeneration = 0;
 
   function notify() {
     for (const listener of listeners) {
@@ -39,14 +40,25 @@
       return state;
     },
 
+    getAuthGeneration() {
+      return authGeneration;
+    },
+
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
 
     async update(mutator) {
+      const prevUid = state && state.auth && state.auth.user ? state.auth.user.id : state && state.auth ? state.auth.userId : null;
+      const prevStatus = state && state.auth ? state.auth.status : null;
       const next = deepClone(state);
       mutator(next);
+      const nextUid = next && next.auth && next.auth.user ? next.auth.user.id : next && next.auth ? next.auth.userId : null;
+      const nextStatus = next && next.auth ? next.auth.status : null;
+      if (prevUid !== nextUid || prevStatus !== nextStatus) {
+        authGeneration += 1;
+      }
       state = next;
       await persist();
       notify();
@@ -54,6 +66,7 @@
     },
 
     async resetForAuthBoundary(nextAuth) {
+      authGeneration += 1;
       const fresh = DevBridge.DemoData.createEmptyState();
       fresh.auth = nextAuth || {
         status: 'signed_out',

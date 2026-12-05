@@ -21,6 +21,7 @@ import {
   DEFAULT_SUPABASE_URL
 } from '../storage/supabase-store-sync.js';
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
+import { computeAuthoritativeElapsedSeconds } from './elapsed-time.js';
 import {
   EngineOrchestrator,
   type EngineAdapters,
@@ -906,14 +907,30 @@ export class LocalBridgeServer {
         const currentProj = projRows[0];
         const currentStatus = String(currentProj.status ?? 'ACTIVE');
         const targetMinutes = Number(currentProj.target_duration_minutes ?? 0);
-        const baseElapsed = Number(currentProj.elapsed_seconds ?? 0);
-        const lastStartedAt = currentProj.last_started_at ? Date.parse(String(currentProj.last_started_at)) : NaN;
-        const deltaSeconds =
-          currentStatus === 'RUNNING' && Number.isFinite(lastStartedAt)
-            ? Math.max(0, Math.floor((Date.now() - lastStartedAt) / 1000))
-            : 0;
-        const effectiveElapsed = baseElapsed + deltaSeconds;
+        const effectiveElapsed = computeAuthoritativeElapsedSeconds(currentProj);
         const budgetExceeded = targetMinutes > 0 && effectiveElapsed >= targetMinutes * 60;
+
+        const key = `${verified.userId}:${projectId}`;
+        if (
+          (action === 'start' || action === 'resume') &&
+          currentStatus === 'RUNNING' &&
+          !budgetExceeded &&
+          (this.activeProcesses.has(key) || this.orchestrator.isCycleActive(verified.userId, projectId))
+        ) {
+          this.writeJson(
+            res,
+            200,
+            {
+              ok: true,
+              alreadyRunning: true,
+              project: currentProj,
+              budgetExceeded: false,
+              terminatedProcesses: 0
+            },
+            origin
+          );
+          return;
+        }
 
         let nextStatus = currentStatus;
         if (action === 'pause' || budgetExceeded) {
@@ -921,6 +938,12 @@ export class LocalBridgeServer {
         } else if (action === 'start' || action === 'resume') {
           nextStatus = 'RUNNING';
         }
+
+        // Let the database trigger accumulate delta when leaving RUNNING so elapsed_seconds is never double-counted.
+        const patchBody: Record<string, unknown> =
+          currentStatus === 'RUNNING'
+            ? { status: nextStatus }
+            : { status: nextStatus, elapsed_seconds: effectiveElapsed };
 
         const patchRes = await this.fetchFn(
           `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(verified.userId)}&version=eq.${Number(currentProj.version ?? 1)}`,
@@ -932,10 +955,7 @@ export class LocalBridgeServer {
               'Content-Type': 'application/json',
               Prefer: 'return=representation'
             },
-            body: JSON.stringify({
-              status: nextStatus,
-              elapsed_seconds: effectiveElapsed
-            })
+            body: JSON.stringify(patchBody)
           }
         );
         const updatedRows = (await patchRes.json().catch(() => [])) as Record<string, unknown>[];
@@ -1147,6 +1167,25 @@ export class LocalBridgeServer {
             'ENGINE_ADAPTERS_NOT_CONFIGURED',
             'No AI execution adapters configured on local bridge.'
           );
+        }
+        if (this.orchestrator.isCycleActive(verified.userId, projectId)) {
+          this.writeJson(
+            res,
+            200,
+            {
+              ok: true,
+              alreadyRunning: true,
+              idle: true,
+              aiCalls: 0,
+              plannedTasks: 0,
+              executedTasks: 0,
+              reviewedTasks: 0,
+              completedProject: false,
+              blockedTasks: []
+            },
+            origin
+          );
+          return;
         }
         const rawBearer = String(req.headers.authorization ?? '').trim();
         const accessToken = rawBearer.slice(7).trim();

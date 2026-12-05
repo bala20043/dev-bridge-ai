@@ -114,6 +114,17 @@
     ]);
   }
 
+  function staleBanner(syncStatus) {
+    if (!syncStatus || !syncStatus.stale) return null;
+    const when = syncStatus.lastSuccessAt ? ` Last synced ${formatDate(syncStatus.lastSuccessAt)}.` : '';
+    const err = syncStatus.lastError ? ` Reason: ${syncStatus.lastError}.` : '';
+    return banner(
+      'warning',
+      'Showing Cached Data (Refresh Failed)',
+      `Could not refresh latest cloud state; displaying last known saved records.${when}${err}`
+    );
+  }
+
   function emptyState(title, description, actionNodes) {
     return el('div', { className: 'empty-state' }, [
       el('img', {
@@ -316,6 +327,7 @@
     statusBadge,
     progressBar,
     banner,
+    staleBanner,
     emptyState,
     formatNumber,
     formatDate,

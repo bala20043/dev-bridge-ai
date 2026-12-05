@@ -19,18 +19,42 @@
         return 'Ready';
       case 'CLAIMED':
       case 'IN_PROGRESS':
+        return 'Running';
       case 'TESTING':
-        return 'In Progress';
+        return 'Testing';
       case 'WAITING_FOR_REVIEW':
         return 'Waiting for Review';
       case 'COMPLETED':
         return 'Completed';
-      case 'FAILED':
       case 'BLOCKED':
+        return 'Blocked';
+      case 'FAILED':
         return 'Failed';
+      case 'CANCELLED':
+        return 'Cancelled';
       default:
         return 'Ready';
     }
+  }
+
+  function deriveProjectStageIndex(dbStatus, pPlans, pTasks, pReports, pReviews) {
+    const allCompleted = pTasks.length > 0 && pTasks.every((t) => t.dbStatus === 'COMPLETED');
+    if (String(dbStatus || '').toUpperCase() === 'COMPLETED' || allCompleted) {
+      return 5;
+    }
+    if (pTasks.some((t) => t.dbStatus === 'WAITING_FOR_REVIEW') || pReviews.length > 0) {
+      return 4;
+    }
+    if (pTasks.some((t) => t.dbStatus === 'TESTING') || pReports.length > 0) {
+      return 3;
+    }
+    if (pTasks.some((t) => ['CLAIMED', 'IN_PROGRESS', 'FAILED', 'BLOCKED'].includes(t.dbStatus))) {
+      return 2;
+    }
+    if (pTasks.length > 0 || pPlans.length > 0) {
+      return 1;
+    }
+    return 0;
   }
 
   function parseTargetDurationMinutes(label) {
@@ -118,62 +142,142 @@
       if (!isSignedIn()) {
         return { ok: false, code: 'NOT_SIGNED_IN' };
       }
+      const myGen =
+        DevBridge.State && typeof DevBridge.State.getAuthGeneration === 'function'
+          ? DevBridge.State.getAuthGeneration()
+          : 0;
+      const preAuth = DevBridge.State.get().auth;
+      const expectedUid = preAuth && ((preAuth.user && preAuth.user.id) || preAuth.userId);
       const session = await DevBridge.AuthService.ensureValidSession();
       if (!session.ok) {
         return { ok: false, code: session.code || 'SESSION_EXPIRED' };
       }
+      const activeUid = session.userId || expectedUid;
+      const nowIso = new Date().toISOString();
+      const isSameAccountSession = () => {
+        const cur = DevBridge.State.get();
+        const curGen =
+          DevBridge.State && typeof DevBridge.State.getAuthGeneration === 'function'
+            ? DevBridge.State.getAuthGeneration()
+            : myGen;
+        const curUid = cur && cur.auth && ((cur.auth.user && cur.auth.user.id) || cur.auth.userId);
+        return cur && cur.auth && cur.auth.status === 'signed_in' && curUid === activeUid && curGen === myGen;
+      };
+      const markStale = async (message) => {
+        if (!isSameAccountSession()) return;
+        await DevBridge.State.update((draft) => {
+          const prevSuccess = draft.syncStatus && draft.syncStatus.lastSuccessAt ? draft.syncStatus.lastSuccessAt : null;
+          draft.syncStatus = {
+            stale: true,
+            lastError: message || 'Cloud refresh failed',
+            lastAttemptAt: nowIso,
+            lastSuccessAt: prevSuccess
+          };
+        });
+      };
+
       const uid = encodeURIComponent(session.userId);
-      const [projRes, taskRes, repRes, eventRes, apRes] = await Promise.all([
-        supabaseRequest(`/rest/v1/projects?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
-        supabaseRequest(`/rest/v1/tasks?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
-        supabaseRequest(`/rest/v1/reports?owner_id=eq.${uid}&order=submitted_at.desc`, session.accessToken),
-        supabaseRequest(`/rest/v1/communication_events?owner_id=eq.${uid}&order=created_at.desc&limit=50`, session.accessToken),
-        supabaseRequest(`/rest/v1/approval_requests?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken)
-      ]);
+      let projRes, taskRes, repRes, revRes, planRes, eventRes, apRes, ledgerRes;
+      try {
+        [projRes, taskRes, repRes, revRes, planRes, eventRes, apRes, ledgerRes] = await Promise.all([
+          supabaseRequest(`/rest/v1/projects?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
+          supabaseRequest(`/rest/v1/tasks?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
+          supabaseRequest(`/rest/v1/reports?owner_id=eq.${uid}&order=submitted_at.desc`, session.accessToken),
+          supabaseRequest(`/rest/v1/reviews?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
+          supabaseRequest(`/rest/v1/plans?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
+          supabaseRequest(`/rest/v1/communication_events?owner_id=eq.${uid}&order=created_at.desc&limit=50`, session.accessToken),
+          supabaseRequest(`/rest/v1/approval_requests?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
+          supabaseRequest(`/rest/v1/token_ledger?user_id=eq.${uid}&select=project_id,delta_tokens`, session.accessToken)
+        ]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Network error refreshing Supabase state';
+        await markStale(msg);
+        return { ok: false, stale: true, code: 'PROJECT_SYNC_FAILED', message: msg };
+      }
+
+      if (!isSameAccountSession()) {
+        return { ok: false, code: 'STALE_ACCOUNT_RESPONSE' };
+      }
 
       if (!projRes.ok || !Array.isArray(projRes.data)) {
-        return { ok: false, code: 'PROJECT_SYNC_FAILED' };
+        const msg = (projRes.data && projRes.data.message) || 'Could not load projects from Supabase.';
+        await markStale(msg);
+        return { ok: false, stale: true, code: 'PROJECT_SYNC_FAILED', message: msg };
       }
 
       const rawTasks = Array.isArray(taskRes.data) ? taskRes.data : [];
       const rawReports = Array.isArray(repRes.data) ? repRes.data : [];
+      const rawReviews = Array.isArray(revRes.data) ? revRes.data : [];
+      const rawPlans = Array.isArray(planRes.data) ? planRes.data : [];
       const rawEvents = Array.isArray(eventRes.data) ? eventRes.data : [];
       const rawApprovals = Array.isArray(apRes.data) ? apRes.data : [];
+      const rawLedger = Array.isArray(ledgerRes.data) ? ledgerRes.data : [];
 
-      const uiTasks = rawTasks.map((t) => ({
-        id: t.id,
-        taskKey: t.task_key,
-        projectId: t.project_id,
-        title: t.title,
-        description: t.instructions || '',
-        status: mapDbTaskStatusToUi(t.status),
-        dbStatus: t.status,
-        version: Number(t.version || 1),
-        priority: t.priority || 'MEDIUM',
-        assignedAi: t.assigned_role === 'antigravity' ? 'Google Antigravity' : 'ChatGPT',
-        attemptNumber: Number(t.attempt_number || 0),
-        createdAt: t.created_at,
-        updatedAt: t.updated_at
-      }));
+      const creditsByProject = {};
+      for (const row of rawLedger) {
+        if (!row || !row.project_id) continue;
+        const delta = Number(row.delta_tokens || 0);
+        if (delta < 0) {
+          creditsByProject[row.project_id] = (creditsByProject[row.project_id] || 0) + Math.abs(delta);
+        }
+      }
 
-      const uiReports = rawReports.map((r) => ({
-        id: r.id,
-        reportKey: r.report_key,
-        projectId: r.project_id,
-        taskId: r.task_id,
-        attemptNumber: Number(r.attempt_number || 1),
-        summary: r.implementation_summary || '',
-        modifiedFiles: Array.isArray(r.modified_files) ? r.modified_files : [],
-        commandsExecuted: Array.isArray(r.commands_executed) ? r.commands_executed : [],
-        testResults: r.test_results || '',
-        passedTests: Number(r.passed_tests || 0),
-        failedTests: Number(r.failed_tests || 0),
-        completionStatus: r.completion_status,
-        submittedAt: r.submitted_at
-      }));
+      const uiReports = rawReports.map((r) => {
+        const matchedTask = rawTasks.find((t) => t.id === r.task_id);
+        return {
+          id: r.id,
+          reportKey: r.report_key,
+          projectId: r.project_id,
+          taskId: r.task_id,
+          title: matchedTask ? `${matchedTask.title} (Attempt ${Number(r.attempt_number || 1)})` : `Execution Report ${r.report_key || r.id}`,
+          attemptNumber: Number(r.attempt_number || 1),
+          summary: r.implementation_summary || 'Implementation report recorded.',
+          modifiedFiles: Array.isArray(r.modified_files) ? r.modified_files : [],
+          commandsExecuted: Array.isArray(r.commands_executed) ? r.commands_executed : [],
+          testResults: r.test_results || '',
+          testEvidence: r.test_results || 'Not reported yet',
+          passedTests: Number(r.passed_tests || 0),
+          failedTests: Number(r.failed_tests || 0),
+          completionStatus: r.completion_status,
+          knownIssues: [],
+          nextSteps: [],
+          submittedAt: r.submitted_at,
+          createdAt: r.submitted_at
+        };
+      });
+
+      const uiTasks = rawTasks.map((t) => {
+        const latestRep = uiReports.find((r) => r.taskId === t.id) || null;
+        const latestRev = rawReviews.find((rv) => rv.task_id === t.id) || null;
+        const testSummary = latestRep
+          ? `${latestRep.passedTests} passed, ${latestRep.failedTests} failed${latestRep.testResults ? ` — ${latestRep.testResults}` : ''}`
+          : 'Not reported yet';
+        return {
+          id: t.id,
+          taskKey: t.task_key,
+          projectId: t.project_id,
+          title: t.title,
+          description: t.instructions || '',
+          status: mapDbTaskStatusToUi(t.status),
+          dbStatus: t.status,
+          version: Number(t.version || 1),
+          priority: t.priority || 'MEDIUM',
+          assignedAi: t.assigned_role === 'antigravity' ? 'Google Antigravity' : 'ChatGPT',
+          attemptNumber: Number(t.attempt_number || 0),
+          testResult: testSummary,
+          reviewDecision: latestRev ? latestRev.review_decision : null,
+          reviewSummary: latestRev ? latestRev.review_summary : null,
+          completedAt: t.status === 'COMPLETED' ? t.updated_at : null,
+          createdAt: t.created_at,
+          updatedAt: t.updated_at
+        };
+      });
 
       const uiProjects = projRes.data.map((p) => {
         const pTasks = uiTasks.filter((t) => t.projectId === p.id);
+        const pReports = uiReports.filter((r) => r.projectId === p.id);
+        const pReviews = rawReviews.filter((rv) => rv.project_id === p.id);
+        const pPlans = rawPlans.filter((pl) => pl.project_id === p.id);
         const completed = pTasks.filter((t) => t.status === 'Completed').length;
         const progress = pTasks.length ? Math.round((completed / pTasks.length) * 100) : 0;
         const reqList = Array.isArray(p.requirements) ? p.requirements : [];
@@ -201,8 +305,8 @@
           elapsedSeconds: effectiveSeconds,
           lastStartedAt: p.last_started_at || null,
           budgetExceededAt: p.budget_exceeded_at || null,
-          tokensUsed: 0,
-          currentStageIndex: 0,
+          tokensUsed: Number(creditsByProject[p.id] || 0),
+          currentStageIndex: deriveProjectStageIndex(p.status, pPlans, pTasks, pReports, pReviews),
           createdAt: p.created_at,
           updatedAt: p.updated_at,
           archived: p.status === 'ARCHIVED'
@@ -250,12 +354,22 @@
         };
       });
 
+      if (!isSameAccountSession()) {
+        return { ok: false, code: 'STALE_ACCOUNT_RESPONSE' };
+      }
+
       await DevBridge.State.update((draft) => {
         draft.projects = uiProjects;
         draft.tasks = uiTasks;
         draft.reports = uiReports;
         draft.activities = uiActivities;
         draft.approvals = uiApprovals;
+        draft.syncStatus = {
+          stale: false,
+          lastError: null,
+          lastAttemptAt: nowIso,
+          lastSuccessAt: nowIso
+        };
         if (!draft.activeProjectId || !uiProjects.some((p) => p.id === draft.activeProjectId)) {
           draft.activeProjectId = uiProjects[0] ? uiProjects[0].id : null;
         }
@@ -607,7 +721,12 @@
           };
         }
         await this.syncFromSupabase();
-        return { ok: true, project: data.project, budgetExceeded: Boolean(data.budgetExceeded) };
+        return {
+          ok: true,
+          project: data.project,
+          budgetExceeded: Boolean(data.budgetExceeded),
+          alreadyRunning: Boolean(data.alreadyRunning)
+        };
       }
 
       if (action === 'pause') {
@@ -742,32 +861,41 @@
         details.targetDuration === 'Custom duration'
           ? `${details.customDuration} minutes (Custom target)`
           : details.targetDuration || 'Let AI recommend';
+      const targetMinutes = parseTargetDurationMinutes(durationLabel);
 
       if (isSignedIn()) {
         const session = await DevBridge.AuthService.ensureValidSession();
-        if (session.ok) {
-          const reqs = String(details.features || '')
-            .split(/[\n,;]+/)
-            .map((item) => item.trim())
-            .filter(Boolean);
-          const patchRes = await supabaseRequest(
-            `/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
-            session.accessToken,
-            {
-              method: 'PATCH',
-              prefer: 'return=representation',
-              body: {
-                name: details.name.trim(),
-                description: details.description.trim(),
-                requirements: reqs,
-                approved_workspace_ref: details.folderRef.trim()
-              }
-            }
-          );
-          if (!patchRes.ok) {
-            return { ok: false, message: (patchRes.data && patchRes.data.message) || 'Update failed.' };
-          }
+        if (!session.ok) {
+          return { ok: false, message: session.message || 'Please sign in again before saving changes.' };
         }
+        const reqs = String(details.features || '')
+          .split(/[\n,;]+/)
+          .map((item) => item.trim())
+          .filter(Boolean);
+        const patchRes = await supabaseRequest(
+          `/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
+          session.accessToken,
+          {
+            method: 'PATCH',
+            prefer: 'return=representation',
+            body: {
+              name: details.name.trim(),
+              description: details.description.trim(),
+              requirements: reqs,
+              approved_workspace_ref: details.folderRef.trim(),
+              target_duration_minutes: targetMinutes
+            }
+          }
+        );
+        if (!patchRes.ok || !Array.isArray(patchRes.data) || patchRes.data.length === 0) {
+          return {
+            ok: false,
+            message: (patchRes.data && patchRes.data.message) || 'Could not save project changes to Supabase.'
+          };
+        }
+        await this.syncFromSupabase();
+        const refreshed = DevBridge.State.get().projects.find((p) => p.id === projectId) || null;
+        return { ok: true, project: refreshed };
       }
 
       let updatedProject = null;
@@ -781,6 +909,7 @@
         prj.projectType = details.projectType;
         prj.languages = (details.languages || '').trim() || 'Not specified (AI may suggest)';
         prj.targetDuration = durationLabel;
+        prj.targetDurationMinutes = targetMinutes;
         prj.instructions = (details.instructions || '').trim() || 'None provided';
         prj.updatedAt = now;
         updatedProject = prj;

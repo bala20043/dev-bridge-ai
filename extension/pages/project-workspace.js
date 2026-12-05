@@ -6,6 +6,7 @@
 
   let lastErrorByProject = {};
   let liveProgressByProject = {};
+  let startingByProject = {};
   let pollTimer = null;
 
   function ensurePollForRunning(project) {
@@ -41,7 +42,7 @@
   }
 
   DevBridge.Pages.ProjectWorkspace = function renderProjectWorkspace(navigate) {
-    const { el, banner, statusBadge, progressBar, formatNumber, formatDate, emptyState, toast } =
+    const { el, banner, staleBanner, statusBadge, progressBar, formatNumber, formatDate, emptyState, toast } =
       DevBridge.UI;
     const s = DevBridge.State.get();
     const project = s.projects.find((p) => p.id === s.activeProjectId) || s.projects[0] || null;
@@ -70,9 +71,11 @@
       : project.completedTasks;
     const totalCount = projectTasks.length || project.totalTasks;
     const remainingCount = Math.max(0, totalCount - completedCount);
-    const failedTasks = projectTasks.filter((t) => t.status === 'Failed');
+    const failedTasks = projectTasks.filter((t) => t.status === 'Failed' || t.status === 'Blocked');
     const currentTask =
-      projectTasks.find((t) => ['In Progress', 'Testing', 'Waiting for Approval', 'Failed'].includes(t.status)) ||
+      projectTasks.find((t) =>
+        ['Running', 'In Progress', 'Testing', 'Waiting for Review', 'Waiting for Approval', 'Blocked', 'Failed'].includes(t.status)
+      ) ||
       projectTasks.find((t) => t.status !== 'Completed') ||
       null;
     const projectApprovals = s.approvals.filter((a) => a.projectId === project.id && a.status === 'Pending');
@@ -106,56 +109,76 @@
           return;
         }
         if (action === 'start' || action === 'resume') {
-          let pairing =
-            DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getActivePairing === 'function'
-              ? DevBridge.ConnectionService.getActivePairing()
-              : null;
-          if (!pairing || pairing.userId !== (s.auth.user && s.auth.user.id)) {
-            const pairRes = await DevBridge.ConnectionService.testConnection('antigravity');
-            if (!pairRes.ok && !pairRes.pairedLocalBridge) {
-              lastErrorByProject[project.id] = pairRes.message || 'Local bridge is offline on 127.0.0.1:43117.';
+          if (startingByProject[project.id]) {
+            toast('Start/Resume already in progress...');
+            return;
+          }
+          startingByProject[project.id] = true;
+          try {
+            let pairing =
+              DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getActivePairing === 'function'
+                ? DevBridge.ConnectionService.getActivePairing()
+                : null;
+            if (!pairing || pairing.userId !== (s.auth.user && s.auth.user.id)) {
+              const pairRes = await DevBridge.ConnectionService.testConnection('antigravity');
+              if (!pairRes.ok && !pairRes.pairedLocalBridge) {
+                lastErrorByProject[project.id] = pairRes.message || 'Local bridge is offline on 127.0.0.1:43117.';
+                toast(lastErrorByProject[project.id]);
+                DevBridge.Router.rerender();
+                return;
+              }
+            }
+
+            const wsRes = await DevBridge.ConnectionService.authorizeWorkspace(project.id, project.folderRef, true);
+            if (!wsRes.ok) {
+              lastErrorByProject[project.id] = wsRes.message || `Workspace folder error: ${project.folderRef}`;
               toast(lastErrorByProject[project.id]);
               DevBridge.Router.rerender();
               return;
             }
-          }
 
-          const wsRes = await DevBridge.ConnectionService.authorizeWorkspace(project.id, project.folderRef, true);
-          if (!wsRes.ok) {
-            lastErrorByProject[project.id] = wsRes.message || `Workspace folder error: ${project.folderRef}`;
-            toast(lastErrorByProject[project.id]);
-            DevBridge.Router.rerender();
-            return;
-          }
-
-          const res = await DevBridge.ProjectService.controlLifecycle(project.id, action);
-          if (!res.ok) {
-            lastErrorByProject[project.id] = res.message || `Could not ${action} project.`;
-            toast(lastErrorByProject[project.id]);
-            DevBridge.Router.rerender();
-            return;
-          }
-          if (res.budgetExceeded) {
-            toast('Time budget reached — project auto-paused.');
-            return;
-          }
-          toast('Started AI orchestration (Codex planning + Antigravity execution)...');
-          void DevBridge.ProjectService.runOrchestrationCycle(project.id)
-            .then((orchRes) => {
-              if (orchRes && orchRes.ok === false) {
-                lastErrorByProject[project.id] = orchRes.message || orchRes.pausedReason || 'Orchestration stopped.';
-                toast(lastErrorByProject[project.id]);
-                DevBridge.Router.rerender();
-              } else if (orchRes && orchRes.completedProject) {
-                toast('Project completed (100%)!');
-              }
-            })
-            .catch((err) => {
-              lastErrorByProject[project.id] = err instanceof Error ? err.message : String(err);
+            const res = await DevBridge.ProjectService.controlLifecycle(project.id, action);
+            if (!res.ok) {
+              lastErrorByProject[project.id] = res.message || `Could not ${action} project.`;
               toast(lastErrorByProject[project.id]);
               DevBridge.Router.rerender();
-            });
-          return;
+              return;
+            }
+            if (res.alreadyRunning) {
+              toast('AI worker is already running for this project.');
+              return;
+            }
+            if (res.budgetExceeded) {
+              toast('Time budget reached — project auto-paused.');
+              return;
+            }
+            toast('Started AI orchestration (Codex planning + Antigravity execution)...');
+            void DevBridge.ProjectService.runOrchestrationCycle(project.id)
+              .then(async (orchRes) => {
+                if (orchRes && orchRes.alreadyRunning) {
+                  toast('AI worker is already running for this project.');
+                  return;
+                }
+                if (orchRes && orchRes.ok === false) {
+                  lastErrorByProject[project.id] = orchRes.message || orchRes.pausedReason || 'Orchestration stopped.';
+                  await DevBridge.ProjectService.syncFromSupabase().catch(() => {});
+                  toast(lastErrorByProject[project.id]);
+                  DevBridge.Router.rerender();
+                } else if (orchRes && orchRes.completedProject) {
+                  await DevBridge.ProjectService.syncFromSupabase().catch(() => {});
+                  toast('Project completed (100%)!');
+                }
+              })
+              .catch(async (err) => {
+                lastErrorByProject[project.id] = err instanceof Error ? err.message : String(err);
+                await DevBridge.ProjectService.syncFromSupabase().catch(() => {});
+                toast(lastErrorByProject[project.id]);
+                DevBridge.Router.rerender();
+              });
+            return;
+          } finally {
+            delete startingByProject[project.id];
+          }
         }
       }
       await DevBridge.ProjectService.updateProjectStatus(project.id, fallbackStatus, note);
@@ -357,7 +380,12 @@
                 statusBadge(currentTask.status)
               ]),
               el('p', { className: 'text-muted text-small', text: currentTask.description }),
-              el('div', { className: 'text-small text-muted', text: `Assigned AI: ${currentTask.assignedAi} · Priority: ${currentTask.priority}` })
+              el('div', { className: 'text-small text-muted', text: `Assigned AI: ${currentTask.assignedAi} · Priority: ${currentTask.priority}` }),
+              el('div', { className: 'text-small text-muted', text: `Test Results: ${currentTask.testResult || 'Not reported yet'}` }),
+              el('div', {
+                className: 'text-small text-muted',
+                text: `Review: ${currentTask.reviewDecision ? `${currentTask.reviewDecision}${currentTask.reviewSummary ? ` — ${currentTask.reviewSummary}` : ''}` : 'Not reviewed yet'}`
+              })
             ])
           : el('p', {
               className: 'text-muted',
@@ -405,6 +433,7 @@
 
     return el('div', { className: 'stack' }, [
       header,
+      staleBanner(s.syncStatus),
       phaseNotice,
       kpis,
       controlsBar,

@@ -40,7 +40,16 @@
         ]),
         el('div', { className: 'meta-item' }, [
           el('div', { className: 'meta-label', text: 'Test Results' }),
-          el('div', { className: 'meta-value', text: task.testResult || 'Not run yet' })
+          el('div', { className: 'meta-value', text: task.testResult || 'Not reported yet' })
+        ]),
+        el('div', { className: 'meta-item' }, [
+          el('div', { className: 'meta-label', text: 'Review Result' }),
+          el('div', {
+            className: 'meta-value',
+            text: task.reviewDecision
+              ? `${task.reviewDecision}${task.reviewSummary ? ` — ${task.reviewSummary}` : ''}`
+              : 'Not reviewed yet'
+          })
         ]),
         el('div', { className: 'form-field mt-4' }, [
           el('label', { className: 'form-label', for: 'task-demo-status-select', text: 'Update Task Status' }),
@@ -98,7 +107,7 @@
   }
 
   DevBridge.Pages.Tasks = function renderTasks(navigate) {
-    const { el, statusBadge, banner, emptyState, formatDate, toast } = DevBridge.UI;
+    const { el, statusBadge, banner, staleBanner, emptyState, formatDate, toast } = DevBridge.UI;
     const s = DevBridge.State.get();
     const filtered = DevBridge.TaskService.getFilteredTasks({
       query,
@@ -259,7 +268,8 @@
                     el('td', {}, [
                       el('div', { className: 'text-small', text: `Created: ${formatDate(t.createdAt)}` }),
                       el('div', { className: 'text-small text-muted', text: `Done: ${formatDate(t.completedAt)}` }),
-                      el('div', { className: 'text-small text-muted', text: `Tests: ${t.testResult}` })
+                      el('div', { className: 'text-small text-muted', text: `Tests: ${t.testResult || 'Not reported yet'}` }),
+                      el('div', { className: 'text-small text-muted', text: `Review: ${t.reviewDecision || 'Not reviewed yet'}` })
                     ]),
                     el('td', {}, [
                       el(
@@ -285,6 +295,7 @@
           el('p', { className: 'page-description', text: 'View every development step, assigned AI, dependencies, and test outcomes.' })
         ])
       ]),
+      staleBanner(s.syncStatus),
       failureBanner,
       filterCard,
       tableSection

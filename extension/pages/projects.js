@@ -116,6 +116,16 @@
 
   function parseDurationDraft(targetDuration) {
     const raw = String(targetDuration || '').trim();
+    const minToPreset = {
+      '30 minutes': '30 minutes',
+      '60 minutes': '1 hour',
+      '120 minutes': '2 hours',
+      '240 minutes': '4 hours',
+      '480 minutes': '8 hours'
+    };
+    if (minToPreset[raw]) {
+      return { targetDuration: minToPreset[raw], customDuration: '90' };
+    }
     if (DevBridge.Config.TARGET_DURATIONS.includes(raw) && raw !== 'Custom duration') {
       return { targetDuration: raw, customDuration: '90' };
     }
@@ -307,7 +317,13 @@
                 errBanner.appendChild(el('div', { text: Object.values(check.errors).join(' ') }));
                 return;
               }
-              await DevBridge.ProjectService.updateProject(prj.id, editData);
+              const res = await DevBridge.ProjectService.updateProject(prj.id, editData);
+              if (!res || !res.ok) {
+                clear(errBanner);
+                errBanner.className = 'alert alert-error';
+                errBanner.appendChild(el('div', { text: (res && res.message) || 'Could not save project changes.' }));
+                return;
+              }
               closeModal();
               toast('Project details updated.', 'success');
             }
@@ -321,7 +337,7 @@
   DevBridge.Pages.openEditProjectModal = openEditProjectModal;
 
   DevBridge.Pages.Projects = function renderProjects(navigate) {
-    const { el, statusBadge, progressBar, formatDate, formatNumber, emptyState, confirmDialog, toast, banner } =
+    const { el, statusBadge, progressBar, formatDate, formatNumber, emptyState, confirmDialog, toast, banner, staleBanner } =
       DevBridge.UI;
     const s = DevBridge.State.get();
     const planCfg = DevBridge.Config.PLANS[s.plan] || DevBridge.Config.PLANS.free;
@@ -556,6 +572,7 @@
           el('p', { className: 'page-description', text: 'Manage all your software projects, review progress, or continue building.' })
         ])
       ]),
+      staleBanner(s.syncStatus),
       allowanceBanner,
       controls,
       listNode

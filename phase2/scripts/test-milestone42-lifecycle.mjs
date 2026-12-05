@@ -73,7 +73,16 @@ const backendFetch = async (url, init = {}) => {
     if (!u.includes('owner_id=eq.user-a-uuid')) {
       return new Response(JSON.stringify([]), { status: 200 });
     }
+    const prevStatus = dbProject.status;
+    const prevStarted = dbProject.last_started_at;
+    let delta = 0;
+    if (prevStatus === 'RUNNING' && prevStarted) {
+      delta = Math.max(0, Math.floor((Date.now() - Date.parse(prevStarted)) / 1000));
+    }
     Object.assign(dbProject, body);
+    if (delta > 0) {
+      dbProject.elapsed_seconds = Math.max(dbProject.elapsed_seconds || 0, Number(body.elapsed_seconds || 0)) + delta;
+    }
     dbProject.version += 1;
     if (dbProject.status === 'RUNNING') {
       dbProject.last_started_at = new Date().toISOString();

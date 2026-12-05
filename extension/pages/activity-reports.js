@@ -33,8 +33,9 @@
   }
 
   DevBridge.Pages.ActivityReports = function renderActivityReports(navigate) {
-    const { el, banner, statusBadge, formatDate, emptyState, downloadTextFile, toast } = DevBridge.UI;
+    const { el, banner, staleBanner, statusBadge, formatDate, emptyState, downloadTextFile, toast } = DevBridge.UI;
     const s = DevBridge.State.get();
+    const signedIn = Boolean(s.auth && s.auth.status === 'signed_in');
 
     const filteredActivities = s.activities.filter(
       (a) => categoryFilter === 'ALL' || a.category === categoryFilter
@@ -121,8 +122,8 @@
               el('article', { className: 'card stack' }, [
                 el('div', { className: 'row-between' }, [
                   el('div', {}, [
-                    el('h2', { className: 'card-title', text: rpt.title }),
-                    el('div', { className: 'card-subtitle', text: `Recorded ${formatDate(rpt.createdAt)}` })
+                    el('h2', { className: 'card-title', text: rpt.title || `Execution Report (${rpt.reportKey || rpt.id})` }),
+                    el('div', { className: 'card-subtitle', text: `Recorded ${formatDate(rpt.createdAt || rpt.submittedAt)}` })
                   ]),
                   el('div', { className: 'row' }, [
                     el(
@@ -132,7 +133,7 @@
                         className: 'btn btn-outline btn-sm',
                         onClick: () => {
                           downloadTextFile(`${rpt.id}.json`, JSON.stringify(rpt, null, 2), 'application/json');
-                          toast('Demo report exported as JSON.', 'success');
+                          toast('Report exported as JSON.', 'success');
                         }
                       },
                       'Export JSON'
@@ -144,7 +145,7 @@
                         className: 'btn btn-secondary btn-sm',
                         onClick: () => {
                           downloadTextFile(`${rpt.id}.md`, formatReportMarkdown(rpt), 'text/markdown');
-                          toast('Demo report exported as Markdown.', 'success');
+                          toast('Report exported as Markdown.', 'success');
                         }
                       },
                       'Export Markdown'
@@ -153,8 +154,8 @@
                 ]),
                 banner(
                   rpt.failedTests > 0 ? 'warning' : 'info',
-                  `Test Summary: ${rpt.passedTests} passed · ${rpt.failedTests} failed (Sample Demo Fixture)`,
-                  rpt.testEvidence
+                  `Test Summary: ${rpt.passedTests} passed · ${rpt.failedTests} failed${signedIn ? '' : ' (Sample Demo Fixture)'}`,
+                  rpt.testEvidence || rpt.testResults || 'Not reported yet'
                 ),
                 el('div', {}, [
                   el('h3', { className: 'form-label', text: 'Implementation Summary' }),
@@ -192,6 +193,7 @@
           el('button', { type: 'button', className: 'btn btn-outline', onClick: () => navigate('delivery-report') }, 'Final Delivery Report')
         ])
       ]),
+      staleBanner(s.syncStatus),
       reportsSection,
       timelineSection
     ]);

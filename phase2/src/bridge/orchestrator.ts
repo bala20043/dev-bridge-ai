@@ -4,6 +4,7 @@ import {
   DEFAULT_SUPABASE_URL,
   SupabaseStoreSync
 } from '../storage/supabase-store-sync.js';
+import { isProjectBudgetExceeded } from './elapsed-time.js';
 
 export const DEFAULT_MAX_CORRECTION_ATTEMPTS = 2;
 export const DEFAULT_MAX_AI_CALLS_PER_CYCLE = 6;
@@ -330,16 +331,24 @@ export class EngineOrchestrator {
     return res.data[0] as Record<string, unknown>;
   }
 
+  public isCycleActive(userId: string, projectId: string): boolean {
+    return this.activeCycles.has(`${userId}:${projectId}`);
+  }
+
+  private async pauseProjectOnBlockingFailure(
+    accessToken: string,
+    userId: string,
+    projectId: string
+  ): Promise<void> {
+    await this.rest(
+      accessToken,
+      `/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(userId)}&status=eq.RUNNING`,
+      { method: 'PATCH', body: { status: 'PAUSED' } }
+    ).catch(() => {});
+  }
+
   private isBudgetExceeded(project: Record<string, unknown>): boolean {
-    const targetMins = Number(project.target_duration_minutes ?? 0);
-    if (targetMins <= 0) return false;
-    const baseElapsed = Number(project.elapsed_seconds ?? 0);
-    const lastStart = project.last_started_at ? Date.parse(String(project.last_started_at)) : NaN;
-    const delta =
-      project.status === 'RUNNING' && Number.isFinite(lastStart)
-        ? Math.max(0, Math.floor((Date.now() - lastStart) / 1000))
-        : 0;
-    return baseElapsed + delta >= targetMins * 60;
+    return isProjectBudgetExceeded(project);
   }
 
   public async runProjectCycle(params: {
@@ -505,6 +514,19 @@ export class EngineOrchestrator {
             }
           );
           if (claimPlan.ok && Array.isArray(claimPlan.data) && claimPlan.data.length === 1) {
+            const existingTasksRes = await this.rest(
+              params.accessToken,
+              `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&select=id&limit=1`
+            );
+            if (Array.isArray(existingTasksRes.data) && existingTasksRes.data.length > 0) {
+              await this.mustRest(
+                params.accessToken,
+                `/rest/v1/planning_requests?id=eq.${encodeURIComponent(String(preq.id))}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+                { method: 'PATCH', body: { status: 'COMPLETED', updated_at: new Date().toISOString() } },
+                'complete_duplicate_planning_request'
+              );
+              continue;
+            }
             aiCalls += 1;
             emitProgress({ phase: 'planning', message: 'Codex planner generating tasks...' });
             let planOut: PlannerOutput;
@@ -526,6 +548,7 @@ export class EngineOrchestrator {
                 `/rest/v1/planning_requests?id=eq.${encodeURIComponent(String(preq.id))}&owner_id=eq.${encodeURIComponent(params.userId)}`,
                 { method: 'PATCH', body: { status: 'PENDING', updated_at: new Date().toISOString() } }
               );
+              await this.pauseProjectOnBlockingFailure(params.accessToken, params.userId, params.projectId);
               throw err;
             }
             tokensUsedThisCycle +=
@@ -622,14 +645,25 @@ export class EngineOrchestrator {
             phase: 'reviewing',
             message: `Codex reviewing attempt ${attemptNum} for "${String(task.title ?? taskId)}"...`
           });
-          const revOut = await params.adapters.runReviewer({
-            userId: params.userId,
-            projectId: params.projectId,
-            task,
-            report,
-            workspacePath: params.workspacePath,
-            onProcessSpawned: params.onProcessSpawned
-          });
+          let revOut: ReviewOutput;
+          try {
+            revOut = await params.adapters.runReviewer({
+              userId: params.userId,
+              projectId: params.projectId,
+              task,
+              report,
+              workspacePath: params.workspacePath,
+              onProcessSpawned: params.onProcessSpawned
+            });
+          } catch (err) {
+            emitProgress({
+              taskId,
+              phase: 'failed',
+              message: err instanceof Error ? err.message : String(err)
+            });
+            await this.pauseProjectOnBlockingFailure(params.accessToken, params.userId, params.projectId);
+            throw err;
+          }
           tokensUsedThisCycle +=
             Number(revOut.providerInputTokens ?? 0) + Number(revOut.providerOutputTokens ?? 0);
 
@@ -947,6 +981,7 @@ export class EngineOrchestrator {
               );
               blockedTasks.push(taskId);
             }
+            await this.pauseProjectOnBlockingFailure(params.accessToken, params.userId, params.projectId);
             throw new DevBridgeDomainError('WORKER_FAILED', errMsg);
           } finally {
             clearInterval(leaseRenewTimer);
