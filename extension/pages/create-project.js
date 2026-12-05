@@ -46,6 +46,7 @@
 
   DevBridge.Pages.CreateProject = function renderCreateProject(navigate) {
     const { el, banner, toast } = DevBridge.UI;
+    const s = DevBridge.State.get();
     const data = ensureDraft();
 
     const eligibility = DevBridge.ProjectService.checkCreationEligibility();

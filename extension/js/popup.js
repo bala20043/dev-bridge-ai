@@ -63,15 +63,16 @@
       subEl.textContent = `${activeProject.projectType} · ${activeProject.completedTasks}/${activeProject.totalTasks} tasks`;
       applyBadge(prjBadge, activeProject.status, DevBridge.Config.STATUS_BADGE_MAP[activeProject.status] || 'primary');
       const pct = Math.max(0, Math.min(100, Number(activeProject.progress || 0)));
+      const step = Math.round(pct / 5) * 5;
       progressLabel.textContent = `${pct}%`;
-      progressFill.style.width = `${pct}%`;
+      progressFill.className = `progress-fill w-pct-${step}`;
       progressWrap.setAttribute('aria-valuenow', String(pct));
     } else {
       titleEl.textContent = 'No Active Project';
       subEl.textContent = 'Open the workspace to create your first project.';
       applyBadge(prjBadge, 'Idle', 'neutral');
       progressLabel.textContent = '0%';
-      progressFill.style.width = '0%';
+      progressFill.className = 'progress-fill w-pct-0';
       progressWrap.setAttribute('aria-valuenow', '0');
     }
 

@@ -57,11 +57,11 @@
       currentRoute = 'login';
     }
 
-    // Reduced motion preference toggle
+    // Reduced motion preference toggle via CSS class (no inline style mutations)
     if (s.settings?.appearance?.reducedMotion) {
-      document.documentElement.style.setProperty('--transition-fast', '0ms');
+      document.documentElement.classList.add('no-transitions');
     } else {
-      document.documentElement.style.removeProperty('--transition-fast');
+      document.documentElement.classList.remove('no-transitions');
     }
 
     if (currentRoute === 'login') {
@@ -90,8 +90,37 @@
     );
 
     const factory = PAGE_RENDERERS[currentRoute] || PAGE_RENDERERS.home;
-    const pageFn = factory();
-    const pageNode = pageFn ? pageFn(navigate) : el('div', { text: 'Page not found.' });
+    let pageNode;
+    try {
+      const pageFn = factory();
+      pageNode = pageFn ? pageFn(navigate) : el('div', { text: 'Page not found.' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      pageNode = el('section', { className: 'card stack', role: 'alert' }, [
+        el('h2', { className: 'card-title', text: 'Something went wrong rendering this view' }),
+        el('p', { className: 'text-muted', text: msg }),
+        el('div', { className: 'row' }, [
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-primary btn-sm',
+              onClick: () => navigate('home')
+            },
+            'Return to Home'
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-outline btn-sm',
+              onClick: () => render()
+            },
+            'Retry Page'
+          )
+        ])
+      ]);
+    }
 
     const main = el('main', { id: 'main-content', className: 'page-content', tabindex: '-1' }, pageNode);
 

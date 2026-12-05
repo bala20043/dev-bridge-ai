@@ -91,10 +91,10 @@
 
   function progressBar(percent, variant) {
     const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+    const step = Math.round(clamped / 5) * 5;
     const fill = el('div', {
-      className: `progress-fill${variant ? ` is-${variant}` : ''}`
+      className: `progress-fill w-pct-${step}${variant ? ` is-${variant}` : ''}`
     });
-    fill.style.width = `${clamped}%`;
     return el('div', {
       className: 'progress-track',
       role: 'progressbar',
