@@ -16,7 +16,8 @@
     "test:mcp": "node --test dist/tests/mcp-integration.test.js",
     "test:watcher": "node --test dist/tests/watcher.test.js",
     "test:resilience": "node --test dist/tests/resilience.test.js",
-    "test": "npm run build && npm run test:unit && npm run test:comm && npm run test:mcp && npm run test:watcher && npm run test:resilience",
+    "test:bundles": "node scripts/test-mcp-bundles.mjs",
+    "test": "npm run build && npm run test:unit && npm run test:comm && npm run test:mcp && npm run test:watcher && npm run test:resilience && npm run test:bundles",
     "measure": "node scripts/measure-runtime.mjs"
   },
   "engines": {

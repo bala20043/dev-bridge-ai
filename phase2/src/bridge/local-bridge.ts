@@ -1150,24 +1150,41 @@ export class LocalBridgeServer {
         }
         const rawBearer = String(req.headers.authorization ?? '').trim();
         const accessToken = rawBearer.slice(7).trim();
-        const result = await this.orchestrator.runProjectCycle({
-          userId: verified.userId,
-          accessToken,
-          projectId,
-          workspacePath: canonicalWorkspace,
-          workspaceApproved: true,
-          adapters: this.engineAdapters,
-          onProcessSpawned: (proc) => this.registerActiveProcess(verified.userId, projectId, proc),
-          onProgress: (ev) => {
-            this.liveProgress.set(`${verified.userId}:${projectId}`, {
-              ...ev,
-              updatedAt: new Date().toISOString()
-            });
-          }
-        });
+        let result: Awaited<ReturnType<EngineOrchestrator['runProjectCycle']>>;
+        try {
+          result = await this.orchestrator.runProjectCycle({
+            userId: verified.userId,
+            accessToken,
+            projectId,
+            workspacePath: canonicalWorkspace,
+            workspaceApproved: true,
+            adapters: this.engineAdapters,
+            onProcessSpawned: (proc) => this.registerActiveProcess(verified.userId, projectId, proc),
+            onProgress: (ev) => {
+              this.liveProgress.set(`${verified.userId}:${projectId}`, {
+                ...ev,
+                updatedAt: new Date().toISOString()
+              });
+            }
+          });
+        } catch (err) {
+          this.liveProgress.set(`${verified.userId}:${projectId}`, {
+            projectId,
+            phase: 'failed',
+            message: err instanceof Error ? err.message : String(err),
+            updatedAt: new Date().toISOString()
+          });
+          throw err;
+        }
         this.liveProgress.set(`${verified.userId}:${projectId}`, {
           projectId,
-          phase: result.completedProject ? 'completed' : result.pausedReason ? 'paused' : 'completed',
+          phase: result.completedProject
+            ? 'completed'
+            : result.pausedReason
+              ? 'paused'
+              : result.idle
+                ? 'idle'
+                : 'paused',
           message: result.idle
             ? 'Bridge idle (0 AI calls, 0 tokens).'
             : `Cycle finished: aiCalls=${result.aiCalls}, tokens=${result.tokensUsedThisCycle ?? 0}, completed=${result.completedProject}.`,

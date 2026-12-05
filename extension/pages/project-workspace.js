@@ -13,7 +13,10 @@
       global.clearInterval(pollTimer);
       pollTimer = null;
     }
-    if (!project || project.dbStatus !== 'RUNNING') return;
+    if (!project || project.dbStatus !== 'RUNNING') {
+      if (project) delete liveProgressByProject[project.id];
+      return;
+    }
     pollTimer = global.setInterval(async () => {
       const cur = DevBridge.State.get();
       const active = cur && cur.projects ? cur.projects.find((p) => p.id === project.id) : null;

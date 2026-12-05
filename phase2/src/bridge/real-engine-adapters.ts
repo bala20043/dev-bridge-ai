@@ -143,6 +143,35 @@ async function ensureLocalTaskReadyForWorker(
       existing.status === 'IN_PROGRESS' ||
       existing.status === 'TESTING'
     ) {
+      const leaseExpMs = existing.claim_expiry ? Date.parse(existing.claim_expiry) : NaN;
+      if (Number.isFinite(leaseExpMs) && leaseExpMs > Date.now()) {
+        throw new DevBridgeDomainError(
+          'TASK_ACTIVE_LEASE_CONFLICT',
+          `Local task "${localTaskId}" still has an active lease until ${existing.claim_expiry}.`
+        );
+      }
+      const prev = existing.status;
+      existing.status = 'READY';
+      existing.claim_owner = null;
+      existing.claim_session_id = null;
+      existing.claim_expiry = null;
+      existing.updated_at = nowIso;
+      existing.status_history.push({
+        from_status: prev,
+        to_status: 'BLOCKED',
+        changed_by_role: 'system',
+        changed_at: nowIso,
+        note: 'Expired local lease moved to BLOCKED before retry'
+      });
+      existing.status_history.push({
+        from_status: 'BLOCKED',
+        to_status: 'READY',
+        changed_by_role: 'chatgpt',
+        changed_at: nowIso,
+        note: 'Recovered expired local task to READY before worker execution'
+      });
+      markDirty('tasks');
+    } else if (existing.status === 'FAILED' || existing.status === 'BLOCKED') {
       const prev = existing.status;
       existing.status = 'READY';
       existing.claim_owner = null;
@@ -154,7 +183,7 @@ async function ensureLocalTaskReadyForWorker(
         to_status: 'READY',
         changed_by_role: 'chatgpt',
         changed_at: nowIso,
-        note: 'Recovered stale local task to READY before worker execution'
+        note: 'User-initiated retry moved local task to READY'
       });
       markDirty('tasks');
     }
@@ -380,29 +409,39 @@ async function runAntigravityCliStep(params: {
     passedTests < 0 ||
     typeof failedTests !== 'number' ||
     !Number.isInteger(failedTests) ||
-    failedTests < 0
+    failedTests < 0 ||
+    passedTests + failedTests === 0
   ) {
     throw new DevBridgeDomainError(
       'MISSING_EXECUTION_EVIDENCE',
-      'Antigravity AI did not return complete verified execution and test evidence (summary, modifiedFiles, commandsExecuted, testResults, passedTests, failedTests).'
+      'Antigravity AI did not return complete verified execution and test evidence (summary, modifiedFiles, commandsExecuted, testResults, passedTests, failedTests with >= 1 executed test).'
     );
   }
 
   const resolvedRoot = fs.realpathSync(params.workspacePath);
-  const existingOnDisk = modifiedFiles.filter((rel) => {
+  const invalidOrMissing = modifiedFiles.filter((rel) => {
     const candidate = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(resolvedRoot, rel);
     const cNorm = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
     const rNorm = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
     if (cNorm !== rNorm && !cNorm.startsWith(`${rNorm}${path.sep}`)) {
-      return false;
+      return true;
     }
-    return fs.existsSync(candidate);
+    if (!fs.existsSync(candidate)) {
+      return true;
+    }
+    try {
+      const realCandidate = fs.realpathSync(candidate);
+      const rcNorm = process.platform === 'win32' ? realCandidate.toLowerCase() : realCandidate;
+      return rcNorm !== rNorm && !rcNorm.startsWith(`${rNorm}${path.sep}`);
+    } catch {
+      return true;
+    }
   });
 
-  if (existingOnDisk.length === 0) {
+  if (invalidOrMissing.length > 0) {
     throw new DevBridgeDomainError(
       'MISSING_EXECUTION_EVIDENCE',
-      `None of the reported modifiedFiles exist inside workspace ${params.workspacePath}.`
+      `Reported modifiedFiles missing or outside workspace ${params.workspacePath}: ${invalidOrMissing.join(', ')}`
     );
   }
 
@@ -507,7 +546,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       onProcessSpawned,
       onProgress
     }): Promise<WorkerExecutionOutput> {
-      if (workspaceApproved === false) {
+      if (workspaceApproved !== true) {
         throw new DevBridgeDomainError(
           'WORKSPACE_APPROVAL_REQUIRED',
           'Explicit user workspace approval is required before AI execution.'
@@ -574,20 +613,50 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
             .catch(() => {});
         }, 60_000);
 
-        const workRes = options.executeWorkspaceStep
-          ? await options.executeWorkspaceStep({ workspacePath: canonicalWorkspace, task, attemptNumber })
-          : await runAntigravityCliStep({
-              agyExe,
-              projectId,
-              taskId: String(task.id ?? localTaskId),
-              workspacePath: canonicalWorkspace,
-              task,
-              attemptNumber,
-              timeoutMs: workerTimeoutMs,
-              logger,
-              onProcessSpawned,
-              onProgress
-            });
+        let workRes: {
+          summary: string;
+          modifiedFiles: string[];
+          commandsExecuted: string[];
+          testResults: string;
+          passedTests: number;
+          failedTests: number;
+          providerInputTokens?: number;
+          providerCachedTokens?: number;
+          providerOutputTokens?: number;
+        };
+        try {
+          workRes = options.executeWorkspaceStep
+            ? await options.executeWorkspaceStep({ workspacePath: canonicalWorkspace, task, attemptNumber })
+            : await runAntigravityCliStep({
+                agyExe,
+                projectId,
+                taskId: String(task.id ?? localTaskId),
+                workspacePath: canonicalWorkspace,
+                task,
+                attemptNumber,
+                timeoutMs: workerTimeoutMs,
+                logger,
+                onProcessSpawned,
+                onProgress
+              });
+        } catch (workerErr) {
+          if (leaseTimer) {
+            clearInterval(leaseTimer);
+            leaseTimer = null;
+          }
+          await client
+            .callTool({
+              name: 'update_status',
+              arguments: {
+                project_id: projectId,
+                task_id: localTaskId,
+                status: 'FAILED',
+                note: workerErr instanceof Error ? workerErr.message : String(workerErr)
+              }
+            })
+            .catch(() => {});
+          throw workerErr;
+        }
 
         if (leaseTimer) {
           clearInterval(leaseTimer);

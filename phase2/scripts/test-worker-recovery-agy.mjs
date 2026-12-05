@@ -324,8 +324,15 @@ try {
   assert.equal(idleRes.idle, true);
   assert.equal(idleRes.aiCalls, 0);
 
-  // 5. Real adapter enforces workspaceApproved !== false
-  const realAdapters = createRealEngineAdapters({ storeDir, workspaceGuard: { allowedRoots: [tempRoot] } });
+  // 5. Real adapter enforces workspaceApproved === true (rejects false & undefined),
+  //    releases local MCP lease to FAILED on worker failure, and blocks active local lease bypass
+  const realAdapters = createRealEngineAdapters({
+    storeDir,
+    workspaceGuard: { allowedRoots: [tempRoot] },
+    async executeWorkspaceStep() {
+      throw new Error('Offline worker failure');
+    }
+  });
   await assert.rejects(
     () =>
       realAdapters.runWorker({
@@ -337,6 +344,56 @@ try {
         task: { task_key: 't1', title: 'T1', instructions: 'I1' }
       }),
     { code: 'WORKSPACE_APPROVAL_REQUIRED' }
+  );
+  await assert.rejects(
+    () =>
+      realAdapters.runWorker({
+        userId: 'user-1',
+        projectId: 'proj-ws-check',
+        workspacePath: ws,
+        attemptNumber: 1,
+        task: { task_key: 't1', title: 'T1', instructions: 'I1' }
+      }),
+    { code: 'WORKSPACE_APPROVAL_REQUIRED' }
+  );
+  await assert.rejects(
+    () =>
+      realAdapters.runWorker({
+        userId: 'user-1',
+        projectId: 'proj-ws-check',
+        workspacePath: ws,
+        workspaceApproved: true,
+        attemptNumber: 1,
+        task: { task_key: 't1', title: 'T1', instructions: 'I1' }
+      }),
+    /Offline worker failure/
+  );
+  const { readCommStoreSnapshot, mutateCommStore } = await import('../dist/src/storage/shared-store.js');
+  const afterFailSnap = (await readCommStoreSnapshot('antigravity', { ...process.env, DEVBRIDGE_STORE_DIR: storeDir })).snapshot;
+  const localTask = afterFailSnap.tasks.find((t) => t.task_id === 't1');
+  assert.equal(localTask?.status, 'FAILED', 'Failed worker must move local MCP task to FAILED');
+
+  // Active local lease must NEVER be bypassed
+  mutateCommStore('antigravity', { ...process.env, DEVBRIDGE_STORE_DIR: storeDir }, (snap, markDirty) => {
+    const t = snap.tasks.find((x) => x.task_id === 't1');
+    if (t) {
+      t.status = 'IN_PROGRESS';
+      t.claim_expiry = new Date(Date.now() + 120_000).toISOString();
+      markDirty('tasks');
+    }
+    return true;
+  });
+  await assert.rejects(
+    () =>
+      realAdapters.runWorker({
+        userId: 'user-1',
+        projectId: 'proj-ws-check',
+        workspacePath: ws,
+        workspaceApproved: true,
+        attemptNumber: 2,
+        task: { task_key: 't1', title: 'T1', instructions: 'I1' }
+      }),
+    { code: 'TASK_ACTIVE_LEASE_CONFLICT' }
   );
 
   console.log(JSON.stringify({ agyExe, supabaseTransitionRulesAndRecovery: 'PASS', trustedCreditDebits: creditDebits.length }));

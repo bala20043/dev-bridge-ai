@@ -86,7 +86,8 @@ export interface WorkerProgressEvent {
     | 'reviewing'
     | 'completed'
     | 'failed'
-    | 'paused';
+    | 'paused'
+    | 'idle';
   message: string;
   pid?: number;
   elapsedMs?: number;
@@ -263,26 +264,34 @@ export class EngineOrchestrator {
     accessToken: string,
     input: CreditDebitInput
   ): Promise<{ ok: boolean; balance: number }> {
-    const data = await this.mustRest(
-      accessToken,
-      '/rest/v1/rpc/debit_project_credits_safe',
-      {
-        method: 'POST',
-        body: {
-          p_project_id: input.projectId,
-          p_task_id: input.taskId,
-          p_credits: input.credits,
-          p_idempotency_key: input.idempotencyKey,
-          p_source: input.source,
-          p_provider_name: input.providerName,
-          p_provider_input_tokens: input.inputTokens,
-          p_provider_cached_tokens: input.cachedTokens,
-          p_provider_output_tokens: input.outputTokens
-        }
-      },
-      'debit_project_credits_safe'
-    );
-    const out = (data && typeof data === 'object' ? data : {}) as {
+    const res = await this.rest(accessToken, '/rest/v1/rpc/debit_project_credits_safe', {
+      method: 'POST',
+      body: {
+        p_project_id: input.projectId,
+        p_task_id: input.taskId,
+        p_credits: input.credits,
+        p_idempotency_key: input.idempotencyKey,
+        p_source: input.source,
+        p_provider_name: input.providerName,
+        p_provider_input_tokens: input.inputTokens,
+        p_provider_cached_tokens: input.cachedTokens,
+        p_provider_output_tokens: input.outputTokens
+      }
+    });
+    if (!res.ok) {
+      const msg =
+        res.data && typeof res.data === 'object' && 'message' in res.data
+          ? String((res.data as { message: unknown }).message)
+          : `HTTP ${res.status}`;
+      if (/INSUFFICIENT_DEVBRIDGE_CREDITS/i.test(msg)) {
+        return { ok: false, balance: 0 };
+      }
+      throw new DevBridgeDomainError(
+        'SUPABASE_MUTATION_FAILED',
+        `Supabase mutation failed (debit_project_credits_safe): ${msg}`
+      );
+    }
+    const out = (res.data && typeof res.data === 'object' ? res.data : {}) as {
       ok?: boolean;
       balance?: number;
     };
@@ -998,7 +1007,7 @@ export class EngineOrchestrator {
           );
 
           if ((workOut.creditsUsed ?? 0) > 0) {
-            await debitCreditsFn({
+            const debitRes = await debitCreditsFn({
               userId: params.userId,
               projectId: params.projectId,
               taskId,
@@ -1010,6 +1019,26 @@ export class EngineOrchestrator {
               cachedTokens: workOut.providerCachedTokens ?? 0,
               outputTokens: workOut.providerOutputTokens ?? 0
             });
+            if (!debitRes.ok) {
+              await this.rest(
+                params.accessToken,
+                `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+                { method: 'PATCH', body: { status: 'PAUSED' } }
+              );
+              return {
+                ok: false,
+                idle: false,
+                aiCalls,
+                tokensUsedThisCycle,
+                plannedTasks,
+                executedTasks,
+                reviewedTasks,
+                recoveredTasks,
+                completedProject: false,
+                pausedReason: 'CREDIT_EXHAUSTED',
+                blockedTasks
+              };
+            }
           }
           continue;
         }
