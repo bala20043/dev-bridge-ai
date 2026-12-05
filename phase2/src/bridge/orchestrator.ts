@@ -4,13 +4,43 @@ import {
   DEFAULT_SUPABASE_URL,
   SupabaseStoreSync
 } from '../storage/supabase-store-sync.js';
-import { isProjectBudgetExceeded } from './elapsed-time.js';
+import {
+  allocateStageTimeBudget,
+  computeRemainingProjectMs,
+  isProjectBudgetExceeded
+} from './elapsed-time.js';
 
 export const DEFAULT_MAX_CORRECTION_ATTEMPTS = 2;
+export const DEFAULT_MAX_TIMEOUT_CONTINUATIONS = 3;
 export const DEFAULT_MAX_AI_CALLS_PER_CYCLE = 6;
 export const DEFAULT_MAX_TOKENS_PER_CYCLE = 120_000;
 export const DEFAULT_MAX_PARALLEL_WORKERS = 2;
 export const STALE_PLANNING_MS = 120_000;
+
+export interface WorkerDiagnostics {
+  isTimeout: boolean;
+  isDeadlineExceeded: boolean;
+  exitCode: number | null;
+  conversationId: string | null;
+  conversationSupportedForResume: boolean;
+  changedFiles: string[];
+  partialSummary: string;
+  partialStdoutBytes: number;
+  elapsedMs: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+}
+
+export class WorkerPartialTimeoutError extends DevBridgeDomainError {
+  public readonly diagnostics: WorkerDiagnostics;
+
+  public constructor(message: string, diagnostics: WorkerDiagnostics) {
+    super('WORKER_PARTIAL_TIMEOUT', message, diagnostics as unknown as Record<string, unknown>);
+    this.name = 'WorkerPartialTimeoutError';
+    this.diagnostics = diagnostics;
+  }
+}
 
 export interface FinalDeliveryReportSummary {
   projectId: string;
@@ -60,6 +90,7 @@ export interface PlannerOutput {
   providerInputTokens?: number;
   providerCachedTokens?: number;
   providerOutputTokens?: number;
+  conversationId?: string | null;
 }
 
 export interface WorkerExecutionOutput {
@@ -75,6 +106,7 @@ export interface WorkerExecutionOutput {
   providerInputTokens?: number;
   providerCachedTokens?: number;
   providerOutputTokens?: number;
+  conversationId?: string | null;
 }
 
 export interface ReviewOutput {
@@ -86,6 +118,7 @@ export interface ReviewOutput {
   providerInputTokens?: number;
   providerCachedTokens?: number;
   providerOutputTokens?: number;
+  conversationId?: string | null;
 }
 
 export interface TrackedProcessHandle {
@@ -124,6 +157,8 @@ export interface EngineAdapters {
     projectId: string;
     goalSummary: string;
     workspacePath: string;
+    stepTimeoutMs?: number | null;
+    remainingProjectMs?: number | null;
     onProcessSpawned?: ProcessSpawnTracker;
   }) => Promise<PlannerOutput>;
   runWorker: (ctx: {
@@ -133,6 +168,12 @@ export interface EngineAdapters {
     workspacePath: string;
     attemptNumber: number;
     workspaceApproved?: boolean;
+    stepTimeoutMs?: number | null;
+    remainingProjectMs?: number | null;
+    conversationId?: string | null;
+    changedFilesHint?: string[];
+    partialSummaryHint?: string;
+    divideRecommended?: boolean;
     onProcessSpawned?: ProcessSpawnTracker;
     onProgress?: (event: WorkerProgressEvent) => void;
   }) => Promise<WorkerExecutionOutput>;
@@ -142,6 +183,8 @@ export interface EngineAdapters {
     task: Record<string, unknown>;
     report: Record<string, unknown>;
     workspacePath: string;
+    stepTimeoutMs?: number | null;
+    remainingProjectMs?: number | null;
     onProcessSpawned?: ProcessSpawnTracker;
   }) => Promise<ReviewOutput>;
   debitCredits?: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
@@ -158,6 +201,7 @@ export interface OrchestrationCycleResult {
   recoveredTasks?: number;
   parallelBatches?: number;
   verificationOnlyRecoveries?: number;
+  partialTimeoutContinuations?: number;
   completedProject: boolean;
   hasMoreRunnableWork?: boolean;
   pausedReason?: string;
@@ -171,9 +215,11 @@ export interface OrchestratorOptions {
   publishableKey?: string;
   fetchFn?: typeof fetch;
   maxCorrectionAttempts?: number;
+  maxTimeoutContinuations?: number;
   maxAiCallsPerCycle?: number;
   maxTokensPerCycle?: number;
   maxParallelWorkers?: number;
+  cliMaxTurnTimeoutMs?: number | null;
   autoRetryOnFailure?: boolean;
   env?: Record<string, string | undefined>;
 }
@@ -351,13 +397,24 @@ export class EngineOrchestrator {
   private readonly publishableKey: string;
   private readonly fetchFn: typeof fetch;
   private readonly maxCorrectionAttempts: number;
+  private readonly maxTimeoutContinuations: number;
   private readonly maxAiCallsPerCycle: number;
   private readonly maxTokensPerCycle: number;
   private readonly maxParallelWorkers: number;
+  private readonly cliMaxTurnTimeoutMs: number | null;
   private readonly autoRetryOnFailure: boolean;
   private readonly env: Record<string, string | undefined>;
   private readonly activeCycles = new Set<string>();
   private readonly activeTaskIdsByProject = new Map<string, Set<string>>();
+  private readonly partialContinuations = new Map<
+    string,
+    {
+      count: number;
+      conversationId: string | null;
+      changedFiles: string[];
+      partialSummary: string;
+    }
+  >();
 
   public constructor(options: OrchestratorOptions = {}) {
     this.supabaseUrl = (options.supabaseUrl ?? DEFAULT_SUPABASE_URL).replace(/\/+$/, '');
@@ -373,6 +430,10 @@ export class EngineOrchestrator {
       3,
       Math.max(1, options.maxCorrectionAttempts ?? DEFAULT_MAX_CORRECTION_ATTEMPTS)
     );
+    this.maxTimeoutContinuations = Math.min(
+      6,
+      Math.max(0, options.maxTimeoutContinuations ?? DEFAULT_MAX_TIMEOUT_CONTINUATIONS)
+    );
     this.maxAiCallsPerCycle = Math.min(
       20,
       Math.max(1, options.maxAiCallsPerCycle ?? DEFAULT_MAX_AI_CALLS_PER_CYCLE)
@@ -385,6 +446,8 @@ export class EngineOrchestrator {
       4,
       Math.max(1, options.maxParallelWorkers ?? DEFAULT_MAX_PARALLEL_WORKERS)
     );
+    this.cliMaxTurnTimeoutMs =
+      options.cliMaxTurnTimeoutMs !== undefined ? options.cliMaxTurnTimeoutMs : null;
     this.autoRetryOnFailure = options.autoRetryOnFailure ?? false;
     this.env = options.env ?? process.env;
   }
@@ -774,6 +837,8 @@ export class EngineOrchestrator {
     projectId: string;
     workspacePath: string;
     task: Record<string, unknown>;
+    stepTimeoutMs: number | null;
+    remainingProjectMs: number | null;
     adapters: EngineAdapters;
     debitCreditsFn: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
     onProcessSpawned?: ProcessSpawnTracker;
@@ -809,6 +874,8 @@ export class EngineOrchestrator {
         task,
         report,
         workspacePath: params.workspacePath,
+        stepTimeoutMs: params.stepTimeoutMs,
+        remainingProjectMs: params.remainingProjectMs,
         onProcessSpawned: params.onProcessSpawned
       });
     } catch (err) {
@@ -909,6 +976,9 @@ export class EngineOrchestrator {
     workspacePath: string;
     workspaceApproved?: boolean;
     task: Record<string, unknown>;
+    stepTimeoutMs: number | null;
+    remainingProjectMs: number | null;
+    divideRecommended?: boolean;
     sync: SupabaseStoreSync;
     adapters: EngineAdapters;
     debitCreditsFn: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
@@ -918,14 +988,20 @@ export class EngineOrchestrator {
   }): Promise<{
     ranWorker: boolean;
     blocked: boolean;
+    partialTimedOut?: boolean;
+    budgetExpired?: boolean;
     tokensUsed: number;
     verificationOnlyRecovery: boolean;
     creditExhausted: boolean;
   }> {
     const task = params.task;
     const taskId = String(task.id);
+    const contKey = `${params.lockKey}:${taskId}`;
+    const priorContinuation = this.partialContinuations.get(contKey);
+    const contCount = priorContinuation?.count ?? 0;
     const nextAttempt = Number(task.attempt_number ?? 0) + 1;
-    if (nextAttempt > this.maxCorrectionAttempts) {
+    const nonTimeoutAttempt = nextAttempt - contCount;
+    if (nonTimeoutAttempt > this.maxCorrectionAttempts) {
       await this.patchTaskChecked(
         params.accessToken,
         params.userId,
@@ -1078,6 +1154,12 @@ export class EngineOrchestrator {
         workspacePath: params.workspacePath,
         attemptNumber: nextAttempt,
         workspaceApproved: params.workspaceApproved,
+        stepTimeoutMs: params.stepTimeoutMs,
+        remainingProjectMs: params.remainingProjectMs,
+        conversationId: priorContinuation?.conversationId ?? null,
+        changedFilesHint: priorContinuation?.changedFiles,
+        partialSummaryHint: priorContinuation?.partialSummary,
+        divideRecommended: params.divideRecommended,
         onProcessSpawned: params.onProcessSpawned,
         onProgress: params.onProgress
       });
@@ -1085,9 +1167,131 @@ export class EngineOrchestrator {
       clearInterval(leaseRenewTimer);
       await leaseQueue;
       this.setTaskActive(params.lockKey, taskId, false);
+
+      if (err instanceof WorkerPartialTimeoutError) {
+        const diag = err.diagnostics;
+        const freshProject = await this.getProject(
+          params.userId,
+          params.projectId,
+          params.accessToken
+        ).catch(() => null);
+        const remainingAfterMs = freshProject ? computeRemainingProjectMs(freshProject) : null;
+        const nextContCount = contCount + 1;
+        const mergedFiles = Array.from(
+          new Set([...(priorContinuation?.changedFiles ?? []), ...diag.changedFiles])
+        );
+        const canContinueSafely =
+          nextContCount <= this.maxTimeoutContinuations &&
+          (remainingAfterMs === null || remainingAfterMs >= 15_000) &&
+          (mergedFiles.length > 0 || Boolean(diag.conversationId) || Boolean(diag.partialSummary));
+
+        await this.rest(params.accessToken, '/rest/v1/communication_events', {
+          method: 'POST',
+          body: {
+            project_id: params.projectId,
+            owner_id: params.userId,
+            task_id: taskId,
+            event_type: 'WORKER_PARTIAL_TIMEOUT',
+            actor_role: 'system',
+            summary: `${err.message} (preserved ${mergedFiles.length} file(s), remaining=${remainingAfterMs !== null ? `${Math.round(remainingAfterMs / 1000)}s` : 'uncapped'})`.slice(0, 500),
+            metadata: {
+              taskId,
+              conversationId: diag.conversationId,
+              conversationSupportedForResume: diag.conversationSupportedForResume,
+              changedFiles: mergedFiles,
+              elapsedMs: diag.elapsedMs,
+              remainingProjectMs: remainingAfterMs,
+              continuationAttempt: nextContCount,
+              willContinue: canContinueSafely
+            }
+          }
+        }).catch(() => {});
+
+        if (canContinueSafely) {
+          this.partialContinuations.set(contKey, {
+            count: nextContCount,
+            conversationId: diag.conversationSupportedForResume ? diag.conversationId : null,
+            changedFiles: mergedFiles,
+            partialSummary: diag.partialSummary
+          });
+          const blockedCheckpoint = await this.patchTaskChecked(
+            params.accessToken,
+            params.userId,
+            taskId,
+            curVer,
+            {
+              status: 'BLOCKED',
+              claim_owner: null,
+              claim_session_id: null,
+              claim_expiry: null
+            },
+            'IN_PROGRESS->BLOCKED(partial-timeout-checkpoint)'
+          );
+          curVer = Number(blockedCheckpoint.version ?? curVer + 1);
+          await this.patchTaskChecked(
+            params.accessToken,
+            params.userId,
+            taskId,
+            curVer,
+            { status: 'READY' },
+            'BLOCKED->READY(resumable-continuation)'
+          );
+          params.emitProgress({
+            taskId,
+            phase: 'running',
+            message: `Turn timed out with partial progress (${mergedFiles.length} file(s) preserved); resuming next slice...`
+          });
+          return {
+            ranWorker: true,
+            blocked: false,
+            partialTimedOut: true,
+            tokensUsed: diag.inputTokens + diag.outputTokens,
+            verificationOnlyRecovery: false,
+            creditExhausted: false
+          };
+        }
+
+        const budgetExpiredAfterTimeout = remainingAfterMs !== null && remainingAfterMs < 15_000;
+        if (budgetExpiredAfterTimeout || mergedFiles.length > 0 || diag.conversationId) {
+          await this.patchTaskChecked(
+            params.accessToken,
+            params.userId,
+            taskId,
+            curVer,
+            {
+              status: 'BLOCKED',
+              claim_owner: null,
+              claim_session_id: null,
+              claim_expiry: null
+            },
+            'IN_PROGRESS->BLOCKED(timeout-paused-preserving-files)'
+          );
+          const pauseReason = budgetExpiredAfterTimeout
+            ? `User-selected development time budget exhausted after ${Math.round(diag.elapsedMs / 1000)}s; preserved ${mergedFiles.length} file(s).`
+            : err.message;
+          await this.pauseProjectOnBlockingFailure(
+            params.accessToken,
+            params.userId,
+            params.projectId,
+            pauseReason,
+            taskId
+          );
+          params.emitProgress({ taskId, phase: 'paused', message: pauseReason });
+          return {
+            ranWorker: true,
+            blocked: true,
+            partialTimedOut: true,
+            budgetExpired: budgetExpiredAfterTimeout,
+            tokensUsed: diag.inputTokens + diag.outputTokens,
+            verificationOnlyRecovery: false,
+            creditExhausted: false
+          };
+        }
+      }
+
       const errMsg = err instanceof Error ? err.message : String(err);
       params.emitProgress({ taskId, phase: 'failed', message: errMsg });
-      if (this.autoRetryOnFailure && nextAttempt < this.maxCorrectionAttempts) {
+      if (this.autoRetryOnFailure && nonTimeoutAttempt < this.maxCorrectionAttempts) {
         const failedRow = await this.patchTaskChecked(
           params.accessToken,
           params.userId,
@@ -1137,6 +1341,8 @@ export class EngineOrchestrator {
       clearInterval(leaseRenewTimer);
       this.setTaskActive(params.lockKey, taskId, false);
     }
+
+    this.partialContinuations.delete(contKey);
 
     const tokensUsed =
       Number(workOut.providerInputTokens ?? 0) + Number(workOut.providerOutputTokens ?? 0);
@@ -1222,6 +1428,53 @@ export class EngineOrchestrator {
     };
   }
 
+  private async tryFinalizeCompletedProject(params: {
+    accessToken: string;
+    userId: string;
+    projectId: string;
+    knownProject?: Record<string, unknown> | null;
+    knownTasks?: Array<Record<string, unknown>> | null;
+    emitProgress: (event: Omit<WorkerProgressEvent, 'projectId'>) => void;
+  }): Promise<FinalDeliveryReportSummary | null> {
+    const tasks =
+      params.knownTasks ??
+      (await (async () => {
+        const res = await this.rest(
+          params.accessToken,
+          `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&order=created_at.asc`
+        );
+        return res.ok && Array.isArray(res.data)
+          ? (res.data as Array<Record<string, unknown>>)
+          : [];
+      })());
+    if (tasks.length === 0 || !tasks.every((t) => String(t.status ?? '') === 'COMPLETED')) {
+      return null;
+    }
+    const project =
+      params.knownProject ??
+      (await this.getProject(params.userId, params.projectId, params.accessToken).catch(() => null));
+    if (!project) return null;
+
+    await this.mustRest(
+      params.accessToken,
+      `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+      { method: 'PATCH', body: { status: 'COMPLETED' } },
+      'complete_project'
+    );
+    const deliveryReport = await this.buildAndPersistDeliveryReport({
+      accessToken: params.accessToken,
+      userId: params.userId,
+      projectId: params.projectId,
+      project,
+      allTasks: tasks
+    });
+    params.emitProgress({
+      phase: 'completed',
+      message: `Project verified and completed (${deliveryReport.completedTasks}/${deliveryReport.totalTasks} tasks).`
+    });
+    return deliveryReport;
+  }
+
   public async runProjectCycle(params: {
     userId: string;
     accessToken: string;
@@ -1233,6 +1486,7 @@ export class EngineOrchestrator {
     maxAiCallsPerCycle?: number;
     maxTokensPerCycle?: number;
     maxParallelWorkers?: number;
+    cliMaxTurnTimeoutMs?: number | null;
     onProcessSpawned?: ProcessSpawnTracker;
     onProgress?: (event: WorkerProgressEvent) => void;
   }): Promise<OrchestrationCycleResult> {
@@ -1257,10 +1511,13 @@ export class EngineOrchestrator {
     let recoveredTasks = 0;
     let parallelBatches = 0;
     let verificationOnlyRecoveries = 0;
+    let partialTimeoutContinuations = 0;
     const blockedTasks: string[] = [];
     const maxAiCalls = Math.min(20, Math.max(1, params.maxAiCallsPerCycle ?? this.maxAiCallsPerCycle));
     const maxTokens = Math.max(1000, params.maxTokensPerCycle ?? this.maxTokensPerCycle);
     const maxParallel = Math.min(4, Math.max(1, params.maxParallelWorkers ?? this.maxParallelWorkers));
+    const cliMaxTurnTimeoutMs =
+      params.cliMaxTurnTimeoutMs !== undefined ? params.cliMaxTurnTimeoutMs : this.cliMaxTurnTimeoutMs;
 
     const emitProgress = (event: Omit<WorkerProgressEvent, 'projectId'>) => {
       params.onProgress?.({ projectId: params.projectId, ...event });
@@ -1279,6 +1536,31 @@ export class EngineOrchestrator {
 
       for (let iter = 0; iter < maxIter; iter += 1) {
         if (aiCalls >= maxAiCalls) {
+          const deliveryReport = await this.tryFinalizeCompletedProject({
+            accessToken: params.accessToken,
+            userId: params.userId,
+            projectId: params.projectId,
+            emitProgress
+          });
+          if (deliveryReport) {
+            return {
+              ok: true,
+              idle: aiCalls === 0,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              partialTimeoutContinuations,
+              completedProject: true,
+              hasMoreRunnableWork: false,
+              blockedTasks,
+              deliveryReport
+            };
+          }
           const hasMore = await this.hasRunnableWorkRemaining(
             params.accessToken,
             params.userId,
@@ -1296,6 +1578,7 @@ export class EngineOrchestrator {
             recoveredTasks,
             parallelBatches,
             verificationOnlyRecoveries,
+            partialTimeoutContinuations,
             completedProject: false,
             hasMoreRunnableWork: hasMore,
             pausedReason: 'MAX_AI_CALLS_REACHED',
@@ -1303,6 +1586,31 @@ export class EngineOrchestrator {
           };
         }
         if (tokensUsedThisCycle >= maxTokens) {
+          const deliveryReport = await this.tryFinalizeCompletedProject({
+            accessToken: params.accessToken,
+            userId: params.userId,
+            projectId: params.projectId,
+            emitProgress
+          });
+          if (deliveryReport) {
+            return {
+              ok: true,
+              idle: aiCalls === 0,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              partialTimeoutContinuations,
+              completedProject: true,
+              hasMoreRunnableWork: false,
+              blockedTasks,
+              deliveryReport
+            };
+          }
           const hasMore = await this.hasRunnableWorkRemaining(
             params.accessToken,
             params.userId,
@@ -1323,6 +1631,7 @@ export class EngineOrchestrator {
             recoveredTasks,
             parallelBatches,
             verificationOnlyRecoveries,
+            partialTimeoutContinuations,
             completedProject: false,
             hasMoreRunnableWork: hasMore,
             pausedReason: 'TOKEN_BUDGET_REACHED',
@@ -1346,6 +1655,7 @@ export class EngineOrchestrator {
             recoveredTasks,
             parallelBatches,
             verificationOnlyRecoveries,
+            partialTimeoutContinuations,
             completedProject: project.status === 'COMPLETED',
             hasMoreRunnableWork: false,
             pausedReason: String(project.status),
@@ -1371,6 +1681,7 @@ export class EngineOrchestrator {
             recoveredTasks,
             parallelBatches,
             verificationOnlyRecoveries,
+            partialTimeoutContinuations,
             completedProject: false,
             hasMoreRunnableWork: false,
             pausedReason: 'BUDGET_EXCEEDED',
@@ -1398,6 +1709,7 @@ export class EngineOrchestrator {
             recoveredTasks,
             parallelBatches,
             verificationOnlyRecoveries,
+            partialTimeoutContinuations,
             completedProject: false,
             hasMoreRunnableWork: false,
             pausedReason: 'CREDIT_EXHAUSTED',
@@ -1463,6 +1775,38 @@ export class EngineOrchestrator {
               );
               continue;
             }
+            const planBudget = allocateStageTimeBudget({
+              project,
+              stage: 'plan',
+              remainingTaskCount: 1,
+              cliMaxTurnTimeoutMs
+            });
+            if (planBudget.expired) {
+              await this.pauseProjectOnBlockingFailure(
+                params.accessToken,
+                params.userId,
+                params.projectId,
+                'Target duration time budget expired before planning.',
+                null
+              );
+              return {
+                ok: true,
+                idle: aiCalls === 0,
+                aiCalls,
+                tokensUsedThisCycle,
+                plannedTasks,
+                executedTasks,
+                reviewedTasks,
+                recoveredTasks,
+                parallelBatches,
+                verificationOnlyRecoveries,
+                partialTimeoutContinuations,
+                completedProject: false,
+                hasMoreRunnableWork: false,
+                pausedReason: 'BUDGET_EXCEEDED',
+                blockedTasks
+              };
+            }
             aiCalls += 1;
             emitProgress({ phase: 'planning', message: 'Codex planner generating tasks...' });
             let planOut: PlannerOutput;
@@ -1472,6 +1816,8 @@ export class EngineOrchestrator {
                 projectId: params.projectId,
                 goalSummary: String(preq.goal_summary ?? ''),
                 workspacePath: params.workspacePath,
+                stepTimeoutMs: planBudget.allocatedMs,
+                remainingProjectMs: planBudget.remainingProjectMs,
                 onProcessSpawned: params.onProcessSpawned
               });
             } catch (err) {
@@ -1577,6 +1923,7 @@ export class EngineOrchestrator {
                 recoveredTasks,
                 parallelBatches,
                 verificationOnlyRecoveries,
+                partialTimeoutContinuations,
                 completedProject: false,
                 hasMoreRunnableWork: false,
                 pausedReason: 'CREDIT_EXHAUSTED',
@@ -1590,6 +1937,41 @@ export class EngineOrchestrator {
         // Step B: Review WAITING_FOR_REVIEW tasks (up to maxParallel / remaining AI call budget)
         const wfrTasks = allTasks.filter((t) => String(t.status ?? '') === 'WAITING_FOR_REVIEW');
         if (wfrTasks.length > 0) {
+          const remainingIncompleteCount = allTasks.filter((t) =>
+            !['COMPLETED', 'CANCELLED', 'WAITING_FOR_REVIEW'].includes(String(t.status ?? ''))
+          ).length;
+          const reviewBudget = allocateStageTimeBudget({
+            project,
+            stage: 'review',
+            remainingTaskCount: remainingIncompleteCount + wfrTasks.length,
+            cliMaxTurnTimeoutMs
+          });
+          if (reviewBudget.expired) {
+            await this.pauseProjectOnBlockingFailure(
+              params.accessToken,
+              params.userId,
+              params.projectId,
+              'Target duration time budget expired before review.',
+              String(wfrTasks[0].id)
+            );
+            return {
+              ok: true,
+              idle: aiCalls === 0,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              partialTimeoutContinuations,
+              completedProject: false,
+              hasMoreRunnableWork: false,
+              pausedReason: 'BUDGET_EXCEEDED',
+              blockedTasks
+            };
+          }
           const revCap = Math.max(1, Math.min(maxParallel, maxAiCalls - aiCalls, wfrTasks.length));
           const revBatch = wfrTasks.slice(0, revCap);
           aiCalls += revBatch.length;
@@ -1602,6 +1984,8 @@ export class EngineOrchestrator {
                 projectId: params.projectId,
                 workspacePath: params.workspacePath,
                 task,
+                stepTimeoutMs: reviewBudget.allocatedMs,
+                remainingProjectMs: reviewBudget.remainingProjectMs,
                 adapters: params.adapters,
                 debitCreditsFn,
                 onProcessSpawned: params.onProcessSpawned,
@@ -1633,6 +2017,7 @@ export class EngineOrchestrator {
               recoveredTasks,
               parallelBatches,
               verificationOnlyRecoveries,
+              partialTimeoutContinuations,
               completedProject: false,
               hasMoreRunnableWork: false,
               pausedReason: 'CREDIT_EXHAUSTED',
@@ -1785,6 +2170,7 @@ export class EngineOrchestrator {
               recoveredTasks,
               parallelBatches,
               verificationOnlyRecoveries,
+              partialTimeoutContinuations,
               completedProject: false,
               hasMoreRunnableWork: false,
               pausedReason: 'EXECUTION_BLOCKED',
@@ -1795,6 +2181,41 @@ export class EngineOrchestrator {
         }
 
         if (batch.length > 0) {
+          const incompleteDevCount = allTasks.filter(
+            (t) => !['COMPLETED', 'CANCELLED'].includes(String(t.status ?? ''))
+          ).length;
+          const devBudget = allocateStageTimeBudget({
+            project,
+            stage: 'develop',
+            remainingTaskCount: Math.max(batch.length, incompleteDevCount),
+            cliMaxTurnTimeoutMs
+          });
+          if (devBudget.expired) {
+            await this.pauseProjectOnBlockingFailure(
+              params.accessToken,
+              params.userId,
+              params.projectId,
+              'Target duration time budget expired before worker execution.',
+              String(batch[0].id)
+            );
+            return {
+              ok: true,
+              idle: aiCalls === 0,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              partialTimeoutContinuations,
+              completedProject: false,
+              hasMoreRunnableWork: false,
+              pausedReason: 'BUDGET_EXCEEDED',
+              blockedTasks
+            };
+          }
           if (batch.length > 1) {
             parallelBatches += 1;
             emitProgress({
@@ -1812,6 +2233,9 @@ export class EngineOrchestrator {
                 workspacePath: params.workspacePath,
                 workspaceApproved: params.workspaceApproved,
                 task,
+                stepTimeoutMs: devBudget.allocatedMs,
+                remainingProjectMs: devBudget.remainingProjectMs,
+                divideRecommended: devBudget.divideRecommended,
                 sync,
                 adapters: params.adapters,
                 debitCreditsFn,
@@ -1824,11 +2248,15 @@ export class EngineOrchestrator {
 
           let firstWorkerErr: unknown = null;
           let creditExhausted = false;
+          let budgetExpiredInBatch = false;
           for (const outcome of settledWorkers) {
             if (outcome.status === 'fulfilled') {
               if (outcome.value.ranWorker) {
                 executedTasks += 1;
-                if (!outcome.value.verificationOnlyRecovery) {
+                if (outcome.value.partialTimedOut) {
+                  aiCalls += 1;
+                  partialTimeoutContinuations += 1;
+                } else if (!outcome.value.verificationOnlyRecovery) {
                   aiCalls += 1;
                 } else {
                   verificationOnlyRecoveries += 1;
@@ -1841,11 +2269,33 @@ export class EngineOrchestrator {
               if (outcome.value.creditExhausted) {
                 creditExhausted = true;
               }
+              if (outcome.value.budgetExpired) {
+                budgetExpiredInBatch = true;
+              }
             } else if (!firstWorkerErr) {
               firstWorkerErr = outcome.reason;
             }
           }
           if (firstWorkerErr) throw firstWorkerErr;
+          if (budgetExpiredInBatch) {
+            return {
+              ok: true,
+              idle: false,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              partialTimeoutContinuations,
+              completedProject: false,
+              hasMoreRunnableWork: false,
+              pausedReason: 'BUDGET_EXCEEDED',
+              blockedTasks
+            };
+          }
           if (creditExhausted) {
             return {
               ok: false,
@@ -1858,6 +2308,7 @@ export class EngineOrchestrator {
               recoveredTasks,
               parallelBatches,
               verificationOnlyRecoveries,
+              partialTimeoutContinuations,
               completedProject: false,
               hasMoreRunnableWork: false,
               pausedReason: 'CREDIT_EXHAUSTED',
@@ -1868,26 +2319,15 @@ export class EngineOrchestrator {
         }
 
         // Step D: Check completion, active non-expired remote leases, or eliminate zombie RUNNING state
-        const allCompleted =
-          allTasks.length > 0 && allTasks.every((t) => String(t.status ?? '') === 'COMPLETED');
-        if (allCompleted) {
-          await this.mustRest(
-            params.accessToken,
-            `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
-            { method: 'PATCH', body: { status: 'COMPLETED' } },
-            'complete_project'
-          );
-          const deliveryReport = await this.buildAndPersistDeliveryReport({
-            accessToken: params.accessToken,
-            userId: params.userId,
-            projectId: params.projectId,
-            project,
-            allTasks
-          });
-          emitProgress({
-            phase: 'completed',
-            message: `Project verified and completed (${deliveryReport.completedTasks}/${deliveryReport.totalTasks} tasks).`
-          });
+        const deliveryReport = await this.tryFinalizeCompletedProject({
+          accessToken: params.accessToken,
+          userId: params.userId,
+          projectId: params.projectId,
+          knownProject: project,
+          knownTasks: allTasks,
+          emitProgress
+        });
+        if (deliveryReport) {
           return {
             ok: true,
             idle: aiCalls === 0,
@@ -1899,6 +2339,7 @@ export class EngineOrchestrator {
             recoveredTasks,
             parallelBatches,
             verificationOnlyRecoveries,
+            partialTimeoutContinuations,
             completedProject: true,
             hasMoreRunnableWork: false,
             blockedTasks,
@@ -1923,6 +2364,7 @@ export class EngineOrchestrator {
             recoveredTasks,
             parallelBatches,
             verificationOnlyRecoveries,
+            partialTimeoutContinuations,
             completedProject: false,
             hasMoreRunnableWork: false,
             blockedTasks
@@ -1952,6 +2394,7 @@ export class EngineOrchestrator {
           recoveredTasks,
           parallelBatches,
           verificationOnlyRecoveries,
+          partialTimeoutContinuations,
           completedProject: false,
           hasMoreRunnableWork: false,
           pausedReason: 'EXECUTION_BLOCKED',
@@ -1959,6 +2402,31 @@ export class EngineOrchestrator {
         };
       }
 
+      const finalDeliveryReport = await this.tryFinalizeCompletedProject({
+        accessToken: params.accessToken,
+        userId: params.userId,
+        projectId: params.projectId,
+        emitProgress
+      });
+      if (finalDeliveryReport) {
+        return {
+          ok: true,
+          idle: aiCalls === 0,
+          aiCalls,
+          tokensUsedThisCycle,
+          plannedTasks,
+          executedTasks,
+          reviewedTasks,
+          recoveredTasks,
+          parallelBatches,
+          verificationOnlyRecoveries,
+          partialTimeoutContinuations,
+          completedProject: true,
+          hasMoreRunnableWork: false,
+          blockedTasks,
+          deliveryReport: finalDeliveryReport
+        };
+      }
       const hasMoreAfterMaxIter = await this.hasRunnableWorkRemaining(
         params.accessToken,
         params.userId,
@@ -1975,6 +2443,7 @@ export class EngineOrchestrator {
         recoveredTasks,
         parallelBatches,
         verificationOnlyRecoveries,
+        partialTimeoutContinuations,
         completedProject: false,
         hasMoreRunnableWork: hasMoreAfterMaxIter,
         blockedTasks

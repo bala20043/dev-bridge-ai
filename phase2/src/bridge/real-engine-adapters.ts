@@ -12,16 +12,19 @@ import { mutateCommStore, readCommStoreSnapshot } from '../storage/shared-store.
 import { CodexPlannerRunner } from '../watcher/codex-planner-runner.js';
 import { CodexReviewRunner } from '../watcher/codex-review-runner.js';
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
-import { validateAndAuthorizeWorkspacePath, type WorkspaceGuardOptions } from './workspace-guard.js';
-import type {
-  CreditDebitInput,
-  EngineAdapters,
-  PlannerOutput,
-  ProcessSpawnTracker,
-  ReviewOutput,
-  WorkerExecutionOutput,
-  WorkerProgressEvent
+import { computeElapsedSecondsGraceBuffer } from './elapsed-time.js';
+import {
+  WorkerPartialTimeoutError,
+  type CreditDebitInput,
+  type EngineAdapters,
+  type PlannerOutput,
+  type ProcessSpawnTracker,
+  type ReviewOutput,
+  type WorkerDiagnostics,
+  type WorkerExecutionOutput,
+  type WorkerProgressEvent
 } from './orchestrator.js';
+import { validateAndAuthorizeWorkspacePath, type WorkspaceGuardOptions } from './workspace-guard.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MCP_SERVER_ENTRY = path.resolve(__dirname, '..', 'mcp', 'antigravity-server.js');
@@ -30,9 +33,11 @@ export interface RealEngineAdapterOptions {
   storeDir: string;
   codexExecutable?: string;
   antigravityExecutable?: string;
+  antigravityArgsPrefix?: readonly string[];
   mcpServerName?: string;
-  timeoutMs?: number;
-  workerTimeoutMs?: number;
+  timeoutMs?: number | null;
+  workerTimeoutMs?: number | null;
+  cliMaxTurnTimeoutMs?: number | null;
   enableVerificationOnlyRecovery?: boolean;
   workspaceGuard?: WorkspaceGuardOptions;
   debitCredits?: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
@@ -322,22 +327,41 @@ async function ensureLocalTaskReadyForWorker(
   });
 }
 
-export const DEFAULT_WORKER_TIMEOUT_MS = 300_000;
+/**
+ * Verified against installed CLI `--help` output:
+ * - agy.exe: `--print-timeout` accepts Go duration (`0s` disables turn cap); `--conversation` resumes by ID; exit code 3 = DEADLINE_EXCEEDED.
+ * - codex.exe exec: uses `--ephemeral` (no saved session persistence).
+ */
+export const CLI_PROVIDER_CAPABILITIES = {
+  antigravity: {
+    supportsPrintTimeout: true,
+    supportsUncappedPrintTimeoutZero: true,
+    supportsConversationResume: true,
+    deadlineExitCode: 3
+  },
+  codex: {
+    supportsPrintTimeout: false,
+    supportsConversationResumeWhenEphemeral: false
+  }
+} as const;
+
 export const PRINT_TIMEOUT_BUFFER_SEC = 15;
 
-export function computeWorkerPrintTimeoutSeconds(workerTimeoutMs: number): number {
-  const totalSec = Math.ceil(workerTimeoutMs / 1000);
-  return totalSec > PRINT_TIMEOUT_BUFFER_SEC
-    ? totalSec - PRINT_TIMEOUT_BUFFER_SEC
-    : Math.max(5, totalSec);
+export function computeWorkerPrintTimeoutSeconds(workerTimeoutMs: number | null): number {
+  return computeElapsedSecondsGraceBuffer(workerTimeoutMs);
+}
+
+export function isValidConversationId(id: unknown): id is string {
+  return typeof id === 'string' && /^[a-zA-Z0-9._:-]{4,128}$/.test(id.trim());
 }
 
 export function buildAntigravityCliArgs(params: {
   prompt: string;
   workspacePath: string;
   printTimeoutSec: number;
+  conversationId?: string | null;
 }): string[] {
-  return [
+  const args = [
     '-p',
     params.prompt,
     '--add-dir',
@@ -345,9 +369,60 @@ export function buildAntigravityCliArgs(params: {
     '--output-format',
     'json',
     '--print-timeout',
-    `${params.printTimeoutSec}s`,
+    `${Math.max(0, Math.floor(params.printTimeoutSec))}s`,
     '--disable-slash-commands'
   ];
+  if (
+    CLI_PROVIDER_CAPABILITIES.antigravity.supportsConversationResume &&
+    isValidConversationId(params.conversationId)
+  ) {
+    args.push('--conversation', params.conversationId.trim());
+  }
+  return args;
+}
+
+export function snapshotWorkspaceState(
+  workspacePath: string,
+  limit = 200
+): Map<string, { size: number; mtimeMs: number }> {
+  const snap = new Map<string, { size: number; mtimeMs: number }>();
+  if (!fs.existsSync(workspacePath)) return snap;
+  const walk = (dir: string, relBase: string) => {
+    if (snap.size >= limit) return;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (snap.size >= limit) break;
+      if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'dist') continue;
+      const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, rel);
+      } else {
+        try {
+          const st = fs.statSync(full);
+          snap.set(rel, { size: st.size, mtimeMs: st.mtimeMs });
+        } catch {
+          // ignore unreadable entry
+        }
+      }
+    }
+  };
+  walk(workspacePath, '');
+  return snap;
+}
+
+export function diffWorkspaceSnapshots(
+  before: ReadonlyMap<string, { size: number; mtimeMs: number }>,
+  after: ReadonlyMap<string, { size: number; mtimeMs: number }>
+): string[] {
+  const changed: string[] = [];
+  for (const [rel, meta] of after.entries()) {
+    const prev = before.get(rel);
+    if (!prev || prev.size !== meta.size || Math.abs(prev.mtimeMs - meta.mtimeMs) > 1) {
+      changed.push(rel);
+    }
+  }
+  return changed.sort();
 }
 
 export function listWorkspaceFilesSummary(workspacePath: string, limit = 40): string[] {
@@ -409,6 +484,11 @@ export function buildAntigravityWorkerPrompt(params: {
   reviewSummary?: string;
   requestedCorrections?: string[];
   verificationFailureHint?: string;
+  conversationId?: string | null;
+  changedFilesHint?: string[];
+  partialSummaryHint?: string;
+  divideRecommended?: boolean;
+  stepTimeoutMs?: number | null;
 }): string {
   const hasExisting = params.existingFiles.length > 0;
   const manifest = params.compactManifest?.length ? params.compactManifest : params.existingFiles;
@@ -436,6 +516,25 @@ export function buildAntigravityWorkerPrompt(params: {
           .join(' ')
       : '';
 
+  const partialHint =
+    params.changedFilesHint?.length || params.partialSummaryHint
+      ? [
+          params.changedFilesHint?.length
+            ? `Previous turn already created/updated: ${params.changedFilesHint.join(', ')}. Keep them and continue unfinished work.`
+            : '',
+          params.partialSummaryHint
+            ? `Prior turn progress: ${params.partialSummaryHint.slice(0, 200)}`
+            : ''
+        ]
+          .filter(Boolean)
+          .join(' ')
+      : '';
+
+  const timeGuidance =
+    params.divideRecommended && params.stepTimeoutMs
+      ? `Turn time slice ~${Math.round(params.stepTimeoutMs / 1000)}s: focus cleanly on the next runnable increment, write tests, and deliver early if complete.`
+      : 'Complete and test early once requirements pass.';
+
   const precheckHint = params.verificationFailureHint
     ? `Pre-check failure: ${params.verificationFailureHint.slice(0, 240)}`
     : '';
@@ -444,9 +543,10 @@ export function buildAntigravityWorkerPrompt(params: {
     `Task: ${params.title}.`,
     `Instructions: ${params.instructions}`,
     retryOrExistingGuidance,
+    partialHint,
     reviewHint,
     precheckHint,
-    `Scope: "${params.workspacePath}". Run real automated tests.`,
+    `Scope: "${params.workspacePath}". ${timeGuidance} Run real automated tests.`,
     'List only genuinely modified files in modifiedFiles. If existing files pass without edits, return modifiedFiles: [] and name verified files in summary.',
     'Reply ONLY with JSON (single-line or multiline): {"summary":"...","modifiedFiles":["relative/path"],"commandsExecuted":["..."],"testResults":"...","passedTests":<int>,"failedTests":<int>}.'
   ]
@@ -497,6 +597,10 @@ export function parseAntigravityCliJson(stdout: string): {
   status?: string;
   response?: string;
   error?: string;
+  conversation_id?: string;
+  conversationId?: string;
+  session_id?: string;
+  sessionId?: string;
   usage?: {
     input_tokens?: number;
     cache_read_tokens?: number;
@@ -520,6 +624,28 @@ export function parseAntigravityCliJson(stdout: string): {
     }
     throw new Error(`Antigravity CLI returned non-JSON output: ${stdout.slice(0, 400)}`);
   }
+}
+
+export function extractConversationIdFromOutput(
+  cliResult: ReturnType<typeof parseAntigravityCliJson> | null,
+  stdout: string,
+  stderr: string
+): string | null {
+  const directCandidates = [
+    cliResult?.conversation_id,
+    cliResult?.conversationId,
+    cliResult?.session_id,
+    cliResult?.sessionId
+  ];
+  for (const c of directCandidates) {
+    if (isValidConversationId(c)) return c.trim();
+  }
+  const combined = `${stdout}\n${stderr}`;
+  const m = /(?:conversation[_\s-]*id|session[_\s-]*id)["':=\s]+([a-zA-Z0-9._:-]{4,128})/i.exec(combined);
+  if (m && isValidConversationId(m[1])) {
+    return m[1].trim();
+  }
+  return null;
 }
 
 export function parseExecutionReportJson(responseText: string): Partial<{
@@ -684,13 +810,18 @@ export function validateExecutionReportFields(
 
 async function runAntigravityCliStep(params: {
   agyExe: string;
+  agyArgsPrefix?: readonly string[];
   projectId: string;
   taskId?: string;
   workspacePath: string;
   task: Record<string, unknown>;
   attemptNumber: number;
-  timeoutMs: number;
+  timeoutMs: number | null;
   verificationFailureHint?: string;
+  conversationId?: string | null;
+  changedFilesHint?: string[];
+  partialSummaryHint?: string;
+  divideRecommended?: boolean;
   logger: ReturnType<typeof createStderrLogger>;
   onProcessSpawned?: ProcessSpawnTracker;
   onProgress?: (event: WorkerProgressEvent) => void;
@@ -704,9 +835,11 @@ async function runAntigravityCliStep(params: {
   providerInputTokens: number;
   providerCachedTokens: number;
   providerOutputTokens: number;
+  conversationId?: string | null;
 }> {
   const title = String(params.task.title ?? 'Implement task');
   const instructions = String(params.task.instructions ?? 'Implement and test in workspace.');
+  const beforeSnapshot = snapshotWorkspaceState(params.workspacePath);
   const existingFiles = listWorkspaceFilesSummary(params.workspacePath);
   const compactManifest = buildCompactWorkspaceManifest(params.workspacePath);
   const requestedCorrections = Array.isArray(params.task.requested_corrections)
@@ -724,15 +857,22 @@ async function runAntigravityCliStep(params: {
         ? params.task.latest_review_summary
         : undefined,
     requestedCorrections,
-    verificationFailureHint: params.verificationFailureHint
+    verificationFailureHint: params.verificationFailureHint,
+    conversationId: params.conversationId,
+    changedFilesHint: params.changedFilesHint,
+    partialSummaryHint: params.partialSummaryHint,
+    divideRecommended: params.divideRecommended,
+    stepTimeoutMs: params.timeoutMs
   });
 
   const printTimeoutSec = computeWorkerPrintTimeoutSeconds(params.timeoutMs);
-  const args = buildAntigravityCliArgs({
+  const cliArgs = buildAntigravityCliArgs({
     prompt,
     workspacePath: params.workspacePath,
-    printTimeoutSec
+    printTimeoutSec,
+    conversationId: params.conversationId
   });
+  const args = [...(params.agyArgsPrefix ?? []), ...cliArgs];
 
   params.logger.info('antigravity_worker_spawn', {
     agyExe: params.agyExe,
@@ -740,13 +880,16 @@ async function runAntigravityCliStep(params: {
     attemptNumber: params.attemptNumber,
     timeoutMs: params.timeoutMs,
     printTimeoutSec,
+    conversationId: params.conversationId ?? null,
     existingFilesCount: existingFiles.length
   });
 
-  const { stdout, stderr, exitCode } = await new Promise<{
+  const { stdout, stderr, exitCode, nodeTimedOut, elapsedMs } = await new Promise<{
     stdout: string;
     stderr: string;
     exitCode: number | null;
+    nodeTimedOut: boolean;
+    elapsedMs: number;
   }>((resolve, reject) => {
     const child = spawn(params.agyExe, args, {
       cwd: params.workspacePath,
@@ -774,7 +917,7 @@ async function runAntigravityCliStep(params: {
         projectId: params.projectId,
         taskId: params.taskId,
         phase: 'running',
-        message: `Antigravity AI running (pid=${child.pid ?? 'unknown'}, ${Math.round((now - startedAt) / 1000)}s, ${out.length}B stdout)`,
+        message: `Antigravity AI running (pid=${child.pid ?? 'unknown'}, ${Math.round((now - startedAt) / 1000)}s, ${out.length}B stdout${params.timeoutMs ? `, budget ${Math.round(params.timeoutMs / 1000)}s` : ''})`,
         pid: child.pid,
         elapsedMs: now - startedAt,
         stdoutBytes: out.length,
@@ -784,30 +927,39 @@ async function runAntigravityCliStep(params: {
     emitRunning(true);
     const progressTimer = setInterval(() => emitRunning(true), 5000);
 
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       clearInterval(progressTimer);
       if (unregister) unregister();
     };
 
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try {
-        if (process.platform === 'win32' && child.pid) {
-          execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-        } else {
-          child.kill('SIGKILL');
+    if (params.timeoutMs !== null && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          if (process.platform === 'win32' && child.pid) {
+            execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+          } else {
+            child.kill('SIGKILL');
+          }
+        } catch {
+          // ignore kill error
         }
-      } catch {
-        // ignore kill error
-      }
-      cleanup();
-      reject(
-        new Error(
-          `Antigravity CLI timed out after ${params.timeoutMs}ms in ${params.workspacePath}. stderr=${err.slice(-300)}`
-        )
-      );
-    }, params.timeoutMs);
+        cleanup();
+        resolve({
+          stdout: out,
+          stderr: err,
+          exitCode: null,
+          nodeTimedOut: true,
+          elapsedMs: Date.now() - startedAt
+        });
+      }, params.timeoutMs);
+    }
 
     child.stdout?.on('data', (chunk: Buffer) => {
       out += chunk.toString('utf8');
@@ -820,24 +972,166 @@ async function runAntigravityCliStep(params: {
     child.on('error', (spawnErr) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
       cleanup();
       reject(spawnErr);
     });
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
       cleanup();
-      resolve({ stdout: out, stderr: err, exitCode: code });
+      resolve({
+        stdout: out,
+        stderr: err,
+        exitCode: code,
+        nodeTimedOut: false,
+        elapsedMs: Date.now() - startedAt
+      });
     });
   });
 
+  const afterSnapshot = snapshotWorkspaceState(params.workspacePath);
+  const changedFiles = diffWorkspaceSnapshots(beforeSnapshot, afterSnapshot);
+  const afterFiles = listWorkspaceFilesSummary(params.workspacePath);
+
+  let cliResult: ReturnType<typeof parseAntigravityCliJson> | null = null;
+  let cliParseErr: unknown = null;
+  if (stdout.trim()) {
+    try {
+      cliResult = parseAntigravityCliJson(stdout);
+    } catch (err) {
+      cliParseErr = err;
+    }
+  }
+
+  const capturedConversationId =
+    extractConversationIdFromOutput(cliResult, stdout, stderr) ??
+    (isValidConversationId(params.conversationId) ? params.conversationId.trim() : null);
+
   params.logger.info('antigravity_worker_exit', {
     exitCode,
+    nodeTimedOut,
+    elapsedMs,
     stdoutBytes: stdout.length,
-    stderrBytes: stderr.length
+    stderrBytes: stderr.length,
+    changedFilesCount: changedFiles.length,
+    conversationId: capturedConversationId
   });
+
+  const isDeadlineExceeded =
+    nodeTimedOut ||
+    exitCode === CLI_PROVIDER_CAPABILITIES.antigravity.deadlineExitCode ||
+    /DEADLINE_EXCEEDED|print_timeout/i.test(stderr) ||
+    /DEADLINE_EXCEEDED|print_timeout/i.test(String(cliResult?.error ?? '')) ||
+    /^(TIMEOUT|DEADLINE_EXCEEDED)$/i.test(String(cliResult?.status ?? ''));
+
+  const resolvedRoot = fs.realpathSync(params.workspacePath);
+  const validateReport = (responseText: string) => {
+    const parsed = parseExecutionReportJson(responseText);
+    const validated = validateExecutionReportFields(parsed, afterFiles);
+    const invalidOrMissing = validated.modifiedFiles.filter((rel) => {
+      const candidate = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(resolvedRoot, rel);
+      const cNorm = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+      const rNorm = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+      if (cNorm !== rNorm && !cNorm.startsWith(`${rNorm}${path.sep}`)) {
+        return true;
+      }
+      if (!fs.existsSync(candidate)) {
+        return true;
+      }
+      try {
+        const realCandidate = fs.realpathSync(candidate);
+        const rcNorm = process.platform === 'win32' ? realCandidate.toLowerCase() : realCandidate;
+        return rcNorm !== rNorm && !rcNorm.startsWith(`${rNorm}${path.sep}`);
+      } catch {
+        return true;
+      }
+    });
+    if (invalidOrMissing.length > 0) {
+      throw new DevBridgeDomainError(
+        'MISSING_EXECUTION_EVIDENCE',
+        `Reported modifiedFiles missing or outside workspace ${params.workspacePath}: ${invalidOrMissing.join(', ')}`
+      );
+    }
+    return validated;
+  };
+
+  if (isDeadlineExceeded) {
+    // 1. Check whether partial response already contains a complete, valid report before timing out.
+    if (cliResult?.response) {
+      try {
+        const validated = validateReport(String(cliResult.response));
+        return {
+          ...validated,
+          providerInputTokens: Number(cliResult.usage?.input_tokens ?? 0),
+          providerCachedTokens: Number(cliResult.usage?.cache_read_tokens ?? 0),
+          providerOutputTokens: Number(cliResult.usage?.output_tokens ?? 0),
+          conversationId: capturedConversationId
+        };
+      } catch {
+        // continue to deterministic file verification / partial timeout recovery
+      }
+    }
+
+    // 2. If generated/updated workspace files already pass deterministic verification, recover without another AI call.
+    if (changedFiles.length > 0 || (existingFiles.length === 0 && afterFiles.length > 0)) {
+      const recovery = runDeterministicWorkspaceVerification(params.workspacePath, afterFiles);
+      if (recovery.verified) {
+        params.onProgress?.({
+          projectId: params.projectId,
+          taskId: params.taskId,
+          phase: 'testing',
+          message: `Recovered completed workspace after CLI timeout (${recovery.testResults}).`
+        });
+        return {
+          summary: `${recovery.summary} Recovered directly after turn deadline (${Math.round(elapsedMs / 1000)}s).`,
+          modifiedFiles: changedFiles.length > 0 ? changedFiles : afterFiles.slice(0, 20),
+          commandsExecuted: recovery.commandsExecuted!,
+          testResults: recovery.testResults!,
+          passedTests: recovery.passedTests!,
+          failedTests: recovery.failedTests!,
+          providerInputTokens: Number(cliResult?.usage?.input_tokens ?? 0),
+          providerCachedTokens: Number(cliResult?.usage?.cache_read_tokens ?? 0),
+          providerOutputTokens: Number(cliResult?.usage?.output_tokens ?? 0),
+          conversationId: capturedConversationId
+        };
+      }
+    }
+
+    const partialResponseSnippet = cliResult?.response
+      ? String(cliResult.response).slice(0, 600)
+      : stdout.slice(-400);
+    const inTok = Number(cliResult?.usage?.input_tokens ?? 0);
+    const cachedTok = Number(cliResult?.usage?.cache_read_tokens ?? 0);
+    const outTok = Number(cliResult?.usage?.output_tokens ?? 0);
+
+    const diagnostics: WorkerDiagnostics = {
+      isTimeout: true,
+      isDeadlineExceeded: true,
+      exitCode,
+      conversationId: capturedConversationId,
+      conversationSupportedForResume: Boolean(
+        capturedConversationId && CLI_PROVIDER_CAPABILITIES.antigravity.supportsConversationResume
+      ),
+      changedFiles,
+      partialSummary: partialResponseSnippet,
+      partialStdoutBytes: stdout.length,
+      elapsedMs,
+      inputTokens: inTok,
+      cachedTokens: cachedTok,
+      outputTokens: outTok
+    };
+
+    const budgetDesc =
+      params.timeoutMs !== null ? `${Math.round(params.timeoutMs / 1000)}s step budget` : 'turn';
+    const fileDesc =
+      changedFiles.length > 0
+        ? ` Preserved ${changedFiles.length} file(s): ${changedFiles.slice(0, 6).join(', ')}.`
+        : '';
+    throw new WorkerPartialTimeoutError(
+      `Antigravity CLI hit ${cliResult?.status ?? 'DEADLINE_EXCEEDED'} (exit=${exitCode ?? 'SIGKILL'}, ${Math.round(elapsedMs / 1000)}s/${budgetDesc}).${fileDesc}`,
+      diagnostics
+    );
+  }
 
   if (exitCode !== 0) {
     throw new Error(
@@ -845,7 +1139,11 @@ async function runAntigravityCliStep(params: {
     );
   }
 
-  const cliResult = parseAntigravityCliJson(stdout);
+  if (!cliResult) {
+    throw cliParseErr instanceof Error
+      ? cliParseErr
+      : new Error('Antigravity CLI returned invalid JSON output.');
+  }
 
   if (cliResult.status && cliResult.status !== 'SUCCESS') {
     throw new Error(
@@ -854,37 +1152,8 @@ async function runAntigravityCliStep(params: {
   }
 
   const responseText = String(cliResult.response ?? '');
-  const parsed = parseExecutionReportJson(responseText);
-
   const { summary, modifiedFiles, commandsExecuted, testResults, passedTests, failedTests } =
-    validateExecutionReportFields(parsed, existingFiles);
-
-  const resolvedRoot = fs.realpathSync(params.workspacePath);
-  const invalidOrMissing = modifiedFiles.filter((rel) => {
-    const candidate = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(resolvedRoot, rel);
-    const cNorm = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
-    const rNorm = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
-    if (cNorm !== rNorm && !cNorm.startsWith(`${rNorm}${path.sep}`)) {
-      return true;
-    }
-    if (!fs.existsSync(candidate)) {
-      return true;
-    }
-    try {
-      const realCandidate = fs.realpathSync(candidate);
-      const rcNorm = process.platform === 'win32' ? realCandidate.toLowerCase() : realCandidate;
-      return rcNorm !== rNorm && !rcNorm.startsWith(`${rNorm}${path.sep}`);
-    } catch {
-      return true;
-    }
-  });
-
-  if (invalidOrMissing.length > 0) {
-    throw new DevBridgeDomainError(
-      'MISSING_EXECUTION_EVIDENCE',
-      `Reported modifiedFiles missing or outside workspace ${params.workspacePath}: ${invalidOrMissing.join(', ')}`
-    );
-  }
+    validateReport(responseText);
 
   return {
     summary,
@@ -895,17 +1164,44 @@ async function runAntigravityCliStep(params: {
     failedTests,
     providerInputTokens: Number(cliResult.usage?.input_tokens ?? 0),
     providerCachedTokens: Number(cliResult.usage?.cache_read_tokens ?? 0),
-    providerOutputTokens: Number(cliResult.usage?.output_tokens ?? 0)
+    providerOutputTokens: Number(cliResult.usage?.output_tokens ?? 0),
+    conversationId: capturedConversationId
   };
 }
 
 export function createRealEngineAdapters(options: RealEngineAdapterOptions): EngineAdapters {
   const mcpServerName = options.mcpServerName ?? 'devbridge_chatgpt';
-  const timeoutMs = Math.min(180_000, Math.max(10_000, options.timeoutMs ?? 90_000));
-  const workerTimeoutMs = Math.min(
-    600_000,
-    Math.max(15_000, options.workerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS)
-  );
+  const defaultPlannerReviewerTimeoutMs =
+    options.timeoutMs !== undefined && options.timeoutMs !== null && Number.isFinite(options.timeoutMs)
+      ? Math.max(5_000, Math.round(options.timeoutMs))
+      : null;
+  const defaultWorkerTimeoutMs =
+    options.workerTimeoutMs !== undefined &&
+    options.workerTimeoutMs !== null &&
+    Number.isFinite(options.workerTimeoutMs)
+      ? Math.max(5_000, Math.round(options.workerTimeoutMs))
+      : null;
+  const cliMaxTurnTimeoutMs =
+    options.cliMaxTurnTimeoutMs !== undefined &&
+    options.cliMaxTurnTimeoutMs !== null &&
+    Number.isFinite(options.cliMaxTurnTimeoutMs) &&
+    options.cliMaxTurnTimeoutMs > 0
+      ? Math.round(options.cliMaxTurnTimeoutMs)
+      : null;
+
+  const resolveEffectiveStepTimeout = (
+    stepTimeoutMs: number | null | undefined,
+    fallback: number | null
+  ): number | null => {
+    const raw = stepTimeoutMs !== undefined ? stepTimeoutMs : fallback;
+    if (raw === null || raw === undefined || !Number.isFinite(raw) || raw <= 0) {
+      return null;
+    }
+    const clampedToTurnCap =
+      cliMaxTurnTimeoutMs !== null ? Math.min(raw, cliMaxTurnTimeoutMs) : raw;
+    return Math.max(5_000, Math.round(clampedToTurnCap));
+  };
+
   const env = { ...process.env, DEVBRIDGE_STORE_DIR: options.storeDir };
   const logger = createStderrLogger('devbridge-real-adapters');
 
@@ -919,7 +1215,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         mcpServerName,
         storeDirOverride: options.storeDir,
         dedupStatePath: path.join(options.storeDir, 'planner-dedup.json'),
-        timeoutMs,
+        timeoutMs: defaultPlannerReviewerTimeoutMs,
         logger
       });
     }
@@ -933,7 +1229,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         mcpServerName,
         storeDirOverride: options.storeDir,
         dedupStatePath: path.join(options.storeDir, 'review-dedup.json'),
-        timeoutMs,
+        timeoutMs: defaultPlannerReviewerTimeoutMs,
         logger
       });
     }
@@ -941,7 +1237,13 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
   };
 
   return {
-    async runPlanner({ userId, projectId, goalSummary, workspacePath }): Promise<PlannerOutput> {
+    async runPlanner({
+      userId,
+      projectId,
+      goalSummary,
+      workspacePath,
+      stepTimeoutMs
+    }): Promise<PlannerOutput> {
       const canonicalWorkspace = validateAndAuthorizeWorkspacePath(workspacePath, options.workspaceGuard);
       await ensureLocalProjectRegistration({
         storeDir: options.storeDir,
@@ -954,10 +1256,15 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         env
       });
 
+      const effectiveTimeoutMs = resolveEffectiveStepTimeout(
+        stepTimeoutMs,
+        defaultPlannerReviewerTimeoutMs
+      );
       const res = await getPlanner().handlePlanningEvent({
         request_id: `req_${Date.now()}`,
         project_id: projectId,
-        goal_summary: goalSummary
+        goal_summary: goalSummary,
+        timeoutMs: effectiveTimeoutMs
       });
 
       if (!res || res.exit_code !== 0) {
@@ -998,6 +1305,11 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       workspacePath,
       attemptNumber,
       workspaceApproved,
+      stepTimeoutMs,
+      conversationId,
+      changedFilesHint,
+      partialSummaryHint,
+      divideRecommended,
       onProcessSpawned,
       onProgress
     }): Promise<WorkerExecutionOutput> {
@@ -1028,6 +1340,15 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       const client = new Client({ name: 'devbridge-orchestrator-ag', version: '0.2.2' }, { capabilities: {} });
       await client.connect(transport);
 
+      const effectiveWorkerTimeoutMs = resolveEffectiveStepTimeout(
+        stepTimeoutMs,
+        defaultWorkerTimeoutMs
+      );
+      const leaseSec =
+        effectiveWorkerTimeoutMs !== null
+          ? Math.max(120, Math.ceil(effectiveWorkerTimeoutMs / 1000) + 60)
+          : 600;
+
       let leaseTimer: ReturnType<typeof setInterval> | null = null;
       try {
         const assertToolOk = (label: string, toolRes: unknown) => {
@@ -1045,7 +1366,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
             arguments: {
               project_id: projectId,
               task_id: localTaskId,
-              lease_seconds: 300
+              lease_seconds: leaseSec
             }
           })
         );
@@ -1070,7 +1391,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
               arguments: {
                 project_id: projectId,
                 task_id: localTaskId,
-                lease_seconds: 300
+                lease_seconds: leaseSec
               }
             })
             .catch(() => {});
@@ -1087,6 +1408,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           providerCachedTokens?: number;
           providerOutputTokens?: number;
           verificationOnly?: boolean;
+          conversationId?: string | null;
         };
         try {
           if (options.executeWorkspaceStep) {
@@ -1120,22 +1442,70 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                 providerInputTokens: 0,
                 providerCachedTokens: 0,
                 providerOutputTokens: 0,
-                verificationOnly: true
+                verificationOnly: true,
+                conversationId: conversationId ?? null
               };
             } else {
-              workRes = await runAntigravityCliStep({
-                agyExe: resolveAntigravityExecutable(options.antigravityExecutable),
-                projectId,
-                taskId: String(task.id ?? localTaskId),
-                workspacePath: canonicalWorkspace,
-                task,
-                attemptNumber,
-                timeoutMs: workerTimeoutMs,
-                verificationFailureHint: precheck.failureHint,
-                logger,
-                onProcessSpawned,
-                onProgress
-              });
+              const agyExe = resolveAntigravityExecutable(options.antigravityExecutable);
+              const safeConvId =
+                CLI_PROVIDER_CAPABILITIES.antigravity.supportsConversationResume &&
+                isValidConversationId(conversationId)
+                  ? conversationId.trim()
+                  : null;
+              try {
+                workRes = await runAntigravityCliStep({
+                  agyExe,
+                  agyArgsPrefix: options.antigravityArgsPrefix,
+                  projectId,
+                  taskId: String(task.id ?? localTaskId),
+                  workspacePath: canonicalWorkspace,
+                  task,
+                  attemptNumber,
+                  timeoutMs: effectiveWorkerTimeoutMs,
+                  verificationFailureHint: precheck.failureHint,
+                  conversationId: safeConvId,
+                  changedFilesHint,
+                  partialSummaryHint,
+                  divideRecommended,
+                  logger,
+                  onProcessSpawned,
+                  onProgress
+                });
+              } catch (cliErr) {
+                const msg = cliErr instanceof Error ? cliErr.message : String(cliErr);
+                // Safe single fallback only if CLI rejects a stale/unsupported conversation ID.
+                if (
+                  safeConvId &&
+                  !(cliErr instanceof WorkerPartialTimeoutError) &&
+                  /conversation|session|not found|invalid.*flag|unknown flag/i.test(msg)
+                ) {
+                  logger.warn('antigravity_conversation_resume_fallback', {
+                    taskId: localTaskId,
+                    conversationId: safeConvId,
+                    reason: msg.slice(0, 200)
+                  });
+                  workRes = await runAntigravityCliStep({
+                    agyExe,
+                    agyArgsPrefix: options.antigravityArgsPrefix,
+                    projectId,
+                    taskId: String(task.id ?? localTaskId),
+                    workspacePath: canonicalWorkspace,
+                    task,
+                    attemptNumber,
+                    timeoutMs: effectiveWorkerTimeoutMs,
+                    verificationFailureHint: precheck.failureHint,
+                    conversationId: null,
+                    changedFilesHint,
+                    partialSummaryHint,
+                    divideRecommended,
+                    logger,
+                    onProcessSpawned,
+                    onProgress
+                  });
+                } else {
+                  throw cliErr;
+                }
+              }
             }
           }
         } catch (workerErr) {
@@ -1143,13 +1513,15 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
             clearInterval(leaseTimer);
             leaseTimer = null;
           }
+          const localStatus =
+            workerErr instanceof WorkerPartialTimeoutError ? 'BLOCKED' : 'FAILED';
           await client
             .callTool({
               name: 'update_status',
               arguments: {
                 project_id: projectId,
                 task_id: localTaskId,
-                status: 'FAILED',
+                status: localStatus,
                 note: workerErr instanceof Error ? workerErr.message : String(workerErr)
               }
             })
@@ -1220,7 +1592,8 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           creditsUsed: computedCredits,
           providerInputTokens: inTok,
           providerCachedTokens: cachedTok,
-          providerOutputTokens: outTok
+          providerOutputTokens: outTok,
+          conversationId: workRes.conversationId ?? conversationId ?? null
         };
       } finally {
         if (leaseTimer) clearInterval(leaseTimer);
@@ -1228,28 +1601,41 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       }
     },
 
-    async runReviewer({ projectId, task, report, workspacePath }): Promise<ReviewOutput> {
+    async runReviewer({
+      projectId,
+      task,
+      report,
+      workspacePath,
+      stepTimeoutMs
+    }): Promise<ReviewOutput> {
       const localTaskId = String(task.task_key ?? task.id);
       const localReportId = String(report.report_key ?? report.id);
       const attemptNum = Number(task.attempt_number ?? 1);
+      const effectiveTimeoutMs = resolveEffectiveStepTimeout(
+        stepTimeoutMs,
+        defaultPlannerReviewerTimeoutMs
+      );
 
       const nowIso = new Date().toISOString();
-      const res = await getReviewer().handleNotification({
-        notification_id: `notif-${localTaskId}-${attemptNum}`,
-        notification_type: 'TASK_WAITING_FOR_REVIEW',
-        target_role: 'chatgpt',
-        project_id: projectId,
-        task_id: localTaskId,
-        title: String(task.title ?? 'Review task'),
-        status: 'WAITING_FOR_REVIEW',
-        priority: (task.priority as 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL') ?? 'MEDIUM',
-        attempt_number: attemptNum,
-        related_report_id: localReportId,
-        latest_review_id: null,
-        updated_at: nowIso,
-        detected_at: nowIso,
-        dedup_key: `${localTaskId}:${localReportId}`
-      });
+      const res = await getReviewer().handleNotification(
+        {
+          notification_id: `notif-${localTaskId}-${attemptNum}`,
+          notification_type: 'TASK_WAITING_FOR_REVIEW',
+          target_role: 'chatgpt',
+          project_id: projectId,
+          task_id: localTaskId,
+          title: String(task.title ?? 'Review task'),
+          status: 'WAITING_FOR_REVIEW',
+          priority: (task.priority as 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL') ?? 'MEDIUM',
+          attempt_number: attemptNum,
+          related_report_id: localReportId,
+          latest_review_id: null,
+          updated_at: nowIso,
+          detected_at: nowIso,
+          dedup_key: `${localTaskId}:${localReportId}`
+        },
+        { timeoutMs: effectiveTimeoutMs }
+      );
 
       if (!res || res.exit_code !== 0) {
         throw new Error(`CodexReviewRunner failed with exit_code=${res?.exit_code}`);

@@ -31,7 +31,7 @@ export interface CodexReviewRunnerOptions {
   storeDirOverride?: string;
   isolatedCwd?: string;
   dedupStatePath?: string;
-  timeoutMs?: number;
+  timeoutMs?: number | null;
   logger?: StderrLogger;
   onRunCompleted?: (result: CodexReviewRunResult) => void | Promise<void>;
 }
@@ -48,7 +48,7 @@ export class CodexReviewRunner {
   private readonly mcpServerName: string;
   private readonly storeDirOverride?: string;
   private readonly isolatedCwd: string;
-  private readonly timeoutMs: number;
+  private readonly timeoutMs: number | null;
   private readonly logger: StderrLogger;
   private readonly onRunCompleted?: (result: CodexReviewRunResult) => void | Promise<void>;
 
@@ -63,7 +63,7 @@ export class CodexReviewRunner {
     this.storeDirOverride = options.storeDirOverride;
     this.isolatedCwd =
       options.isolatedCwd ?? fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-codex-cwd-'));
-    this.timeoutMs = options.timeoutMs ?? 90_000;
+    this.timeoutMs = options.timeoutMs !== undefined ? options.timeoutMs : 90_000;
     this.logger = options.logger ?? createStderrLogger('devbridge-codex-review-runner');
     this.onRunCompleted = options.onRunCompleted;
     this.handledReportKeys = new PersistentDedupStore(options.dedupStatePath);
@@ -76,7 +76,8 @@ export class CodexReviewRunner {
   }
 
   public async handleNotification(
-    notification: WatcherNotification
+    notification: WatcherNotification,
+    options: { timeoutMs?: number | null } = {}
   ): Promise<CodexReviewRunResult | null> {
     if (notification.notification_type !== 'TASK_WAITING_FOR_REVIEW') {
       return null;
@@ -112,7 +113,7 @@ export class CodexReviewRunner {
           isolatedCwd: this.isolatedCwd,
           prompt,
           storeDirOverride: this.storeDirOverride,
-          timeoutMs: this.timeoutMs,
+          timeoutMs: options.timeoutMs !== undefined ? options.timeoutMs : this.timeoutMs,
           logger: this.logger
         });
 

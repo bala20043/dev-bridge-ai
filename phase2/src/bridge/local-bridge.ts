@@ -107,6 +107,7 @@ export interface LocalBridgeOptions {
   engineAdapters?: EngineAdapters;
   autoOrchestrateDelayMs?: number;
   maxParallelWorkers?: number;
+  cliMaxTurnTimeoutMs?: number | null;
   verifyProviderOverride?: (
     provider: 'chatgpt' | 'antigravity',
     userId: string
@@ -181,6 +182,7 @@ export class LocalBridgeServer {
       publishableKey: this.publishableKey,
       fetchFn: this.fetchFn,
       maxParallelWorkers: options.maxParallelWorkers,
+      cliMaxTurnTimeoutMs: options.cliMaxTurnTimeoutMs,
       env: this.env
     });
   }
@@ -507,9 +509,11 @@ export class LocalBridgeServer {
             ? `Completed (${result.deliveryReport?.completedTasks ?? 0} tasks verified).`
             : result.hasMoreRunnableWork
               ? `Scheduling next automatic cycle (${result.pausedReason || 'continuing'})...`
-              : result.idle
-                ? 'Bridge idle (0 AI calls, 0 tokens).'
-                : `Cycle finished: aiCalls=${result.aiCalls}, tokens=${result.tokensUsedThisCycle ?? 0}, completed=${result.completedProject}.`,
+              : result.pausedReason
+                ? `Paused safely (${result.pausedReason}). Preserved workspace files and progress.`
+                : result.idle
+                  ? 'Bridge idle (0 AI calls, 0 tokens).'
+                  : `Cycle finished: aiCalls=${result.aiCalls}, tokens=${result.tokensUsedThisCycle ?? 0}, completed=${result.completedProject}.`,
           updatedAt: new Date().toISOString()
         });
         this.appendProjectLog(job.userId, job.projectId, {

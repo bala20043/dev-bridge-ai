@@ -33,7 +33,7 @@ export interface CodexExecOptions {
   isolatedCwd: string;
   prompt: string;
   storeDirOverride?: string;
-  timeoutMs: number;
+  timeoutMs: number | null;
   logger: StderrLogger;
 }
 
@@ -198,18 +198,21 @@ export function runCodexMcpExec(opts: CodexExecOptions): Promise<CodexExecResult
       stderrBuf += chunk;
     });
 
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error(`Codex exec timed out after ${opts.timeoutMs}ms`));
-    }, opts.timeoutMs);
+    const timer =
+      opts.timeoutMs !== null && opts.timeoutMs > 0
+        ? setTimeout(() => {
+            child.kill();
+            reject(new Error(`Codex exec timed out after ${opts.timeoutMs}ms`));
+          }, opts.timeoutMs)
+        : null;
 
     child.on('error', (err) => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       reject(err);
     });
 
     child.on('close', (code) => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       let usage: CodexTokenUsage | null = null;
       let agentMessage: string | null = null;
       const mcpCalls: CodexMcpCallRecord[] = [];

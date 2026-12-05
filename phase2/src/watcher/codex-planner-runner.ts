@@ -15,6 +15,7 @@ export interface PlanningTriggerEvent {
   request_id: string;
   project_id: string;
   goal_summary?: string;
+  timeoutMs?: number | null;
 }
 
 export interface CodexPlannerRunResult {
@@ -35,7 +36,7 @@ export interface CodexPlannerRunnerOptions {
   storeDirOverride?: string;
   isolatedCwd?: string;
   dedupStatePath?: string;
-  timeoutMs?: number;
+  timeoutMs?: number | null;
   logger?: StderrLogger;
   onRunCompleted?: (result: CodexPlannerRunResult) => void | Promise<void>;
 }
@@ -53,7 +54,7 @@ export class CodexPlannerRunner {
   private readonly mcpServerName: string;
   private readonly storeDirOverride?: string;
   private readonly isolatedCwd: string;
-  private readonly timeoutMs: number;
+  private readonly timeoutMs: number | null;
   private readonly logger: StderrLogger;
   private readonly onRunCompleted?: (result: CodexPlannerRunResult) => void | Promise<void>;
 
@@ -67,7 +68,7 @@ export class CodexPlannerRunner {
     this.storeDirOverride = options.storeDirOverride;
     this.isolatedCwd =
       options.isolatedCwd ?? fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-codex-plan-cwd-'));
-    this.timeoutMs = options.timeoutMs ?? 90_000;
+    this.timeoutMs = options.timeoutMs !== undefined ? options.timeoutMs : 90_000;
     this.logger = options.logger ?? createStderrLogger('devbridge-codex-planner-runner');
     this.onRunCompleted = options.onRunCompleted;
     this.handledPlanKeys = new PersistentDedupStore(options.dedupStatePath);
@@ -139,7 +140,7 @@ export class CodexPlannerRunner {
         isolatedCwd: this.isolatedCwd,
         prompt,
         storeDirOverride: this.storeDirOverride,
-        timeoutMs: this.timeoutMs,
+        timeoutMs: event.timeoutMs !== undefined ? event.timeoutMs : this.timeoutMs,
         logger: this.logger
       });
 

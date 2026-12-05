@@ -15,9 +15,13 @@ execFileSync(process.execPath, [tscBin], { cwd: path.join(ROOT, 'phase2'), stdio
 
 const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
 const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
-const { computeAuthoritativeElapsedSeconds } = await import('../dist/src/bridge/elapsed-time.js');
 const {
-  DEFAULT_WORKER_TIMEOUT_MS,
+  allocateStageTimeBudget,
+  computeAuthoritativeElapsedSeconds,
+  computeRemainingProjectMs
+} = await import('../dist/src/bridge/elapsed-time.js');
+const {
+  CLI_PROVIDER_CAPABILITIES,
   buildAntigravityCliArgs,
   buildAntigravityWorkerPrompt,
   computeWorkerPrintTimeoutSeconds,
@@ -625,20 +629,44 @@ try {
       'Dashboard must display persisted actual execution failure reason'
     );
 
-    // G. Antigravity CLI timeout (300000ms), 285s print-timeout, removed --mode auto,
-    //    retry-inspect prompt, and multiline JSON report parsing
-    assert.equal(DEFAULT_WORKER_TIMEOUT_MS, 300_000);
-    assert.equal(computeWorkerPrintTimeoutSeconds(DEFAULT_WORKER_TIMEOUT_MS), 285);
+    // G. Dynamic user-duration timeout allocation, print-timeout grace buffer, uncapped 0s mode,
+    //    removed --mode auto, retry-inspect prompt, and multiline JSON report parsing
+    const dynAlloc60m = allocateStageTimeBudget({
+      project: {
+        status: 'RUNNING',
+        target_duration_minutes: 60,
+        elapsed_seconds: 0,
+        last_started_at: null
+      },
+      stage: 'develop',
+      remainingTaskCount: 1,
+      nowMs: Date.now()
+    });
+    assert.equal(dynAlloc60m.expired, false);
+    assert.ok(
+      (dynAlloc60m.allocatedMs ?? 0) > 600_000,
+      `60m project development allocation (${dynAlloc60m.allocatedMs}ms) must not be clamped to arbitrary 600000ms`
+    );
+    assert.equal(computeWorkerPrintTimeoutSeconds(300_000), 285);
+    assert.equal(computeWorkerPrintTimeoutSeconds(null), 0);
+    assert.equal(
+      computeRemainingProjectMs({ target_duration_minutes: 0, elapsed_seconds: 120 }),
+      null
+    );
+    assert.equal(CLI_PROVIDER_CAPABILITIES.antigravity.deadlineExitCode, 3);
+    assert.equal(CLI_PROVIDER_CAPABILITIES.codex.supportsConversationResumeWhenEphemeral, false);
 
     const cliArgs = buildAntigravityCliArgs({
       prompt: 'test',
       workspacePath: wsA,
-      printTimeoutSec: 285
+      printTimeoutSec: computeWorkerPrintTimeoutSeconds(null),
+      conversationId: 'conv_abc_123'
     });
     assert.equal(cliArgs.includes('--mode'), false, 'Unsupported --mode auto must be removed');
     assert.equal(cliArgs.includes('auto'), false, 'Unsupported --mode auto must be removed');
     assert.equal(cliArgs.includes('--dangerously-skip-permissions'), false);
-    assert.equal(cliArgs[cliArgs.indexOf('--print-timeout') + 1], '285s');
+    assert.equal(cliArgs[cliArgs.indexOf('--print-timeout') + 1], '0s');
+    assert.equal(cliArgs[cliArgs.indexOf('--conversation') + 1], 'conv_abc_123');
 
     fs.writeFileSync(path.join(wsA, 'index.html'), '<h1>Calculator { }</h1>', 'utf8');
     const existingFiles = listWorkspaceFilesSummary(wsA);
