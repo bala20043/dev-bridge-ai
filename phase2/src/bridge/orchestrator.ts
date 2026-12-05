@@ -264,15 +264,18 @@ export class EngineOrchestrator {
     accessToken: string,
     input: CreditDebitInput
   ): Promise<{ ok: boolean; balance: number }> {
+    const stage = input.idempotencyKey.startsWith('debit:plan:')
+      ? 'plan'
+      : input.idempotencyKey.startsWith('debit:rev:')
+        ? 'review'
+        : 'work';
     const res = await this.rest(accessToken, '/rest/v1/rpc/debit_project_credits_safe', {
       method: 'POST',
       body: {
         p_project_id: input.projectId,
         p_task_id: input.taskId,
-        p_credits: input.credits,
+        p_stage: stage,
         p_idempotency_key: input.idempotencyKey,
-        p_source: input.source,
-        p_provider_name: input.providerName,
         p_provider_input_tokens: input.inputTokens,
         p_provider_cached_tokens: input.cachedTokens,
         p_provider_output_tokens: input.outputTokens

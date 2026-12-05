@@ -93,8 +93,12 @@ try {
       return new Response(JSON.stringify([{ balance: db.walletBalance }]), { status: 200 });
     }
     if (u.includes('/rest/v1/rpc/debit_project_credits_safe')) {
-      db.walletBalance -= Number(body.p_credits || 0);
-      creditDebits.push(body);
+      assert.equal('p_credits' in body, false, 'Client/bridge must NEVER send p_credits');
+      assert.ok(['plan', 'work', 'review'].includes(body.p_stage), 'Must send canonical p_stage');
+      const stageCharges = { plan: 500, work: 1500, review: 300 };
+      const charge = stageCharges[body.p_stage];
+      db.walletBalance -= charge;
+      creditDebits.push({ ...body, serverCharge: charge });
       return new Response(JSON.stringify({ ok: true, balance: db.walletBalance }), { status: 200 });
     }
     if (u.includes('/rest/v1/projects')) {
@@ -303,7 +307,16 @@ try {
   assert.equal(db.tasks[0].status, 'COMPLETED');
   assert.equal(db.project.status, 'COMPLETED');
   assert.equal(creditDebits.length, 2, 'Both worker and reviewer debits must call trusted RPC');
-  assert.equal(db.walletBalance, 50000 - 250);
+  assert.equal(db.walletBalance, 50000 - (1500 + 300));
+  const migSql = fs.readFileSync(
+    path.join(ROOT, 'supabase', 'migrations', '20261205061500_phase4_trusted_credit_calculation.sql'),
+    'utf8'
+  );
+  assert.ok(migSql.includes('DROP FUNCTION IF EXISTS public.debit_project_credits_safe'));
+  assert.ok(migSql.includes('v_stage_charge := 500'));
+  assert.ok(migSql.includes('v_stage_charge := 1500'));
+  assert.ok(migSql.includes('v_stage_charge := 300'));
+  assert.ok(!migSql.includes('p_credits bigint'), 'New RPC must not accept p_credits');
   assert.deepEqual(transitionLog, [
     'READY->CLAIMED',
     'CLAIMED->IN_PROGRESS',
