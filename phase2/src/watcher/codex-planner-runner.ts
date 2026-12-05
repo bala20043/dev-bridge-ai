@@ -116,13 +116,13 @@ export class CodexPlannerRunner {
             .filter(Boolean)
             .join(' ')
         : [
-            `Plan and queue 1 initial READY task for DevBridge project_id="${event.project_id}".`,
+            `Plan 1 initial READY task for project_id="${event.project_id}".`,
             event.goal_summary ? `Goal: ${event.goal_summary}` : '',
             `Use ONLY ${this.mcpServerName} tools in order:`,
             `1) get_project(project_id="${event.project_id}")`,
             `2) submit_plan(project_id="${event.project_id}", title, summary, steps, acceptance_criteria, idempotency_key="${planKey}")`,
             `3) create_task(project_id="${event.project_id}", plan_id=<returned plan_id>, title, instructions, acceptance_criteria, priority="HIGH", initial_status="READY", idempotency_key="${taskKey}")`,
-            'Do not run shell commands, do not use other MCP servers, and reply with a 1-line JSON summary of plan_id, task_id, and status.'
+            'No shell commands. Reply with 1-line JSON.'
           ]
             .filter(Boolean)
             .join(' ');

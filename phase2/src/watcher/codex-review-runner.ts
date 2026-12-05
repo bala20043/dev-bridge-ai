@@ -98,10 +98,10 @@ export class CodexReviewRunner {
     const runPromise = (async () => {
       try {
         const prompt = [
-          `Review DevBridge report_id="${notification.related_report_id}" for project_id="${notification.project_id}", task_id="${notification.task_id}".`,
-          `Use ONLY ${this.mcpServerName} tools: first call get_report (project_id="${notification.project_id}", report_id="${notification.related_report_id}"),`,
-          `then call submit_review (project_id="${notification.project_id}", task_id="${notification.task_id}", report_id="${notification.related_report_id}", review_decision="ACCEPTED" if passed_tests>0 and failed_tests===0 else "CHANGES_REQUIRED", concise review_summary).`,
-          'Do not run shell commands, do not use other MCP servers, and reply with a 1-line JSON summary.'
+          `Review report_id="${notification.related_report_id}" (project_id="${notification.project_id}", task_id="${notification.task_id}").`,
+          `Use ONLY ${this.mcpServerName} tools: 1) get_report(project_id="${notification.project_id}", report_id="${notification.related_report_id}", compact=true, include_history=false),`,
+          `2) submit_review(project_id="${notification.project_id}", task_id="${notification.task_id}", report_id="${notification.related_report_id}", review_decision="ACCEPTED" if passed_tests>0 and failed_tests===0 else "CHANGES_REQUIRED", review_summary).`,
+          'No shell commands. Reply with 1-line JSON.'
         ].join(' ');
 
         const execRes = await runCodexMcpExec({
