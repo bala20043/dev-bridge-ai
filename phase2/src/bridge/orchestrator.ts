@@ -9,6 +9,7 @@ import {
   computeRemainingProjectMs,
   isProjectBudgetExceeded
 } from './elapsed-time.js';
+import { normalizeTelemetryForDebitRpc } from './token-telemetry.js';
 
 export const DEFAULT_MAX_CORRECTION_ATTEMPTS = 2;
 export const DEFAULT_MAX_TIMEOUT_CONTINUATIONS = 3;
@@ -406,6 +407,8 @@ export class EngineOrchestrator {
   private readonly env: Record<string, string | undefined>;
   private readonly activeCycles = new Set<string>();
   private readonly activeTaskIdsByProject = new Map<string, Set<string>>();
+  private readonly settledDebitKeys = new Set<string>();
+  private readonly reviewedAttemptKeys = new Set<string>();
   private readonly partialContinuations = new Map<
     string,
     {
@@ -525,6 +528,21 @@ export class EngineOrchestrator {
     return data[0] as Record<string, unknown>;
   }
 
+  private recordSettledDebitKey(key: string): void {
+    const norm = key.trim().toLowerCase();
+    if (!norm) return;
+    if (this.settledDebitKeys.size >= 2000) {
+      const oldest = this.settledDebitKeys.values().next().value;
+      if (oldest !== undefined) this.settledDebitKeys.delete(oldest);
+    }
+    this.settledDebitKeys.add(norm);
+  }
+
+  private hasSettledDebitKey(key: string): boolean {
+    const norm = key.trim().toLowerCase();
+    return Boolean(norm && this.settledDebitKeys.has(norm));
+  }
+
   private async debitCreditsViaRpc(
     accessToken: string,
     input: CreditDebitInput
@@ -534,6 +552,27 @@ export class EngineOrchestrator {
       : input.idempotencyKey.startsWith('debit:rev:')
         ? 'review'
         : 'work';
+    const telemetry = normalizeTelemetryForDebitRpc({
+      inputTokens: input.inputTokens,
+      cachedTokens: input.cachedTokens,
+      outputTokens: input.outputTokens
+    });
+    if (telemetry.status === 'inconsistent') {
+      console.error(
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level: 'warn',
+          component: 'devbridge-orchestrator',
+          event: 'credit_debit_inconsistent_telemetry',
+          data: {
+            projectId: input.projectId,
+            taskId: input.taskId,
+            idempotencyKey: input.idempotencyKey,
+            reason: telemetry.reason ?? 'inconsistent'
+          }
+        })
+      );
+    }
     const res = await this.rest(accessToken, '/rest/v1/rpc/debit_project_credits_safe', {
       method: 'POST',
       body: {
@@ -541,9 +580,9 @@ export class EngineOrchestrator {
         p_task_id: input.taskId,
         p_stage: stage,
         p_idempotency_key: input.idempotencyKey,
-        p_provider_input_tokens: input.inputTokens,
-        p_provider_cached_tokens: input.cachedTokens,
-        p_provider_output_tokens: input.outputTokens
+        p_provider_input_tokens: telemetry.inputTokens,
+        p_provider_cached_tokens: telemetry.cachedTokens,
+        p_provider_output_tokens: telemetry.outputTokens
       }
     });
     if (!res.ok) {
@@ -672,6 +711,14 @@ export class EngineOrchestrator {
     if ((params.creditsUsed ?? 0) <= 0) {
       return { ok: true };
     }
+    if (this.hasSettledDebitKey(params.idempotencyKey)) {
+      return { ok: true };
+    }
+    const telemetry = normalizeTelemetryForDebitRpc({
+      inputTokens: params.inputTokens,
+      cachedTokens: params.cachedTokens,
+      outputTokens: params.outputTokens
+    });
     const debitRes = await params.debitCreditsFn({
       userId: params.userId,
       projectId: params.projectId,
@@ -680,9 +727,9 @@ export class EngineOrchestrator {
       idempotencyKey: params.idempotencyKey,
       source: params.source,
       providerName: params.providerName,
-      inputTokens: params.inputTokens ?? 0,
-      cachedTokens: params.cachedTokens ?? 0,
-      outputTokens: params.outputTokens ?? 0
+      inputTokens: telemetry.inputTokens,
+      cachedTokens: telemetry.cachedTokens,
+      outputTokens: telemetry.outputTokens
     });
     if (!debitRes.ok) {
       await this.pauseProjectOnBlockingFailure(
@@ -694,7 +741,137 @@ export class EngineOrchestrator {
       );
       return { ok: false };
     }
+    this.recordSettledDebitKey(params.idempotencyKey);
     return { ok: true };
+  }
+
+  /**
+   * Reconciles missing stage credit debits from persisted reports/reviews/plans using canonical
+   * idempotency keys and explicit zeroed telemetry for unrecorded historical runs (never fabricating tokens).
+   */
+  private async reconcileMissingStageDebits(params: {
+    accessToken: string;
+    userId: string;
+    projectId: string;
+    debitCreditsFn: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
+  }): Promise<{ ok: boolean; reconciledCount: number }> {
+    const [ledRes, repRes, revRes] = await Promise.all([
+      this.rest(
+        params.accessToken,
+        `/rest/v1/token_ledger?project_id=eq.${encodeURIComponent(params.projectId)}&user_id=eq.${encodeURIComponent(params.userId)}&select=idempotency_key`
+      ).catch(() => ({ ok: false, data: null })),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reports?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=submitted_at.asc`
+      ).catch(() => ({ ok: false, data: null })),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reviews?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`
+      ).catch(() => ({ ok: false, data: null }))
+    ]);
+
+    if (!ledRes.ok || !Array.isArray(ledRes.data) || !repRes.ok || !Array.isArray(repRes.data)) {
+      return { ok: true, reconciledCount: 0 };
+    }
+
+    const ledgerKeys = new Set<string>(
+      (ledRes.data as Array<Record<string, unknown>>)
+        .map((r) => String(r.idempotency_key ?? '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const reports = repRes.data as Array<Record<string, unknown>>;
+    const reportById = new Map<string, Record<string, unknown>>();
+    let reconciledCount = 0;
+
+    for (const rep of reports) {
+      const repId = String(rep.id ?? '');
+      if (repId) reportById.set(repId, rep);
+
+      const taskId = String(rep.task_id ?? '').trim();
+      const attempt = Number(rep.attempt_number ?? 0);
+      if (!taskId || !Number.isInteger(attempt) || attempt < 1) continue;
+
+      const isVerificationOnlyZeroCost =
+        Array.isArray(rep.modified_files) &&
+        rep.modified_files.length === 0 &&
+        /^Verification-only recovery passed/i.test(String(rep.implementation_summary ?? ''));
+      if (isVerificationOnlyZeroCost) continue;
+
+      const workKey = `debit:work:${taskId}:${attempt}`;
+      if (this.hasSettledDebitKey(workKey) || ledgerKeys.has(workKey.toLowerCase())) {
+        this.recordSettledDebitKey(workKey);
+        continue;
+      }
+
+      const debitRes = await this.chargeStageCredits({
+        accessToken: params.accessToken,
+        userId: params.userId,
+        projectId: params.projectId,
+        taskId,
+        creditsUsed: 1500,
+        idempotencyKey: workKey,
+        source: 'antigravity_run',
+        providerName: 'antigravity_ide',
+        inputTokens: 0,
+        cachedTokens: 0,
+        outputTokens: 0,
+        debitCreditsFn: params.debitCreditsFn
+      });
+      if (!debitRes.ok) {
+        return { ok: false, reconciledCount };
+      }
+      ledgerKeys.add(workKey.toLowerCase());
+      reconciledCount += 1;
+      await this.rest(params.accessToken, '/rest/v1/communication_events', {
+        method: 'POST',
+        body: {
+          project_id: params.projectId,
+          owner_id: params.userId,
+          task_id: taskId,
+          event_type: 'CREDIT_DEBIT_RECONCILED',
+          actor_role: 'system',
+          summary: `Reconciled missing worker debit from persisted report (attempt ${attempt}, telemetry=0 unrecorded).`,
+          metadata: { taskId, attempt, idempotencyKey: workKey }
+        }
+      }).catch(() => {});
+    }
+
+    if (revRes.ok && Array.isArray(revRes.data)) {
+      for (const rev of revRes.data as Array<Record<string, unknown>>) {
+        const taskId = String(rev.task_id ?? '').trim();
+        const reportId = String(rev.report_id ?? '').trim();
+        const linkedRep = reportId ? reportById.get(reportId) : undefined;
+        const attempt = Number(linkedRep?.attempt_number ?? 0);
+        if (!taskId || !Number.isInteger(attempt) || attempt < 1) continue;
+
+        const revKey = `debit:rev:${taskId}:${attempt}`;
+        if (this.hasSettledDebitKey(revKey) || ledgerKeys.has(revKey.toLowerCase())) {
+          this.recordSettledDebitKey(revKey);
+          continue;
+        }
+        const debitRes = await this.chargeStageCredits({
+          accessToken: params.accessToken,
+          userId: params.userId,
+          projectId: params.projectId,
+          taskId,
+          creditsUsed: 300,
+          idempotencyKey: revKey,
+          source: 'codex_exec',
+          providerName: 'codex_subscription',
+          inputTokens: 0,
+          cachedTokens: 0,
+          outputTokens: 0,
+          debitCreditsFn: params.debitCreditsFn
+        });
+        if (!debitRes.ok) {
+          return { ok: false, reconciledCount };
+        }
+        ledgerKeys.add(revKey.toLowerCase());
+        reconciledCount += 1;
+      }
+    }
+
+    return { ok: true, reconciledCount };
   }
 
   private async buildAndPersistDeliveryReport(params: {
@@ -914,6 +1091,7 @@ export class EngineOrchestrator {
       },
       'upsert_review'
     );
+    this.reviewedAttemptKeys.add(`${taskId}:${attemptNum}`);
 
     const taskVer = Number(task.version ?? 1);
     let blocked = false;
@@ -1019,18 +1197,43 @@ export class EngineOrchestrator {
       };
     }
 
-    const dupRepCheck = await this.rest(
-      params.accessToken,
-      `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&attempt_number=eq.${nextAttempt}&limit=1`
+    const [dupRepCheck, existingRevCheck] = await Promise.all([
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=attempt_number.desc&limit=5`
+      ),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&select=report_id`
+      ).catch(() => ({ ok: false, data: [] }))
+    ]);
+    const reviewedReportIds = new Set<string>(
+      Array.isArray(existingRevCheck.data)
+        ? (existingRevCheck.data as Array<Record<string, unknown>>)
+            .map((rv) => String(rv.report_id ?? ''))
+            .filter(Boolean)
+        : []
     );
-    const hasDupReport =
-      Array.isArray(dupRepCheck.data) &&
-      dupRepCheck.data.some(
-        (r) =>
-          String((r as Record<string, unknown>).task_id ?? taskId) === taskId &&
-          Number((r as Record<string, unknown>).attempt_number) === nextAttempt
-      );
-    if (hasDupReport) {
+    const currentAttemptFloor = Math.max(1, Number(task.attempt_number ?? 0));
+    const unreviewedPersistedReport = Array.isArray(dupRepCheck.data)
+      ? (dupRepCheck.data as Array<Record<string, unknown>>).find((r) => {
+          const rTaskId = String(r.task_id ?? taskId);
+          const rAttempt = Number(r.attempt_number ?? 0);
+          const rId = String(r.id ?? '');
+          const isReadyReport = String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW';
+          const matchesTargetAttempt =
+            rAttempt === nextAttempt ||
+            (rAttempt >= currentAttemptFloor && !this.reviewedAttemptKeys.has(`${taskId}:${rAttempt}`));
+          return (
+            rTaskId === taskId &&
+            isReadyReport &&
+            matchesTargetAttempt &&
+            (!rId || !reviewedReportIds.has(rId))
+          );
+        })
+      : undefined;
+    if (unreviewedPersistedReport) {
+      const recoveredAttempt = Math.max(1, Number(unreviewedPersistedReport.attempt_number ?? nextAttempt));
       const claimDup = await params.sync.claimTask(
         taskId,
         Number(task.version ?? 1),
@@ -1043,7 +1246,7 @@ export class EngineOrchestrator {
           params.userId,
           taskId,
           dv,
-          { status: 'IN_PROGRESS', attempt_number: nextAttempt },
+          { status: 'IN_PROGRESS', attempt_number: recoveredAttempt },
           'dup CLA->IP'
         );
         dv = Number(ip.version ?? dv + 1);
@@ -1065,12 +1268,36 @@ export class EngineOrchestrator {
           'dup TEST->WFR'
         );
       }
+      const isVerOnly =
+        Array.isArray(unreviewedPersistedReport.modified_files) &&
+        unreviewedPersistedReport.modified_files.length === 0 &&
+        /^Verification-only recovery passed/i.test(
+          String(unreviewedPersistedReport.implementation_summary ?? '')
+        );
+      let dupCreditExhausted = false;
+      if (!isVerOnly) {
+        const recDebit = await this.chargeStageCredits({
+          accessToken: params.accessToken,
+          userId: params.userId,
+          projectId: params.projectId,
+          taskId,
+          creditsUsed: 1500,
+          idempotencyKey: `debit:work:${taskId}:${recoveredAttempt}`,
+          source: 'antigravity_run',
+          providerName: 'antigravity_ide',
+          inputTokens: 0,
+          cachedTokens: 0,
+          outputTokens: 0,
+          debitCreditsFn: params.debitCreditsFn
+        });
+        dupCreditExhausted = !recDebit.ok;
+      }
       return {
         ranWorker: false,
         blocked: false,
         tokensUsed: 0,
         verificationOnlyRecovery: false,
-        creditExhausted: false
+        creditExhausted: dupCreditExhausted
       };
     }
 
@@ -1715,6 +1942,34 @@ export class EngineOrchestrator {
             pausedReason: 'CREDIT_EXHAUSTED',
             blockedTasks
           };
+        }
+
+        if (iter === 0) {
+          const recRes = await this.reconcileMissingStageDebits({
+            accessToken: params.accessToken,
+            userId: params.userId,
+            projectId: params.projectId,
+            debitCreditsFn
+          });
+          if (!recRes.ok) {
+            return {
+              ok: false,
+              idle: aiCalls === 0,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              partialTimeoutContinuations,
+              completedProject: false,
+              hasMoreRunnableWork: false,
+              pausedReason: 'CREDIT_EXHAUSTED',
+              blockedTasks
+            };
+          }
         }
 
         // Single consolidated fetch of planning_requests and project tasks per iteration
@@ -2448,6 +2703,17 @@ export class EngineOrchestrator {
         hasMoreRunnableWork: hasMoreAfterMaxIter,
         blockedTasks
       };
+    } catch (cycleErr) {
+      const msg = cycleErr instanceof Error ? cycleErr.message : String(cycleErr);
+      emitProgress({ phase: 'failed', message: msg });
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        msg,
+        null
+      );
+      throw cycleErr;
     } finally {
       this.activeCycles.delete(lockKey);
       this.activeTaskIdsByProject.delete(lockKey);

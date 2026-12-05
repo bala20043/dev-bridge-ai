@@ -13,6 +13,7 @@ import { CodexPlannerRunner } from '../watcher/codex-planner-runner.js';
 import { CodexReviewRunner } from '../watcher/codex-review-runner.js';
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
 import { computeElapsedSecondsGraceBuffer } from './elapsed-time.js';
+import { normalizeProviderTokenTelemetry, type RawProviderUsage } from './token-telemetry.js';
 import {
   WorkerPartialTimeoutError,
   type CreditDebitInput,
@@ -601,11 +602,7 @@ export function parseAntigravityCliJson(stdout: string): {
   conversationId?: string;
   session_id?: string;
   sessionId?: string;
-  usage?: {
-    input_tokens?: number;
-    cache_read_tokens?: number;
-    output_tokens?: number;
-  };
+  usage?: RawProviderUsage;
 } {
   const trimmed = stdout.trim();
   if (!trimmed) {
@@ -1007,6 +1004,14 @@ async function runAntigravityCliStep(params: {
     extractConversationIdFromOutput(cliResult, stdout, stderr) ??
     (isValidConversationId(params.conversationId) ? params.conversationId.trim() : null);
 
+  const normalizedUsage = normalizeProviderTokenTelemetry(cliResult?.usage, 'antigravity');
+  if (normalizedUsage.status === 'inconsistent') {
+    params.logger.warn('antigravity_inconsistent_token_telemetry', {
+      taskId: params.taskId ?? null,
+      reason: normalizedUsage.reason ?? 'unknown'
+    });
+  }
+
   params.logger.info('antigravity_worker_exit', {
     exitCode,
     nodeTimedOut,
@@ -1014,7 +1019,8 @@ async function runAntigravityCliStep(params: {
     stdoutBytes: stdout.length,
     stderrBytes: stderr.length,
     changedFilesCount: changedFiles.length,
-    conversationId: capturedConversationId
+    conversationId: capturedConversationId,
+    telemetryStatus: normalizedUsage.status
   });
 
   const isDeadlineExceeded =
@@ -1062,9 +1068,9 @@ async function runAntigravityCliStep(params: {
         const validated = validateReport(String(cliResult.response));
         return {
           ...validated,
-          providerInputTokens: Number(cliResult.usage?.input_tokens ?? 0),
-          providerCachedTokens: Number(cliResult.usage?.cache_read_tokens ?? 0),
-          providerOutputTokens: Number(cliResult.usage?.output_tokens ?? 0),
+          providerInputTokens: normalizedUsage.inputTokens,
+          providerCachedTokens: normalizedUsage.cachedTokens,
+          providerOutputTokens: normalizedUsage.outputTokens,
           conversationId: capturedConversationId
         };
       } catch {
@@ -1089,9 +1095,9 @@ async function runAntigravityCliStep(params: {
           testResults: recovery.testResults!,
           passedTests: recovery.passedTests!,
           failedTests: recovery.failedTests!,
-          providerInputTokens: Number(cliResult?.usage?.input_tokens ?? 0),
-          providerCachedTokens: Number(cliResult?.usage?.cache_read_tokens ?? 0),
-          providerOutputTokens: Number(cliResult?.usage?.output_tokens ?? 0),
+          providerInputTokens: normalizedUsage.inputTokens,
+          providerCachedTokens: normalizedUsage.cachedTokens,
+          providerOutputTokens: normalizedUsage.outputTokens,
           conversationId: capturedConversationId
         };
       }
@@ -1100,9 +1106,6 @@ async function runAntigravityCliStep(params: {
     const partialResponseSnippet = cliResult?.response
       ? String(cliResult.response).slice(0, 600)
       : stdout.slice(-400);
-    const inTok = Number(cliResult?.usage?.input_tokens ?? 0);
-    const cachedTok = Number(cliResult?.usage?.cache_read_tokens ?? 0);
-    const outTok = Number(cliResult?.usage?.output_tokens ?? 0);
 
     const diagnostics: WorkerDiagnostics = {
       isTimeout: true,
@@ -1116,9 +1119,9 @@ async function runAntigravityCliStep(params: {
       partialSummary: partialResponseSnippet,
       partialStdoutBytes: stdout.length,
       elapsedMs,
-      inputTokens: inTok,
-      cachedTokens: cachedTok,
-      outputTokens: outTok
+      inputTokens: normalizedUsage.inputTokens,
+      cachedTokens: normalizedUsage.cachedTokens,
+      outputTokens: normalizedUsage.outputTokens
     };
 
     const budgetDesc =
@@ -1162,9 +1165,9 @@ async function runAntigravityCliStep(params: {
     testResults,
     passedTests,
     failedTests,
-    providerInputTokens: Number(cliResult.usage?.input_tokens ?? 0),
-    providerCachedTokens: Number(cliResult.usage?.cache_read_tokens ?? 0),
-    providerOutputTokens: Number(cliResult.usage?.output_tokens ?? 0),
+    providerInputTokens: normalizedUsage.inputTokens,
+    providerCachedTokens: normalizedUsage.cachedTokens,
+    providerOutputTokens: normalizedUsage.outputTokens,
     conversationId: capturedConversationId
   };
 }
@@ -1278,8 +1281,13 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         throw new Error('CodexPlannerRunner completed without producing a plan and tasks.');
       }
 
-      const inTok = res.usage?.input_tokens ?? 0;
-      const outTok = res.usage?.output_tokens ?? 0;
+      const normalizedPlanUsage = normalizeProviderTokenTelemetry(res.usage, 'codex');
+      if (normalizedPlanUsage.status === 'inconsistent') {
+        logger.warn('codex_planner_inconsistent_token_telemetry', {
+          projectId,
+          reason: normalizedPlanUsage.reason ?? 'unknown'
+        });
+      }
       return {
         planKey: plan.plan_id,
         title: plan.title,
@@ -1291,10 +1299,13 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           priority: t.priority,
           requiresReview: t.requires_review
         })),
-        creditsUsed: Math.max(100, Math.round((inTok + outTok) / 10)),
-        providerInputTokens: inTok,
-        providerCachedTokens: res.usage?.cached_input_tokens ?? 0,
-        providerOutputTokens: outTok
+        creditsUsed: Math.max(
+          100,
+          Math.round((normalizedPlanUsage.inputTokens + normalizedPlanUsage.outputTokens) / 10)
+        ),
+        providerInputTokens: normalizedPlanUsage.inputTokens,
+        providerCachedTokens: normalizedPlanUsage.cachedTokens,
+        providerOutputTokens: normalizedPlanUsage.outputTokens
       };
     },
 
@@ -1651,17 +1662,26 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         );
       }
 
-      const inTok = res.usage?.input_tokens ?? 0;
-      const outTok = res.usage?.output_tokens ?? 0;
+      const normalizedReviewUsage = normalizeProviderTokenTelemetry(res.usage, 'codex');
+      if (normalizedReviewUsage.status === 'inconsistent') {
+        logger.warn('codex_review_inconsistent_token_telemetry', {
+          projectId,
+          taskId: localTaskId,
+          reason: normalizedReviewUsage.reason ?? 'unknown'
+        });
+      }
       return {
         reviewKey: rev.review_id,
         reviewSummary: rev.review_summary,
         reviewDecision: rev.review_decision,
         requestedCorrections: rev.requested_corrections,
-        creditsUsed: Math.max(100, Math.round((inTok + outTok) / 10)),
-        providerInputTokens: inTok,
-        providerCachedTokens: res.usage?.cached_input_tokens ?? 0,
-        providerOutputTokens: outTok
+        creditsUsed: Math.max(
+          100,
+          Math.round((normalizedReviewUsage.inputTokens + normalizedReviewUsage.outputTokens) / 10)
+        ),
+        providerInputTokens: normalizedReviewUsage.inputTokens,
+        providerCachedTokens: normalizedReviewUsage.cachedTokens,
+        providerOutputTokens: normalizedReviewUsage.outputTokens
       };
     },
 

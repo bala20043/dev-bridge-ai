@@ -405,6 +405,32 @@ export class LocalBridgeServer {
     job.timer.unref?.();
   }
 
+  private async pauseDatabaseProjectOnSchedulerFailure(
+    userId: string,
+    projectId: string,
+    accessToken: string,
+    reason: string
+  ): Promise<void> {
+    if (!accessToken) return;
+    await this.fetchFn(
+      `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(userId)}&status=eq.RUNNING`,
+      {
+        method: 'PATCH',
+        headers: {
+          apikey: this.publishableKey,
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ status: 'PAUSED' })
+      }
+    ).catch(() => {});
+    this.appendProjectLog(userId, projectId, {
+      eventType: 'SCHEDULER_FAILURE_PAUSED',
+      summary: reason.slice(0, 500),
+      metadata: { reason: reason.slice(0, 500) }
+    });
+  }
+
   private async executeScheduledCycle(job: ScheduledProjectJob): Promise<OrchestrationCycleResult> {
     if (!this.engineAdapters) {
       throw new DevBridgeDomainError(
@@ -422,10 +448,24 @@ export class LocalBridgeServer {
       return job.inFlightPromise;
     }
 
-    const canonicalWorkspace = validateAndAuthorizeWorkspacePath(
-      job.workspacePath,
-      this.workspaceGuard
-    );
+    let canonicalWorkspace: string;
+    try {
+      canonicalWorkspace = validateAndAuthorizeWorkspacePath(job.workspacePath, this.workspaceGuard);
+    } catch (wsErr) {
+      const wsMsg = wsErr instanceof Error ? wsErr.message : String(wsErr);
+      this.liveProgress.set(key, {
+        projectId: job.projectId,
+        phase: 'failed',
+        message: wsMsg,
+        updatedAt: new Date().toISOString()
+      });
+      if (job.accessToken) {
+        await this.pauseDatabaseProjectOnSchedulerFailure(job.userId, job.projectId, job.accessToken, wsMsg);
+      }
+      job.state = 'paused';
+      job.accessToken = '';
+      throw wsErr;
+    }
 
     job.state = 'running';
     let budgetAborted = false;
@@ -551,12 +591,23 @@ export class LocalBridgeServer {
         }
         return result;
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
         this.liveProgress.set(key, {
           projectId: job.projectId,
           phase: 'failed',
-          message: err instanceof Error ? err.message : String(err),
+          message: errMsg,
           updatedAt: new Date().toISOString()
         });
+        const isLockConflict =
+          err instanceof DevBridgeDomainError && err.code === 'ORCHESTRATION_IN_PROGRESS';
+        if (!isLockConflict && job.accessToken) {
+          await this.pauseDatabaseProjectOnSchedulerFailure(
+            job.userId,
+            job.projectId,
+            job.accessToken,
+            errMsg
+          );
+        }
         job.state = 'paused';
         job.accessToken = '';
         throw err;
