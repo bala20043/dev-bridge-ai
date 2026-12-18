@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "devbridge-chatgpt-comm-test",
-  "version": "0.2.1",
-  "description": "DevBridge AI ChatGPT Desktop MCP plugin (v0.2.1, unique ID) for project lookup, planning, task creation, report/review retrieval, reviews, and owner-authorized task recovery.",
+  "version": "0.2.2",
+  "description": "DevBridge AI ChatGPT Desktop MCP plugin (v0.2.2, unique ID) for project lookup, compact queue summary, planning, task creation, report/review retrieval, reviews, and owner-authorized task recovery.",
   "author": {
     "name": "DevBridge AI"
   },
@@ -17,7 +17,7 @@
       "interface": {
         "displayName": "DevBridge AI Communication",
         "shortDescription": "ChatGPT-Antigravity MCP bridge",
-        "longDescription": "Unique-identifier v0.2.0 package of the DevBridge AI ChatGPT Desktop plugin (chatgpt role) preventing stale 0.1.0 archive caching during Upload Plugin Archive testing.",
+        "longDescription": "Unique-identifier v0.2.2 package of the DevBridge AI ChatGPT Desktop plugin (chatgpt role) preventing stale archive caching during Upload Plugin Archive testing.",
         "developerName": "DevBridge AI",
         "category": "Developer Tools",
         "capabilities": [

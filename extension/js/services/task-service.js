@@ -136,7 +136,8 @@
           const projectTasks = draft.tasks.filter((t) => t.projectId === prj.id);
           prj.totalTasks = projectTasks.length;
           prj.completedTasks = projectTasks.filter((t) => t.status === 'Completed').length;
-          prj.progress = prj.totalTasks ? Math.round((prj.completedTasks / prj.totalTasks) * 100) : 0;
+          const rawTaskPct = prj.totalTasks ? Math.floor((prj.completedTasks / prj.totalTasks) * 100) : 0;
+          prj.progress = prj.completedTasks < prj.totalTasks && rawTaskPct >= 100 ? 99 : rawTaskPct;
           prj.updatedAt = now;
         }
       });

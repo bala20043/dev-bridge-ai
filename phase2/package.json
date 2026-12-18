@@ -1,6 +1,6 @@
 {
   "name": "devbridge-phase2-mcp",
-  "version": "0.1.0",
+  "version": "0.2.2",
   "description": "DevBridge AI 2.0 Phase 2 minimal MCP stdio prototype for compatibility testing",
   "private": true,
   "type": "module",

@@ -432,9 +432,14 @@
     const incomplete = projectTasks.filter((t) => t.status !== 'Completed');
     const rpt = s.reports.find((r) => r.projectId === project.id);
     const dr = project.deliveryReport || null;
+    const reqsComplete =
+      !project.totalMandatory ||
+      project.releaseStatus === 'LEGACY_COMPLETE' ||
+      (project.totalMandatory > 0 && Number(project.verifiedMandatory || 0) === Number(project.totalMandatory || 0));
+    const drVerified = !dr || !dr.verificationSummary || Boolean(dr.verificationSummary.canMarkCompleted);
     const isVerifiedComplete =
-      Boolean(dr) ||
-      (project.status === 'Completed' && projectTasks.length > 0 && incomplete.length === 0);
+      Boolean(dr && drVerified && reqsComplete) ||
+      (project.status === 'Completed' && projectTasks.length > 0 && incomplete.length === 0 && reqsComplete);
 
     const passedTotal = dr ? Number(dr.passedTests || 0) : rpt ? Number(rpt.passedTests || 0) : 0;
     const failedTotal = dr ? Number(dr.failedTests || 0) : rpt ? Number(rpt.failedTests || 0) : 0;

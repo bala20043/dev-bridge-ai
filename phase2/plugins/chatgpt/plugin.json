@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "devbridge-chatgpt-test",
-  "version": "0.2.1",
-  "description": "DevBridge AI ChatGPT Desktop MCP plugin (v0.2.1) for project lookup, planning, task creation, report/review retrieval, reviews, and owner-authorized task recovery.",
+  "version": "0.2.2",
+  "description": "DevBridge AI ChatGPT Desktop MCP plugin (v0.2.2) for project lookup, compact queue summary, planning, task creation, report/review retrieval, reviews, and owner-authorized task recovery.",
   "author": {
     "name": "DevBridge AI"
   },
@@ -17,7 +17,7 @@
       "interface": {
         "displayName": "DevBridge AI — ChatGPT Connection",
         "shortDescription": "ChatGPT-Antigravity MCP bridge",
-        "longDescription": "DevBridge AI 2.0 Phase 2 (v0.2.0, chatgpt role) plugin. Reads authorized projects, submits development plans, creates tasks for Antigravity, retrieves implementation reports, and submits reviews over canonical shared storage.",
+        "longDescription": "DevBridge AI 2.0 Phase 2 (v0.2.2, chatgpt role) plugin. Reads authorized projects, summarizes role queues compactly, submits development plans, creates tasks for Antigravity, retrieves implementation reports, and submits reviews over canonical shared storage.",
         "developerName": "DevBridge AI",
         "category": "Developer Tools",
         "capabilities": [

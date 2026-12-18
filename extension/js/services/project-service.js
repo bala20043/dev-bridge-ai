@@ -41,8 +41,7 @@
   }
 
   function deriveProjectStageIndex(dbStatus, pPlans, pTasks, pReports, pReviews) {
-    const allCompleted = pTasks.length > 0 && pTasks.every((t) => t.dbStatus === 'COMPLETED');
-    if (String(dbStatus || '').toUpperCase() === 'COMPLETED' || allCompleted) {
+    if (String(dbStatus || '').toUpperCase() === 'COMPLETED') {
       return 5;
     }
     if (pTasks.some((t) => t.dbStatus === 'WAITING_FOR_REVIEW') || pReviews.length > 0) {
@@ -444,7 +443,12 @@
           codeExecuted: pTasks.some((t) => Number(t.attemptNumber || 0) > 0) || pReports.length > 0,
           testsReported: pReports.some((r) => (r.passedTests + r.failedTests) > 0),
           reviewAccepted: pReviews.some((rv) => rv.review_decision === 'ACCEPTED'),
-          deliveryComplete: p.status === 'COMPLETED' && pTasks.length > 0 && completed === pTasks.length
+          deliveryComplete:
+            p.status === 'COMPLETED' &&
+            pTasks.length > 0 &&
+            completed === pTasks.length &&
+            (!(dbBriefSpec && Number(dbBriefSpec.version || 1) >= 2) ||
+              (totalMandatory > 0 && verifiedMandatory === totalMandatory))
         };
 
         const latestPlan = pPlans[0] || null;

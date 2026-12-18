@@ -1003,3 +1003,192 @@ function buildNovaXSyntheticBrief() {
   );
   console.log('PASS TEST 5: Legacy read-only original-requirements audit proposes gap plan without mutating records or wallet.');
 }
+
+// ============================================================================
+// TEST 6: Incomplete Requirements Cannot Reach 100% Through Any Path (Orchestrator, Budget, Zero Reqs, UI)
+// ============================================================================
+{
+  const tmpStore = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-p5-no100-store-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-p5-no100-ws-'));
+  fs.writeFileSync(path.join(tmpWs, 'app.js'), 'console.log("partial");\n', 'utf8');
+  const brief = parseProjectBrief(buildNovaXSyntheticBrief());
+
+  // 6a. Floor cap prevents rounding 99.6% up to 100% on tasks or requirements
+  const partialSummary = evaluateProjectVerification({
+    brief: {
+      ...brief,
+      requirements: Array.from({ length: 250 }, (_, idx) => ({
+        ...brief.requirements[0],
+        id: `REQ-${String(idx + 1).padStart(3, '0')}`,
+        category: 'general',
+        verificationMethod: 'node-test'
+      })),
+      mandatoryIds: Array.from({ length: 250 }, (_, idx) => `REQ-${String(idx + 1).padStart(3, '0')}`)
+    },
+    tasks: Array.from({ length: 201 }, (_, i) => ({
+      id: `t-${i}`,
+      task_key: `T${i}`,
+      status: i < 200 ? 'COMPLETED' : 'READY',
+      requirement_ids: i === 0 ? Array.from({ length: 249 }, (_, idx) => `REQ-${String(idx + 1).padStart(3, '0')}`) : ['REQ-250'],
+      requires_review: false
+    })),
+    reports: [],
+    reviews: []
+  });
+  assert.ok(partialSummary.taskProgressPercent <= 99, '200/201 tasks must never round up to 100%');
+  assert.equal(partialSummary.canMarkCompleted, false);
+
+  // 6b. Zero requirements / incomplete sourceComplete can never reach 100%
+  const zeroSummary = evaluateProjectVerification({
+    brief: { ...brief, sourceComplete: false, requirements: [], mandatoryIds: [] },
+    tasks: [{ id: 't1', status: 'COMPLETED', requires_review: false }],
+    reports: [],
+    reviews: [],
+    deliveryReportId: 'deliv-zero'
+  });
+  assert.equal(zeroSummary.verifiedMandatoryPercent, 0);
+  assert.equal(zeroSummary.canMarkCompleted, false);
+
+  // 6c. Orchestrator budget boundary / early exit cannot mark incomplete project COMPLETED
+  const mockDb = createStatefulSupabaseMock({
+    id: 'proj-budget-no100',
+    owner_id: 'user-1',
+    name: brief.name,
+    description: brief.description,
+    requirements: brief.requirements.map((r) => r.sourceText),
+    brief_spec: brief,
+    brief_revision: 1,
+    status: 'RUNNING',
+    target_duration_minutes: 60,
+    elapsed_seconds: 3700 // exceeded budget
+  });
+  mockDb.state.planning_requests = [];
+  mockDb.state.tasks = [
+    { id: 'bt-1', task_key: 'B1', project_id: 'proj-budget-no100', owner_id: 'user-1', status: 'COMPLETED', requirement_ids: [brief.mandatoryIds[0]], requires_review: true }
+  ];
+  const orch = new EngineOrchestrator({ fetchFn: mockDb.fetchFn, env: { DEVBRIDGE_STORE_DIR: tmpStore } });
+  const budgetCycle = await orch.runProjectCycle({
+    userId: 'user-1',
+    accessToken: 'tok-test',
+    projectId: 'proj-budget-no100',
+    workspacePath: tmpWs,
+    workspaceApproved: true,
+    adapters: {
+      runPlanner: async () => { throw new Error('unexpected'); },
+      runWorker: async () => { throw new Error('unexpected'); },
+      runReviewer: async () => { throw new Error('unexpected'); }
+    }
+  });
+  assert.equal(budgetCycle.completedProject, false);
+  assert.equal(mockDb.state.projects[0].status, 'PAUSED');
+
+  // 6d. Extension UI services (ProjectService.syncFromSupabase & TaskService.updateTaskStatus) block 100%/Completed on incomplete reqs
+  const uiCtx = {
+    window: null,
+    chrome: undefined,
+    localStorage: (() => {
+      const m = new Map();
+      return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
+    })(),
+    fetch: mockDb.fetchFn
+  };
+  uiCtx.window = uiCtx;
+  uiCtx.globalThis = uiCtx;
+  vm.createContext(uiCtx);
+  for (const rel of [
+    'extension/js/config.js',
+    'extension/js/storage.js',
+    'extension/demo/demo-data.js',
+    'extension/js/validation.js',
+    'extension/js/state.js',
+    'extension/js/services/auth-service.js',
+    'extension/js/services/token-service.js',
+    'extension/js/services/brief-parser.js',
+    'extension/js/services/task-service.js',
+    'extension/js/services/project-service.js'
+  ]) {
+    vm.runInContext(fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8'), uiCtx);
+  }
+  const origProjectsRes = {
+    ok: true,
+    data: [{
+      id: 'proj-ui-partial',
+      project_key: 'P-UI',
+      owner_id: 'user-1',
+      name: 'Partial Store',
+      description: brief.description,
+      requirements: brief.requirements.map((r) => r.sourceText),
+      brief_spec: brief,
+      verification_summary: {
+        totalMandatory: brief.mandatoryIds.length,
+        verifiedMandatory: 2,
+        partialCount: 1,
+        missingCount: brief.mandatoryIds.length - 3,
+        failedCount: 0,
+        blockedCount: 0,
+        unverifiedCount: 0,
+        releaseStatus: 'PARTIAL'
+      },
+      status: 'PAUSED',
+      target_duration_minutes: 180,
+      elapsed_seconds: 120,
+      version: 1,
+      approved_workspace_ref: tmpWs,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    }]
+  };
+  await uiCtx.DevBridge.State.init();
+  await uiCtx.DevBridge.State.update((d) => {
+    d.auth = { status: 'signed_in', userId: 'user-1', user: { id: 'user-1', email: 'u@example.com' }, accessToken: 'tok-1' };
+  });
+  // Inject 201 tasks where 200 are Completed to test TaskService floor cap
+  await uiCtx.DevBridge.State.update((d) => {
+    d.projects = [{
+      id: 'proj-ui-floor',
+      name: 'Floor Test',
+      totalTasks: 201,
+      completedTasks: 199,
+      progress: 99,
+      totalMandatory: 12,
+      verifiedMandatory: 2,
+      verificationProgress: 16,
+      status: 'Paused'
+    }];
+    d.tasks = Array.from({ length: 201 }, (_, i) => ({
+      id: `ut-${i}`,
+      projectId: 'proj-ui-floor',
+      status: i < 199 ? 'Completed' : 'Ready',
+      version: 1
+    }));
+  });
+  // Transition task #199 -> Completed (still 200/201 completed): must NEVER round 99.5% up to 100%
+  await uiCtx.DevBridge.State.update((d) => { d.auth.status = 'preview'; });
+  await uiCtx.DevBridge.TaskService.updateTaskStatus('ut-199', 'Completed');
+  const afterFloorProj = uiCtx.DevBridge.State.get().projects.find((p) => p.id === 'proj-ui-floor');
+  assert.equal(afterFloorProj.completedTasks, 200);
+  assert.equal(afterFloorProj.progress, 99, 'UI TaskService must never round 200/201 up to 100%');
+  assert.notEqual(afterFloorProj.status, 'Completed');
+
+  // Verify brief-parser releaseStatus stays < 100% even if synced directly when tasks=1/1 COMPLETED & reqs incomplete
+  const syncFetch = async (url) => {
+    const p = new URL(url).pathname;
+    if (p.endsWith('/rest/v1/projects')) return new Response(JSON.stringify(origProjectsRes.data), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (p.endsWith('/rest/v1/tasks')) return new Response(JSON.stringify([{ id: 't1', project_id: 'proj-ui-partial', status: 'COMPLETED', title: 'UI', instructions: 'UI', version: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  uiCtx.fetch = syncFetch;
+  await uiCtx.DevBridge.State.update((d) => { d.auth.status = 'signed_in'; });
+  uiCtx.DevBridge.AuthService.ensureValidSession = async () => ({ ok: true, userId: 'user-1', accessToken: 'tok-1' });
+  await uiCtx.DevBridge.ProjectService.syncFromSupabase();
+  const syncedPartial = uiCtx.DevBridge.State.get().projects.find((p) => p.id === 'proj-ui-partial');
+  assert.ok(syncedPartial);
+  assert.equal(syncedPartial.status, 'Paused');
+  assert.ok(syncedPartial.currentStageIndex < 5, 'Paused incomplete build must never show stage 5 Delivery Complete');
+  assert.equal(syncedPartial.milestones.deliveryComplete, false);
+  assert.ok(syncedPartial.verificationProgress < 100);
+
+  fs.rmSync(tmpStore, { recursive: true, force: true });
+  fs.rmSync(tmpWs, { recursive: true, force: true });
+  console.log('PASS TEST 6: Incomplete requirements prevented from reaching 100% or COMPLETED across every path.');
+}

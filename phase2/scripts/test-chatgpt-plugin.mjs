@@ -74,8 +74,45 @@ async function expectToolError(fn) {
   }
 }
 
-// 1. Validate plugin.json against Agent Plugins 1.0.0 schema + OpenAI rules
+function rmDirWithRetries(targetPath, maxAttempts = 12, delayMs = 80) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      fs.rmSync(targetPath, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      const code = err && typeof err === 'object' ? err.code : '';
+      if (attempt === maxAttempts || !['EPERM', 'EBUSY', 'ENOTEMPTY'].includes(String(code))) {
+        throw err;
+      }
+      const until = Date.now() + delayMs;
+      while (Date.now() < until) {
+        // bounded synchronous backoff between Windows handle release checks
+      }
+    }
+  }
+}
+
+function terminatePidIfAlive(pid) {
+  if (!pid || !isPidAlive(pid)) return;
+  try {
+    if (process.platform === 'win32') {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+    } else {
+      process.kill(pid, 'SIGKILL');
+    }
+  } catch {
+    // process may already have exited
+  }
+}
+
+// 1. Validate plugin.json against Agent Plugins 1.0.0 schema + OpenAI rules + package/server version match
 const manifest = JSON.parse(fs.readFileSync(path.join(SOURCE_PLUGIN_DIR, 'plugin.json'), 'utf8'));
+const pluginPkg = JSON.parse(fs.readFileSync(path.join(SOURCE_PLUGIN_DIR, 'package.json'), 'utf8'));
+const phase2Pkg = JSON.parse(fs.readFileSync(path.join(PHASE2_ROOT, 'package.json'), 'utf8'));
+const { SERVICE_VERSION } = await import('../dist/src/common/config.js');
+assert.equal(manifest.version, SERVICE_VERSION, `plugin.json version (${manifest.version}) must match MCP SERVICE_VERSION (${SERVICE_VERSION})`);
+assert.equal(pluginPkg.version, SERVICE_VERSION, `plugin package.json version (${pluginPkg.version}) must match MCP SERVICE_VERSION (${SERVICE_VERSION})`);
+assert.equal(phase2Pkg.version, SERVICE_VERSION, `phase2/package.json version (${phase2Pkg.version}) must match MCP SERVICE_VERSION (${SERVICE_VERSION})`);
 assert.equal(manifest.$schema, 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json');
 assert.equal(manifest.name, 'devbridge-chatgpt-test');
 assert.match(manifest.name, PLUGIN_NAME_REGEX);
@@ -173,97 +210,105 @@ try {
     });
     const stderrChunks = [];
     transport.stderr?.on('data', (d) => stderrChunks.push(d.toString('utf8')));
+    let spawnedPid = null;
+    try {
+      const t0 = performance.now();
+      await client.connect(transport);
+      spawnedPid = transport.pid ?? null;
+      const connectMs = +(performance.now() - t0).toFixed(2);
 
-    const t0 = performance.now();
-    await client.connect(transport);
-    const connectMs = +(performance.now() - t0).toFixed(2);
+      const era = client.getProtocolEra();
+      const negotiatedVersion = client.getNegotiatedProtocolVersion();
+      const serverVersion = client.getServerVersion();
+      const serverCapabilities = client.getServerCapabilities();
 
-    const era = client.getProtocolEra();
-    const negotiatedVersion = client.getNegotiatedProtocolVersion();
-    const serverVersion = client.getServerVersion();
-    const serverCapabilities = client.getServerCapabilities();
+      const t1 = performance.now();
+      const toolsList = await client.listTools();
+      const listToolsMs = +(performance.now() - t1).toFixed(2);
 
-    const t1 = performance.now();
-    const toolsList = await client.listTools();
-    const listToolsMs = +(performance.now() - t1).toFixed(2);
+      assert.deepEqual(
+        toolsList.tools.map((t) => t.name).sort(),
+        [
+          'create_task',
+          'devbridge_ping',
+          'get_project',
+          'get_queue_summary',
+          'get_report',
+          'get_review',
+          'get_task',
+          'recover_task',
+          'submit_plan',
+          'submit_review'
+        ].sort()
+      );
 
-    assert.deepEqual(
-      toolsList.tools.map((t) => t.name).sort(),
-      [
-        'create_task',
-        'devbridge_ping',
-        'get_project',
-        'get_report',
-        'get_review',
-        'get_task',
-        'recover_task',
-        'submit_plan',
-        'submit_review'
-      ].sort()
-    );
+      const t2 = performance.now();
+      const pingRes = await client.callTool({
+        name: 'devbridge_ping',
+        arguments: { note }
+      });
+      const callToolMs = +(performance.now() - t2).toFixed(2);
 
-    const t2 = performance.now();
-    const pingRes = await client.callTool({
-      name: 'devbridge_ping',
-      arguments: { note }
-    });
-    const callToolMs = +(performance.now() - t2).toFixed(2);
+      assert.notEqual(pingRes.isError, true);
+      const textBlock = pingRes.content.find((c) => c.type === 'text');
+      assert.ok(textBlock && 'text' in textBlock);
+      const payload = JSON.parse(textBlock.text);
 
-    assert.notEqual(pingRes.isError, true);
-    const textBlock = pingRes.content.find((c) => c.type === 'text');
-    assert.ok(textBlock && 'text' in textBlock);
-    const payload = JSON.parse(textBlock.text);
+      assert.equal(payload.ok, true);
+      assert.equal(payload.service, 'devbridge-mcp-test');
+      assert.equal(payload.version, manifest.version);
+      assert.equal(payload.role, 'chatgpt');
+      assert.equal(payload.echo_note, note);
+      assert.match(payload.session_id, UUID_REGEX);
+      assert.ok(!Number.isNaN(Date.parse(payload.timestamp)));
 
-    assert.equal(payload.ok, true);
-    assert.equal(payload.service, 'devbridge-mcp-test');
-    assert.equal(payload.version, manifest.version);
-    assert.equal(payload.role, 'chatgpt');
-    assert.equal(payload.echo_note, note);
-    assert.match(payload.session_id, UUID_REGEX);
-    assert.ok(!Number.isNaN(Date.parse(payload.timestamp)));
+      const projRes = await client.callTool({
+        name: 'get_project',
+        arguments: {}
+      });
+      assert.notEqual(projRes.isError, true);
+      const projPayload = JSON.parse(projRes.content.find((c) => c.type === 'text').text);
+      assert.equal(projPayload.ok, true);
+      assert.equal(projPayload.project.project_name, 'DevBridge Communication Test');
 
-    const projRes = await client.callTool({
-      name: 'get_project',
-      arguments: {}
-    });
-    assert.notEqual(projRes.isError, true);
-    const projPayload = JSON.parse(projRes.content.find((c) => c.type === 'text').text);
-    assert.equal(projPayload.ok, true);
-    assert.equal(projPayload.project.project_name, 'DevBridge Communication Test');
+      // Negative / malformed inputs
+      await expectToolError(() => client.callTool({ name: 'devbridge_ping', arguments: { badKey: true } }));
+      await expectToolError(() => client.callTool({ name: 'devbridge_ping', arguments: { note: 999 } }));
+      await expectToolError(() =>
+        client.callTool({ name: 'devbridge_ping', arguments: { note: 'x'.repeat(201) } })
+      );
 
-    // Negative / malformed inputs
-    await expectToolError(() => client.callTool({ name: 'devbridge_ping', arguments: { badKey: true } }));
-    await expectToolError(() => client.callTool({ name: 'devbridge_ping', arguments: { note: 999 } }));
-    await expectToolError(() =>
-      client.callTool({ name: 'devbridge_ping', arguments: { note: 'x'.repeat(201) } })
-    );
+      const pid = transport.pid ?? spawnedPid;
+      const mem = pid ? getProcessMemory(pid) : null;
 
-    const pid = transport.pid;
-    const mem = pid ? getProcessMemory(pid) : null;
+      await client.close();
+      await new Promise((r) => setTimeout(r, 150));
+      const lingering = pid ? isPidAlive(pid) : false;
+      assert.equal(lingering, false, `${label} server PID ${pid} did not exit cleanly`);
 
-    await client.close();
-    await new Promise((r) => setTimeout(r, 150));
-    const lingering = pid ? isPidAlive(pid) : false;
-    assert.equal(lingering, false, `${label} server PID ${pid} did not exit cleanly`);
+      const stderrText = stderrChunks.join('');
+      assert.ok(stderrText.includes('mcp_server_starting'));
+      assert.ok(stderrText.includes('tool_devbridge_ping_executed'));
+      assert.ok(stderrText.includes('mcp_server_closed'));
 
-    const stderrText = stderrChunks.join('');
-    assert.ok(stderrText.includes('mcp_server_starting'));
-    assert.ok(stderrText.includes('tool_devbridge_ping_executed'));
-    assert.ok(stderrText.includes('mcp_server_closed'));
-
-    return {
-      era,
-      negotiatedVersion,
-      serverVersion,
-      serverCapabilities,
-      connectMs,
-      listToolsMs,
-      callToolMs,
-      tools: toolsList.tools.map((t) => t.name),
-      pingPayload: payload,
-      memoryBytes: mem,
-      cleanExit: !lingering
-    };
+      return {
+        era,
+        negotiatedVersion,
+        serverVersion,
+        serverCapabilities,
+        connectMs,
+        listToolsMs,
+        callToolMs,
+        tools: toolsList.tools.map((t) => t.name),
+        pingPayload: payload,
+        memoryBytes: mem,
+        cleanExit: !lingering
+      };
+    } finally {
+      await client.close().catch(() => {});
+      await transport.close?.().catch?.(() => {});
+      terminatePidIfAlive(transport.pid ?? spawnedPid);
+    }
   }
 
   const modernResult = await runProtocolTest('modern', 'auto', 'DEVBRIDGE_CHATGPT_STANDALONE_MODERN');
@@ -291,11 +336,18 @@ try {
   rawProc.stderr.on('data', (d) => {
     rawStderr += d.toString('utf8');
   });
-  rawProc.stdin.write('{not valid json}\n');
-  rawProc.stdin.end();
-  const exitCode = await new Promise((resolve) => rawProc.on('close', resolve));
-  assert.equal(exitCode, 0, `Expected clean exit after stdin EOF, got ${exitCode}`);
-  assert.ok(rawStderr.includes('mcp_server_closed'));
+  let exitCode = -1;
+  try {
+    rawProc.stdin.write('{not valid json}\n');
+    rawProc.stdin.end();
+    exitCode = await new Promise((resolve) => rawProc.once('close', resolve));
+    assert.equal(exitCode, 0, `Expected clean exit after stdin EOF, got ${exitCode}`);
+    assert.ok(rawStderr.includes('mcp_server_closed'));
+  } finally {
+    if (rawProc.pid) {
+      terminatePidIfAlive(rawProc.pid);
+    }
+  }
 
   console.log(
     JSON.stringify(
@@ -318,6 +370,6 @@ try {
     )
   );
 } finally {
-  fs.rmSync(tempCacheRoot, { recursive: true, force: true });
+  rmDirWithRetries(tempCacheRoot);
 }
 
