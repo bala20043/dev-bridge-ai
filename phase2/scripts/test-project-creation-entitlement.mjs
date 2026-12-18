@@ -563,7 +563,7 @@ for (const mode of ['chatgpt_off', 'antigravity_off', 'bridge_off']) {
   assert.equal(h.getCounts().planningPostCount, 0, `${mode}: must NOT queue planning`);
   assert.equal(h.sim.db.debits.length, 0, `${mode}: must produce zero credit debits`);
   assert.equal(h.sandbox.location.hash, '#create-project', `${mode}: must stay on create-project and preserve draft`);
-  assert.ok(text.includes('Open Connections'), `${mode}: must offer Open Connections`);
+  assert.ok(text.includes('Manage Connections'), `${mode}: must offer Manage Connections`);
   assert.ok(text.includes('Check Again'), `${mode}: must offer Check Again`);
   if (mode === 'chatgpt_off') {
     assert.ok(text.includes('ChatGPT'), 'Must identify ChatGPT connection issue');

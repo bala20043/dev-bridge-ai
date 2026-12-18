@@ -20,8 +20,13 @@
           syncJobs.push(DevBridge.PaymentService.refreshPaymentStatus());
         }
         await Promise.allSettled(syncJobs);
-        if (DevBridge.ConnectionService && typeof DevBridge.ConnectionService.refreshAllConnections === 'function') {
-          void DevBridge.ConnectionService.refreshAllConnections().catch(() => {});
+        if (DevBridge.ConnectionService) {
+          if (typeof DevBridge.ConnectionService.hydrateManualPreferences === 'function') {
+            await DevBridge.ConnectionService.hydrateManualPreferences().catch(() => {});
+          }
+          if (typeof DevBridge.ConnectionService.refreshAllConnections === 'function') {
+            void DevBridge.ConnectionService.refreshAllConnections().catch(() => {});
+          }
         }
       }
     }

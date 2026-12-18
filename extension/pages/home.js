@@ -170,7 +170,7 @@
                   : bridgeState.error || 'Localhost execution bridge status'
             })
           ]),
-          statusBadge(bridgeState.status)
+          statusBadge(bridgeState.displayStatus || bridgeState.status)
         ]),
         el('div', { className: 'row-between meta-item' }, [
           el('div', {}, [
@@ -183,7 +183,7 @@
                   : cgState.error || 'Planning and final review partner'
             })
           ]),
-          statusBadge(cgState.status)
+          statusBadge(cgState.displayStatus || cgState.status)
         ]),
         el('div', { className: 'row-between meta-item' }, [
           el('div', {}, [
@@ -196,7 +196,7 @@
                   : agState.error || 'Coding, testing, and project database'
             })
           ]),
-          statusBadge(agState.status)
+          statusBadge(agState.displayStatus || agState.status)
         ])
       ])
     ]);

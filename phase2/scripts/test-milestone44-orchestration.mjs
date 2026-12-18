@@ -214,7 +214,16 @@ const bridge = new LocalBridgeServer({
   fetchFn: backendFetch,
   workspaceGuard: { allowedRoots: [allowedRoot] },
   env: { ...process.env, DEVBRIDGE_STORE_DIR: storeDir },
-  engineAdapters: adapters
+  engineAdapters: adapters,
+  verifyProviderOverride: async (provider) => ({
+    ok: true,
+    provider,
+    connected: true,
+    status: 'Connected',
+    version: `${provider} 0.2.2`,
+    error: '',
+    checks: { bridgeHealthy: true }
+  })
 });
 const addr = await bridge.start();
 

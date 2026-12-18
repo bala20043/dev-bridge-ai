@@ -104,11 +104,18 @@
     }, fill);
   }
 
-  function banner(tone, title, message, actions) {
+  function banner(tone, title, message, actions, technicalDetails) {
+    const detailsText = typeof technicalDetails === 'string' ? technicalDetails.trim() : '';
     return el('div', { className: `alert alert-${tone}`, role: tone === 'error' ? 'alert' : 'status' }, [
       el('div', {}, [
         title ? el('div', { className: 'alert-title', text: title }) : null,
-        el('div', { text: message })
+        el('div', { text: message }),
+        detailsText
+          ? el('details', { className: 'mt-2 text-small' }, [
+              el('summary', { text: 'Technical Details' }),
+              el('div', { className: 'mono text-muted mt-1', text: detailsText })
+            ])
+          : null
       ]),
       actions ? el('div', { className: 'row' }, actions) : null
     ]);

@@ -96,7 +96,7 @@
             disabled: submitting,
             onClick: () => navigate('connections')
           },
-          'Open Connections'
+          'Manage Connections'
         ),
         el(
           'button',
@@ -218,7 +218,7 @@
       );
     }
 
-    return banner('error', title, errObj.message || 'Could not complete project creation.', actions);
+    return banner('error', title, errObj.message || 'Could not complete project creation.', actions, errObj.technicalDetails);
   }
 
   DevBridge.Pages.CreateProject = function renderCreateProject(navigate) {
@@ -260,7 +260,8 @@
             submitError = {
               reason: connCheck.reason || 'PROVIDER_NOT_READY',
               missingProviders: connCheck.missingProviders || [],
-              message: connCheck.message || 'Verify local bridge, ChatGPT / Codex, and Google Antigravity before starting.'
+              message: connCheck.message || 'Verify local bridge, ChatGPT / Codex, and Google Antigravity before starting.',
+              technicalDetails: connCheck.technicalDetails || ''
             };
             statusAnnouncement = submitError.message;
           } else {
@@ -304,7 +305,8 @@
             submitError = {
               reason: connCheck.reason || 'PROVIDER_NOT_READY',
               missingProviders: connCheck.missingProviders || [],
-              message: connCheck.message || 'Verify local bridge, ChatGPT / Codex, and Google Antigravity before starting.'
+              message: connCheck.message || 'Verify local bridge, ChatGPT / Codex, and Google Antigravity before starting.',
+              technicalDetails: connCheck.technicalDetails || ''
             };
             statusAnnouncement = submitError.message;
             DevBridge.Router.rerender();

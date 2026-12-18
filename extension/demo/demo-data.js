@@ -34,7 +34,9 @@
             version: 'Not checked yet',
             lastVerified: null,
             error: 'Not checked yet.',
+            technicalDetails: '',
             checks: null,
+            manuallyDisconnected: false,
             verifiedUserId: null,
             previewConnected: false
           },
@@ -43,7 +45,9 @@
             version: 'Not checked yet',
             lastVerified: null,
             error: 'Not checked yet.',
+            technicalDetails: '',
             checks: null,
+            manuallyDisconnected: false,
             verifiedUserId: null,
             previewConnected: false
           }

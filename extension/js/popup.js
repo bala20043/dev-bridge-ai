@@ -35,18 +35,34 @@
       applyBadge(authEl, 'Not Signed In', 'neutral');
     }
 
+    const getConnStatus = (key) => {
+      if (DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getDisplayState === 'function') {
+        const d = DevBridge.ConnectionService.getDisplayState(s, key);
+        return d.displayStatus || d.status || 'Unknown';
+      }
+      return (s.connections && s.connections[key] && s.connections[key].status) || 'Unknown';
+    };
+
+    const bridgeEl = document.getElementById('popup-bridge-status');
+    if (bridgeEl) {
+      const st = getConnStatus('bridge');
+      applyBadge(bridgeEl, st, DevBridge.Config.STATUS_BADGE_MAP[st] || 'neutral');
+    }
+
     const cgEl = document.getElementById('popup-chatgpt-status');
+    const cgSt = getConnStatus('chatgpt');
     applyBadge(
       cgEl,
-      s.connections.chatgpt.status,
-      DevBridge.Config.STATUS_BADGE_MAP[s.connections.chatgpt.status] || 'neutral'
+      cgSt,
+      DevBridge.Config.STATUS_BADGE_MAP[cgSt] || 'neutral'
     );
 
     const agEl = document.getElementById('popup-antigravity-status');
+    const agSt = getConnStatus('antigravity');
     applyBadge(
       agEl,
-      s.connections.antigravity.status,
-      DevBridge.Config.STATUS_BADGE_MAP[s.connections.antigravity.status] || 'neutral'
+      agSt,
+      DevBridge.Config.STATUS_BADGE_MAP[agSt] || 'neutral'
     );
 
     const activeProject =
@@ -83,12 +99,31 @@
     document.getElementById('popup-tokens-remaining').textContent =
       DevBridge.UI.formatNumber(remaining);
     document.getElementById('popup-tokens-note').textContent =
-      s.plan === 'premium' ? 'Monthly allowance' : 'Trial allowance';
+      s.plan === 'premium' ? 'Monthly allowance' : 'DevBridge credits';
   }
 
   document.addEventListener('DOMContentLoaded', async () => {
     await DevBridge.State.init();
+    if (DevBridge.ConnectionService && typeof DevBridge.ConnectionService.hydrateManualPreferences === 'function') {
+      await DevBridge.ConnectionService.hydrateManualPreferences().catch(() => {});
+    }
+    if (typeof DevBridge.State.subscribe === 'function') {
+      DevBridge.State.subscribe(() => renderPopup());
+    }
     renderPopup();
+
+    const s = DevBridge.State.get();
+    if (
+      s &&
+      s.auth &&
+      s.auth.status === 'signed_in' &&
+      DevBridge.ConnectionService &&
+      typeof DevBridge.ConnectionService.refreshAllConnections === 'function'
+    ) {
+      void DevBridge.ConnectionService.refreshAllConnections()
+        .then(() => renderPopup())
+        .catch(() => {});
+    }
 
     document.getElementById('btn-open-workspace').addEventListener('click', () => {
       const s = DevBridge.State.get();

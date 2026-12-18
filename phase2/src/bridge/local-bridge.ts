@@ -25,6 +25,7 @@ import { computeAuthoritativeElapsedSeconds, isProjectBudgetExceeded } from './e
 import { resolveAntigravityExecutable } from './real-engine-adapters.js';
 import {
   EngineOrchestrator,
+  type ConnectionCheckOutcome,
   type EngineAdapters,
   type FinalDeliveryReportSummary,
   type OrchestrationCycleResult,
@@ -62,6 +63,24 @@ const pairedWorkspacesSchema = z.object({
   )
 });
 
+const connectionPrefsSchema = z.object({
+  userId: z.string().min(1),
+  chatgpt: z.object({
+    manuallyDisconnected: z.boolean(),
+    updatedAt: z.string()
+  }),
+  antigravity: z.object({
+    manuallyDisconnected: z.boolean(),
+    updatedAt: z.string()
+  })
+});
+
+export interface UserConnectionPreferences {
+  userId: string;
+  chatgpt: { manuallyDisconnected: boolean; updatedAt: string };
+  antigravity: { manuallyDisconnected: boolean; updatedAt: string };
+}
+
 interface PairingChallenge {
   challengeId: string;
   nonce: string;
@@ -90,9 +109,11 @@ export interface ProviderVerificationResult {
   ok: boolean;
   provider: 'chatgpt' | 'antigravity';
   connected: boolean;
+  manuallyDisconnected?: boolean;
   status: string;
   version: string;
   error: string;
+  technicalDetails?: string;
   checks: Record<string, boolean | string>;
 }
 
@@ -159,6 +180,8 @@ export class LocalBridgeServer {
   private readonly activeProcesses = new Map<string, Set<ManagedWorkerProcess>>();
   private readonly liveProgress = new Map<string, WorkerProgressEvent & { updatedAt: string }>();
   private readonly scheduledJobs = new Map<string, ScheduledProjectJob>();
+  private readonly activeConnectionAbort = new Map<string, ConnectionCheckOutcome>();
+  private readonly liveProviderCache = new Map<string, { checkedAtMs: number; result: ProviderVerificationResult }>();
 
   public constructor(options: LocalBridgeOptions = {}) {
     this.requestedPort = options.port ?? DEFAULT_BRIDGE_PORT;
@@ -468,10 +491,47 @@ export class LocalBridgeServer {
       throw wsErr;
     }
 
-    job.state = 'running';
+    job.inFlightPromise = null;
+    this.activeConnectionAbort.delete(key);
     let budgetAborted = false;
+    let lastLiveHealthCheckMs = 0;
     job.watchdogTimer = setInterval(() => {
       if (!job.accessToken || budgetAborted) return;
+      if (this.hasManualDisconnect(job.userId)) {
+        budgetAborted = true;
+        void (async () => {
+          const readiness = await this.checkExecutionReadiness(job.userId);
+          await this.abortRunningProjectForConnectionLoss(job.userId, job.projectId, job.accessToken, {
+            ok: false,
+            code: 'PROVIDER_NOT_READY',
+            message: readiness.message,
+            missingProviders: readiness.missingProviders,
+            authExpiredProviders: readiness.authExpiredProviders,
+            technicalDetails: readiness.technicalDetails
+          });
+        })();
+        return;
+      }
+      const nowMs = Date.now();
+      const shouldProbeHealth = Boolean(this.verifyProviderOverride) || nowMs - lastLiveHealthCheckMs >= 10_000;
+      if (shouldProbeHealth) {
+        lastLiveHealthCheckMs = nowMs;
+        void this.checkExecutionReadiness(job.userId)
+          .then(async (readiness) => {
+            if (!readiness.ok && !budgetAborted) {
+              budgetAborted = true;
+              await this.abortRunningProjectForConnectionLoss(job.userId, job.projectId, job.accessToken, {
+                ok: false,
+                code: 'PROVIDER_NOT_READY',
+                message: readiness.message,
+                missingProviders: readiness.missingProviders,
+                authExpiredProviders: readiness.authExpiredProviders,
+                technicalDetails: readiness.technicalDetails
+              });
+            }
+          })
+          .catch(() => {});
+      }
       void this.fetchFn(
         `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(job.projectId)}&owner_id=eq.${encodeURIComponent(job.userId)}`,
         {
@@ -511,7 +571,7 @@ export class LocalBridgeServer {
           }
         })
         .catch(() => {});
-    }, 5000);
+    }, 1500);
     job.watchdogTimer.unref?.();
 
     const runPromise = (async () => {
@@ -524,6 +584,19 @@ export class LocalBridgeServer {
           workspaceApproved: true,
           adapters: this.engineAdapters!,
           onProcessSpawned: (proc) => this.registerActiveProcess(job.userId, job.projectId, proc),
+          assertConnectionsReady: async () => {
+            const r = await this.checkExecutionReadiness(job.userId, { maxLiveCacheMs: 12_000 });
+            return {
+              ok: r.ok,
+              code: r.ok ? undefined : 'PROVIDER_NOT_READY',
+              message: r.message,
+              missingProviders: r.missingProviders,
+              authExpiredProviders: r.authExpiredProviders,
+              technicalDetails: r.technicalDetails
+            };
+          },
+          isConnectionAborted: () => this.activeConnectionAbort.has(key) || this.hasManualDisconnect(job.userId),
+          connectionAbortMessage: () => this.activeConnectionAbort.get(key) ?? null,
           onProgress: (ev) => {
             this.liveProgress.set(key, {
               ...ev,
@@ -568,7 +641,8 @@ export class LocalBridgeServer {
           'BUDGET_EXCEEDED',
           'PAUSED',
           'CANCELLED',
-          'EXECUTION_BLOCKED'
+          'EXECUTION_BLOCKED',
+          'PROVIDER_NOT_READY'
         ]);
         if (result.completedProject) {
           job.state = 'completed';
@@ -576,7 +650,7 @@ export class LocalBridgeServer {
         } else if (result.pausedReason && blockingStopReasons.has(result.pausedReason)) {
           job.state = 'paused';
           job.accessToken = '';
-        } else if (result.hasMoreRunnableWork && job.accessToken && this.server) {
+        } else if (result.hasMoreRunnableWork && job.accessToken && this.server && !this.hasManualDisconnect(job.userId)) {
           // Schedule continuation cycle automatically even if extension UI closed
           job.inFlightPromise = null;
           this.scheduleProjectOrchestration({
@@ -905,39 +979,330 @@ export class LocalBridgeServer {
     }
   }
 
-  public async checkExecutionReadiness(userId: string): Promise<{
+  private getConnectionPrefsStorePaths(userId: string): { primary: string; backup: string } {
+    const safeUid = userId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const paths = getCommStorePaths(this.env);
+    fs.mkdirSync(paths.commDir, { recursive: true });
+    fs.mkdirSync(paths.backupDir, { recursive: true });
+    return {
+      primary: path.join(paths.commDir, `connection-prefs.${safeUid}.json`),
+      backup: path.join(paths.backupDir, `connection-prefs.${safeUid}.bak.json`)
+    };
+  }
+
+  private readUserConnectionPrefs(userId: string): UserConnectionPreferences {
+    const { primary, backup } = this.getConnectionPrefsStorePaths(userId);
+    const res = readJsonWithRecovery(primary, backup, connectionPrefsSchema);
+    if ((res.status === 'found' || res.status === 'recovered') && res.data.userId === userId) {
+      return res.data;
+    }
+    const now = new Date().toISOString();
+    return {
+      userId,
+      chatgpt: { manuallyDisconnected: false, updatedAt: now },
+      antigravity: { manuallyDisconnected: false, updatedAt: now }
+    };
+  }
+
+  private setProviderManualDisconnect(
+    userId: string,
+    provider: 'chatgpt' | 'antigravity',
+    manuallyDisconnected: boolean
+  ): UserConnectionPreferences {
+    const { primary, backup } = this.getConnectionPrefsStorePaths(userId);
+    const cur = this.readUserConnectionPrefs(userId);
+    cur[provider] = { manuallyDisconnected, updatedAt: new Date().toISOString() };
+    writeJsonAtomicWithBackup(primary, backup, cur);
+    this.liveProviderCache.delete(`${userId}:${provider}`);
+    return cur;
+  }
+
+  private hasManualDisconnect(userId: string): boolean {
+    const prefs = this.readUserConnectionPrefs(userId);
+    return Boolean(prefs.chatgpt.manuallyDisconnected || prefs.antigravity.manuallyDisconnected);
+  }
+
+  private async abortRunningProjectForConnectionLoss(
+    userId: string,
+    projectId: string,
+    accessToken: string,
+    outcome: ConnectionCheckOutcome
+  ): Promise<void> {
+    const key = `${userId}:${projectId}`;
+    this.activeConnectionAbort.set(key, outcome);
+    this.liveProgress.set(key, {
+      projectId,
+      phase: 'paused',
+      message: outcome.message,
+      updatedAt: new Date().toISOString()
+    });
+    this.cancelProjectScheduler(userId, projectId, 'paused');
+    this.terminateProjectProcesses(userId, projectId);
+    if (accessToken) {
+      await this.pauseDatabaseProjectOnSchedulerFailure(userId, projectId, accessToken, outcome.message);
+      await this.fetchFn(`${this.supabaseUrl}/rest/v1/communication_events`, {
+        method: 'POST',
+        headers: {
+          apikey: this.publishableKey,
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          project_id: projectId,
+          owner_id: userId,
+          task_id: null,
+          event_type: 'EXECUTION_BLOCKED',
+          actor_role: 'system',
+          summary: outcome.message.slice(0, 500),
+          metadata: {
+            code: outcome.code ?? 'PROVIDER_NOT_READY',
+            missingProviders: outcome.missingProviders ?? [],
+            authExpiredProviders: outcome.authExpiredProviders ?? [],
+            technicalDetails: outcome.technicalDetails ?? ''
+          }
+        })
+      }).catch(() => {});
+    }
+  }
+
+  private async pauseUserRunningProjectsOnDisconnect(
+    userId: string,
+    provider: 'chatgpt' | 'antigravity',
+    bearer: string
+  ): Promise<string[]> {
+    const pausedIds: string[] = [];
+    const readiness = await this.checkExecutionReadiness(userId);
+    const outcome: ConnectionCheckOutcome = {
+      ok: false,
+      code: 'PROVIDER_NOT_READY',
+      message: readiness.message,
+      missingProviders: readiness.missingProviders,
+      authExpiredProviders: readiness.authExpiredProviders,
+      technicalDetails: readiness.technicalDetails
+    };
+    const rawAccessToken = bearer.toLowerCase().startsWith('bearer ') ? bearer.slice(7).trim() : '';
+
+    // 1) Immediately stop active scheduled jobs & worker processes for this user
+    for (const [key, job] of this.scheduledJobs.entries()) {
+      if (job.userId !== userId) continue;
+      if (job.state === 'running' || job.state === 'scheduled' || this.activeProcesses.has(key)) {
+        const tok = job.accessToken || rawAccessToken;
+        await this.abortRunningProjectForConnectionLoss(userId, job.projectId, tok, outcome);
+        if (!pausedIds.includes(job.projectId)) pausedIds.push(job.projectId);
+      }
+    }
+
+    // 2) Also check any active processes whose scheduledJob might not exist yet
+    for (const key of Array.from(this.activeProcesses.keys())) {
+      if (!key.startsWith(`${userId}:`)) continue;
+      const pid = key.slice(userId.length + 1);
+      await this.abortRunningProjectForConnectionLoss(userId, pid, rawAccessToken, outcome);
+      if (!pausedIds.includes(pid)) pausedIds.push(pid);
+    }
+
+    // 3) Check Supabase for any other RUNNING projects owned by this user and pause them cleanly
+    if (rawAccessToken) {
+      const runningRes = await this.fetchFn(
+        `${this.supabaseUrl}/rest/v1/projects?owner_id=eq.${encodeURIComponent(userId)}&status=eq.RUNNING`,
+        {
+          method: 'GET',
+          headers: {
+            apikey: this.publishableKey,
+            Authorization: bearer
+          }
+        }
+      ).catch(() => null);
+      if (runningRes && runningRes.ok) {
+        const rows = (await runningRes.json().catch(() => [])) as Record<string, unknown>[];
+        for (const r of Array.isArray(rows) ? rows : []) {
+          const pid = String(r.id ?? '').trim();
+          if (!pid) continue;
+          await this.abortRunningProjectForConnectionLoss(userId, pid, rawAccessToken, outcome);
+          if (!pausedIds.includes(pid)) pausedIds.push(pid);
+        }
+      }
+    }
+
+    this.logger.info('provider_manually_disconnected', { userId, provider, pausedProjects: pausedIds });
+    return pausedIds;
+  }
+
+  public async checkExecutionReadiness(
+    userId: string,
+    options: { maxLiveCacheMs?: number } = {}
+  ): Promise<{
     ok: boolean;
     missingProviders: Array<'chatgpt' | 'antigravity'>;
+    manuallyDisconnectedProviders: Array<'chatgpt' | 'antigravity'>;
+    authExpiredProviders: Array<'chatgpt' | 'antigravity'>;
     message: string;
+    technicalDetails: string;
     checks: {
       chatgpt: ProviderVerificationResult;
       antigravity: ProviderVerificationResult;
     };
   }> {
-    const verify = (provider: 'chatgpt' | 'antigravity') =>
-      this.verifyProviderOverride
-        ? this.verifyProviderOverride(provider, userId)
-        : this.verifyProviderLive(provider, userId);
-    const [chatgpt, antigravity] = await Promise.all([verify('chatgpt'), verify('antigravity')]);
+    const [chatgpt, antigravity] = await Promise.all([
+      this.verifyProviderRespectingPreference('chatgpt', userId, {
+        explicitConnect: false,
+        maxLiveCacheMs: options.maxLiveCacheMs
+      }),
+      this.verifyProviderRespectingPreference('antigravity', userId, {
+        explicitConnect: false,
+        maxLiveCacheMs: options.maxLiveCacheMs
+      })
+    ]);
     const missingProviders: Array<'chatgpt' | 'antigravity'> = [];
-    const details: string[] = [];
-    if (!chatgpt.ok || !chatgpt.connected) {
-      missingProviders.push('chatgpt');
-      details.push(`ChatGPT / Codex: ${chatgpt.error || chatgpt.status || 'Not connected'}`);
+    const manuallyDisconnectedProviders: Array<'chatgpt' | 'antigravity'> = [];
+    const authExpiredProviders: Array<'chatgpt' | 'antigravity'> = [];
+    const techParts: string[] = [];
+
+    const classifyProvider = (key: 'chatgpt' | 'antigravity', res: ProviderVerificationResult) => {
+      if (res.ok && res.connected && !res.manuallyDisconnected) return;
+      missingProviders.push(key);
+      if (res.manuallyDisconnected) {
+        manuallyDisconnectedProviders.push(key);
+      }
+      const statusLower = String(res.status ?? '').toLowerCase();
+      const errLower = String(res.error ?? '').toLowerCase();
+      if (
+        !res.manuallyDisconnected &&
+        (statusLower.includes('auth') ||
+          errLower.includes('logged in') ||
+          errLower.includes('authenticated') ||
+          errLower.includes('expired') ||
+          errLower.includes('codex login'))
+      ) {
+        authExpiredProviders.push(key);
+      }
+      const rawTech = res.technicalDetails || res.error || res.status || 'Disconnected';
+      techParts.push(`${key === 'chatgpt' ? 'ChatGPT / Codex' : 'Google Antigravity'}: ${rawTech}`);
+    };
+
+    classifyProvider('chatgpt', chatgpt);
+    classifyProvider('antigravity', antigravity);
+
+    let message = 'Both ChatGPT and Google Antigravity are connected and ready.';
+    const cgDown = missingProviders.includes('chatgpt');
+    const agDown = missingProviders.includes('antigravity');
+    const cgAuth = authExpiredProviders.includes('chatgpt');
+    const agAuth = authExpiredProviders.includes('antigravity');
+
+    if (cgAuth && agAuth) {
+      message = 'ChatGPT and Google Antigravity authentication has expired. Please sign in again and reconnect to continue.';
+    } else if (cgAuth && agDown) {
+      message = 'ChatGPT authentication has expired and Google Antigravity is disconnected. Please sign in again and reconnect to continue.';
+    } else if (agAuth && cgDown) {
+      message = 'Google Antigravity authentication has expired and ChatGPT is disconnected. Please sign in again and reconnect to continue.';
+    } else if (cgAuth) {
+      message = 'ChatGPT authentication has expired. Please sign in to Codex and reconnect to continue.';
+    } else if (agAuth) {
+      message = 'Google Antigravity authentication has expired. Please sign in again and reconnect to continue.';
+    } else if (cgDown && agDown) {
+      message = 'Both AI applications are disconnected. Please reconnect them to continue.';
+    } else if (cgDown) {
+      message = 'ChatGPT is disconnected. Please reconnect to continue your project.';
+    } else if (agDown) {
+      message = 'Google Antigravity is disconnected. Please reconnect to continue your project.';
     }
-    if (!antigravity.ok || !antigravity.connected) {
-      missingProviders.push('antigravity');
-      details.push(`Google Antigravity: ${antigravity.error || antigravity.status || 'Not connected'}`);
-    }
+
     return {
       ok: missingProviders.length === 0,
       missingProviders,
-      message:
-        missingProviders.length === 0
-          ? 'Both ChatGPT / Codex and Google Antigravity are verified and ready.'
-          : `Cannot start execution until AI connections are ready: ${details.join(' | ')}`,
+      manuallyDisconnectedProviders,
+      authExpiredProviders,
+      message,
+      technicalDetails: techParts.join(' | '),
       checks: { chatgpt, antigravity }
     };
+  }
+
+  public async verifyProviderRespectingPreference(
+    provider: 'chatgpt' | 'antigravity',
+    userId: string,
+    options: { explicitConnect?: boolean; maxLiveCacheMs?: number } = {}
+  ): Promise<ProviderVerificationResult> {
+    if (options.explicitConnect === true) {
+      this.setProviderManualDisconnect(userId, provider, false);
+    }
+    const prefs = this.readUserConnectionPrefs(userId);
+    if (prefs[provider].manuallyDisconnected && options.explicitConnect !== true) {
+      const label = provider === 'chatgpt' ? 'ChatGPT' : 'Google Antigravity';
+      return {
+        ok: false,
+        provider,
+        connected: false,
+        manuallyDisconnected: true,
+        status: 'Disconnected',
+        version: 'Paused by user',
+        error: `${label} is disconnected. Please reconnect to continue your project.`,
+        technicalDetails: `User manually disconnected ${label} at ${prefs[provider].updatedAt}. Passive checks will not auto-reconnect it.`,
+        checks: {
+          bridgeHealthy: true,
+          manualConnectionEnabled: false
+        }
+      };
+    }
+
+    const cacheKey = `${userId}:${provider}`;
+    if (
+      options.explicitConnect !== true &&
+      !this.verifyProviderOverride &&
+      typeof options.maxLiveCacheMs === 'number' &&
+      options.maxLiveCacheMs > 0
+    ) {
+      const cached = this.liveProviderCache.get(cacheKey);
+      if (
+        cached &&
+        cached.result.ok &&
+        cached.result.connected &&
+        Date.now() - cached.checkedAtMs <= options.maxLiveCacheMs
+      ) {
+        return cached.result;
+      }
+    }
+
+    const res = this.verifyProviderOverride
+      ? await this.verifyProviderOverride(provider, userId)
+      : await this.verifyProviderLive(provider, userId);
+
+    const statusLower = String(res.status ?? '').toLowerCase();
+    const errLower = String(res.error ?? '').toLowerCase();
+    const isAuthIssue =
+      !res.connected &&
+      (statusLower.includes('auth') ||
+        errLower.includes('logged in') ||
+        errLower.includes('authenticated') ||
+        errLower.includes('expired') ||
+        errLower.includes('codex login'));
+
+    const label = provider === 'chatgpt' ? 'ChatGPT' : 'Google Antigravity';
+    const rawDetail = res.technicalDetails || res.error || '';
+    const friendlyError =
+      res.ok && res.connected
+        ? ''
+        : isAuthIssue
+          ? provider === 'chatgpt'
+            ? 'ChatGPT authentication has expired. Please sign in to Codex and reconnect to continue.'
+            : 'Google Antigravity authentication has expired. Please sign in again and reconnect to continue.'
+          : `${label} is disconnected. Please reconnect to continue your project.`;
+
+    const formatted: ProviderVerificationResult = {
+      ...res,
+      manuallyDisconnected: false,
+      error: friendlyError,
+      technicalDetails: rawDetail,
+      checks: {
+        ...(res.checks ?? {}),
+        manualConnectionEnabled: true
+      }
+    };
+    if (formatted.ok && formatted.connected && !this.verifyProviderOverride) {
+      this.liveProviderCache.set(cacheKey, { checkedAtMs: Date.now(), result: formatted });
+    } else {
+      this.liveProviderCache.delete(cacheKey);
+    }
+    return formatted;
   }
 
   private async verifyProviderLive(
@@ -1363,9 +1728,13 @@ export class LocalBridgeServer {
           const readiness = await this.checkExecutionReadiness(verified.userId);
           if (!readiness.ok) {
             throw new DevBridgeDomainError('PROVIDER_NOT_READY', readiness.message, {
-              missingProviders: readiness.missingProviders
+              missingProviders: readiness.missingProviders,
+              manuallyDisconnectedProviders: readiness.manuallyDisconnectedProviders,
+              authExpiredProviders: readiness.authExpiredProviders,
+              technicalDetails: readiness.technicalDetails
             });
           }
+          this.activeConnectionAbort.delete(key);
         }
 
         let nextStatus = currentStatus;
@@ -1666,9 +2035,13 @@ export class LocalBridgeServer {
             readiness.message
           );
           throw new DevBridgeDomainError('PROVIDER_NOT_READY', readiness.message, {
-            missingProviders: readiness.missingProviders
+            missingProviders: readiness.missingProviders,
+            manuallyDisconnectedProviders: readiness.manuallyDisconnectedProviders,
+            authExpiredProviders: readiness.authExpiredProviders,
+            technicalDetails: readiness.technicalDetails
           });
         }
+        this.activeConnectionAbort.delete(key);
         let job = this.scheduledJobs.get(key);
         if (!job) {
           job = {
@@ -1734,15 +2107,71 @@ export class LocalBridgeServer {
         return;
       }
 
-      if (req.method === 'GET' && urlPath === '/v1/connections/verify') {
-        const u = new URL(req.url ?? '/', `http://${DEFAULT_BRIDGE_HOST}:${this.boundPort}`);
-        const provider = String(u.searchParams.get('provider') ?? '').trim().toLowerCase();
+      if (req.method === 'GET' && urlPath === '/v1/connections/status') {
+        const preferences = this.readUserConnectionPrefs(verified.userId);
+        this.writeJson(
+          res,
+          200,
+          { ok: true, bridge: 'Connected', preferences },
+          origin
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/v1/connections/disconnect') {
+        const body = await this.readJsonBody(req);
+        const provider = String(body.provider ?? '').trim().toLowerCase();
         if (provider !== 'chatgpt' && provider !== 'antigravity') {
           throw new DevBridgeDomainError('INVALID_PROVIDER', 'provider must be chatgpt or antigravity.');
         }
-        const verification = this.verifyProviderOverride
-          ? await this.verifyProviderOverride(provider, verified.userId)
-          : await this.verifyProviderLive(provider, verified.userId);
+        const preferences = this.setProviderManualDisconnect(verified.userId, provider, true);
+        const pausedProjects = await this.pauseUserRunningProjectsOnDisconnect(
+          verified.userId,
+          provider,
+          String(req.headers.authorization ?? '')
+        );
+        const label = provider === 'chatgpt' ? 'ChatGPT' : 'Google Antigravity';
+        this.writeJson(
+          res,
+          200,
+          {
+            ok: true,
+            provider,
+            connected: false,
+            manuallyDisconnected: true,
+            status: 'Disconnected',
+            message: `${label} is disconnected. Please reconnect to continue your project.`,
+            preferences,
+            pausedProjects
+          },
+          origin
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/v1/connections/connect') {
+        const body = await this.readJsonBody(req);
+        const provider = String(body.provider ?? '').trim().toLowerCase();
+        if (provider !== 'chatgpt' && provider !== 'antigravity') {
+          throw new DevBridgeDomainError('INVALID_PROVIDER', 'provider must be chatgpt or antigravity.');
+        }
+        const verification = await this.verifyProviderRespectingPreference(provider, verified.userId, {
+          explicitConnect: true
+        });
+        this.writeJson(res, 200, verification as unknown as Record<string, unknown>, origin);
+        return;
+      }
+
+      if (req.method === 'GET' && urlPath === '/v1/connections/verify') {
+        const u = new URL(req.url ?? '/', `http://${DEFAULT_BRIDGE_HOST}:${this.boundPort}`);
+        const provider = String(u.searchParams.get('provider') ?? '').trim().toLowerCase();
+        const explicitConnect = u.searchParams.get('explicitConnect') === 'true';
+        if (provider !== 'chatgpt' && provider !== 'antigravity') {
+          throw new DevBridgeDomainError('INVALID_PROVIDER', 'provider must be chatgpt or antigravity.');
+        }
+        const verification = await this.verifyProviderRespectingPreference(provider, verified.userId, {
+          explicitConnect
+        });
         this.writeJson(res, 200, verification as unknown as Record<string, unknown>, origin);
         return;
       }

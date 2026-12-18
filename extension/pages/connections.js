@@ -43,7 +43,7 @@
             className: 'btn btn-primary',
             onClick: async () => {
               closeModal();
-              const res = await DevBridge.ConnectionService.testConnection(provider);
+              const res = await DevBridge.ConnectionService.reconnect(provider);
               toast(res.message);
             }
           },
@@ -138,7 +138,7 @@
                   : bridgeConn.error || 'Run node phase2/dist/src/bridge/cli.js and click Refresh All Connections.'
             })
           ]),
-          statusBadge(bridgeConn.status)
+          statusBadge(bridgeConn.displayStatus || bridgeConn.status)
         ])
       ]),
 
@@ -146,14 +146,14 @@
         'div',
         { className: 'grid grid-2' },
         cards.map((item) => {
-          const isConnected = item.conn.status === 'Connected';
+          const isConnected = item.conn.status === 'Connected' && !item.conn.manuallyDisconnected;
           return el('section', { className: 'card stack' }, [
             el('div', { className: 'row-between' }, [
               el('div', {}, [
                 el('h2', { className: 'card-title', text: item.title }),
                 el('div', { className: 'card-subtitle', text: item.role })
               ]),
-              statusBadge(item.conn.status)
+              statusBadge(item.conn.displayStatus || item.conn.status)
             ]),
             el('p', { className: 'text-muted', text: item.guide }),
             renderChecksSummary(item.conn.checks),
@@ -168,9 +168,7 @@
               ])
             ]),
             item.conn.error
-              ? el('div', { className: 'alert alert-warning' }, [
-                  el('div', { text: item.conn.error })
-                ])
+              ? DevBridge.UI.banner('warning', 'Connection Notice', item.conn.error, null, item.conn.technicalDetails)
               : null,
             el('div', { className: 'row' }, [
               el(

@@ -31,12 +31,16 @@
           <span class="badge badge-neutral" id="popup-auth-status">Checking...</span>
         </div>
         <div class="popup-status-row">
+          <span class="text-muted">Local Bridge</span>
+          <span class="badge badge-neutral" id="popup-bridge-status">Unknown</span>
+        </div>
+        <div class="popup-status-row">
           <span class="text-muted">ChatGPT</span>
-          <span class="badge badge-neutral" id="popup-chatgpt-status">Not Connected</span>
+          <span class="badge badge-neutral" id="popup-chatgpt-status">Unknown</span>
         </div>
         <div class="popup-status-row">
           <span class="text-muted">Antigravity</span>
-          <span class="badge badge-neutral" id="popup-antigravity-status">Not Connected</span>
+          <span class="badge badge-neutral" id="popup-antigravity-status">Unknown</span>
         </div>
       </section>
 
@@ -86,6 +90,8 @@
   <script defer src="demo/demo-data.js"></script>
   <script defer src="js/state.js"></script>
   <script defer src="js/ui.js"></script>
+  <script defer src="js/services/auth-service.js"></script>
+  <script defer src="js/services/connection-service.js"></script>
   <script defer src="js/popup.js"></script>
 </body>
 </html>

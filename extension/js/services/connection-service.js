@@ -4,6 +4,66 @@
   const DevBridge = (global.DevBridge = global.DevBridge || {});
 
   let activePairing = null;
+  const CONN_PREFS_PREFIX = 'devbridge.connPrefs.';
+
+  function getPrefsKey(userId) {
+    return userId ? `${CONN_PREFS_PREFIX}${userId}` : `${CONN_PREFS_PREFIX}local`;
+  }
+
+  async function readManualPrefs(userId) {
+    if (!DevBridge.Storage || typeof DevBridge.Storage.get !== 'function') {
+      return { chatgpt: false, antigravity: false };
+    }
+    const raw = await DevBridge.Storage.get(getPrefsKey(userId)).catch(() => null);
+    if (raw && typeof raw === 'object') {
+      return {
+        chatgpt: Boolean(raw.chatgpt),
+        antigravity: Boolean(raw.antigravity)
+      };
+    }
+    return { chatgpt: false, antigravity: false };
+  }
+
+  async function writeManualPrefs(userId, nextPrefs) {
+    if (!DevBridge.Storage || typeof DevBridge.Storage.set !== 'function') return;
+    await DevBridge.Storage.set(getPrefsKey(userId), {
+      chatgpt: Boolean(nextPrefs && nextPrefs.chatgpt),
+      antigravity: Boolean(nextPrefs && nextPrefs.antigravity),
+      updatedAt: new Date().toISOString()
+    }).catch(() => {});
+  }
+
+  function isAuthExpiredError(status, err) {
+    const sLower = String(status || '').toLowerCase();
+    const eLower = String(err || '').toLowerCase();
+    return (
+      sLower.includes('auth') ||
+      eLower.includes('logged in') ||
+      eLower.includes('authenticated') ||
+      eLower.includes('expired') ||
+      eLower.includes('codex login')
+    );
+  }
+
+  function getFriendlyProviderError(provider, status, err) {
+    if (isAuthExpiredError(status, err)) {
+      return provider === 'chatgpt'
+        ? 'ChatGPT authentication has expired. Please sign in to Codex and reconnect to continue.'
+        : 'Google Antigravity authentication has expired. Please sign in again and reconnect to continue.';
+    }
+    return provider === 'chatgpt'
+      ? 'ChatGPT is disconnected. Please reconnect to continue your project.'
+      : 'Google Antigravity is disconnected. Please reconnect to continue your project.';
+  }
+
+  function formatDisplayStatus(rawStatus, manuallyDisconnected) {
+    if (manuallyDisconnected) return 'Disconnected';
+    const raw = rawStatus || 'Unknown';
+    if (raw === 'Checking...' || raw === 'Checking') return 'Checking';
+    if (raw === 'Auth Required' || raw === 'Authentication Required') return 'Authentication Required';
+    if (raw === 'Not Connected' || raw === 'Bridge Offline' || raw === 'Disconnected') return 'Disconnected';
+    return raw;
+  }
 
   function getSupabaseConfig() {
     return (DevBridge.Config && DevBridge.Config.SUPABASE) || null;
@@ -96,30 +156,141 @@
         version: 'Not checked yet',
         lastVerified: null,
         error: 'Not checked yet.',
+        technicalDetails: '',
         checks: null,
+        manuallyDisconnected: false,
         verifiedUserId: null
       };
 
       if (auth.status === 'signed_in' && entry.verifiedUserId && currentUid && entry.verifiedUserId !== currentUid) {
         return {
           status: 'Unknown',
+          displayStatus: 'Unknown',
           version: 'Not checked yet',
           lastVerified: null,
           error: 'Account changed. Checking live status required.',
+          technicalDetails: '',
           checks: null,
+          manuallyDisconnected: false,
           verifiedUserId: null
         };
       }
 
-      let normalizedStatus = entry.status || 'Unknown';
+      const manualDis = Boolean(entry.manuallyDisconnected);
+      let normalizedStatus = manualDis ? 'Disconnected' : (entry.status || 'Unknown');
       if (normalizedStatus === 'Not Connected' || normalizedStatus === 'Bridge Offline') {
         normalizedStatus = 'Disconnected';
       }
+      const displayStatus = formatDisplayStatus(normalizedStatus, manualDis);
+      const effectiveError =
+        manualDis && (key === 'chatgpt' || key === 'antigravity')
+          ? getFriendlyProviderError(key, 'Disconnected', '')
+          : entry.error || '';
       return {
         ...entry,
+        manuallyDisconnected: manualDis,
         status: normalizedStatus,
+        displayStatus,
+        error: effectiveError,
         rawStatus: entry.status || 'Unknown'
       };
+    },
+
+    formatConnectionStatus(rawStatus, manuallyDisconnected) {
+      return formatDisplayStatus(rawStatus, manuallyDisconnected);
+    },
+
+    buildUserFacingReadinessError(cgRes, agRes, opts) {
+      const options = opts || {};
+      const missingProviders = [];
+      const authExpiredProviders = [];
+      const techParts = [];
+
+      if (
+        options.bridgeOffline ||
+        (cgRes && !cgRes.manuallyDisconnected && (cgRes.code === 'BRIDGE_OFFLINE' || cgRes.pairedLocalBridge === false)) ||
+        (agRes && !agRes.manuallyDisconnected && (agRes.code === 'BRIDGE_OFFLINE' || agRes.pairedLocalBridge === false))
+      ) {
+        const rawBridge = (cgRes && (cgRes.technicalDetails || cgRes.message)) || (agRes && (agRes.technicalDetails || agRes.message)) || '127.0.0.1:43117 unreachable';
+        return {
+          reason: 'BRIDGE_OFFLINE',
+          missingProviders: ['bridge', 'chatgpt', 'antigravity'],
+          authExpiredProviders: [],
+          message: 'DevBridge Local Bridge is offline. Please restart it.',
+          technicalDetails: rawBridge
+        };
+      }
+
+      if (cgRes && !cgRes.ok && cgRes.status !== 'Connected') {
+        missingProviders.push('chatgpt');
+        if (!cgRes.manuallyDisconnected && isAuthExpiredError(cgRes.status, cgRes.technicalDetails || cgRes.message)) {
+          authExpiredProviders.push('chatgpt');
+        }
+        techParts.push(`ChatGPT / Codex: ${cgRes.technicalDetails || cgRes.message || cgRes.status || 'Disconnected'}`);
+      }
+      if (agRes && !agRes.ok && agRes.status !== 'Connected') {
+        missingProviders.push('antigravity');
+        if (!agRes.manuallyDisconnected && isAuthExpiredError(agRes.status, agRes.technicalDetails || agRes.message)) {
+          authExpiredProviders.push('antigravity');
+        }
+        techParts.push(`Google Antigravity: ${agRes.technicalDetails || agRes.message || agRes.status || 'Disconnected'}`);
+      }
+
+      const cgDown = missingProviders.includes('chatgpt');
+      const agDown = missingProviders.includes('antigravity');
+      const cgAuth = authExpiredProviders.includes('chatgpt');
+      const agAuth = authExpiredProviders.includes('antigravity');
+
+      let message = 'Both AI applications are connected and ready.';
+      if (cgAuth && agAuth) {
+        message = 'ChatGPT and Google Antigravity authentication has expired. Please sign in again and reconnect to continue.';
+      } else if (cgAuth && agDown) {
+        message = 'ChatGPT authentication has expired and Google Antigravity is disconnected. Please sign in again and reconnect to continue.';
+      } else if (agAuth && cgDown) {
+        message = 'Google Antigravity authentication has expired and ChatGPT is disconnected. Please sign in again and reconnect to continue.';
+      } else if (cgAuth) {
+        message = 'ChatGPT authentication has expired. Please sign in to Codex and reconnect to continue.';
+      } else if (agAuth) {
+        message = 'Google Antigravity authentication has expired. Please sign in again and reconnect to continue.';
+      } else if (cgDown && agDown) {
+        message = 'Both AI applications are disconnected. Please reconnect them to continue.';
+      } else if (cgDown) {
+        message = 'ChatGPT is disconnected. Please reconnect to continue your project.';
+      } else if (agDown) {
+        message = 'Google Antigravity is disconnected. Please reconnect to continue your project.';
+      }
+
+      return {
+        reason: missingProviders.length ? 'PROVIDER_NOT_READY' : null,
+        missingProviders,
+        authExpiredProviders,
+        message,
+        technicalDetails: techParts.join(' | ')
+      };
+    },
+
+    async hydrateManualPreferences() {
+      const s = DevBridge.State.get();
+      if (!s || !s.auth || s.auth.status !== 'signed_in') return { chatgpt: false, antigravity: false };
+      const uid = (s.auth.user && s.auth.user.id) || s.auth.userId || null;
+      if (!uid) return { chatgpt: false, antigravity: false };
+      const prefs = await readManualPrefs(uid);
+      if (prefs.chatgpt || prefs.antigravity) {
+        await DevBridge.State.update((draft) => {
+          draft.connections = draft.connections || {};
+          for (const pk of ['chatgpt', 'antigravity']) {
+            if (!draft.connections[pk]) draft.connections[pk] = {};
+            if (prefs[pk]) {
+              draft.connections[pk].manuallyDisconnected = true;
+              draft.connections[pk].status = 'Disconnected';
+              draft.connections[pk].error = getFriendlyProviderError(pk, 'Disconnected', '');
+              draft.connections[pk].technicalDetails = draft.connections[pk].technicalDetails || `Manually disconnected (${pk}).`;
+              draft.connections[pk].verifiedUserId = uid;
+            }
+          }
+        });
+      }
+      return prefs;
     },
 
     getSetupInfo(provider) {
@@ -150,7 +321,9 @@
       };
     },
 
-    async testConnection(provider) {
+    async testConnection(provider, options) {
+      const opts = options || {};
+      const explicitConnect = opts.explicitConnect === true;
       const now = new Date().toISOString();
       const s = DevBridge.State.get();
       const label = provider === 'chatgpt' ? 'ChatGPT' : 'Google Antigravity';
@@ -186,11 +359,62 @@
         return { ok: false, code: 'NOT_SIGNED_IN', message: msg };
       }
 
+      const prefsBefore = await readManualPrefs(startUid);
+      const stateManuallyDis = Boolean(
+        s.connections &&
+          s.connections[provider] &&
+          s.connections[provider].manuallyDisconnected &&
+          (!s.connections[provider].verifiedUserId || s.connections[provider].verifiedUserId === startUid)
+      );
+      if (explicitConnect) {
+        prefsBefore[provider] = false;
+        await writeManualPrefs(startUid, prefsBefore);
+        await DevBridge.State.update((draft) => {
+          draft.connections = draft.connections || {};
+          draft.connections[provider] = draft.connections[provider] || {};
+          draft.connections[provider].manuallyDisconnected = false;
+        });
+      } else if (prefsBefore[provider] || stateManuallyDis) {
+        if (!prefsBefore[provider]) {
+          prefsBefore[provider] = true;
+          await writeManualPrefs(startUid, prefsBefore);
+        }
+        const friendlyMsg = getFriendlyProviderError(provider, 'Disconnected', '');
+        const techDetail = `User manually disconnected ${label}. Only an explicit Connect action restores this connection.`;
+        await DevBridge.State.update((draft) => {
+          draft.connections = draft.connections || {};
+          draft.connections[provider] = draft.connections[provider] || {};
+          draft.connections[provider].status = 'Disconnected';
+          draft.connections[provider].manuallyDisconnected = true;
+          draft.connections[provider].lastVerified = now;
+          draft.connections[provider].error = friendlyMsg;
+          draft.connections[provider].technicalDetails = techDetail;
+          draft.connections[provider].checks = { bridgeHealthy: true, manualConnectionEnabled: false };
+          draft.connections[provider].verifiedUserId = startUid;
+        });
+        return {
+          ok: false,
+          code: 'MANUALLY_DISCONNECTED',
+          connected: false,
+          manuallyDisconnected: true,
+          pairedLocalBridge: Boolean(activePairing && activePairing.userId === startUid),
+          status: 'Disconnected',
+          message: friendlyMsg,
+          technicalDetails: techDetail
+        };
+      }
+
+      if (!isSameSession(startUid)) {
+        return { ok: false, code: 'STALE_ACCOUNT_RESPONSE', message: 'Account changed before checking connections.' };
+      }
+
       await DevBridge.State.update((draft) => {
         draft.connections = draft.connections || {};
         draft.connections.bridge = draft.connections.bridge || {};
         draft.connections.bridge.status = 'Checking...';
+        draft.connections.bridge.verifiedUserId = startUid;
         draft.connections[provider].status = 'Checking...';
+        draft.connections[provider].verifiedUserId = startUid;
         draft.connections[provider].error = '';
       });
 
@@ -301,19 +525,28 @@
 
       if (!bridgeRes.ok) {
         activePairing = null;
+        const bridgeOfflineFriendly = 'DevBridge Local Bridge is offline. Please restart it.';
+        const bridgeTechDetail = bridgeRes.message || '127.0.0.1:43117 unreachable';
+        const prefsCurrent = await readManualPrefs(session.userId);
         await DevBridge.State.update((draft) => {
           draft.connections = draft.connections || {};
           draft.connections.bridge = {
             status: 'Disconnected',
             lastVerified: now,
-            error: bridgeRes.message,
+            error: bridgeOfflineFriendly,
+            technicalDetails: bridgeTechDetail,
             verifiedUserId: session.userId
           };
           for (const pk of ['chatgpt', 'antigravity']) {
             if (!draft.connections[pk]) draft.connections[pk] = {};
+            const keepManual = Boolean(prefsCurrent[pk] || draft.connections[pk].manuallyDisconnected);
             draft.connections[pk].lastVerified = now;
+            draft.connections[pk].manuallyDisconnected = keepManual;
             draft.connections[pk].status = 'Disconnected';
-            draft.connections[pk].error = bridgeRes.message;
+            draft.connections[pk].error = keepManual
+              ? getFriendlyProviderError(pk, 'Disconnected', '')
+              : bridgeOfflineFriendly;
+            draft.connections[pk].technicalDetails = bridgeTechDetail;
             draft.connections[pk].checks = { bridgeHealthy: false };
             draft.connections[pk].verifiedUserId = session.userId;
           }
@@ -323,57 +556,59 @@
           code: bridgeRes.code || 'BRIDGE_OFFLINE',
           supabaseConnected: true,
           pairedLocalBridge: false,
-          message: bridgeRes.message
+          message: bridgeOfflineFriendly,
+          technicalDetails: bridgeTechDetail
         };
       }
 
       let verifyRes;
+      const verifyQuery = `${getBridgeUrl()}/v1/connections/verify?provider=${encodeURIComponent(provider)}${explicitConnect ? '&explicitConnect=true' : ''}`;
       try {
-        verifyRes = await global.fetch(
-          `${getBridgeUrl()}/v1/connections/verify?provider=${encodeURIComponent(provider)}`,
-          {
-            method: 'GET',
-            headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken)
-          }
-        );
+        verifyRes = await global.fetch(verifyQuery, {
+          method: 'GET',
+          headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken)
+        });
         if (verifyRes.status === 401) {
           activePairing = null;
           bridgeRes = await pairWithLocalBridge(session.accessToken, session.userId);
           if (bridgeRes.ok) {
-            verifyRes = await global.fetch(
-              `${getBridgeUrl()}/v1/connections/verify?provider=${encodeURIComponent(provider)}`,
-              {
-                method: 'GET',
-                headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken)
-              }
-            );
+            verifyRes = await global.fetch(verifyQuery, {
+              method: 'GET',
+              headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken)
+            });
           }
         }
       } catch (err) {
         activePairing = null;
-        const offlineMsg =
-          (err && err.message) ||
-          'Local bridge stopped responding on 127.0.0.1:43117. Restart the bridge and check again.';
+        const rawErr = (err && err.message) || '127.0.0.1:43117 unreachable';
+        const offlineMsg = 'DevBridge Local Bridge is offline. Please restart it.';
         if (isSameSession(session.userId)) {
+          const prefsCurrent = await readManualPrefs(session.userId);
           await DevBridge.State.update((draft) => {
             draft.connections = draft.connections || {};
             draft.connections.bridge = {
               status: 'Disconnected',
               lastVerified: now,
               error: offlineMsg,
+              technicalDetails: rawErr,
               verifiedUserId: session.userId
             };
             for (const pk of ['chatgpt', 'antigravity']) {
               if (!draft.connections[pk]) draft.connections[pk] = {};
+              const keepManual = Boolean(prefsCurrent[pk] || draft.connections[pk].manuallyDisconnected);
               draft.connections[pk].lastVerified = now;
+              draft.connections[pk].manuallyDisconnected = keepManual;
               draft.connections[pk].status = 'Disconnected';
-              draft.connections[pk].error = offlineMsg;
+              draft.connections[pk].error = keepManual
+                ? getFriendlyProviderError(pk, 'Disconnected', '')
+                : offlineMsg;
+              draft.connections[pk].technicalDetails = rawErr;
               draft.connections[pk].checks = { bridgeHealthy: false };
               draft.connections[pk].verifiedUserId = session.userId;
             }
           });
         }
-        return { ok: false, code: 'BRIDGE_OFFLINE', pairedLocalBridge: false, message: offlineMsg };
+        return { ok: false, code: 'BRIDGE_OFFLINE', pairedLocalBridge: false, message: offlineMsg, technicalDetails: rawErr };
       }
 
       if (!isSameSession(session.userId)) {
@@ -382,36 +617,50 @@
 
       const verifyData = await verifyRes.json().catch(() => ({}));
 
-      if (!verifyRes.ok || !verifyData.connected) {
-        const errMsg =
-          (verifyData && verifyData.error) ||
-          (verifyData && verifyData.message) ||
+      // Defense-in-depth: never mark Connected if either bridge or local prefs indicate manual disconnect unless explicitConnect
+      const bridgeManual = Boolean(verifyData && verifyData.manuallyDisconnected);
+      if (bridgeManual && !explicitConnect) {
+        prefsBefore[provider] = true;
+        await writeManualPrefs(session.userId, prefsBefore);
+      }
+
+      if (!verifyRes.ok || !verifyData.connected || (bridgeManual && !explicitConnect)) {
+        const rawErr =
+          (verifyData && (verifyData.technicalDetails || verifyData.error || verifyData.message)) ||
           `${label} verification failed.`;
-        const nextStatus = (verifyData && verifyData.status) || 'Disconnected';
+        const nextStatus = bridgeManual ? 'Disconnected' : ((verifyData && verifyData.status) || 'Disconnected');
+        const friendlyErr = bridgeManual
+          ? getFriendlyProviderError(provider, 'Disconnected', '')
+          : getFriendlyProviderError(provider, nextStatus, rawErr);
         await DevBridge.State.update((draft) => {
           draft.connections = draft.connections || {};
           draft.connections.bridge = {
             status: 'Connected',
             lastVerified: now,
             error: '',
+            technicalDetails: '',
             verifiedUserId: session.userId
           };
           draft.connections[provider].lastVerified = now;
+          draft.connections[provider].manuallyDisconnected = bridgeManual;
           draft.connections[provider].status = nextStatus;
           draft.connections[provider].version = (verifyData && verifyData.version) || 'Not detected';
-          draft.connections[provider].error = errMsg;
+          draft.connections[provider].error = friendlyErr;
+          draft.connections[provider].technicalDetails = rawErr;
           draft.connections[provider].checks = (verifyData && verifyData.checks) || { bridgeHealthy: true };
           draft.connections[provider].verifiedUserId = session.userId;
         });
         return {
           ok: false,
-          code: 'PROVIDER_NOT_READY',
+          code: bridgeManual ? 'MANUALLY_DISCONNECTED' : 'PROVIDER_NOT_READY',
           connected: false,
+          manuallyDisconnected: bridgeManual,
           pairedLocalBridge: true,
           status: nextStatus,
           version: verifyData && verifyData.version,
           checks: verifyData && verifyData.checks,
-          message: errMsg
+          message: friendlyErr,
+          technicalDetails: rawErr
         };
       }
 
@@ -421,12 +670,15 @@
           status: 'Connected',
           lastVerified: now,
           error: '',
+          technicalDetails: '',
           verifiedUserId: session.userId
         };
         draft.connections[provider].lastVerified = now;
+        draft.connections[provider].manuallyDisconnected = false;
         draft.connections[provider].status = 'Connected';
         draft.connections[provider].version = verifyData.version || 'v0.2.2';
         draft.connections[provider].error = '';
+        draft.connections[provider].technicalDetails = '';
         draft.connections[provider].checks = verifyData.checks || { bridgeHealthy: true };
         draft.connections[provider].verifiedUserId = session.userId;
       });
@@ -454,17 +706,52 @@
         };
       }
 
+      await this.hydrateManualPreferences();
       const [cgRes, agRes] = await Promise.all([
-        this.testConnection('chatgpt'),
-        this.testConnection('antigravity')
+        this.testConnection('chatgpt', { explicitConnect: false }),
+        this.testConnection('antigravity', { explicitConnect: false })
       ]);
+
+      // Also check bridge reachability lightly when both providers are manually disconnected
+      if (
+        (cgRes.code === 'MANUALLY_DISCONNECTED' || cgRes.manuallyDisconnected) &&
+        (agRes.code === 'MANUALLY_DISCONNECTED' || agRes.manuallyDisconnected)
+      ) {
+        const paired = await this.ensureBridgePairing().catch(() => ({ ok: false }));
+        const now = new Date().toISOString();
+        const uid = (s.auth.user && s.auth.user.id) || s.auth.userId || null;
+        if (!paired || !paired.ok) {
+          await DevBridge.State.update((draft) => {
+            draft.connections = draft.connections || {};
+            draft.connections.bridge = {
+              status: 'Disconnected',
+              lastVerified: now,
+              error: 'DevBridge Local Bridge is offline. Please restart it.',
+              technicalDetails: (paired && paired.message) || '127.0.0.1:43117 unreachable',
+              verifiedUserId: uid
+            };
+          });
+          return this.buildUserFacingReadinessError(cgRes, agRes, { bridgeOffline: true });
+        }
+        await DevBridge.State.update((draft) => {
+          draft.connections = draft.connections || {};
+          draft.connections.bridge = {
+            status: 'Connected',
+            lastVerified: now,
+            error: '',
+            technicalDetails: '',
+            verifiedUserId: uid
+          };
+        });
+      }
 
       if (cgRes.code === 'STALE_ACCOUNT_RESPONSE' || agRes.code === 'STALE_ACCOUNT_RESPONSE') {
         return {
           ok: false,
           reason: 'STALE_ACCOUNT_RESPONSE',
           missingProviders: [],
-          message: 'Account changed while verifying connections.'
+          message: 'Account changed while verifying connections.',
+          technicalDetails: ''
         };
       }
 
@@ -473,40 +760,21 @@
           ok: false,
           reason: 'SESSION_EXPIRED',
           missingProviders: [],
-          message: cgRes.message || agRes.message || 'Your sign-in session expired. Sign in again to continue.'
+          message: 'Your sign-in session has expired. Please sign in again to continue.',
+          technicalDetails: cgRes.message || agRes.message || ''
         };
       }
 
-      if (cgRes.code === 'BRIDGE_OFFLINE' || agRes.code === 'BRIDGE_OFFLINE' || cgRes.pairedLocalBridge === false || agRes.pairedLocalBridge === false) {
+      const formatted = this.buildUserFacingReadinessError(cgRes, agRes);
+      if (formatted.missingProviders.length > 0) {
         return {
           ok: false,
-          reason: 'BRIDGE_OFFLINE',
-          missingProviders: ['bridge', 'chatgpt', 'antigravity'],
-          message:
-            cgRes.message ||
-            agRes.message ||
-            'Local bridge is disconnected on 127.0.0.1:43117. Start the bridge and click Check Again.'
-        };
-      }
-
-      const missingProviders = [];
-      const issues = [];
-      if (!cgRes.ok) {
-        missingProviders.push('chatgpt');
-        issues.push(`ChatGPT / Codex: ${cgRes.message || cgRes.status || 'Not connected'}`);
-      }
-      if (!agRes.ok) {
-        missingProviders.push('antigravity');
-        issues.push(`Google Antigravity: ${agRes.message || agRes.status || 'Not connected'}`);
-      }
-
-      if (missingProviders.length > 0) {
-        return {
-          ok: false,
-          reason: 'PROVIDER_NOT_READY',
-          missingProviders,
+          reason: formatted.reason,
+          missingProviders: formatted.missingProviders,
+          authExpiredProviders: formatted.authExpiredProviders,
           details: { chatgpt: cgRes, antigravity: agRes },
-          message: `Connection attention needed before building — ${issues.join(' | ')}`
+          message: formatted.message,
+          technicalDetails: formatted.technicalDetails
         };
       }
 
@@ -514,8 +782,10 @@
         ok: true,
         reason: null,
         missingProviders: [],
+        authExpiredProviders: [],
         details: { chatgpt: cgRes, antigravity: agRes },
-        message: 'Paired local bridge, ChatGPT / Codex, and Google Antigravity are ready.'
+        message: 'Paired local bridge, ChatGPT, and Google Antigravity are connected and ready.',
+        technicalDetails: ''
       };
     },
 
@@ -523,9 +793,13 @@
       return this.verifyAllConnectionsReady();
     },
 
+    connect(provider) {
+      return this.testConnection(provider, { explicitConnect: true });
+    },
+
     reconnect(provider) {
       activePairing = null;
-      return this.testConnection(provider);
+      return this.testConnection(provider, { explicitConnect: true });
     },
 
     async ensureBridgePairing() {
@@ -641,15 +915,35 @@
     },
 
     async disconnect(provider) {
+      const sBefore = DevBridge.State.get();
+      const uid =
+        sBefore && sBefore.auth && sBefore.auth.status === 'signed_in'
+          ? ((sBefore.auth.user && sBefore.auth.user.id) || sBefore.auth.userId || null)
+          : null;
+      const friendlyMsg = getFriendlyProviderError(provider, 'Disconnected', '');
+      const techMsg = `User manually disconnected ${provider === 'chatgpt' ? 'ChatGPT' : 'Google Antigravity'}.`;
+
+      if (uid) {
+        const curPrefs = await readManualPrefs(uid);
+        curPrefs[provider] = true;
+        await writeManualPrefs(uid, curPrefs);
+      }
+
       await DevBridge.State.update((draft) => {
         draft.connections = draft.connections || {};
+        draft.connections[provider] = draft.connections[provider] || {};
         draft.connections[provider].previewConnected = false;
+        draft.connections[provider].manuallyDisconnected = true;
         draft.connections[provider].status = 'Disconnected';
-        draft.connections[provider].error = '';
-        draft.connections[provider].checks = null;
+        draft.connections[provider].error = friendlyMsg;
+        draft.connections[provider].technicalDetails = techMsg;
+        draft.connections[provider].checks = { bridgeHealthy: true, manualConnectionEnabled: false };
+        draft.connections[provider].verifiedUserId = uid;
         const otherKey = provider === 'chatgpt' ? 'antigravity' : 'chatgpt';
         const otherConnected = Boolean(
-          draft.connections[otherKey] && draft.connections[otherKey].status === 'Connected'
+          draft.connections[otherKey] &&
+            draft.connections[otherKey].status === 'Connected' &&
+            !draft.connections[otherKey].manuallyDisconnected
         );
         if (!draft.connections.bridge) draft.connections.bridge = {};
         if (!otherConnected) {
@@ -660,37 +954,71 @@
       const s = DevBridge.State.get();
       const otherProvider = provider === 'chatgpt' ? 'antigravity' : 'chatgpt';
       const otherStillConnected = Boolean(
-        s && s.connections && s.connections[otherProvider] && s.connections[otherProvider].status === 'Connected'
+        s &&
+          s.connections &&
+          s.connections[otherProvider] &&
+          s.connections[otherProvider].status === 'Connected' &&
+          !s.connections[otherProvider].manuallyDisconnected
       );
 
-      if (!otherStillConnected && s && s.auth && s.auth.status === 'signed_in' && DevBridge.AuthService) {
+      let pausedProjects = [];
+      if (s && s.auth && s.auth.status === 'signed_in' && DevBridge.AuthService) {
         const session = await DevBridge.AuthService.ensureValidSession();
         if (session.ok) {
-          if (activePairing && activePairing.userId === session.userId) {
-            await global.fetch(`${getBridgeUrl()}/v1/pairing/revoke`, {
-              method: 'POST',
-              headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken),
-              body: JSON.stringify({})
-            }).catch(() => {});
+          // Persist disconnect preference on local bridge & immediately pause any running projects
+          if (!activePairing || activePairing.userId !== session.userId) {
+            await pairWithLocalBridge(session.accessToken, session.userId).catch(() => null);
           }
-          activePairing = null;
+          if (activePairing && activePairing.userId === session.userId) {
+            const disRes = await global
+              .fetch(`${getBridgeUrl()}/v1/connections/disconnect`, {
+                method: 'POST',
+                headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken),
+                body: JSON.stringify({ provider })
+              })
+              .catch(() => null);
+            if (disRes && disRes.ok) {
+              const disData = await disRes.json().catch(() => ({}));
+              if (Array.isArray(disData.pausedProjects)) {
+                pausedProjects = disData.pausedProjects;
+              }
+            }
+            if (!otherStillConnected) {
+              await global
+                .fetch(`${getBridgeUrl()}/v1/pairing/revoke`, {
+                  method: 'POST',
+                  headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken),
+                  body: JSON.stringify({})
+                })
+                .catch(() => {});
+            }
+          }
 
-          const cfg = getSupabaseConfig();
-          const sessionKey = `ext-dev-${session.userId.slice(0, 8)}`;
-          await global.fetch(`${cfg.URL}/rest/v1/rpc/release_active_session`, {
-            method: 'POST',
-            headers: {
-              apikey: cfg.PUBLISHABLE_KEY,
-              Authorization: `Bearer ${session.accessToken}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ p_session_key: sessionKey })
-          }).catch(() => {});
+          if (!otherStillConnected) {
+            activePairing = null;
+            const cfg = getSupabaseConfig();
+            const sessionKey = `ext-dev-${session.userId.slice(0, 8)}`;
+            await global
+              .fetch(`${cfg.URL}/rest/v1/rpc/release_active_session`, {
+                method: 'POST',
+                headers: {
+                  apikey: cfg.PUBLISHABLE_KEY,
+                  Authorization: `Bearer ${session.accessToken}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ p_session_key: sessionKey })
+              })
+              .catch(() => {});
+          }
+          if (pausedProjects.length > 0 && DevBridge.ProjectService && typeof DevBridge.ProjectService.syncFromSupabase === 'function') {
+            await DevBridge.ProjectService.syncFromSupabase().catch(() => {});
+          }
         }
       }
       if (!otherStillConnected) {
         activePairing = null;
       }
+      return { ok: true, provider, manuallyDisconnected: true, pausedProjects, message: friendlyMsg };
     }
   };
 })(window);

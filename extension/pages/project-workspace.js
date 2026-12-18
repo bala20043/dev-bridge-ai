@@ -5,6 +5,7 @@
   DevBridge.Pages = DevBridge.Pages || {};
 
   let lastErrorByProject = {};
+  let lastTechnicalErrorByProject = {};
   let liveProgressByProject = {};
   let startingByProject = {};
   let recoveryNudgeByProject = {};
@@ -47,7 +48,15 @@
             }
 
             // Recover automatically if DB still says RUNNING but bridge scheduler is completely idle (e.g. bridge restarted)
+            const cs = DevBridge.State.get();
+            const manualDisActive = Boolean(
+              cs &&
+                cs.connections &&
+                ((cs.connections.chatgpt && cs.connections.chatgpt.manuallyDisconnected) ||
+                  (cs.connections.antigravity && cs.connections.antigravity.manuallyDisconnected))
+            );
             if (
+              !manualDisActive &&
               !pRes.orchestratorActive &&
               pRes.schedulerState === 'idle' &&
               Number(pRes.activeProcessCount || 0) === 0 &&
@@ -56,6 +65,18 @@
             ) {
               recoveryNudgeByProject[project.id] = Date.now();
               void DevBridge.ProjectService.runOrchestrationCycle(project.id)
+                .then(async (orchRes) => {
+                  if (orchRes && orchRes.ok === false) {
+                    lastErrorByProject[project.id] = orchRes.message || orchRes.pausedReason || 'Orchestration paused.';
+                    if (orchRes.technicalDetails) {
+                      lastTechnicalErrorByProject[project.id] = orchRes.technicalDetails;
+                    }
+                    await DevBridge.ProjectService.syncFromSupabase().catch(() => {});
+                    if (DevBridge.Router && typeof DevBridge.Router.rerender === 'function') {
+                      DevBridge.Router.rerender();
+                    }
+                  }
+                })
                 .catch(() => {})
                 .finally(() => {
                   delete recoveryNudgeByProject[project.id];
@@ -115,6 +136,7 @@
     const handleControl = async (action, fallbackStatus, note) => {
       if (s.auth && s.auth.status === 'signed_in') {
         delete lastErrorByProject[project.id];
+        delete lastTechnicalErrorByProject[project.id];
         if (action === 'stop') {
           const res = await DevBridge.ProjectService.cancelProject(project.id, note);
           if (!res.ok) {
@@ -148,7 +170,8 @@
               const readyRes = await DevBridge.ConnectionService.verifyAllConnectionsReady();
               if (!readyRes.ok) {
                 lastErrorByProject[project.id] =
-                  readyRes.message || 'Paired local bridge, ChatGPT / Codex, and Google Antigravity must all be connected.';
+                  readyRes.message || 'Paired local bridge, ChatGPT, and Google Antigravity must all be connected.';
+                lastTechnicalErrorByProject[project.id] = readyRes.technicalDetails || '';
                 toast(lastErrorByProject[project.id], 'error');
                 DevBridge.Router.rerender();
                 return;
@@ -180,6 +203,7 @@
             const res = await DevBridge.ProjectService.controlLifecycle(project.id, action);
             if (!res.ok) {
               lastErrorByProject[project.id] = res.message || `Could not ${action} project.`;
+              lastTechnicalErrorByProject[project.id] = res.technicalDetails || '';
               toast(lastErrorByProject[project.id]);
               DevBridge.Router.rerender();
               return;
@@ -201,6 +225,7 @@
                 }
                 if (orchRes && orchRes.ok === false) {
                   lastErrorByProject[project.id] = orchRes.message || orchRes.pausedReason || 'Orchestration stopped.';
+                  lastTechnicalErrorByProject[project.id] = orchRes.technicalDetails || '';
                   await DevBridge.ProjectService.syncFromSupabase().catch(() => {});
                   toast(lastErrorByProject[project.id]);
                   DevBridge.Router.rerender();
@@ -271,25 +296,113 @@
       : project.dbStatus === 'RUNNING'
         ? 'RUNNING'
         : String(project.status || 'READY').toUpperCase();
+    const getConnDisplay = (key) =>
+      DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getDisplayState === 'function'
+        ? DevBridge.ConnectionService.getDisplayState(s, key)
+        : (s.connections && s.connections[key]) || { status: 'Unknown', displayStatus: 'Unknown', error: 'Not checked yet.' };
+    const wsBridgeConn = getConnDisplay('bridge');
+    const wsChatGptConn = getConnDisplay('chatgpt');
+    const wsAgyConn = getConnDisplay('antigravity');
+    const isSignedIn = Boolean(s.auth && s.auth.status === 'signed_in');
+    const wsConnectionsReady =
+      wsBridgeConn.status === 'Connected' &&
+      wsChatGptConn.status === 'Connected' &&
+      wsAgyConn.status === 'Connected' &&
+      !wsChatGptConn.manuallyDisconnected &&
+      !wsAgyConn.manuallyDisconnected;
+    const connWarningInfo =
+      isSignedIn && !wsConnectionsReady && DevBridge.ConnectionService && typeof DevBridge.ConnectionService.buildUserFacingReadinessError === 'function'
+        ? DevBridge.ConnectionService.buildUserFacingReadinessError(
+            {
+              ok: wsChatGptConn.status === 'Connected',
+              status: wsChatGptConn.status,
+              manuallyDisconnected: wsChatGptConn.manuallyDisconnected,
+              technicalDetails: wsChatGptConn.technicalDetails || wsChatGptConn.error
+            },
+            {
+              ok: wsAgyConn.status === 'Connected',
+              status: wsAgyConn.status,
+              manuallyDisconnected: wsAgyConn.manuallyDisconnected,
+              technicalDetails: wsAgyConn.technicalDetails || wsAgyConn.error
+            },
+            { bridgeOffline: wsBridgeConn.status === 'Disconnected' && wsChatGptConn.status !== 'Disconnected' && wsAgyConn.status !== 'Disconnected' ? false : wsBridgeConn.status !== 'Connected' && !(wsChatGptConn.manuallyDisconnected || wsAgyConn.manuallyDisconnected) }
+          )
+        : null;
+
     const effectiveError =
       lastErrorByProject[project.id] ||
       (project.dbStatus !== 'COMPLETED' && project.dbStatus !== 'RUNNING' ? project.lastBlockingError : null);
+    const effectiveTechDetails =
+      lastTechnicalErrorByProject[project.id] ||
+      (project.dbStatus !== 'COMPLETED' && project.dbStatus !== 'RUNNING' ? project.lastBlockingTechnicalDetails : '') ||
+      (connWarningInfo ? connWarningInfo.technicalDetails : '');
+
+    const connActions = [
+      el(
+        'button',
+        {
+          type: 'button',
+          id: 'btn-ws-manage-connections',
+          className: 'btn btn-primary btn-sm',
+          onClick: () => navigate('connections')
+        },
+        'Manage Connections'
+      ),
+      DevBridge.ConnectionService && typeof DevBridge.ConnectionService.verifyAllConnectionsReady === 'function'
+        ? el(
+            'button',
+            {
+              type: 'button',
+              id: 'btn-ws-check-again',
+              className: 'btn btn-outline btn-sm',
+              onClick: async () => {
+                const checkRes = await DevBridge.ConnectionService.verifyAllConnectionsReady();
+                toast(checkRes.message, checkRes.ok ? 'success' : 'error');
+                DevBridge.Router.rerender();
+              }
+            },
+            'Check Again'
+          )
+        : null
+    ];
+
     const phaseNotice =
       effectiveError
-        ? banner('error', 'Execution Blocked', effectiveError)
-        : liveProg && project.dbStatus === 'RUNNING'
+        ? banner(
+            project.dbStatus === 'PAUSED' && /disconnected|offline|authentication/i.test(effectiveError)
+              ? 'warning'
+              : 'error',
+            /disconnected|offline|authentication/i.test(effectiveError)
+              ? 'Execution Paused — Connection Required'
+              : 'Execution Blocked',
+            effectiveError,
+            /disconnected|offline|authentication/i.test(effectiveError) ? connActions : null,
+            effectiveTechDetails
+          )
+        : isSignedIn && !wsConnectionsReady && project.dbStatus !== 'COMPLETED'
           ? banner(
-              'info',
-              `Live Worker: ${String(liveProg.phase || 'running').toUpperCase()} (${activeWorkers} active · Scheduler ${schedulerBadge})`,
-              liveProg.message || ''
+              'warning',
+              project.dbStatus === 'PAUSED'
+                ? 'Execution Paused — Connection Required'
+                : 'Connection Required Before Starting',
+              (connWarningInfo && connWarningInfo.message) ||
+                'Connect Local Bridge, ChatGPT, and Google Antigravity before starting execution.',
+              connActions,
+              effectiveTechDetails
             )
-          : s.auth && s.auth.status === 'signed_in'
-            ? null
-            : banner(
-                'warning',
-                'Sign In for Live Execution',
-                'Sign in with Google or Email to pair your local bridge and run Codex + Antigravity orchestration.'
-              );
+          : liveProg && project.dbStatus === 'RUNNING'
+            ? banner(
+                'info',
+                `Live Worker: ${String(liveProg.phase || 'running').toUpperCase()} (${activeWorkers} active · Scheduler ${schedulerBadge})`,
+                liveProg.message || ''
+              )
+            : isSignedIn
+              ? null
+              : banner(
+                  'warning',
+                  'Sign In for Live Execution',
+                  'Sign in with Google or Email to pair your local bridge and run Codex + Antigravity orchestration.'
+                );
 
     const kpis = el('section', { className: 'grid grid-4' }, [
       el('div', { className: 'stat-card' }, [
@@ -325,7 +438,9 @@
             'button',
             {
               type: 'button',
+              id: 'btn-ws-start',
               className: 'btn btn-primary btn-sm',
+              disabled: isSignedIn && (!wsConnectionsReady || Boolean(startingByProject[project.id])),
               onClick: () => handleControl('start', 'In Progress (Demo UI)', 'Started project execution')
             },
             'Start'
@@ -334,6 +449,7 @@
             'button',
             {
               type: 'button',
+              id: 'btn-ws-pause',
               className: 'btn btn-outline btn-sm',
               onClick: () => handleControl('pause', 'Paused (Demo)', 'Paused project safely')
             },
@@ -343,7 +459,9 @@
             'button',
             {
               type: 'button',
+              id: 'btn-ws-resume',
               className: 'btn btn-secondary btn-sm',
+              disabled: isSignedIn && (!wsConnectionsReady || Boolean(startingByProject[project.id])),
               onClick: () => handleControl('resume', 'In Progress (Demo UI)', 'Resumed project execution')
             },
             'Resume'
@@ -401,43 +519,35 @@
       )
     ]);
 
-    const getConnDisplay = (key) =>
-      DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getDisplayState === 'function'
-        ? DevBridge.ConnectionService.getDisplayState(s, key)
-        : (s.connections && s.connections[key]) || { status: 'Unknown', error: 'Not checked yet.' };
-    const wsBridgeConn = getConnDisplay('bridge');
-    const wsChatGptConn = getConnDisplay('chatgpt');
-    const wsAgyConn = getConnDisplay('antigravity');
-
     const aiActivityGrid = el('div', { className: 'grid grid-2' }, [
       el('section', { className: 'card stack-sm' }, [
         el('div', { className: 'row-between' }, [
           el('h2', { className: 'card-title', text: 'ChatGPT Activity (Planning & Review)' }),
-          statusBadge(wsBridgeConn.status === 'Connected' ? wsChatGptConn.status : wsBridgeConn.status)
+          statusBadge(wsChatGptConn.displayStatus || wsChatGptConn.status)
         ]),
         el('p', {
           className: 'text-muted',
           text:
-            wsBridgeConn.status !== 'Connected'
-              ? wsBridgeConn.error || 'Local bridge is not connected. Open Connections to pair the local bridge.'
-              : wsChatGptConn.status === 'Connected'
+            wsChatGptConn.status === 'Connected' && !wsChatGptConn.manuallyDisconnected
+              ? wsBridgeConn.status === 'Connected'
                 ? 'Connected via Codex CLI + devbridge_chatgpt MCP v0.2.2 for planning and review.'
-                : wsChatGptConn.error || 'Open Connections to verify Codex CLI and MCP v0.2.2.'
+                : wsBridgeConn.error || 'DevBridge Local Bridge is offline. Please restart it.'
+              : wsChatGptConn.error || 'ChatGPT is disconnected. Please reconnect to continue your project.'
         })
       ]),
       el('section', { className: 'card stack-sm' }, [
         el('div', { className: 'row-between' }, [
           el('h2', { className: 'card-title', text: 'Google Antigravity Activity (Coding & Testing)' }),
-          statusBadge(wsBridgeConn.status === 'Connected' ? wsAgyConn.status : wsBridgeConn.status)
+          statusBadge(wsAgyConn.displayStatus || wsAgyConn.status)
         ]),
         el('p', {
           className: 'text-muted',
           text:
-            wsBridgeConn.status !== 'Connected'
-              ? wsBridgeConn.error || 'Local bridge is not connected. Open Connections to pair the local bridge.'
-              : wsAgyConn.status === 'Connected'
+            wsAgyConn.status === 'Connected' && !wsAgyConn.manuallyDisconnected
+              ? wsBridgeConn.status === 'Connected'
                 ? 'Connected via Antigravity MCP v0.2.2 for code generation, testing, and implementation reports.'
-                : wsAgyConn.error || 'Open Connections to verify Antigravity MCP v0.2.2 and IDE.'
+                : wsBridgeConn.error || 'DevBridge Local Bridge is offline. Please restart it.'
+              : wsAgyConn.error || 'Google Antigravity is disconnected. Please reconnect to continue your project.'
         })
       ])
     ]);

@@ -360,6 +360,14 @@
           p.status !== 'COMPLETED' && (p.status === 'PAUSED' || hasFailedOrBlockedTask) && errMoreRecent
             ? latestErrEv.summary || (latestErrEv.metadata && latestErrEv.metadata.errorMessage) || null
             : null;
+        const lastBlockingTechnicalDetails =
+          lastBlockingError && latestErrEv && latestErrEv.metadata && latestErrEv.metadata.technicalDetails
+            ? String(latestErrEv.metadata.technicalDetails)
+            : '';
+        const lastBlockingCode =
+          lastBlockingError && latestErrEv && latestErrEv.metadata && latestErrEv.metadata.code
+            ? String(latestErrEv.metadata.code)
+            : '';
         const deliveryEv = pEvents.find((ev) => String(ev.event_type || '') === 'FINAL_DELIVERY_REPORT');
         const deliveryReport = deliveryEv && deliveryEv.metadata && typeof deliveryEv.metadata === 'object'
           ? deliveryEv.metadata
@@ -425,6 +433,8 @@
           tokensUsed: Number(creditsByProject[p.id] || 0),
           currentStageIndex: deriveProjectStageIndex(p.status, pPlans, pTasks, pReports, pReviews),
           lastBlockingError,
+          lastBlockingTechnicalDetails,
+          lastBlockingCode,
           createdAt: p.created_at,
           updatedAt: p.updated_at,
           archived: p.status === 'ARCHIVED'
@@ -960,7 +970,9 @@
           return {
             ok: false,
             code: data.code || 'LIFECYCLE_FAILED',
-            message: data.message || `Could not ${action} project.`
+            message: data.message || `Could not ${action} project.`,
+            technicalDetails: data.technicalDetails || '',
+            missingProviders: Array.isArray(data.missingProviders) ? data.missingProviders : []
           };
         }
         await this.syncFromSupabase();
@@ -1269,7 +1281,13 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        return { ok: false, code: data.code || 'ORCHESTRATION_FAILED', message: data.message };
+        return {
+          ok: false,
+          code: data.code || 'ORCHESTRATION_FAILED',
+          message: data.message,
+          technicalDetails: data.technicalDetails || '',
+          missingProviders: Array.isArray(data.missingProviders) ? data.missingProviders : []
+        };
       }
       await this.syncFromSupabase();
       if (DevBridge.TokenService && typeof DevBridge.TokenService.syncWalletAndLedger === 'function') {

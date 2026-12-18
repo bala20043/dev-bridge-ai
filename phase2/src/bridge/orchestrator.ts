@@ -191,6 +191,15 @@ export interface EngineAdapters {
   debitCredits?: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
 }
 
+export interface ConnectionCheckOutcome {
+  ok: boolean;
+  code?: string;
+  message: string;
+  missingProviders?: string[];
+  authExpiredProviders?: string[];
+  technicalDetails?: string;
+}
+
 export interface OrchestrationCycleResult {
   ok: boolean;
   idle: boolean;
@@ -207,6 +216,9 @@ export interface OrchestrationCycleResult {
   hasMoreRunnableWork?: boolean;
   pausedReason?: string;
   error?: string;
+  message?: string;
+  technicalDetails?: string;
+  missingProviders?: string[];
   blockedTasks: string[];
   deliveryReport?: FinalDeliveryReportSummary;
 }
@@ -1019,12 +1031,15 @@ export class EngineOrchestrator {
     adapters: EngineAdapters;
     debitCreditsFn: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
     onProcessSpawned?: ProcessSpawnTracker;
+    isConnectionAborted?: () => boolean;
+    connectionAbortMessage?: () => ConnectionCheckOutcome | null;
     emitProgress: (event: Omit<WorkerProgressEvent, 'projectId'>) => void;
   }): Promise<{
     taskId: string;
     tokensUsed: number;
     blocked: boolean;
     creditExhausted: boolean;
+    connectionPaused?: ConnectionCheckOutcome;
   }> {
     const task = params.task;
     const taskId = String(task.id);
@@ -1056,6 +1071,31 @@ export class EngineOrchestrator {
         onProcessSpawned: params.onProcessSpawned
       });
     } catch (err) {
+      if (
+        params.isConnectionAborted?.() ||
+        (err instanceof DevBridgeDomainError && err.code === 'PROVIDER_NOT_READY')
+      ) {
+        const abortInfo: ConnectionCheckOutcome = params.connectionAbortMessage?.() ?? {
+          ok: false,
+          code: 'PROVIDER_NOT_READY',
+          message: err instanceof Error ? err.message : String(err)
+        };
+        params.emitProgress({ taskId, phase: 'paused', message: abortInfo.message });
+        await this.pauseProjectOnBlockingFailure(
+          params.accessToken,
+          params.userId,
+          params.projectId,
+          abortInfo.message,
+          taskId
+        );
+        return {
+          taskId,
+          tokensUsed: 0,
+          blocked: false,
+          creditExhausted: false,
+          connectionPaused: abortInfo
+        };
+      }
       const errMsg = err instanceof Error ? err.message : String(err);
       params.emitProgress({ taskId, phase: 'failed', message: errMsg });
       await this.pauseProjectOnBlockingFailure(
@@ -1162,12 +1202,15 @@ export class EngineOrchestrator {
     debitCreditsFn: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
     onProcessSpawned?: ProcessSpawnTracker;
     onProgress?: (event: WorkerProgressEvent) => void;
+    isConnectionAborted?: () => boolean;
+    connectionAbortMessage?: () => ConnectionCheckOutcome | null;
     emitProgress: (event: Omit<WorkerProgressEvent, 'projectId'>) => void;
   }): Promise<{
     ranWorker: boolean;
     blocked: boolean;
     partialTimedOut?: boolean;
     budgetExpired?: boolean;
+    connectionPaused?: ConnectionCheckOutcome;
     tokensUsed: number;
     verificationOnlyRecovery: boolean;
     creditExhausted: boolean;
@@ -1516,6 +1559,85 @@ export class EngineOrchestrator {
         }
       }
 
+      if (
+        params.isConnectionAborted?.() ||
+        (err instanceof DevBridgeDomainError && err.code === 'PROVIDER_NOT_READY')
+      ) {
+        const abortInfo: ConnectionCheckOutcome = params.connectionAbortMessage?.() ?? {
+          ok: false,
+          code: 'PROVIDER_NOT_READY',
+          message: err instanceof Error ? err.message : String(err)
+        };
+        const repCheck = await this.rest(
+          params.accessToken,
+          `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&attempt_number=eq.${nextAttempt}&limit=1`
+        ).catch(() => ({ ok: false, data: [] }));
+        const hasAttemptReport = Array.isArray(repCheck.data) && repCheck.data.length > 0;
+        if (hasAttemptReport) {
+          const tsRow = await this.patchTaskChecked(
+            params.accessToken,
+            params.userId,
+            taskId,
+            curVer,
+            { status: 'TESTING' },
+            'disconnect IN_PROGRESS->TESTING(report-preserved)'
+          );
+          curVer = Number(tsRow.version ?? curVer + 1);
+          await this.patchTaskChecked(
+            params.accessToken,
+            params.userId,
+            taskId,
+            curVer,
+            {
+              status: 'WAITING_FOR_REVIEW',
+              claim_owner: null,
+              claim_session_id: null,
+              claim_expiry: null
+            },
+            'disconnect TESTING->WAITING_FOR_REVIEW'
+          );
+        } else {
+          const blkRow = await this.patchTaskChecked(
+            params.accessToken,
+            params.userId,
+            taskId,
+            curVer,
+            {
+              status: 'BLOCKED',
+              claim_owner: null,
+              claim_session_id: null,
+              claim_expiry: null
+            },
+            'disconnect IN_PROGRESS->BLOCKED'
+          );
+          curVer = Number(blkRow.version ?? curVer + 1);
+          await this.patchTaskChecked(
+            params.accessToken,
+            params.userId,
+            taskId,
+            curVer,
+            { status: 'READY' },
+            'disconnect BLOCKED->READY(checkpoint-preserved)'
+          );
+        }
+        await this.pauseProjectOnBlockingFailure(
+          params.accessToken,
+          params.userId,
+          params.projectId,
+          abortInfo.message,
+          taskId
+        );
+        params.emitProgress({ taskId, phase: 'paused', message: abortInfo.message });
+        return {
+          ranWorker: false,
+          blocked: false,
+          connectionPaused: abortInfo,
+          tokensUsed: 0,
+          verificationOnlyRecovery: false,
+          creditExhausted: false
+        };
+      }
+
       const errMsg = err instanceof Error ? err.message : String(err);
       params.emitProgress({ taskId, phase: 'failed', message: errMsg });
       if (this.autoRetryOnFailure && nonTimeoutAttempt < this.maxCorrectionAttempts) {
@@ -1716,6 +1838,9 @@ export class EngineOrchestrator {
     cliMaxTurnTimeoutMs?: number | null;
     onProcessSpawned?: ProcessSpawnTracker;
     onProgress?: (event: WorkerProgressEvent) => void;
+    assertConnectionsReady?: (stage: 'plan' | 'code' | 'test' | 'review') => Promise<ConnectionCheckOutcome>;
+    isConnectionAborted?: () => boolean;
+    connectionAbortMessage?: () => ConnectionCheckOutcome | null;
   }): Promise<OrchestrationCycleResult> {
     const lockKey = `${params.userId}:${params.projectId}`;
     if (this.activeCycles.has(lockKey)) {
@@ -2062,6 +2187,45 @@ export class EngineOrchestrator {
                 blockedTasks
               };
             }
+            if (params.assertConnectionsReady) {
+              const planReady = await params.assertConnectionsReady('plan');
+              if (!planReady.ok) {
+                await this.rest(
+                  params.accessToken,
+                  `/rest/v1/planning_requests?id=eq.${encodeURIComponent(String(preq.id))}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+                  { method: 'PATCH', body: { status: 'PENDING', updated_at: new Date().toISOString() } }
+                ).catch(() => {});
+                await this.pauseProjectOnBlockingFailure(
+                  params.accessToken,
+                  params.userId,
+                  params.projectId,
+                  planReady.message,
+                  null
+                );
+                emitProgress({ phase: 'paused', message: planReady.message });
+                return {
+                  ok: false,
+                  idle: aiCalls === 0,
+                  aiCalls,
+                  tokensUsedThisCycle,
+                  plannedTasks,
+                  executedTasks,
+                  reviewedTasks,
+                  recoveredTasks,
+                  parallelBatches,
+                  verificationOnlyRecoveries,
+                  partialTimeoutContinuations,
+                  completedProject: false,
+                  hasMoreRunnableWork: false,
+                  pausedReason: 'PROVIDER_NOT_READY',
+                  error: planReady.message,
+                  message: planReady.message,
+                  technicalDetails: planReady.technicalDetails,
+                  missingProviders: planReady.missingProviders,
+                  blockedTasks
+                };
+              }
+            }
             aiCalls += 1;
             emitProgress({ phase: 'planning', message: 'Codex planner generating tasks...' });
             let planOut: PlannerOutput;
@@ -2227,6 +2391,46 @@ export class EngineOrchestrator {
               blockedTasks
             };
           }
+          if (params.assertConnectionsReady) {
+            const revReady = await params.assertConnectionsReady('review');
+            if (!revReady.ok) {
+              await this.reconcileMissingStageDebits({
+                accessToken: params.accessToken,
+                userId: params.userId,
+                projectId: params.projectId,
+                debitCreditsFn
+              }).catch(() => {});
+              await this.pauseProjectOnBlockingFailure(
+                params.accessToken,
+                params.userId,
+                params.projectId,
+                revReady.message,
+                String(wfrTasks[0].id)
+              );
+              emitProgress({ phase: 'paused', message: revReady.message });
+              return {
+                ok: false,
+                idle: aiCalls === 0,
+                aiCalls,
+                tokensUsedThisCycle,
+                plannedTasks,
+                executedTasks,
+                reviewedTasks,
+                recoveredTasks,
+                parallelBatches,
+                verificationOnlyRecoveries,
+                partialTimeoutContinuations,
+                completedProject: false,
+                hasMoreRunnableWork: false,
+                pausedReason: 'PROVIDER_NOT_READY',
+                error: revReady.message,
+                message: revReady.message,
+                technicalDetails: revReady.technicalDetails,
+                missingProviders: revReady.missingProviders,
+                blockedTasks
+              };
+            }
+          }
           const revCap = Math.max(1, Math.min(maxParallel, maxAiCalls - aiCalls, wfrTasks.length));
           const revBatch = wfrTasks.slice(0, revCap);
           aiCalls += revBatch.length;
@@ -2244,22 +2448,51 @@ export class EngineOrchestrator {
                 adapters: params.adapters,
                 debitCreditsFn,
                 onProcessSpawned: params.onProcessSpawned,
+                isConnectionAborted: params.isConnectionAborted,
+                connectionAbortMessage: params.connectionAbortMessage,
                 emitProgress
               })
             )
           );
           let firstRevErr: unknown = null;
           let creditExhausted = false;
+          let reviewConnectionPaused: ConnectionCheckOutcome | undefined;
           for (const outcome of settledReviews) {
             if (outcome.status === 'fulfilled') {
               tokensUsedThisCycle += outcome.value.tokensUsed;
               if (outcome.value.blocked) blockedTasks.push(outcome.value.taskId);
               if (outcome.value.creditExhausted) creditExhausted = true;
+              if (outcome.value.connectionPaused && !reviewConnectionPaused) {
+                reviewConnectionPaused = outcome.value.connectionPaused;
+              }
             } else if (!firstRevErr) {
               firstRevErr = outcome.reason;
             }
           }
           if (firstRevErr) throw firstRevErr;
+          if (reviewConnectionPaused) {
+            return {
+              ok: false,
+              idle: false,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              partialTimeoutContinuations,
+              completedProject: false,
+              hasMoreRunnableWork: false,
+              pausedReason: 'PROVIDER_NOT_READY',
+              error: reviewConnectionPaused.message,
+              message: reviewConnectionPaused.message,
+              technicalDetails: reviewConnectionPaused.technicalDetails,
+              missingProviders: reviewConnectionPaused.missingProviders,
+              blockedTasks
+            };
+          }
           if (creditExhausted) {
             return {
               ok: false,
@@ -2471,6 +2704,46 @@ export class EngineOrchestrator {
               blockedTasks
             };
           }
+          if (params.assertConnectionsReady) {
+            const devReady = await params.assertConnectionsReady('code');
+            if (!devReady.ok) {
+              await this.reconcileMissingStageDebits({
+                accessToken: params.accessToken,
+                userId: params.userId,
+                projectId: params.projectId,
+                debitCreditsFn
+              }).catch(() => {});
+              await this.pauseProjectOnBlockingFailure(
+                params.accessToken,
+                params.userId,
+                params.projectId,
+                devReady.message,
+                String(batch[0].id)
+              );
+              emitProgress({ phase: 'paused', message: devReady.message });
+              return {
+                ok: false,
+                idle: aiCalls === 0,
+                aiCalls,
+                tokensUsedThisCycle,
+                plannedTasks,
+                executedTasks,
+                reviewedTasks,
+                recoveredTasks,
+                parallelBatches,
+                verificationOnlyRecoveries,
+                partialTimeoutContinuations,
+                completedProject: false,
+                hasMoreRunnableWork: false,
+                pausedReason: 'PROVIDER_NOT_READY',
+                error: devReady.message,
+                message: devReady.message,
+                technicalDetails: devReady.technicalDetails,
+                missingProviders: devReady.missingProviders,
+                blockedTasks
+              };
+            }
+          }
           if (batch.length > 1) {
             parallelBatches += 1;
             emitProgress({
@@ -2496,6 +2769,8 @@ export class EngineOrchestrator {
                 debitCreditsFn,
                 onProcessSpawned: params.onProcessSpawned,
                 onProgress: params.onProgress,
+                isConnectionAborted: params.isConnectionAborted,
+                connectionAbortMessage: params.connectionAbortMessage,
                 emitProgress
               })
             )
@@ -2504,6 +2779,7 @@ export class EngineOrchestrator {
           let firstWorkerErr: unknown = null;
           let creditExhausted = false;
           let budgetExpiredInBatch = false;
+          let devConnectionPaused: ConnectionCheckOutcome | undefined;
           for (const outcome of settledWorkers) {
             if (outcome.status === 'fulfilled') {
               if (outcome.value.ranWorker) {
@@ -2527,11 +2803,37 @@ export class EngineOrchestrator {
               if (outcome.value.budgetExpired) {
                 budgetExpiredInBatch = true;
               }
+              if (outcome.value.connectionPaused && !devConnectionPaused) {
+                devConnectionPaused = outcome.value.connectionPaused;
+              }
             } else if (!firstWorkerErr) {
               firstWorkerErr = outcome.reason;
             }
           }
           if (firstWorkerErr) throw firstWorkerErr;
+          if (devConnectionPaused) {
+            return {
+              ok: false,
+              idle: aiCalls === 0,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              partialTimeoutContinuations,
+              completedProject: false,
+              hasMoreRunnableWork: false,
+              pausedReason: 'PROVIDER_NOT_READY',
+              error: devConnectionPaused.message,
+              message: devConnectionPaused.message,
+              technicalDetails: devConnectionPaused.technicalDetails,
+              missingProviders: devConnectionPaused.missingProviders,
+              blockedTasks
+            };
+          }
           if (budgetExpiredInBatch) {
             return {
               ok: true,
