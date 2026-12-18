@@ -8,7 +8,9 @@
   const INLINE_NUMBERED_SPLIT_RE = /(?=(?:^|\s)\d+[.)]\s+)/;
   const OPTIONAL_SIGNAL_RE = /\b(?:optional|nice[- ]to[- ]have|if supported|stretch goal|if time permits|bonus feature)\b/i;
   const CONSTRAINT_SIGNAL_RE = /\b(?:never request real|never collect|never ask for|never store|must never|must not|do not (?:ask|collect|store|request|send|charge|use|persist|expose|accept)|cannot request|prohibit(?:ed)?|forbid(?:den)?|exclude|without external api keys?|no external api keys?|local-only|offline-only|simulated only|demo mode only|must remain safe)\b/i;
-  const BACKEND_SIGNAL_RE = /\b(?:rest|api|endpoint|route|routes|sqlite|sql|database|db|server|backend|postgres|express|fastify|order|orders|cart|checkout|stock|inventory|auth|authentication|login|role|rbac|admin|session|migration|persist)\b/i;
+  const EXPLICIT_CLIENT_ONLY_RE = /\b(?:client[- ]only|browser[- ]only|frontend[- ]only|ui[- ]only|static\s+(?:page|demo|site|html|app)|in[- ]memory(?:\s+only)?|local[- ]?storage(?:\s+only)?|session[- ]?storage(?:\s+only)?|no\s+(?:backend|server|database)|without\s+(?:a\s+)?(?:backend|server|database))\b/i;
+  const CORE_BACKEND_SIGNAL_RE = /\b(?:rest|api|endpoint|route|routes|sqlite|sql|database|db|server|backend|postgres|express|fastify|migration|persist(?:ence|ent)?\s+across\s+restart|server[- ]backed|server[- ]calculated)\b/i;
+  const IMPLICIT_STATEFUL_BACKEND_RE = /\b(?:order|orders|cart|checkout|stock|inventory|auth|authentication|login|role|rbac|admin|session|persist)\b/i;
   const UI_SIGNAL_RE = /\b(?:ui|page|pages|homepage|storefront|product detail|comparison|wishlist|responsive|mobile|animation|accessibility|a11y|wcag|aria|keyboard|reduced[- ]motion|prefers-reduced-motion|browser|dom|layout|modal|wizard)\b/i;
   const SECURITY_SIGNAL_RE = /\b(?:card credentials?|payment credentials?|credit card|cvv|cvc|pci|security|xss|csrf|rbac|role boundary|unauthorized|sanitize|rls|permission|auth boundary)\b/i;
   const TEST_SIGNAL_RE = /\b(?:quality tests?|unit tests?|integration tests?|e2e|end-to-end|playwright|vitest|jest|node --test|test suite|automated tests?|regression tests?)\b/i;
@@ -169,17 +171,20 @@
     return entries;
   }
 
-  function classifyEntry(text, section) {
+  function classifyEntry(text, section, projectWideClientOnly) {
     const combined = `${section} ${text}`;
     const isConstraint =
       CONSTRAINT_SIGNAL_RE.test(combined) || /\b(?:constraints?|exclusions?|rules?|safety)\b/i.test(section);
     const optional = !isConstraint && (OPTIONAL_SIGNAL_RE.test(text) || /^optional\b/i.test(section));
     let category = 'general';
     let verificationMethod = 'deterministic_or_review';
+    const hasExplicitBackend = CORE_BACKEND_SIGNAL_RE.test(combined);
+    const isExplicitClientOnly =
+      EXPLICIT_CLIENT_ONLY_RE.test(combined) || (Boolean(projectWideClientOnly) && !hasExplicitBackend);
     if (SECURITY_SIGNAL_RE.test(combined) || isConstraint) {
       category = 'security';
       verificationMethod = 'security_static_and_runtime';
-    } else if (BACKEND_SIGNAL_RE.test(combined)) {
+    } else if (hasExplicitBackend || (!isExplicitClientOnly && IMPLICIT_STATEFUL_BACKEND_RE.test(combined))) {
       category = 'backend';
       verificationMethod = 'http_api_and_db_restart';
     } else if (TEST_SIGNAL_RE.test(combined)) {
@@ -188,7 +193,7 @@
     } else if (DELIVERY_SIGNAL_RE.test(combined)) {
       category = 'delivery';
       verificationMethod = 'artifact_and_command';
-    } else if (UI_SIGNAL_RE.test(combined)) {
+    } else if (UI_SIGNAL_RE.test(combined) || (isExplicitClientOnly && IMPLICIT_STATEFUL_BACKEND_RE.test(combined))) {
       category = 'ui';
       verificationMethod = 'browser_dom_and_a11y';
     }
@@ -229,9 +234,13 @@
       entries.push({ section: 'Core Goal', text: description });
     }
 
+    const projectScopeText = `${description}\n${instructions}`;
+    const projectWideClientOnly =
+      EXPLICIT_CLIENT_ONLY_RE.test(projectScopeText) && !CORE_BACKEND_SIGNAL_RE.test(projectScopeText);
+
     const seenIdCounts = new Map();
     const requirements = entries.map((entry) => {
-      const cls = classifyEntry(entry.text, entry.section);
+      const cls = classifyEntry(entry.text, entry.section, projectWideClientOnly);
       const sourceText = entry.text;
       const normKey = `${entry.section.trim().toLowerCase()}\n${sourceText.replace(/\s+/g, ' ').trim().toLowerCase()}`;
       const baseId = `REQ-${sha256HexSync(normKey).slice(0, 8)}`;

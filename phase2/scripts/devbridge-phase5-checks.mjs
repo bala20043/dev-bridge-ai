@@ -2245,6 +2245,312 @@ test('Canonical brief guard blocks briefless requirement tasks pre-billing and r
     });
     assert.equal(workOut.evidence?.requirementChecks?.[0]?.briefHash, brief.hash);
     assert.equal(workOut.evidence?.requirementChecks?.[0]?.passed, true);
+
+    // Path C: Valid Case 05 retry equivalent when caller supplies parsed canonical briefSpec on retry
+    const wsC = path.join(tmpRoot, 'ws-c');
+    const storeC = path.join(tmpRoot, 'store-c');
+    fs.mkdirSync(wsC, { recursive: true });
+    fs.mkdirSync(storeC, { recursive: true });
+    const retryBrief = parseProjectBrief({
+      name: 'Retry Calc',
+      description: 'Calculator retry brief',
+      rawFeatures: '- Multiply two positive numbers',
+      targetDurationMinutes: 60
+    });
+    const retryAdapter = createRealEngineAdapters({
+      storeDir: storeC,
+      workspaceGuard: { allowedRoots: [tmpRoot] },
+      executeWorkspaceStep: async () => {
+        fs.writeFileSync(path.join(wsC, 'mul.mjs'), 'export const multiply=(a,b)=>a*b;\n', 'utf8');
+        fs.writeFileSync(
+          path.join(wsC, 'mul.test.mjs'),
+          "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { multiply } from './mul.mjs';\ntest('multiply numbers', () => assert.equal(multiply(6, 7), 42));\n",
+          'utf8'
+        );
+        return {
+          summary: 'Retried multiply',
+          modifiedFiles: ['mul.mjs', 'mul.test.mjs'],
+          commandsExecuted: ['node --test mul.test.mjs'],
+          testResults: '1 passed',
+          passedTests: 1,
+          failedTests: 0
+        };
+      }
+    });
+    const retryOut = await retryAdapter.runWorker({
+      userId: 'u1',
+      projectId: 'proj-retry-brief',
+      workspacePath: wsC,
+      workspaceApproved: true,
+      briefSpec: retryBrief,
+      attemptNumber: 2,
+      task: {
+        id: 't-retry-1',
+        task_key: 'TRETRY1',
+        title: 'Retry multiply module',
+        instructions: 'Multiply two positive numbers',
+        acceptance_criteria: ['multiply(6, 7) returns 42'],
+        requirement_ids: retryBrief.mandatoryIds,
+        target_files: ['mul.mjs', 'mul.test.mjs'],
+        brief_revision: retryBrief.revision
+      }
+    });
+    assert.equal(retryOut.evidence?.requirementChecks?.[0]?.briefHash, retryBrief.hash);
+    assert.equal(retryOut.evidence?.requirementChecks?.[0]?.attemptNumber, 2);
+    assert.equal(retryOut.evidence?.requirementChecks?.[0]?.passed, true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Storefront Scope, Observable Browser Cart/Search, & Case-Insensitive Search
+// ============================================================================
+test('Brief parser parity respects client-only cart scope vs server-backed and mixed projects', async () => {
+  const extParser = loadExtBriefParser();
+
+  const clientOnlyInput = {
+    name: 'Client Cart Demo',
+    description: 'Interactive client-only demo.',
+    rawFeatures: '- Provide a responsive client-only shopping cart demo page where clicking Add increments quantity from 0 to 1',
+    targetDurationMinutes: 30
+  };
+  const tsClient = parseProjectBrief(clientOnlyInput);
+  const extClient = await extParser.parseProjectBrief(clientOnlyInput);
+  assert.equal(tsClient.hash, extClient.hash);
+  assert.equal(tsClient.requirements[0].category, 'ui');
+  assert.equal(tsClient.requirements[0].verificationMethod, 'browser_dom_and_a11y');
+  assert.equal(extClient.requirements[0].category, 'ui');
+  assert.equal(extClient.requirements[0].verificationMethod, 'browser_dom_and_a11y');
+
+  const serverInput = {
+    name: 'Server Orders API',
+    description: 'Fullstack API',
+    rawFeatures: '- Persist shopping cart and orders in SQLite REST server across restarts',
+    targetDurationMinutes: 60
+  };
+  const tsServer = parseProjectBrief(serverInput);
+  const extServer = await extParser.parseProjectBrief(serverInput);
+  assert.equal(tsServer.hash, extServer.hash);
+  assert.equal(tsServer.requirements[0].category, 'backend');
+  assert.equal(tsServer.requirements[0].verificationMethod, 'http_api_and_db_restart');
+  assert.equal(extServer.requirements[0].category, 'backend');
+  assert.equal(extServer.requirements[0].verificationMethod, 'http_api_and_db_restart');
+
+  const mixedInput = {
+    name: 'Mixed Storefront',
+    description: 'Hybrid storefront app',
+    rawFeatures: [
+      '- Client-only preview cart badge updates count in browser',
+      '- Backend order submission persists to SQLite database via POST /api/orders'
+    ].join('\n'),
+    targetDurationMinutes: 90
+  };
+  const tsMixed = parseProjectBrief(mixedInput);
+  const extMixed = await extParser.parseProjectBrief(mixedInput);
+  assert.equal(tsMixed.hash, extMixed.hash);
+  assert.equal(tsMixed.requirements[0].category, 'ui');
+  assert.equal(tsMixed.requirements[1].category, 'backend');
+  assert.equal(extMixed.requirements[0].category, 'ui');
+  assert.equal(extMixed.requirements[1].category, 'backend');
+});
+
+test('Storefront verifier enforces observable cart/search DOM transitions and mixed-case runtime search behavior', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-storefront-reg-'));
+  const imports = "import test from 'node:test';\nimport assert from 'node:assert/strict';\n";
+
+  async function runStoreCase(label, briefInput, files, verMethod) {
+    const subRoot = path.join(tmpRoot, label);
+    const ws = path.join(subRoot, 'app');
+    const store = path.join(subRoot, 'store');
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(store, { recursive: true });
+    const brief = parseProjectBrief({ targetDurationMinutes: 120, ...briefInput });
+    const task = {
+      id: `t-${label}`,
+      task_key: `TSF_${label.toUpperCase()}`,
+      title: briefInput.name,
+      instructions: brief.requirements.map((r) => r.sourceText).join('. '),
+      acceptance_criteria: brief.requirements.map((r) => r.sourceText),
+      requirement_ids: brief.mandatoryIds,
+      verification_method: verMethod,
+      target_files: Object.keys(files),
+      brief_revision: brief.revision,
+      attempt_number: 1,
+      requires_review: true
+    };
+    const adapters = createRealEngineAdapters({
+      storeDir: store,
+      workspaceGuard: { allowedRoots: [subRoot] },
+      antigravityExecutable: path.join(subRoot, 'missing.exe'),
+      executeWorkspaceStep: async () => {
+        for (const [f, body] of Object.entries(files)) {
+          fs.writeFileSync(path.join(ws, f), body, 'utf8');
+        }
+        return {
+          summary: 'Implemented storefront case',
+          modifiedFiles: task.target_files,
+          commandsExecuted: [verMethod === 'browser_dom_and_a11y' ? 'node --check index.html' : 'node --test'],
+          testResults: 'ok',
+          passedTests: 1,
+          failedTests: 0
+        };
+      }
+    });
+    const out = await adapters.runWorker({
+      userId: 'qa-sf',
+      projectId: `p-${label}`,
+      workspacePath: ws,
+      workspaceApproved: true,
+      briefSpec: brief,
+      attemptNumber: 1,
+      task
+    });
+    const rep = {
+      id: `rep-${label}`,
+      project_id: `p-${label}`,
+      task_id: task.id,
+      attempt_number: 1,
+      passed_tests: out.passedTests,
+      failed_tests: out.failedTests,
+      source_fingerprint: out.sourceFingerprint,
+      evidence: out.evidence,
+      completion_status: 'READY_FOR_REVIEW'
+    };
+    return evaluateProjectVerification({
+      brief,
+      tasks: [{ ...task, status: 'COMPLETED' }],
+      reports: [rep],
+      reviews: [{ id: `rv-${label}`, task_id: task.id, report_id: rep.id, review_decision: 'ACCEPTED' }],
+      workspaceDir: ws,
+      deliveryReportId: `deliv-${label}`
+    });
+  }
+
+  try {
+    // 1. Working client-only cart passes in real browser without backend DB requirement
+    const workingCart = await runStoreCase(
+      'working-cart',
+      {
+        name: 'Client Cart Pass',
+        description: 'Client-only demo cart',
+        rawFeatures: '- Provide a responsive client-only shopping cart demo page where pressing Add increases cart quantity from 0 to 1'
+      },
+      {
+        'index.html': [
+          '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">',
+          '<style>@media(prefers-reduced-motion:reduce){*{transition:none!important}}</style>',
+          '<title>Cart</title></head><body>',
+          '<button id="addBtn">Add to cart</button>',
+          '<p>Cart quantity: <span id="qty">0</span></p>',
+          '<script>document.getElementById("addBtn").onclick=()=>{const q=document.getElementById("qty");q.textContent=String(Number(q.textContent)+1);};</script>',
+          '</body></html>'
+        ].join('')
+      },
+      'browser_dom_and_a11y'
+    );
+    assert.equal(workingCart.canMarkCompleted, true, `Working client-only cart should pass: ${workingCart.userMessage}`);
+
+    // 2. Broken cart mutating only document.title (unrelated mutation) is rejected
+    const fakeTitleCart = await runStoreCase(
+      'fake-title-cart',
+      {
+        name: 'Client Cart Inert',
+        description: 'Client-only demo cart',
+        rawFeatures: '- Provide a responsive client-only shopping cart demo page where pressing Add increases cart quantity from 0 to 1'
+      },
+      {
+        'index.html': [
+          '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">',
+          '<style>@media(prefers-reduced-motion:reduce){*{transition:none!important}}</style>',
+          '<title>Cart</title></head><body>',
+          '<button id="addBtn">Add to cart</button>',
+          '<p>Cart quantity: <span id="qty">0</span></p>',
+          '<script>document.getElementById("addBtn").onclick=()=>{document.title="clicked";};</script>',
+          '</body></html>'
+        ].join('')
+      },
+      'browser_dom_and_a11y'
+    );
+    assert.equal(fakeTitleCart.canMarkCompleted, false, 'Unrelated document.title mutation must not satisfy Add to cart');
+
+    // 3. Working browser search filters matching/nonmatching items and restores on clear
+    const workingUiSearch = await runStoreCase(
+      'working-ui-search',
+      {
+        name: 'Search Filter Pass',
+        description: 'Responsive search page',
+        rawFeatures: '- Provide a responsive product search page where typing Watch hides Phone and keeps Watch visible'
+      },
+      {
+        'index.html': [
+          '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">',
+          '<style>@media(prefers-reduced-motion:reduce){*{transition:none!important}}</style>',
+          '<title>Catalog</title></head><body>',
+          '<input id="q" type="search" aria-label="Search catalog">',
+          '<ul><li data-item>Watch</li><li data-item>Phone</li></ul>',
+          '<script>const q=document.getElementById("q");q.oninput=()=>{const v=q.value.toLowerCase();document.querySelectorAll("[data-item]").forEach(el=>{el.hidden=v?!el.textContent.toLowerCase().includes(v):false;});};</script>',
+          '</body></html>'
+        ].join('')
+      },
+      'browser_dom_and_a11y'
+    );
+    assert.equal(workingUiSearch.canMarkCompleted, true, `Working browser search filter should pass: ${workingUiSearch.userMessage}`);
+
+    // 4. Inert search UI that leaves all items visible is rejected
+    const inertUiSearch = await runStoreCase(
+      'inert-ui-search',
+      {
+        name: 'Search Filter Inert',
+        description: 'Responsive search page',
+        rawFeatures: '- Provide a responsive product search page where typing Watch hides Phone and keeps Watch visible'
+      },
+      {
+        'index.html': [
+          '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">',
+          '<style>@media(prefers-reduced-motion:reduce){*{transition:none!important}}</style>',
+          '<title>Catalog</title></head><body>',
+          '<input id="q" type="search" aria-label="Search catalog">',
+          '<ul><li data-item>Watch</li><li data-item>Phone</li></ul>',
+          '</body></html>'
+        ].join('')
+      },
+      'browser_dom_and_a11y'
+    );
+    assert.equal(inertUiSearch.canMarkCompleted, false, 'Inert search input must not pass on rendered labels alone');
+
+    // 5. Working case-insensitive catalog search (using RegExp(..., 'i')) passes mixed-case runtime verification
+    const workingCiSearch = await runStoreCase(
+      'working-ci-search',
+      {
+        name: 'Case-Insensitive Search Pass',
+        description: 'Catalog search utility',
+        rawFeatures: '- Search the product catalog by name ignoring case so watch matches Watch'
+      },
+      {
+        'catalog.mjs':
+          'export const searchCatalog=(list,q)=>{const esc=String(q).replace(/[.*+?^${}()|[\\]\\\\]/g,"\\\\$&");const re=new RegExp(esc,"i");return list.filter(x=>re.test(x.name));};\n',
+        'catalog.test.mjs': `${imports}import { searchCatalog } from './catalog.mjs';\ntest('catalog search', () => assert.equal(searchCatalog([{ name: 'Watch' }, { name: 'Phone' }], 'Wat').length, 1));\n`
+      },
+      'automated_test_suite'
+    );
+    assert.equal(workingCiSearch.canMarkCompleted, true, `Working case-insensitive RegExp search should pass: ${workingCiSearch.userMessage}`);
+
+    // 6. Case-sensitive search tested only with same-case 'Wat' is rejected by runtime mixed-case probe
+    const brokenCsSearch = await runStoreCase(
+      'broken-cs-search',
+      {
+        name: 'Case-Sensitive Search Fail',
+        description: 'Catalog search utility',
+        rawFeatures: '- Search the product catalog by name ignoring case so watch matches Watch'
+      },
+      {
+        'catalog.mjs': 'export const searchCatalog=(list,q)=>list.filter(x=>x.name.includes(q));\n',
+        'catalog.test.mjs': `${imports}import { searchCatalog } from './catalog.mjs';\ntest('catalog search', () => assert.equal(searchCatalog([{ name: 'Watch' }, { name: 'Phone' }], 'Wat').length, 1));\n`
+      },
+      'automated_test_suite'
+    );
+    assert.equal(brokenCsSearch.canMarkCompleted, false, 'Case-sensitive includes(q) must be rejected when requirement asks to ignore case');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

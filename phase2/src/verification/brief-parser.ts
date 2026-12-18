@@ -84,8 +84,12 @@ const OPTIONAL_SIGNAL_RE =
   /\b(?:optional|nice[- ]to[- ]have|if supported|stretch goal|if time permits|bonus feature)\b/i;
 const CONSTRAINT_SIGNAL_RE =
   /\b(?:never request real|never collect|never ask for|never store|must never|must not|do not (?:ask|collect|store|request|send|charge|use|persist|expose|accept)|cannot request|prohibit(?:ed)?|forbid(?:den)?|exclude|without external api keys?|no external api keys?|local-only|offline-only|simulated only|demo mode only|must remain safe)\b/i;
-const BACKEND_SIGNAL_RE =
-  /\b(?:rest|api|endpoint|route|routes|sqlite|sql|database|db|server|backend|postgres|express|fastify|order|orders|cart|checkout|stock|inventory|auth|authentication|login|role|rbac|admin|session|migration|persist)\b/i;
+const EXPLICIT_CLIENT_ONLY_RE =
+  /\b(?:client[- ]only|browser[- ]only|frontend[- ]only|ui[- ]only|static\s+(?:page|demo|site|html|app)|in[- ]memory(?:\s+only)?|local[- ]?storage(?:\s+only)?|session[- ]?storage(?:\s+only)?|no\s+(?:backend|server|database)|without\s+(?:a\s+)?(?:backend|server|database))\b/i;
+const CORE_BACKEND_SIGNAL_RE =
+  /\b(?:rest|api|endpoint|route|routes|sqlite|sql|database|db|server|backend|postgres|express|fastify|migration|persist(?:ence|ent)?\s+across\s+restart|server[- ]backed|server[- ]calculated)\b/i;
+const IMPLICIT_STATEFUL_BACKEND_RE =
+  /\b(?:order|orders|cart|checkout|stock|inventory|auth|authentication|login|role|rbac|admin|session|persist)\b/i;
 const UI_BROWSER_SIGNAL_RE =
   /\b(?:ui|page|pages|homepage|storefront|product detail|comparison|wishlist|responsive|mobile|animation|accessibility|a11y|wcag|aria|keyboard|reduced[- ]motion|prefers-reduced-motion|browser|dom|layout|modal|wizard)\b/i;
 const SECURITY_SIGNAL_RE =
@@ -97,7 +101,8 @@ const DELIVERY_SIGNAL_RE =
 
 function classifyRequirement(
   text: string,
-  section: string
+  section: string,
+  projectWideClientOnly = false
 ): { category: RequirementCategory; verificationMethod: VerificationMethod; isConstraint: boolean; optional: boolean } {
   const combined = `${section} ${text}`;
   const isConstraint =
@@ -113,7 +118,10 @@ function classifyRequirement(
       optional
     };
   }
-  if (BACKEND_SIGNAL_RE.test(combined)) {
+  const hasExplicitBackend = CORE_BACKEND_SIGNAL_RE.test(combined);
+  const isExplicitClientOnly =
+    EXPLICIT_CLIENT_ONLY_RE.test(combined) || (projectWideClientOnly && !hasExplicitBackend);
+  if (hasExplicitBackend || (!isExplicitClientOnly && IMPLICIT_STATEFUL_BACKEND_RE.test(combined))) {
     return {
       category: 'backend',
       verificationMethod: 'http_api_and_db_restart',
@@ -137,7 +145,10 @@ function classifyRequirement(
       optional
     };
   }
-  if (UI_BROWSER_SIGNAL_RE.test(combined)) {
+  if (
+    UI_BROWSER_SIGNAL_RE.test(combined) ||
+    (isExplicitClientOnly && IMPLICIT_STATEFUL_BACKEND_RE.test(combined))
+  ) {
     return {
       category: 'ui',
       verificationMethod: 'browser_dom_and_a11y',
@@ -306,9 +317,13 @@ export function parseProjectBrief(input: ProjectBriefInput): ProjectBriefSpec {
     parsedEntries.push({ section: 'Core Goal', text: description });
   }
 
+  const projectScopeText = `${description}\n${instructions}`;
+  const projectWideClientOnly =
+    EXPLICIT_CLIENT_ONLY_RE.test(projectScopeText) && !CORE_BACKEND_SIGNAL_RE.test(projectScopeText);
+
   const seenIdCounts = new Map<string, number>();
   const requirements: ParsedRequirement[] = parsedEntries.map((entry) => {
-    const cls = classifyRequirement(entry.text, entry.section);
+    const cls = classifyRequirement(entry.text, entry.section, projectWideClientOnly);
     return {
       id: buildContentStableReqId(entry.section, entry.text, seenIdCounts),
       title: summarizeTitle(entry.text),

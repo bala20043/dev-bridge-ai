@@ -9,6 +9,7 @@ export interface BrowserInteractionFlow {
   kind: 'wishlist' | 'cart' | 'search' | 'general';
   keywords?: string[];
   requireRemove?: boolean;
+  caseInsensitive?: boolean;
 }
 
 export interface BrowserBehavioralCase {
@@ -546,28 +547,405 @@ export async function verifyInRealBrowser(
               observedOutput: remState.afterList || remState.afterDom.slice(0, 120)
             });
           }
-        } else {
-          // Search, Cart, or General UI flow: require page DOM/controls relevant to requested flow keywords
-          const kws = (flow.keywords ?? []).map((k) => k.toLowerCase());
-          const domMatchRes = await client.send('Runtime.evaluate', {
+        } else if (flow.kind === 'search') {
+          const setupRes = await client.send('Runtime.evaluate', {
             expression: `(() => {
-              const text = ((document.body?.innerText || '') + ' ' + Array.from(document.querySelectorAll('button,a,input,label,[aria-label]')).map(e => (e.textContent||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('placeholder')||'')).join(' ')).toLowerCase();
-              return { text };
+              const isVisible = (el) => {
+                if (!el || !el.isConnected) return false;
+                if (el.hidden) return false;
+                const s = getComputedStyle(el);
+                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                return el.getClientRects().length > 0;
+              };
+              const normalize = (t) => String(t || '').replace(/\\s+/g, ' ').trim();
+              const selectors = [
+                'input[type="search"]',
+                'input[aria-label*="search" i]',
+                'input[placeholder*="search" i]',
+                'input[name*="search" i]',
+                'input[id*="search" i]',
+                'input[type="text"]',
+                'input:not([type])'
+              ];
+              let searchInput = null;
+              for (const sel of selectors) {
+                const candidate = Array.from(document.querySelectorAll(sel)).find((el) => isVisible(el) && !el.disabled);
+                if (candidate) { searchInput = candidate; break; }
+              }
+              if (!searchInput) return { ok: false, reason: 'Rendered UI lacks a visible interactive search input.' };
+              searchInput.setAttribute('data-db-search-input', '1');
+
+              // Collect candidate catalog item nodes cleanly without fixture-specific selectors.
+              const getItemNodes = () => {
+                const preferred = Array.from(
+                  document.querySelectorAll(
+                    'ul li, ol li, tbody tr, article, [data-product], [data-item], [data-testid*="product" i], [data-testid*="item" i], [data-testid*="card" i], [class*="product" i], [class*="card" i], [class*="item" i]'
+                  )
+                ).filter((el) => el !== searchInput && !el.contains(searchInput));
+                const leafPreferred = preferred.filter((el) => !preferred.some((other) => other !== el && el.contains(other)));
+                if (leafPreferred.length >= 2) return leafPreferred;
+
+                const containers = Array.from(
+                  document.querySelectorAll('[id*="list" i], [id*="catalog" i], [id*="product" i], [id*="grid" i], [id*="result" i], ul, ol, tbody, main, section')
+                );
+                for (const c of containers) {
+                  const children = Array.from(c.children).filter(
+                    (el) => el !== searchInput && !el.contains(searchInput) && normalize(el.innerText || el.textContent).length > 0
+                  );
+                  if (children.length >= 2) return children;
+                }
+                return leafPreferred;
+              };
+
+              const nodes = getItemNodes();
+              nodes.forEach((el, idx) => el.setAttribute('data-db-search-item', String(idx)));
+              const initialItems = nodes
+                .map((el, idx) => ({ idx, text: normalize(el.innerText || el.textContent), visible: isVisible(el) }))
+                .filter((x) => x.visible && x.text.length > 0 && x.text.length < 240);
+
+              if (initialItems.length < 2) {
+                return { ok: false, reason: 'Search UI requires at least 2 visible catalog/list items to verify filtering behavior.' };
+              }
+
+              // Derive a distinguishing search term from an initial visible item that excludes at least one other item.
+              let query = '';
+              let expectedMatchCount = 0;
+              let expectedHideCount = 0;
+              const stopTokens = new Set(['add', 'cart', 'buy', 'view', 'item', 'items', 'price', 'details', 'remove', 'edit']);
+              outer: for (const item of initialItems) {
+                const rawTokens = item.text.split(/[^A-Za-z0-9_-]+/).filter((t) => t.length >= 2 && !stopTokens.has(t.toLowerCase()));
+                for (const tok of rawTokens) {
+                  const low = tok.toLowerCase();
+                  const matches = initialItems.filter((it) => it.text.toLowerCase().includes(low));
+                  const nonMatches = initialItems.filter((it) => !it.text.toLowerCase().includes(low));
+                  if (matches.length >= 1 && nonMatches.length >= 1) {
+                    const flipped = tok.split('').map((c, idx) => (idx % 2 === 0 ? c.toUpperCase() : c.toLowerCase())).join('');
+                    const diffCase = flipped !== tok ? flipped : tok.toLowerCase() !== tok ? tok.toLowerCase() : tok.toUpperCase();
+                    query = ${flow.caseInsensitive ? 'diffCase' : 'tok'};
+                    expectedMatchCount = matches.length;
+                    expectedHideCount = nonMatches.length;
+                    break outer;
+                  }
+                }
+              }
+              if (!query) {
+                return { ok: false, reason: 'Could not derive a distinguishing query across visible search items.' };
+              }
+              searchInput.focus();
+              return {
+                ok: true,
+                query,
+                initialCount: initialItems.length,
+                initialTexts: initialItems.map((i) => i.text),
+                expectedMatchCount,
+                expectedHideCount
+              };
             })()`,
             returnByValue: true
           });
-          const hay = String(domMatchRes?.result?.value?.text ?? '');
-          const matchedKws = kws.filter((k) => hay.includes(k));
-          if (kws.length > 0 && matchedKws.length === 0) {
+
+          const setup = setupRes?.result?.value as {
+            ok: boolean;
+            reason?: string;
+            query?: string;
+            initialCount?: number;
+            expectedMatchCount?: number;
+            expectedHideCount?: number;
+          };
+          if (!setup?.ok || !setup.query) {
+            const detail = setup?.reason || 'Rendered UI could not establish searchable items for behavior verification.';
+            builtInGaps.push(detail);
+            behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_search_filter', passed: false, detail });
+          } else {
+            const setSearchValue = async (val: string) => {
+              await client!.send('Runtime.evaluate', {
+                expression: `(() => {
+                  const input = document.querySelector('[data-db-search-input="1"]');
+                  if (!input) return false;
+                  const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                  if (desc && desc.set) desc.set.call(input, ${JSON.stringify(val)});
+                  else input.value = ${JSON.stringify(val)};
+                  input.dispatchEvent(new Event('input', { bubbles: true }));
+                  input.dispatchEvent(new Event('change', { bubbles: true }));
+                  return true;
+                })()`,
+                returnByValue: true
+              });
+              await dispatchKey('Enter');
+              await new Promise((r) => setTimeout(r, 80));
+              const stateRes = await client!.send('Runtime.evaluate', {
+                expression: `(() => {
+                  const isVisible = (el) => {
+                    if (!el || !el.isConnected) return false;
+                    if (el.hidden) return false;
+                    const s = getComputedStyle(el);
+                    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                    return el.getClientRects().length > 0;
+                  };
+                  const q = ${JSON.stringify(val.toLowerCase())};
+                  const items = Array.from(document.querySelectorAll('[data-db-search-item]'));
+                  // Also check live items in container in case DOM re-renders nodes cleanly.
+                  let visibleTexts = items.filter(isVisible).map((el) => String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+                  if (items.length > 0 && items.every((el) => !el.isConnected)) {
+                    const live = Array.from(document.querySelectorAll('ul li, ol li, tbody tr, article, [class*="product" i], [class*="card" i], [class*="item" i]'));
+                    const leaves = live.filter((el) => !live.some((o) => o !== el && el.contains(o)));
+                    visibleTexts = leaves.filter(isVisible).map((el) => String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+                  }
+                  const matchingVisible = q ? visibleTexts.filter((t) => t.toLowerCase().includes(q)) : visibleTexts;
+                  const nonMatchingVisible = q ? visibleTexts.filter((t) => !t.toLowerCase().includes(q)) : [];
+                  return { visibleCount: visibleTexts.length, matchingVisible, nonMatchingVisible };
+                })()`,
+                returnByValue: true
+              });
+              return stateRes?.result?.value as {
+                visibleCount: number;
+                matchingVisible: string[];
+                nonMatchingVisible: string[];
+              };
+            };
+
+            const matchState = await setSearchValue(setup.query);
+            const noMatchQuery = '__devbridge_no_match_probe_991__';
+            const noMatchState = await setSearchValue(noMatchQuery);
+            const clearedState = await setSearchValue('');
+
+            const filterOk =
+              matchState &&
+              matchState.matchingVisible.length >= 1 &&
+              matchState.nonMatchingVisible.length === 0 &&
+              matchState.visibleCount < (setup.initialCount ?? 0);
+            const noMatchOk =
+              noMatchState &&
+              noMatchState.visibleCount < (setup.initialCount ?? 0) &&
+              noMatchState.matchingVisible.length === 0;
+            const clearOk =
+              clearedState &&
+              clearedState.visibleCount >= (setup.initialCount ?? 0);
+
+            if (!filterOk) {
+              const detail = `Search query "${setup.query}" failed to keep matching item(s) visible while hiding non-matching item(s) (visible=${matchState?.visibleCount ?? 0}/${setup.initialCount ?? 0}, nonMatchingVisible=${matchState?.nonMatchingVisible?.length ?? 0}).`;
+              builtInGaps.push(detail);
+              behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_search_filter', passed: false, detail });
+            } else if (!noMatchOk) {
+              const detail = `Non-matching search query "${noMatchQuery}" did not hide catalog items (visible=${noMatchState?.visibleCount ?? 0}).`;
+              builtInGaps.push(detail);
+              behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_search_filter', passed: false, detail });
+            } else {
+              behavioralCases.push({
+                requirementId: flow.requirementId,
+                id: 'browser_search_filter',
+                passed: true,
+                detail: `Verified browser search filtering with query "${setup.query}" (matched=${matchState.matchingVisible.length}, hid non-matches, excluded unknown query).`
+              });
+            }
+
+            if (!clearOk) {
+              const detail = `Clearing search input did not restore initial visible items (restored=${clearedState?.visibleCount ?? 0}, expected>=${setup.initialCount ?? 0}).`;
+              builtInGaps.push(detail);
+              behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_search_clear', passed: false, detail });
+            } else {
+              behavioralCases.push({
+                requirementId: flow.requirementId,
+                id: 'browser_search_clear',
+                passed: true,
+                detail: `Verified clearing search input restored all ${clearedState.visibleCount} visible items.`
+              });
+            }
+          }
+        } else if (flow.kind === 'cart') {
+          const cartBeforeRes = await client.send('Runtime.evaluate', {
+            expression: `(() => {
+              const isVisible = (el) => {
+                if (!el || !el.isConnected) return false;
+                if (el.hidden) return false;
+                const s = getComputedStyle(el);
+                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                return el.getClientRects().length > 0;
+              };
+              const normalize = (t) => String(t || '').replace(/\\s+/g, ' ').trim();
+              const addButtons = Array.from(document.querySelectorAll('button, [role="button"], a[href]')).filter((el) => {
+                if (!isVisible(el) || el.disabled) return false;
+                const label = normalize((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || ''));
+                if (/view\\s+cart|go\\s+to\\s+cart|checkout|remove|delete|clear/i.test(label)) return false;
+                return /\\b(?:add(?:\\s+to\\s+(?:cart|bag|basket))?|buy\\s+now)\\b|\\+\\s*cart|^add$/i.test(label);
+              });
+              if (addButtons.length === 0) return { ok: false, reason: 'Rendered UI lacks an accessible Add-to-cart button.' };
+              const targetBtn = addButtons[0];
+              targetBtn.setAttribute('data-db-cart-add', '1');
+
+              const readCartMetrics = () => {
+                const bodyText = normalize(document.body?.innerText || '');
+                const cartNodes = Array.from(
+                  document.querySelectorAll(
+                    '[id*="cart" i], [class*="cart" i], [id*="qty" i], [class*="qty" i], [id*="quantity" i], [class*="quantity" i], [id*="bag" i], [class*="bag" i], [data-testid*="cart" i], [data-testid*="qty" i], [aria-label*="cart" i]'
+                  )
+                ).filter((el) => el !== targetBtn && !el.contains(targetBtn));
+                const nums = [];
+                for (const el of cartNodes) {
+                  const t = normalize(el.innerText || el.textContent || '');
+                  const matches = t.match(/\\b\\d+\\b/g);
+                  if (matches) nums.push(...matches.map((n) => Number(n)));
+                }
+                const phraseRe = /(?:cart\\s*(?:quantity|qty|count|items?)?|quantity|qty|items?\\s+in\\s+cart)\\s*[:(\\s]+(\\d+)/gi;
+                let m;
+                while ((m = phraseRe.exec(bodyText)) !== null) {
+                  nums.push(Number(m[1]));
+                }
+                const listItemsCount = cartNodes.reduce((acc, el) => acc + el.querySelectorAll('li, tr, [data-cart-item]').length, 0);
+                const cartText = cartNodes.map((el) => normalize(el.innerText || el.textContent || '')).join(' | ');
+                return { nums, maxNum: nums.length ? Math.max(...nums) : null, sumNum: nums.reduce((a, b) => a + b, 0), listItemsCount, cartText };
+              };
+
+              const card = targetBtn.closest('li, tr, article, [class*="product" i], [class*="card" i], [class*="item" i], div');
+              const itemText = card ? normalize(card.innerText || card.textContent || '') : '';
+              const before = readCartMetrics();
+              window.__dbReadCartMetrics = readCartMetrics;
+              targetBtn.focus();
+              return { ok: true, itemText, before };
+            })()`,
+            returnByValue: true
+          });
+
+          const beforeState = cartBeforeRes?.result?.value as {
+            ok: boolean;
+            reason?: string;
+            itemText?: string;
+            before?: { maxNum: number | null; sumNum: number; listItemsCount: number; cartText: string };
+          };
+          if (!beforeState?.ok || !beforeState.before) {
+            const detail = beforeState?.reason || 'Rendered UI lacks an interactive Add-to-cart control.';
+            builtInGaps.push(detail);
+            behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
+          } else {
+            await dispatchKey('Enter');
+            await new Promise((r) => setTimeout(r, 80));
+            let afterRes = await client.send('Runtime.evaluate', {
+              expression: `window.__dbReadCartMetrics ? window.__dbReadCartMetrics() : null`,
+              returnByValue: true
+            });
+            let after = afterRes?.result?.value as {
+              maxNum: number | null;
+              sumNum: number;
+              listItemsCount: number;
+              cartText: string;
+            } | null;
+
+            const changedWithEnter = Boolean(
+              after &&
+                (after.sumNum > beforeState.before.sumNum ||
+                  after.listItemsCount > beforeState.before.listItemsCount)
+            );
+            if (!changedWithEnter) {
+              await dispatchKey('Space');
+              await new Promise((r) => setTimeout(r, 80));
+              afterRes = await client.send('Runtime.evaluate', {
+                expression: `window.__dbReadCartMetrics ? window.__dbReadCartMetrics() : null`,
+                returnByValue: true
+              });
+              after = afterRes?.result?.value as typeof after;
+            }
+
+            const qtyIncreased = Boolean(after && after.sumNum > beforeState.before.sumNum);
+            const itemAddedToCart = Boolean(
+              after &&
+                (after.listItemsCount > beforeState.before.listItemsCount ||
+                  (after.cartText !== beforeState.before.cartText &&
+                    after.cartText.length > beforeState.before.cartText.length &&
+                    /\d+/.test(after.cartText)))
+            );
+            if (!qtyIncreased && !itemAddedToCart) {
+              const detail = `Activating Add control did not update cart item or quantity (before=${beforeState.before.sumNum}, after=${after?.sumNum ?? beforeState.before.sumNum}).`;
+              builtInGaps.push(detail);
+              behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
+            } else {
+              behavioralCases.push({
+                requirementId: flow.requirementId,
+                id: 'browser_cart_add',
+                passed: true,
+                detail: `Verified Add control updated cart state (qtySum ${beforeState.before.sumNum} -> ${after?.sumNum ?? beforeState.before.sumNum}, cartItems ${beforeState.before.listItemsCount} -> ${after?.listItemsCount ?? beforeState.before.listItemsCount}).`
+              });
+            }
+          }
+        } else {
+          // General UI flow: distinguish interactive controls vs static content and require real DOM/state evidence.
+          const kws = (flow.keywords ?? []).map((k) => k.toLowerCase());
+          const generalRes = await client.send('Runtime.evaluate', {
+            expression: `(() => {
+              const isVisible = (el) => {
+                if (!el || !el.isConnected) return false;
+                if (el.hidden) return false;
+                const s = getComputedStyle(el);
+                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                return el.getClientRects().length > 0;
+              };
+              const normalize = (t) => String(t || '').replace(/\\s+/g, ' ').trim();
+              const kws = ${JSON.stringify(kws)};
+              const hay = (normalize(document.body?.innerText || '') + ' ' + Array.from(document.querySelectorAll('button,a,input,label,[aria-label]')).map((e) => (e.textContent || '') + ' ' + (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('placeholder') || '')).join(' ')).toLowerCase();
+              const matchedKws = kws.filter((k) => hay.includes(k));
+              const interactive = Array.from(document.querySelectorAll('button, [role="button"], input, select, a[href]')).filter(isVisible);
+              const matchingControl = interactive.find((el) => {
+                const lbl = normalize((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '')).toLowerCase();
+                return kws.some((k) => lbl.includes(k));
+              }) || null;
+              if (matchingControl) {
+                matchingControl.setAttribute('data-db-general-ctl', '1');
+                matchingControl.focus();
+              }
+              return {
+                matchedKws,
+                hasMatchingControl: Boolean(matchingControl),
+                controlTag: matchingControl ? matchingControl.tagName.toLowerCase() : null,
+                beforeBody: normalize(document.body?.innerText || ''),
+                beforeState: matchingControl ? String(matchingControl.getAttribute('aria-expanded') || matchingControl.getAttribute('aria-pressed') || matchingControl.checked || '') : ''
+              };
+            })()`,
+            returnByValue: true
+          });
+
+          const gState = generalRes?.result?.value as {
+            matchedKws: string[];
+            hasMatchingControl: boolean;
+            controlTag: string | null;
+            beforeBody: string;
+            beforeState: string;
+          };
+          if (kws.length > 0 && (!gState?.matchedKws || gState.matchedKws.length === 0)) {
             const detail = `Rendered UI lacks controls or visible content matching requested behavior (${kws.slice(0, 4).join(', ')}).`;
             builtInGaps.push(detail);
             behavioralCases.push({ requirementId: flow.requirementId, id: `ui_${flow.kind}_check`, passed: false, detail });
+          } else if (gState?.hasMatchingControl && gState.controlTag !== 'a' && gState.controlTag !== 'input') {
+            await dispatchKey('Enter');
+            await new Promise((r) => setTimeout(r, 80));
+            const afterRes = await client.send('Runtime.evaluate', {
+              expression: `(() => {
+                const ctl = document.querySelector('[data-db-general-ctl="1"]');
+                const normalize = (t) => String(t || '').replace(/\\s+/g, ' ').trim();
+                return {
+                  afterBody: normalize(document.body?.innerText || ''),
+                  afterState: ctl ? String(ctl.getAttribute('aria-expanded') || ctl.getAttribute('aria-pressed') || ctl.checked || '') : ''
+                };
+              })()`,
+              returnByValue: true
+            });
+            const aState = afterRes?.result?.value as { afterBody: string; afterState: string };
+            if (aState.afterBody === gState.beforeBody && aState.afterState === gState.beforeState) {
+              const detail = `Interactive UI control matching (${gState.matchedKws.slice(0, 3).join(', ')}) produced no observable DOM or state change when activated.`;
+              builtInGaps.push(detail);
+              behavioralCases.push({ requirementId: flow.requirementId, id: `ui_${flow.kind}_check`, passed: false, detail });
+            } else {
+              behavioralCases.push({
+                requirementId: flow.requirementId,
+                id: `ui_${flow.kind}_check`,
+                passed: true,
+                detail: `Verified interactive UI behavior for (${gState.matchedKws.join(', ')}) via DOM state transition.`
+              });
+            }
           } else {
             behavioralCases.push({
               requirementId: flow.requirementId,
               id: `ui_${flow.kind}_check`,
               passed: true,
-              detail: `Verified rendered UI controls for ${flow.kind} (${matchedKws.join(', ') || 'interactive controls'}).`
+              detail: `Verified rendered UI content for (${gState?.matchedKws?.join(', ') || 'presentational UI'}).`
             });
           }
         }

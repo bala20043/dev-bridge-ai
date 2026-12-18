@@ -631,8 +631,17 @@ function evaluateSingleRequirement(params: {
     };
   }
 
-  // Enforce execution mode fidelity for backend & browser requirements
-  if (req.category === 'backend') {
+  // Enforce execution mode fidelity for backend & browser requirements, honoring explicit client-only demo scope
+  const isExplicitClientOnlyReq =
+    /\b(?:client[- ]only|browser[- ]only|frontend[- ]only|ui[- ]only|static\s+(?:page|demo|site|html|app)|in[- ]memory(?:\s+only)?|local[- ]?storage(?:\s+only)?|no\s+(?:backend|server|database)|without\s+(?:a\s+)?(?:backend|server|database))\b/i.test(
+      req.sourceText
+    ) &&
+    !/\b(?:rest|api|endpoint|route|routes|sqlite|sql|database|db|server|backend|postgres|express|fastify|migration|server[- ]backed)\b/i.test(
+      req.sourceText
+    );
+  const effectiveCategory = isExplicitClientOnlyReq && req.category === 'backend' ? 'ui' : req.category;
+
+  if (effectiveCategory === 'backend') {
     const hasRealBackendProof = matchingEvidence.some(
       (ev) => ev.passed && ev.executionMode === 'http-integration'
     );
@@ -654,7 +663,7 @@ function evaluateSingleRequirement(params: {
     }
   }
 
-  if (req.category === 'ui') {
+  if (effectiveCategory === 'ui') {
     const needsRealBrowser =
       req.verificationMethod === 'browser_dom_and_a11y' ||
       /\b(?:responsive|keyboard|reduced[- ]motion|prefers-reduced-motion|accessibility|a11y|wcag|aria|animation|browser)\b/i.test(

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createStderrLogger } from '../common/logger.js';
 import { registerAuthorizedProject } from '../communication/project-service.js';
 import { DevBridgeDomainError } from '../communication/schemas.js';
@@ -1419,7 +1419,8 @@ export function runDeterministicWorkspaceVerification(
   ].join(' ');
   const requiresBackendVerification =
     taskMeta?.verificationMethod === 'http_api_and_db_restart' ||
-    /\b(?:rest|sqlite|database|api|server|orders?|stock|persist)\b/i.test(combinedTaskContext);
+    (taskMeta?.verificationMethod !== 'browser_dom_and_a11y' &&
+      /\b(?:rest|sqlite|database|api|server|orders?|stock|persist)\b/i.test(combinedTaskContext));
   if (requiresBackendVerification && requiredTargets.length === 0) {
     return {
       verified: false,
@@ -1528,6 +1529,237 @@ export function runDeterministicWorkspaceVerification(
         ? `Existing test run only skipped tests (${totalSkipped} skipped, 0 passed); skipped tests cannot satisfy verification.`
         : `Incomplete or failing test coverage (${executedTestFiles.length}/${testFiles.length} ran, ${totalPassed} passed, ${totalFailed} failed, ${totalSkipped} skipped).`)
   };
+}
+
+const CASE_INSENSITIVE_REQ_RE = /\b(?:ignor(?:e|ing)\s+case|case[- ]insensitive|regardless\s+of\s+case)\b/i;
+
+function extractRelativeImportTargets(rawCode: string): string[] {
+  const specs = new Set<string>();
+  const re = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)['"](\.[^'"]+)['"]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rawCode)) !== null) {
+    specs.add(m[1]);
+  }
+  return Array.from(specs);
+}
+
+function extractCandidateObjectKeys(rawCode: string): string[] {
+  const stripped = stripImportsAndComments(rawCode);
+  const keys = new Set<string>();
+  const propRe = /\b([A-Za-z_][A-Za-z0-9_]{1,24})\s*:/g;
+  let m: RegExpExecArray | null;
+  while ((m = propRe.exec(stripped)) !== null) {
+    const k = m[1];
+    if (k !== 'default' && k !== 'function' && k !== 'return' && k !== 'type') keys.add(k);
+  }
+  for (const fallback of ['name', 'title', 'label', 'text', 'heading', 'category', 'description']) {
+    keys.add(fallback);
+  }
+  return Array.from(keys).slice(0, 24);
+}
+
+async function runIsolatedCaseSensitivitySearchProbe(params: {
+  workspacePath: string;
+  candidateFiles: Array<{ relTestFile: string; rawTestFile: string; preferredFns: string[] }>;
+}): Promise<{ status: 'passed' | 'failed' | 'unavailable'; fnName?: string; reason?: string }> {
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = fs.realpathSync(params.workspacePath);
+  } catch {
+    return { status: 'unavailable', reason: 'Workspace root unavailable for isolated runtime search probe.' };
+  }
+
+  const probeScript = `
+    const spec = JSON.parse(process.env.DEVBRIDGE_SEARCH_PROBE_SPEC || '{}');
+    const mod = await import(spec.moduleUrl);
+    const callables = [];
+    const seen = new Set();
+    const pushFn = (name, fn) => {
+      if (typeof fn === 'function' && !seen.has(fn)) {
+        seen.add(fn);
+        callables.push({ name, fn });
+      }
+    };
+    const roots = [mod];
+    if (mod && typeof mod.default === 'object' && mod.default !== null) roots.push(mod.default);
+    for (const pref of (spec.preferredFns || [])) {
+      for (const r of roots) pushFn(pref, r?.[pref]);
+    }
+    for (const r of roots) {
+      for (const [k, v] of Object.entries(r || {})) {
+        if (/search|query|find|lookup|filter/i.test(k)) pushFn(k, v);
+      }
+    }
+    if (typeof mod?.default === 'function') pushFn('default', mod.default);
+    for (const r of roots) {
+      for (const [k, v] of Object.entries(r || {})) pushFn(k, v);
+    }
+
+    const numericKeys = new Set(['id', 'price', 'cost', 'stock', 'qty', 'quantity', 'count', 'index', 'rating', 'year']);
+    const stringKeys = (spec.candidateKeys || []).filter((k) => !numericKeys.has(k.toLowerCase()));
+    const makeObj = (idVal, textVal) => {
+      const o = { id: idVal, price: idVal * 10, stock: 5, inStock: true };
+      for (const k of stringKeys) o[k] = textVal;
+      if (!o.name) o.name = textVal;
+      if (!o.title) o.title = textVal;
+      return o;
+    };
+    const objAlpha = makeObj(1, 'DevAlphaProbe');
+    const objBeta = makeObj(2, 'DevBetaProbe');
+    const strAlpha = 'DevAlphaProbe';
+    const strBeta = 'DevBetaProbe';
+
+    const evalRes = (res) => {
+      const list = Array.isArray(res) ? res : Array.isArray(res?.items) ? res.items : Array.isArray(res?.results) ? res.results : null;
+      if (!list) return null;
+      const serialized = list.map((x) => (typeof x === 'string' ? x : JSON.stringify(x)));
+      return {
+        count: list.length,
+        hasAlpha: serialized.some((s) => s.includes('DevAlphaProbe')),
+        hasBeta: serialized.some((s) => s.includes('DevBetaProbe'))
+      };
+    };
+
+    const flipCase = (s) => s.split('').map((c, i) => (i % 2 === 0 ? c.toUpperCase() : c.toLowerCase())).join('');
+    const invokeSets = [
+      { dataset: [objAlpha, objBeta], call: (fn, q) => fn([objAlpha, objBeta], q) },
+      { dataset: [objAlpha, objBeta], call: (fn, q) => fn(q, [objAlpha, objBeta]) },
+      { dataset: [objAlpha, objBeta], call: (fn, q) => fn([objAlpha, objBeta], { query: q }) },
+      { dataset: [objAlpha, objBeta], call: (fn, q) => fn([objAlpha, objBeta], { q }) },
+      { dataset: [strAlpha, strBeta], call: (fn, q) => fn([strAlpha, strBeta], q) },
+      { dataset: [strAlpha, strBeta], call: (fn, q) => fn(q, [strAlpha, strBeta]) }
+    ];
+
+    let foundFailedCandidate = null;
+    for (const { name, fn } of callables) {
+      for (const inv of invokeSets) {
+        for (const baseQ of ['DevAlpha', 'DevAlphaProbe']) {
+          let baseOut = null;
+          let negOut = null;
+          try {
+            baseOut = evalRes(await Promise.resolve(inv.call(fn, baseQ)));
+            negOut = evalRes(await Promise.resolve(inv.call(fn, 'DevGammaProbe')));
+          } catch {
+            continue;
+          }
+          if (!baseOut || !negOut) continue;
+          if (baseOut.count < 1 || !baseOut.hasAlpha || baseOut.hasBeta || negOut.count !== 0) continue;
+
+          // Baseline search signature confirmed! Now probe lowercase, uppercase, and mixed case queries.
+          const variants = [baseQ.toLowerCase(), baseQ.toUpperCase(), flipCase(baseQ)];
+          let allVariantMatch = true;
+          for (const vq of variants) {
+            try {
+              const out = evalRes(await Promise.resolve(inv.call(fn, vq)));
+              if (!out || out.count !== baseOut.count || !out.hasAlpha || out.hasBeta) {
+                allVariantMatch = false;
+                break;
+              }
+            } catch {
+              allVariantMatch = false;
+              break;
+            }
+          }
+          if (allVariantMatch) {
+            console.log(JSON.stringify({ status: 'passed', fnName: name }));
+            process.exit(0);
+          }
+          foundFailedCandidate = {
+            status: 'failed',
+            fnName: name,
+            reason: 'Runtime search implementation ' + name + ' matched same-case query "' + baseQ + '" but failed case-varied probes.'
+          };
+          break;
+        }
+        if (foundFailedCandidate) break;
+      }
+      if (foundFailedCandidate) break;
+    }
+
+    if (foundFailedCandidate) {
+      console.log(JSON.stringify(foundFailedCandidate));
+    } else {
+      console.log(JSON.stringify({ status: 'unavailable', reason: 'No matching exported search callable responded to baseline synthetic probe.' }));
+    }
+  `;
+
+  const resolvedTargets = new Set<string>();
+  let lastUnavailable = 'No locally imported search module found in test file.';
+
+  for (const cand of params.candidateFiles) {
+    const testAbs = path.resolve(canonicalRoot, cand.relTestFile);
+    const imports = extractRelativeImportTargets(cand.rawTestFile);
+    const candidateKeys = extractCandidateObjectKeys(cand.rawTestFile);
+    for (const relSpec of imports) {
+      const targetAbs = path.resolve(path.dirname(testAbs), relSpec);
+      let realTarget: string;
+      try {
+        realTarget = fs.realpathSync(targetAbs);
+      } catch {
+        continue;
+      }
+      if (realTarget !== canonicalRoot && !realTarget.startsWith(canonicalRoot + path.sep)) continue;
+      if (!fs.statSync(realTarget).isFile() || resolvedTargets.has(realTarget)) continue;
+      resolvedTargets.add(realTarget);
+
+      const res = await new Promise<{ status: 'passed' | 'failed' | 'unavailable'; fnName?: string; reason?: string }>((resolve) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', probeScript], {
+          cwd: canonicalRoot,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            PATH: process.env.PATH ?? '',
+            ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+            DEVBRIDGE_SEARCH_PROBE_SPEC: JSON.stringify({
+              moduleUrl: pathToFileURL(realTarget).href,
+              preferredFns: cand.preferredFns,
+              candidateKeys
+            })
+          }
+        });
+        let stdout = '';
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            try { child.kill(); } catch { /* ignore */ }
+            resolve({ status: 'unavailable', reason: 'Runtime case-sensitivity search probe timed out.' });
+          }
+        }, 3000);
+        child.stdout?.on('data', (d) => { stdout += String(d); });
+        child.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve({ status: 'unavailable', reason: err.message });
+          }
+        });
+        child.on('close', () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
+          for (let i = lines.length - 1; i >= 0; i -= 1) {
+            try {
+              const parsed = JSON.parse(lines[i]) as { status?: string; fnName?: string; reason?: string };
+              if (parsed.status === 'passed' || parsed.status === 'failed' || parsed.status === 'unavailable') {
+                resolve({ status: parsed.status, fnName: parsed.fnName, reason: parsed.reason });
+                return;
+              }
+            } catch {
+              // skip non-JSON line
+            }
+          }
+          resolve({ status: 'unavailable', reason: 'Runtime search probe produced no parseable JSON output.' });
+        });
+      });
+
+      if (res.status === 'passed') return res;
+      if (res.status === 'failed') return res;
+      if (res.reason) lastUnavailable = res.reason;
+    }
+  }
+
+  return { status: 'unavailable', reason: lastUnavailable };
 }
 
 interface DomainCapabilityMatcher {
@@ -1753,7 +1985,9 @@ const CAPABILITY_MATCHERS: DomainCapabilityMatcher[] = [
       const callees = extractInvokedCallees(executedBlock);
       const invokedImpl = callees
         .map((fn) => extractFunctionDefinitionBody(sourceText, fn))
-        .some((body) => Boolean(body && /(?:\.filter\s*\(|includes\s*\(|indexOf\s*\(|match\s*\(|WHERE\s+)/i.test(body)));
+        .some((body) =>
+          Boolean(body && /(?:\.filter\s*\(|includes\s*\(|indexOf\s*\(|match\s*\(|RegExp|\.test\s*\(|WHERE\s+)/i.test(body))
+        );
       if (!invokedImpl && !/(?:\.filter\s*\(|includes\s*\()/i.test(sourceText)) {
         return { ok: false, reason: 'Search requirement lacks invoked filtering/query implementation.' };
       }
@@ -2057,13 +2291,17 @@ async function runRuntimeTaskVerification(params: {
   // Real headless browser verification for applicable UI requirements (using isolated local HTTP server & temp profile)
   const uiReqTexts = reqIds
     .map((rid) => params.briefSpec?.requirements.find((r) => r.id === rid))
-    .filter((r): r is NonNullable<typeof r> => Boolean(r && (r.category === 'ui' || verMethod === 'browser_dom_and_a11y')));
+    .filter((r): r is NonNullable<typeof r> =>
+      Boolean(r && (r.category === 'ui' || r.verificationMethod === 'browser_dom_and_a11y' || verMethod === 'browser_dom_and_a11y'))
+    );
   const taskNeedsRealBrowser =
     verMethod === 'browser_dom_and_a11y' ||
-    uiReqTexts.some((r) =>
-      /\b(?:responsive|keyboard|reduced[- ]motion|prefers-reduced-motion|accessibility|a11y|wcag|aria|animation|browser|wishlist|favorites?)\b/i.test(
-        r.sourceText
-      )
+    uiReqTexts.some(
+      (r) =>
+        r.verificationMethod === 'browser_dom_and_a11y' ||
+        /\b(?:responsive|keyboard|reduced[- ]motion|prefers-reduced-motion|accessibility|a11y|wcag|aria|animation|browser|wishlist|favorites?)\b/i.test(
+          r.sourceText
+        )
     );
 
   let browserVerifiedResult: BrowserVerificationResult | null = null;
@@ -2095,7 +2333,8 @@ async function runRuntimeTaskVerification(params: {
           requirementId: r.id,
           kind,
           keywords: extractDistinguishingTokens(txt),
-          requireRemove: /\b(?:remove|unsave|delete|clear)\b/i.test(txt)
+          requireRemove: /\b(?:remove|unsave|delete|clear)\b/i.test(txt),
+          caseInsensitive: CASE_INSENSITIVE_REQ_RE.test(txt)
         };
       });
       const srv = await startEphemeralWorkspaceStaticServer(params.workspacePath, htmlEntry);
@@ -2168,14 +2407,15 @@ async function runRuntimeTaskVerification(params: {
 
   const passingCases = collectedCases.filter((tc) => tc.status === 'PASS');
 
-  const verifyFeatureRequirements = (
-    reqText: string
-  ): {
+  const verifyFeatureRequirements = async (
+    reqText: string,
+    opts?: { browserVerifiedCaseInsensitiveSearch?: boolean }
+  ): Promise<{
     passed: boolean;
     matchedTestIds: string[];
     missingCapabilities: string[];
     diagnostics: string;
-  } => {
+  }> => {
     if (!allSuitesRanAndPassed) {
       return {
         passed: false,
@@ -2188,6 +2428,7 @@ async function runRuntimeTaskVerification(params: {
     const matchedCaps = CAPABILITY_MATCHERS.filter((cap) => cap.reqRe.test(reqText));
     const missingCapabilities: string[] = [];
     const matchedTestIds = new Set<string>();
+    const requiresCaseInsensitiveSearch = CASE_INSENSITIVE_REQ_RE.test(reqText);
 
     if (matchedCaps.length > 0) {
       const behaviorFailureDetails: string[] = [];
@@ -2210,8 +2451,51 @@ async function runRuntimeTaskVerification(params: {
           }
           return true;
         });
+
+        let caseInsensitiveVerified = true;
+        if (cap.name === 'search' && requiresCaseInsensitiveSearch && capPassingCases.length > 0) {
+          const byFile = new Map<string, { rawTestFile: string; preferredFns: Set<string> }>();
+          for (const tc of capPassingCases) {
+            if (tc.suite === 'real-browser' || tc.suite === 'http-integration') continue;
+            const rawTestFile = testTexts.get(tc.file) ?? '';
+            if (!rawTestFile) continue;
+            const entry = byFile.get(tc.file) ?? { rawTestFile, preferredFns: new Set<string>() };
+            const block = extractExecutedTestBlock(rawTestFile, tc.test);
+            for (const fn of extractInvokedCallees(block)) entry.preferredFns.add(fn);
+            byFile.set(tc.file, entry);
+          }
+
+          if (byFile.size > 0) {
+            const probeResult = await runIsolatedCaseSensitivitySearchProbe({
+              workspacePath: params.workspacePath,
+              candidateFiles: Array.from(byFile.entries()).map(([relTestFile, info]) => ({
+                relTestFile,
+                rawTestFile: info.rawTestFile,
+                preferredFns: Array.from(info.preferredFns)
+              }))
+            });
+            if (probeResult.status === 'failed') {
+              caseInsensitiveVerified = false;
+              behaviorFailureDetails.push(
+                probeResult.reason ?? 'Case-insensitive search requirement failed mixed-case runtime verification.'
+              );
+            } else if (probeResult.status === 'unavailable' && !opts?.browserVerifiedCaseInsensitiveSearch) {
+              caseInsensitiveVerified = false;
+              behaviorFailureDetails.push(
+                probeResult.reason ??
+                  'Case-insensitive search runtime probe could not verify exported search implementation; mixed-case evidence is missing.'
+              );
+            }
+          } else if (!opts?.browserVerifiedCaseInsensitiveSearch) {
+            caseInsensitiveVerified = false;
+            behaviorFailureDetails.push(
+              'Case-insensitive search lacks safe runtime or browser verification across mixed-case queries.'
+            );
+          }
+        }
+
         const implFound = cap.implRe.test(combinedSourceText);
-        if (capPassingCases.length === 0 || !implFound) {
+        if (capPassingCases.length === 0 || !implFound || !caseInsensitiveVerified) {
           missingCapabilities.push(cap.name);
         } else {
           for (const c of capPassingCases) {
@@ -2264,16 +2548,18 @@ async function runRuntimeTaskVerification(params: {
     };
   };
 
-  const requirementChecks: RequirementEvidenceRecord[] = reqIds.map((rid) => {
+  const requirementChecks: RequirementEvidenceRecord[] = [];
+  for (const rid of reqIds) {
     const reqObj = params.briefSpec?.requirements.find((r) => r.id === rid);
     const reqText = reqObj?.sourceText ?? String(params.task.title ?? '');
     const isPaymentReq =
       Boolean(reqObj?.isConstraint && /\b(?:card|cvv|cvc|payment|credential)\b/i.test(reqObj.sourceText)) ||
       verMethod === 'security_and_payment_safety';
     const isBackendReq = reqObj?.category === 'backend' || verMethod === 'http_api_and_db_restart';
-    const isUiReq = reqObj?.category === 'ui' || verMethod === 'browser_dom_and_a11y';
+    const isUiReq = reqObj?.category === 'ui' || reqObj?.verificationMethod === 'browser_dom_and_a11y' || verMethod === 'browser_dom_and_a11y';
     const needsBrowserForReq =
       verMethod === 'browser_dom_and_a11y' ||
+      reqObj?.verificationMethod === 'browser_dom_and_a11y' ||
       /\b(?:responsive|keyboard|reduced[- ]motion|prefers-reduced-motion|accessibility|a11y|wcag|aria|animation|browser)\b/i.test(
         reqText
       );
@@ -2310,7 +2596,13 @@ async function runRuntimeTaskVerification(params: {
           testFiles.length > 0
             ? reqBehaviorCases.every((bc) => bc.passed)
             : reqBehaviorCases.length > 0 && reqBehaviorCases.every((bc) => bc.passed);
-        const featCheck = testFiles.length > 0 ? verifyFeatureRequirements(reqText) : null;
+        const browserVerifiedCaseInsensitiveSearch =
+          CASE_INSENSITIVE_REQ_RE.test(reqText) &&
+          reqBehaviorCases.some((bc) => bc.id === 'browser_search_filter' && bc.passed);
+        const featCheck =
+          testFiles.length > 0
+            ? await verifyFeatureRequirements(reqText, { browserVerifiedCaseInsensitiveSearch })
+            : null;
         reqPassed =
           browserVerifiedResult.passed &&
           incompleteCoverageReasons.length === 0 &&
@@ -2343,7 +2635,10 @@ async function runRuntimeTaskVerification(params: {
       execMode = backendVerifiedResult ? 'http-integration' : 'node-test';
       if (backendVerifiedResult) {
         cmdUsed = backendVerifiedResult.command;
-        const featCheck = testFiles.length > 0 ? verifyFeatureRequirements(reqText) : { passed: true, matchedTestIds: ['http-integration'], missingCapabilities: [], diagnostics: '' };
+        const featCheck =
+          testFiles.length > 0
+            ? await verifyFeatureRequirements(reqText)
+            : { passed: true, matchedTestIds: ['http-integration'], missingCapabilities: [], diagnostics: '' };
         reqPassed = backendVerifiedResult.passed && allSuitesRanAndPassed && featCheck.passed;
         matchedTestIds = backendVerifiedResult.checks.filter((c) => c.passed).map((c) => `http-integration::${c.checkId}`);
         missingCapabilities = [...backendVerifiedResult.failedChecks, ...featCheck.missingCapabilities];
@@ -2362,7 +2657,7 @@ async function runRuntimeTaskVerification(params: {
       missingCapabilities = ['no-test-files'];
       diagnostics = 'No real workspace test files executed for this requirement.';
     } else {
-      const featCheck = verifyFeatureRequirements(reqText);
+      const featCheck = await verifyFeatureRequirements(reqText);
       reqPassed = featCheck.passed;
       matchedTestIds = featCheck.matchedTestIds;
       missingCapabilities = featCheck.missingCapabilities;
@@ -2374,7 +2669,7 @@ async function runRuntimeTaskVerification(params: {
         ? collectedCases.filter((tc) => matchedTestIds.includes(`${tc.file}::${tc.suite}::${tc.test}`))
         : collectedCases;
 
-    return {
+    requirementChecks.push({
       requirementId: rid,
       projectId: params.projectId,
       taskId: localTaskId,
@@ -2396,8 +2691,8 @@ async function runRuntimeTaskVerification(params: {
       checkedOutputs: outputsForReq.slice(0, 25),
       testCases: mappedCases,
       diagnostics
-    };
-  });
+    });
+  }
 
   const evidence: Record<string, unknown> = {
     projectId: params.projectId,
