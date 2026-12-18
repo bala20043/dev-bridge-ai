@@ -148,7 +148,10 @@ async function stopIsolatedServer(proc: ChildProcessWithoutNullStreams): Promise
  * Recursively scans client & server workspace source files for prohibited real payment card collection
  * or fake live-charge claims.
  */
-export function scanDemoPaymentSafety(workspaceDir: string): { passed: boolean; findings: string[] } {
+export function scanDemoPaymentSafety(
+  workspaceDir: string,
+  options: { requireDemoLabel?: boolean } = {}
+): { passed: boolean; findings: string[] } {
   const findings: string[] = [];
   if (!existsSync(workspaceDir)) {
     return { passed: false, findings: ['Workspace directory does not exist for payment safety scan.'] };
@@ -165,11 +168,18 @@ export function scanDemoPaymentSafety(workspaceDir: string): { passed: boolean; 
         if (stat.size > 512_000) continue;
         const content = readFileSync(full, 'utf8');
         const rel = relative(workspaceDir, full).replace(/\\/g, '/');
-        if (/\b(?:card[-_ ]?number|cc-number|cvv|cvc|creditCardNumber|enter real card)\b/i.test(content)) {
-          findings.push(`${rel}: requests or names real card/CVV credentials.`);
+        if (/\b(?:card[-_ ]?number|cc-number|cvv|cvc|creditCardNumber|enter real card|payment[-_ ]?credential)\b/i.test(content)) {
+          findings.push(`${rel}: requests or names real card/CVC/payment credentials.`);
         }
         if (/\b(?:stripe\.charges\.create|real charge processed|real email receipt dispatched)\b/i.test(content)) {
           findings.push(`${rel}: claims live external payment charge or real email dispatch.`);
+        }
+        if (
+          options.requireDemoLabel &&
+          (/\bcheckout\b/i.test(rel) || /\b(?:pay now|place order|payment form|simulated checkout)\b/i.test(content)) &&
+          !/\b(?:demo|simulated|simulation|local test|no real charge)\b/i.test(content)
+        ) {
+          findings.push(`${rel}: simulated checkout UI lacks clear demo/simulated mode labeling.`);
         }
       }
     }

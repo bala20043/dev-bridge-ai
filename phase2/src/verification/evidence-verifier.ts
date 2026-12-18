@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 import {
   ParsedRequirement,
   ProjectBriefSpec,
@@ -36,6 +36,8 @@ export interface RequirementEvidenceRecord {
   briefRevision: number;
   briefHash?: string;
   sourceFingerprint?: string;
+  taskSourceFingerprint?: string;
+  reportId?: string;
   executionMode:
     | 'real-browser'
     | 'http-integration'
@@ -101,45 +103,80 @@ export interface ProjectVerificationSummary {
   deliveryReportId?: string;
 }
 
+const GENERATED_DIR_NAMES = new Set(['.git', 'node_modules', 'dist', 'coverage', '.next', 'build']);
+const GENERATED_FILE_RE = /(?:\.sqlite(?:-(?:wal|shm))?|\.db(?:-journal)?|\.log|\.tsbuildinfo|^\.DS_Store)$/i;
+
+function streamFileIntoHash(filePath: string, hasher: ReturnType<typeof createHash>): void {
+  const fd = openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(65_536);
+    let bytesRead = 0;
+    while ((bytesRead = readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hasher.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
- * Computes a deterministic workspace fingerprint over source and test files (excluding .git, node_modules, dist).
+ * Computes a deterministic workspace fingerprint by streaming all relevant workspace source/test files
+ * in chunks (detecting same-size edits in >1 MiB files), excluding generated artifacts, and enforcing
+ * workspace containment & symlink rejection.
  */
-export function computeWorkspaceSourceFingerprint(workspaceDir: string): string {
+export function computeWorkspaceSourceFingerprint(
+  workspaceDir: string,
+  targetRelativeFiles?: readonly string[]
+): string {
   if (!workspaceDir || !existsSync(workspaceDir)) {
     return 'no-workspace';
   }
+  const canonicalRoot = realpathSync(workspaceDir);
+  const targetFilter =
+    Array.isArray(targetRelativeFiles) && targetRelativeFiles.length > 0
+      ? new Set(
+          targetRelativeFiles
+            .map((f) => String(f ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase())
+            .filter(Boolean)
+        )
+      : null;
+
   const hasher = createHash('sha256');
-  const fileEntries: string[] = [];
+  const fileEntries: Array<{ full: string; rel: string; size: number }> = [];
 
   const walk = (dir: string) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (
-        entry.name === '.git' ||
-        entry.name === 'node_modules' ||
-        entry.name === 'dist' ||
-        entry.name.startsWith('.devbridge-verify')
-      ) {
+      if (GENERATED_DIR_NAMES.has(entry.name) || entry.name.startsWith('.devbridge-verify')) {
         continue;
       }
       const full = join(dir, entry.name);
+      const lst = lstatSync(full);
+      if (lst.isSymbolicLink()) {
+        throw new Error(`SYMLINK_FORBIDDEN_IN_WORKSPACE: Symbolic link detected at "${full}".`);
+      }
+      const realFull = realpathSync(full);
+      const normRoot = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot;
+      const normFull = process.platform === 'win32' ? realFull.toLowerCase() : realFull;
+      if (normFull !== normRoot && !normFull.startsWith(`${normRoot}${process.platform === 'win32' ? '\\' : '/'}`)) {
+        throw new Error(`WORKSPACE_ESCAPE_DETECTED: "${full}" resolves outside "${workspaceDir}".`);
+      }
       if (entry.isDirectory()) {
         walk(full);
       } else {
-        fileEntries.push(full);
+        if (GENERATED_FILE_RE.test(entry.name)) continue;
+        const rel = relative(canonicalRoot, full).replace(/\\/g, '/');
+        if (targetFilter && !targetFilter.has(rel.toLowerCase())) continue;
+        fileEntries.push({ full, rel, size: lst.size });
       }
     }
   };
 
-  walk(workspaceDir);
-  fileEntries.sort();
+  walk(canonicalRoot);
+  fileEntries.sort((a, b) => a.rel.localeCompare(b.rel));
 
   for (const file of fileEntries) {
-    const rel = relative(workspaceDir, file).replace(/\\/g, '/');
-    const st = statSync(file);
-    hasher.update(`${rel}:${st.size}:`);
-    if (st.size <= 1_048_576) {
-      hasher.update(readFileSync(file));
-    }
+    hasher.update(`${file.rel}:${file.size}:`);
+    streamFileIntoHash(file.full, hasher);
     hasher.update('\n');
   }
   return hasher.digest('hex');
@@ -176,6 +213,7 @@ function evaluateSingleRequirement(params: {
   req: ParsedRequirement;
   brief: ProjectBriefSpec;
   currentFingerprint: string;
+  workspaceDir?: string;
   tasks: readonly Record<string, unknown>[];
   reportsByTask: ReadonlyMap<string, Record<string, unknown>[]>;
   acceptedReviewByReport: ReadonlyMap<string, Record<string, unknown>>;
@@ -186,6 +224,7 @@ function evaluateSingleRequirement(params: {
     req,
     brief,
     currentFingerprint,
+    workspaceDir,
     tasks,
     reportsByTask,
     acceptedReviewByReport,
@@ -214,7 +253,6 @@ function evaluateSingleRequirement(params: {
     };
   }
 
-  // Check if any linked task is FAILED or BLOCKED or unfinished
   const failedTask = matchingTasks.find((t) => String(t.status ?? '') === 'FAILED');
   if (failedTask) {
     return {
@@ -249,10 +287,9 @@ function evaluateSingleRequirement(params: {
     };
   }
 
-  // Constraint check: never ask for real card credentials
   if (
     req.isConstraint &&
-    /\b(?:card credentials|credit card|cvv|real payment)\b/i.test(req.sourceText) &&
+    /\b(?:card|cvv|cvc|payment)\b/i.test(req.sourceText) &&
     paymentSafetyFindings.length > 0
   ) {
     return {
@@ -265,30 +302,100 @@ function evaluateSingleRequirement(params: {
       verificationMethod: req.verificationMethod,
       status: 'FAILED',
       reason: `Constraint violated: ${paymentSafetyFindings[0]}`,
-      nextAction: 'Remove real card/CVV collection and label checkout clearly as a local simulated demo.',
+      nextAction: 'Remove real card/CVC collection and label checkout clearly as a local simulated demo.',
       evidenceRefs: []
     };
   }
 
-  // Inspect fresh evidence bound to current revision & workspace fingerprint
+  // Bind every mapped task strictly to its LATEST attempt, latest report, and scoped source digest
+  const latestReportByTaskId = new Map<string, Record<string, unknown>>();
+  const latestAttemptByTaskId = new Map<string, number>();
+  const scopedFpByTaskId = new Map<string, string>();
+  const matchingTaskIds = new Set<string>();
+
+  for (const t of matchingTasks) {
+    const tid = String(t.id ?? t.task_id ?? '');
+    if (!tid) continue;
+    matchingTaskIds.add(tid);
+    const reps = reportsByTask.get(tid) ?? [];
+    let latestAttempt = Number(t.attempt_number ?? 0);
+    for (const r of reps) {
+      latestAttempt = Math.max(latestAttempt, Number(r.attempt_number ?? 0));
+    }
+    latestAttemptByTaskId.set(tid, latestAttempt);
+
+    const latestRep =
+      reps
+        .filter((r) => Number(r.attempt_number ?? 0) === latestAttempt)
+        .slice(-1)[0] ?? reps[0];
+
+    if (latestRep) {
+      latestReportByTaskId.set(tid, latestRep);
+      if (
+        Number(latestRep.failed_tests ?? 0) > 0 ||
+        ['FAILED', 'BLOCKED'].includes(String(latestRep.completion_status ?? ''))
+      ) {
+        return {
+          id: req.id,
+          title: req.title,
+          section: req.section,
+          mandatory: req.mandatory,
+          optional: req.optional,
+          category: req.category,
+          verificationMethod: req.verificationMethod,
+          status: 'FAILED',
+          reason: `Latest report for task ${String(t.task_key ?? tid)} (attempt ${latestAttempt}) failed tests (${latestRep.failed_tests ?? 0} failed).`,
+          nextAction: `Fix failing checks in attempt ${latestAttempt} and submit a new passing report.`,
+          evidenceRefs: [tid]
+        };
+      }
+    }
+
+    if (workspaceDir && Array.isArray(t.target_files) && t.target_files.length > 0) {
+      try {
+        scopedFpByTaskId.set(
+          tid,
+          computeWorkspaceSourceFingerprint(workspaceDir, (t.target_files as unknown[]).map(String))
+        );
+      } catch {
+        // leave unset so full workspace fingerprint comparison applies
+      }
+    }
+  }
+
+  const hasConcreteProof = (ev: RequirementEvidenceRecord): boolean =>
+    (Array.isArray(ev.testCases) && ev.testCases.length > 0) ||
+    (Array.isArray(ev.checkedOutputs) && ev.checkedOutputs.length > 0) ||
+    (Boolean(ev.command) && typeof ev.exitCode === 'number');
+
+  // Inspect fresh evidence bound strictly to mapped task, latest attempt, brief hash/revision, and workspace digest
   const matchingEvidence = evidenceList.filter((ev) => {
     if (ev.requirementId !== req.id) return false;
+    if (!matchingTaskIds.has(ev.taskId)) return false;
+    const expectedAttempt = latestAttemptByTaskId.get(ev.taskId);
+    if (expectedAttempt && ev.attemptNumber !== expectedAttempt) return false;
     if (ev.briefRevision !== brief.revision) return false;
     if (ev.briefHash && ev.briefHash !== brief.hash) return false;
-    if (
-      ev.sourceFingerprint &&
-      currentFingerprint !== 'no-workspace' &&
-      ev.sourceFingerprint !== currentFingerprint
-    ) {
-      return false;
+    if (currentFingerprint !== 'no-workspace' && ev.sourceFingerprint) {
+      const scopedFp = scopedFpByTaskId.get(ev.taskId);
+      const matchesFull = ev.sourceFingerprint === currentFingerprint;
+      const matchesScoped = Boolean(scopedFp && ev.taskSourceFingerprint && ev.taskSourceFingerprint === scopedFp);
+      if (!matchesFull && !matchesScoped) {
+        return false;
+      }
     }
+    const latestRep = latestReportByTaskId.get(ev.taskId);
+    if (!latestRep && !ev.passed) return false;
+    const repEv = (latestRep?.evidence as Record<string, unknown> | undefined) ?? {};
+    const repHasTestCases = Array.isArray(repEv.testCases) && repEv.testCases.length > 0;
+    if (!hasConcreteProof(ev) && !repHasTestCases) return false;
     return true;
   });
 
   if (matchingEvidence.length === 0) {
     const completedLinked = matchingTasks.some((t) => String(t.status ?? '') === 'COMPLETED');
     const anyTaskReports = matchingTasks.some(
-      (t) => (reportsByTask.get(String(t.task_id ?? t.id ?? ''))?.length ?? 0) > 0
+      (t) => (reportsByTask.get(String(t.id ?? t.task_id ?? ''))?.length ?? 0) > 0
     );
     return {
       id: req.id,
@@ -300,7 +407,7 @@ function evaluateSingleRequirement(params: {
       verificationMethod: req.verificationMethod,
       status: completedLinked || anyTaskReports ? 'UNVERIFIED' : 'MISSING',
       reason: completedLinked
-        ? 'Task closed without current requirement-bound verification evidence matching the workspace files and brief revision.'
+        ? 'Task closed without current requirement-bound verification evidence matching the latest attempt, mapped task, brief revision, and workspace files.'
         : 'Task has not produced current verification evidence yet.',
       nextAction: `Run ${req.verificationMethod} checks for ${req.id} against the current workspace.`,
       evidenceRefs: []
@@ -385,12 +492,14 @@ function evaluateSingleRequirement(params: {
     }
   }
 
-  // Ensure every linked task needing review has an ACCEPTED review
+  // Ensure every linked task needing review has an ACCEPTED review specifically on its LATEST report
   const missingReviewTask = matchingTasks.find((t) => {
     if (t.requires_review === false) return false;
-    const tid = String(t.task_id ?? t.id ?? '');
-    const reps = reportsByTask.get(tid) ?? [];
-    return !reps.some((r) => acceptedReviewByReport.has(String(r.report_id ?? r.id ?? '')));
+    const tid = String(t.id ?? t.task_id ?? '');
+    const latestRep = latestReportByTaskId.get(tid);
+    if (!latestRep) return true;
+    const latestRepId = String(latestRep.id ?? latestRep.report_id ?? '');
+    return !acceptedReviewByReport.has(latestRepId);
   });
   if (missingReviewTask) {
     return {
@@ -402,7 +511,7 @@ function evaluateSingleRequirement(params: {
       category: req.category,
       verificationMethod: req.verificationMethod,
       status: 'UNVERIFIED',
-      reason: `Task ${String(missingReviewTask.task_id ?? missingReviewTask.task_key)} still lacks an ACCEPTED independent review.`,
+      reason: `Task ${String(missingReviewTask.task_key ?? missingReviewTask.task_id ?? missingReviewTask.id)} lacks an ACCEPTED review on its latest attempt report.`,
       nextAction: 'Submit or update independent Codex review after requirement checks pass.',
       evidenceRefs: matchingEvidence.map((e) => e.taskId)
     };
@@ -434,7 +543,7 @@ function evaluateSingleRequirement(params: {
     category: req.category,
     verificationMethod: req.verificationMethod,
     status: 'VERIFIED',
-    reason: `Verified via ${matchingEvidence.map((e) => e.executionMode).join(', ')}.`,
+    reason: `Verified via ${Array.from(new Set(matchingEvidence.map((e) => e.executionMode))).join(', ')}.`,
     nextAction: 'None.',
     evidenceRefs: Array.from(new Set(matchingEvidence.map((e) => e.taskId)))
   };
@@ -470,13 +579,15 @@ export function evaluateProjectVerification(params: {
       for (const item of rawEvidence.requirementChecks as any[]) {
         evidenceList.push({
           requirementId: String(item.requirementId ?? ''),
-          taskId,
-          attemptNumber: Number(rep.attempt_number ?? 1),
+          taskId: String(item.taskId ?? taskId),
+          attemptNumber: Number(item.attemptNumber ?? rep.attempt_number ?? 1),
           briefRevision: Number(item.briefRevision ?? rawEvidence.briefRevision ?? params.brief.revision),
           briefHash: item.briefHash ? String(item.briefHash) : (rawEvidence.briefHash ? String(rawEvidence.briefHash) : undefined),
           sourceFingerprint: item.sourceFingerprint
             ? String(item.sourceFingerprint)
             : (rep.source_fingerprint ? String(rep.source_fingerprint) : undefined),
+          taskSourceFingerprint: item.taskSourceFingerprint ? String(item.taskSourceFingerprint) : undefined,
+          reportId: String(rep.id ?? rep.report_id ?? ''),
           executionMode: (item.executionMode || rawEvidence.executionMode || 'unknown') as RequirementEvidenceRecord['executionMode'],
           command: item.command ? String(item.command) : undefined,
           exitCode: typeof item.exitCode === 'number' ? item.exitCode : undefined,
@@ -493,10 +604,11 @@ export function evaluateProjectVerification(params: {
       const testCases =
         rawEvidence && Array.isArray(rawEvidence.testCases) ? (rawEvidence.testCases as TestCaseIdentity[]) : [];
       derivedRuns.push({
-        runId: String(rep.verification_run_id ?? rep.report_id ?? `${taskId}#${rep.attempt_number ?? 1}`),
+        runId: String(rep.verification_run_id ?? rep.report_key ?? rep.report_id ?? rep.id ?? `${taskId}#${rep.attempt_number ?? 1}`),
         taskId,
         attemptNumber: Number(rep.attempt_number ?? 1),
         sourceFingerprint: rep.source_fingerprint ? String(rep.source_fingerprint) : undefined,
+        submittedAtMs: rep.submitted_at ? Date.parse(String(rep.submitted_at)) : 0,
         passedCount: Number(rep.passed_tests ?? 0),
         failedCount: Number(rep.failed_tests ?? 0),
         skippedCount: 0,
@@ -514,8 +626,8 @@ export function evaluateProjectVerification(params: {
 
   const paymentSafetyFindings =
     params.workspaceDir &&
-    params.brief.constraints.some((c) => /\b(?:card|cvv|payment)\b/i.test(c))
-      ? scanDemoPaymentSafety(params.workspaceDir).findings
+    params.brief.constraints.some((c) => /\b(?:card|cvv|cvc|payment)\b/i.test(c))
+      ? scanDemoPaymentSafety(params.workspaceDir, { requireDemoLabel: true }).findings
       : [];
 
   const requirements: RequirementEvaluation[] = params.brief.requirements.map((req) =>
@@ -523,6 +635,7 @@ export function evaluateProjectVerification(params: {
       req,
       brief: params.brief,
       currentFingerprint,
+      workspaceDir: params.workspaceDir,
       tasks: params.tasks,
       reportsByTask,
       acceptedReviewByReport,

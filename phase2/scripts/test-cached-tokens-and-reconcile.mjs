@@ -635,6 +635,15 @@ console.log(JSON.stringify({
       allowedOrigins: [EXT_ORIGIN],
       workspaceGuard: { allowedRoots: [allowedRoot] },
       fetchFn: backendFetch,
+      env: { ...process.env, DEVBRIDGE_STORE_DIR: path.join(tempRoot, 'sched-fail-store') },
+      verifyProviderOverride: async (provider) => ({
+        ok: true,
+        provider,
+        connected: true,
+        status: 'Connected',
+        version: `${provider} test-only 0.2.2`,
+        error: ''
+      }),
       autoOrchestrateDelayMs: 25,
       engineAdapters: {
         async runPlanner() { throw new Error('unused'); },

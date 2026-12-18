@@ -253,7 +253,7 @@ function buildNovaXSyntheticBrief() {
   assert.ok(input.rawFeatures.length > 1000, 'Synthetic 12-module brief should exceed legacy 500-char summary');
 
   const tsBrief = parseProjectBrief(input);
-  const extBrief = extParser.parseProjectBrief(input);
+  const extBrief = await extParser.parseProjectBrief(input);
 
   assert.equal(tsBrief.requirements.length, 15, 'Should parse all 12 modules + 1 optional + 2 constraints cleanly');
   assert.equal(extBrief.requirements.length, tsBrief.requirements.length, 'Extension and Phase 2 parsers must agree on requirement counts');
@@ -471,6 +471,8 @@ function buildNovaXSyntheticBrief() {
     elapsed_seconds: 0
   });
   brokenDb.state.planning_requests = [];
+  const brokenUiReqs = brief.requirements.filter((r) => r.mandatory && r.category !== 'backend').map((r) => r.id);
+  const brokenBackendReqs = brief.requirements.filter((r) => r.mandatory && r.category === 'backend').map((r) => r.id);
   brokenDb.state.tasks = [
     {
       id: 'task-1',
@@ -479,7 +481,7 @@ function buildNovaXSyntheticBrief() {
       owner_id: 'user-1',
       title: 'Storefront UI',
       instructions: 'Build storefront',
-      requirement_ids: ['REQ-001', 'REQ-003', 'REQ-004'],
+      requirement_ids: brokenUiReqs.slice(0, 3),
       verification_method: 'browser_dom_and_a11y',
       acceptance_criteria: ['Homepage renders catalog grid'],
       status: 'COMPLETED',
@@ -493,7 +495,7 @@ function buildNovaXSyntheticBrief() {
       owner_id: 'user-1',
       title: 'Client adapter claims API',
       instructions: 'Claim backend',
-      requirement_ids: ['REQ-010', 'REQ-006'], // REST + Orders mapped
+      requirement_ids: brokenBackendReqs.slice(0, 2), // REST + Orders mapped
       verification_method: 'http_api_and_db_restart',
       acceptance_criteria: ['Order API returns 200 and saves SQLite'],
       status: 'COMPLETED',
@@ -516,11 +518,19 @@ function buildNovaXSyntheticBrief() {
         briefRevision: 1,
         briefHash: brief.hash,
         testCases: shared7Cases.slice(0, 5),
-        requirementChecks: [
-          { requirementId: 'REQ-001', briefRevision: 1, briefHash: brief.hash, sourceFingerprint: brokenFp, executionMode: 'node-test', passed: true },
-          { requirementId: 'REQ-003', briefRevision: 1, briefHash: brief.hash, sourceFingerprint: brokenFp, executionMode: 'node-test', passed: true },
-          { requirementId: 'REQ-004', briefRevision: 1, briefHash: brief.hash, sourceFingerprint: brokenFp, executionMode: 'node-test', passed: true }
-        ]
+        requirementChecks: brokenUiReqs.slice(0, 3).map((rid) => ({
+          requirementId: rid,
+          taskId: 'task-1',
+          attemptNumber: 1,
+          briefRevision: 1,
+          briefHash: brief.hash,
+          sourceFingerprint: brokenFp,
+          executionMode: 'node-test',
+          command: 'node --test storefront.test.mjs',
+          exitCode: 0,
+          passed: true,
+          timestamp: new Date().toISOString()
+        }))
       }
     },
     {
@@ -536,11 +546,19 @@ function buildNovaXSyntheticBrief() {
         briefRevision: 1,
         briefHash: brief.hash,
         testCases: shared7Cases,
-        requirementChecks: [
-          // Mock only (not real http-integration!) and missing other mandatory reqs REQ-002, REQ-005..
-          { requirementId: 'REQ-006', briefRevision: 1, briefHash: brief.hash, sourceFingerprint: brokenFp, executionMode: 'mock', passed: true },
-          { requirementId: 'REQ-010', briefRevision: 1, briefHash: brief.hash, sourceFingerprint: brokenFp, executionMode: 'mock', passed: true }
-        ]
+        requirementChecks: brokenBackendReqs.slice(0, 2).map((rid) => ({
+          requirementId: rid,
+          taskId: 'task-2',
+          attemptNumber: 1,
+          briefRevision: 1,
+          briefHash: brief.hash,
+          sourceFingerprint: brokenFp,
+          executionMode: 'mock',
+          command: 'node --test mock.test.mjs',
+          exitCode: 0,
+          passed: true,
+          timestamp: new Date().toISOString()
+        }))
       }
     }
   ];
@@ -736,7 +754,9 @@ function buildNovaXSyntheticBrief() {
     status: 'PASS',
     executionMode: i < 5 ? 'http-integration' : realBrowserRes.passed ? 'real-browser' : 'node-test'
   }));
-  const reqChecks = brief.mandatoryIds.map((rid) => {
+  const gt1ReqIds = brief.requirements.filter((r) => r.mandatory && r.category !== 'backend').map((r) => r.id);
+  const gt2ReqIds = brief.requirements.filter((r) => r.mandatory && r.category === 'backend').map((r) => r.id);
+  const buildCheck = (rid, taskId) => {
     const reqObj = brief.requirements.find((r) => r.id === rid);
     const mode =
       reqObj.category === 'backend'
@@ -746,6 +766,8 @@ function buildNovaXSyntheticBrief() {
           : 'node-test';
     return {
       requirementId: rid,
+      taskId,
+      attemptNumber: 1,
       briefRevision: 1,
       briefHash: brief.hash,
       sourceFingerprint: goodFp,
@@ -755,7 +777,9 @@ function buildNovaXSyntheticBrief() {
       passed: true,
       timestamp: new Date().toISOString()
     };
-  });
+  };
+  const gt1Checks = gt1ReqIds.map((rid) => buildCheck(rid, 'gt-1'));
+  const gt2Checks = gt2ReqIds.map((rid) => buildCheck(rid, 'gt-2'));
 
   const goodDb = createStatefulSupabaseMock({
     id: 'proj-novax-good',
@@ -778,7 +802,7 @@ function buildNovaXSyntheticBrief() {
       owner_id: 'user-1',
       title: 'Frontend + UI + Accessibility',
       instructions: 'Implement accessible UI',
-      requirement_ids: brief.requirements.filter((r) => r.mandatory && r.category !== 'backend').map((r) => r.id),
+      requirement_ids: gt1ReqIds,
       verification_method: 'browser_dom_and_a11y',
       acceptance_criteria: ['UI renders 52 items cleanly across mobile & reduced motion'],
       status: 'COMPLETED',
@@ -792,7 +816,7 @@ function buildNovaXSyntheticBrief() {
       owner_id: 'user-1',
       title: 'SQLite REST Backend & Checkout',
       instructions: 'Implement REST API and SQLite persistence',
-      requirement_ids: brief.requirements.filter((r) => r.mandatory && r.category === 'backend').map((r) => r.id),
+      requirement_ids: gt2ReqIds,
       verification_method: 'http_api_and_db_restart',
       acceptance_criteria: ['POST /api/orders decrements SQLite stock atomically across restart'],
       status: 'COMPLETED',
@@ -812,7 +836,7 @@ function buildNovaXSyntheticBrief() {
       modified_files: ['index.html'],
       commands_executed: ['headless browser responsive & reduced-motion check'],
       source_fingerprint: goodFp,
-      evidence: { briefRevision: 1, briefHash: brief.hash, testCases: uniqueGoodCases.slice(5), requirementChecks: reqChecks }
+      evidence: { briefRevision: 1, briefHash: brief.hash, testCases: uniqueGoodCases.slice(5), requirementChecks: gt1Checks }
     },
     {
       id: 'grep-2',
@@ -825,7 +849,7 @@ function buildNovaXSyntheticBrief() {
       modified_files: ['server.mjs'],
       commands_executed: ['verifyRealBackendService (restart + concurrency + RBAC)'],
       source_fingerprint: goodFp,
-      evidence: { briefRevision: 1, briefHash: brief.hash, testCases: uniqueGoodCases.slice(0, 5), requirementChecks: reqChecks }
+      evidence: { briefRevision: 1, briefHash: brief.hash, testCases: uniqueGoodCases.slice(0, 5), requirementChecks: gt2Checks }
     }
   ];
   goodDb.state.reviews = [
@@ -911,10 +935,11 @@ function buildNovaXSyntheticBrief() {
           }
         ]
       }),
-      runWorker: async () => {
+      runWorker: async ({ task, attemptNumber }) => {
         fs.writeFileSync(path.join(calcWs, 'index.html'), '<!doctype html><html><body>Calculator</body></html>', 'utf8');
         fs.writeFileSync(path.join(calcWs, 'calc.test.mjs'), '// unit test', 'utf8');
         const fp = computeWorkspaceSourceFingerprint(calcWs);
+        const tid = String(task.id ?? task.task_id ?? 'CALC-1');
         return {
           reportKey: 'rep-calc-1',
           implementationSummary: 'Built offline calculator',
@@ -936,10 +961,14 @@ function buildNovaXSyntheticBrief() {
             ],
             requirementChecks: calcBrief.mandatoryIds.map((rid) => ({
               requirementId: rid,
+              taskId: tid,
+              attemptNumber: Number(attemptNumber ?? 1),
               briefRevision: 1,
               briefHash: calcBrief.hash,
               sourceFingerprint: fp,
               executionMode: 'node-test',
+              command: 'node --test calc.test.mjs',
+              exitCode: 0,
               passed: true
             }))
           }

@@ -85,14 +85,29 @@
   }
 
   function computeEffectiveElapsedSeconds(p) {
-    const base = Number(p.elapsed_seconds || 0);
+    const base = Math.max(0, Math.floor(Number(p.elapsed_seconds || 0)));
     if (String(p.status || '').toUpperCase() === 'RUNNING' && p.last_started_at) {
       const startedMs = Date.parse(p.last_started_at);
       if (Number.isFinite(startedMs)) {
-        return base + Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
+        let effectiveEndMs = Date.now();
+        if (p.heartbeat_expires_at) {
+          const hbMs = Date.parse(p.heartbeat_expires_at);
+          if (Number.isFinite(hbMs)) {
+            effectiveEndMs = Math.min(effectiveEndMs, hbMs);
+          }
+        }
+        return base + Math.max(0, Math.floor((effectiveEndMs - startedMs) / 1000));
       }
     }
     return base;
+  }
+
+  function isHeartbeatExpiredProject(p) {
+    if (String(p.status || '').toUpperCase() !== 'RUNNING' || !p.heartbeat_expires_at) {
+      return false;
+    }
+    const hbMs = Date.parse(p.heartbeat_expires_at);
+    return Number.isFinite(hbMs) && hbMs <= Date.now();
   }
 
   async function supabaseRequest(path, accessToken, options) {
@@ -358,7 +373,7 @@
           dbBriefSpec && Array.isArray(dbBriefSpec.requirements)
             ? dbBriefSpec
             : DevBridge.BriefParser
-              ? DevBridge.BriefParser.parseProjectBrief({
+              ? (DevBridge.BriefParser.parseProjectBriefSync || DevBridge.BriefParser.parseProjectBrief)({
                   name: p.name,
                   description: p.description || '',
                   featuresList: reqList,
@@ -408,7 +423,13 @@
               ? 'PARTIAL'
               : 'UNVERIFIED');
         const effectiveSeconds = computeEffectiveElapsedSeconds(p);
+        const heartbeatExpired = isHeartbeatExpiredProject(p);
         const targetMins = Number(p.target_duration_minutes || 0);
+        const serverExpiredStatus =
+          String(p.status || '').toUpperCase() === 'RUNNING' &&
+          (heartbeatExpired || (targetMins > 0 && effectiveSeconds >= targetMins * 60))
+            ? 'PAUSED'
+            : p.status;
         const pEvents = rawEvents.filter((ev) => ev.project_id === p.id);
         const latestErrEv = pEvents.find((ev) =>
           /EXECUTION_BLOCKED|WORKER_FAILED|BUDGET_AUTO_PAUSE/i.test(String(ev.event_type || ''))
@@ -502,6 +523,7 @@
             (derivedBrief && derivedBrief.instructions) ||
             '',
           briefSpec: dbBriefSpec || derivedBrief,
+          briefVersion: dbBriefSpec ? Number(dbBriefSpec.version || 1) : 1,
           briefRevision: Number(p.brief_revision || 1),
           briefHash: p.brief_hash || (derivedBrief && derivedBrief.hash) || null,
           verificationSummary: dbVerSummary,
@@ -511,8 +533,12 @@
           optionalTotal,
           optionalVerified,
           releaseStatus,
-          status: mapDbProjectStatusToUi(p.status),
-          dbStatus: p.status,
+          status: mapDbProjectStatusToUi(serverExpiredStatus),
+          dbStatus: serverExpiredStatus,
+          rawDbStatus: p.status,
+          heartbeatExpired,
+          heartbeatExpiresAt: p.heartbeat_expires_at || null,
+          lastHeartbeatAt: p.last_heartbeat_at || null,
           version: Number(p.version || 1),
           progress,
           completedTasks: completed,
@@ -672,7 +698,7 @@
           const targetMinutesForBrief = parseTargetDurationMinutes(durationLabel);
           const briefSpec =
             DevBridge.BriefParser && typeof DevBridge.BriefParser.parseProjectBrief === 'function'
-              ? DevBridge.BriefParser.parseProjectBrief({
+              ? await DevBridge.BriefParser.parseProjectBrief({
                   name: details.name.trim(),
                   description: details.description.trim(),
                   rawFeatures: String(details.features || '').trim(),
@@ -786,33 +812,31 @@
               : {})
           };
           if (Object.keys(fullMetaPatch).length > 0) {
-            let patchRes = await supabaseRequest(
+            const patchRes = await supabaseRequest(
               `/rest/v1/projects?id=eq.${encodeURIComponent(createdRow.id)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
               session.accessToken,
               {
                 method: 'PATCH',
+                prefer: 'return=representation',
                 timeoutMs,
                 body: fullMetaPatch
               }
             );
-            // Graceful fallback when Phase 5 SQL migration columns are not yet applied in hosted DB
+            // Do NOT silently downgrade to legacy creation when Phase 5 SQL migration is absent
             if (
               !patchRes.ok &&
               patchRes.status === 400 &&
-              targetMinutes > 0 &&
               /column|PGRST204|42703/i.test(String((patchRes.data && patchRes.data.message) || ''))
             ) {
-              patchRes = await supabaseRequest(
-                `/rest/v1/projects?id=eq.${encodeURIComponent(createdRow.id)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
-                session.accessToken,
-                {
-                  method: 'PATCH',
-                  timeoutMs,
-                  body: { target_duration_minutes: targetMinutes }
-                }
-              );
+              return {
+                ok: false,
+                reason: 'PHASE5_MIGRATION_REQUIRED',
+                canRetry: false,
+                projectCreated: false,
+                message: 'Server database is missing Phase 5 brief verification columns. Apply migration 20261218140000_phase5_brief_verification_and_completion_gate.sql.'
+              };
             }
-            if (!patchRes.ok && (patchRes.networkError || patchRes.status >= 500)) {
+            if (!patchRes.ok && (patchRes.networkError || patchRes.status >= 500 || patchRes.status === 400)) {
               return {
                 ok: false,
                 reason: patchRes.timedOut ? 'REQUEST_TIMEOUT' : patchRes.networkError ? 'NETWORK_ERROR' : 'SERVER_ERROR',
@@ -821,6 +845,10 @@
                 projectId: createdRow.id,
                 message: 'Project saved, but updating target duration/brief metadata failed. Click Retry Creating Project to finish without duplicating.'
               };
+            }
+            if (Array.isArray(patchRes.data) && patchRes.data[0]) {
+              createdRow = patchRes.data[0];
+              details._recoveredProjectRow = createdRow;
             }
           }
 
@@ -1310,9 +1338,17 @@
                 .split(/\n+/)
                 .map((item) => item.trim())
                 .filter(Boolean);
+        const existingPrj = (DevBridge.State.get().projects || []).find((p) => p.id === projectId);
+        const isLegacyV1Project = Boolean(
+          existingPrj &&
+          Number(existingPrj.briefVersion || (existingPrj.briefHash ? 2 : 1)) < 2
+        );
+        const currentRev = existingPrj ? Math.max(1, Number(existingPrj.briefRevision || 1)) : 1;
         const editBrief =
-          DevBridge.BriefParser && typeof DevBridge.BriefParser.parseProjectBrief === 'function'
-            ? DevBridge.BriefParser.parseProjectBrief({
+          !isLegacyV1Project &&
+          DevBridge.BriefParser &&
+          typeof DevBridge.BriefParser.parseProjectBrief === 'function'
+            ? await DevBridge.BriefParser.parseProjectBrief({
                 name: details.name.trim(),
                 description: details.description.trim(),
                 rawFeatures: String(details.features || '').trim(),
@@ -1320,10 +1356,18 @@
                 projectType: details.projectType,
                 languages: (details.languages || '').trim(),
                 instructions: (details.instructions || '').trim(),
-                targetDurationMinutes: targetMinutes
+                targetDurationMinutes: targetMinutes,
+                revision: currentRev
               })
             : null;
-        let patchRes = await supabaseRequest(
+        const briefHashChanged = Boolean(
+          editBrief && existingPrj && existingPrj.briefHash && editBrief.hash !== existingPrj.briefHash
+        );
+        const targetRev = briefHashChanged ? currentRev + 1 : currentRev;
+        if (editBrief) {
+          editBrief.revision = targetRev;
+        }
+        const patchRes = await supabaseRequest(
           `/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
           session.accessToken,
           {
@@ -1339,6 +1383,8 @@
                 ? {
                     brief_spec: editBrief,
                     brief_hash: editBrief.hash,
+                    brief_revision: targetRev,
+                    ...(briefHashChanged ? { verification_summary: {} } : {}),
                     project_types: editBrief.projectTypes,
                     preferred_languages: editBrief.languages,
                     additional_instructions: editBrief.instructions
@@ -1352,21 +1398,11 @@
           patchRes.status === 400 &&
           /column|PGRST204|42703/i.test(String((patchRes.data && patchRes.data.message) || ''))
         ) {
-          patchRes = await supabaseRequest(
-            `/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
-            session.accessToken,
-            {
-              method: 'PATCH',
-              prefer: 'return=representation',
-              body: {
-                name: details.name.trim(),
-                description: details.description.trim(),
-                requirements: reqs,
-                approved_workspace_ref: details.folderRef.trim(),
-                target_duration_minutes: targetMinutes
-              }
-            }
-          );
+          return {
+            ok: false,
+            reason: 'PHASE5_MIGRATION_REQUIRED',
+            message: 'Server database is missing Phase 5 brief verification columns. Apply migration 20261218140000_phase5_brief_verification_and_completion_gate.sql.'
+          };
         }
         if (!patchRes.ok || !Array.isArray(patchRes.data) || patchRes.data.length === 0) {
           return {

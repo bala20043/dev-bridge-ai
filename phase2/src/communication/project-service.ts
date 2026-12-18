@@ -24,8 +24,8 @@ export const registerProjectInputSchema = z
   .object({
     project_id: safeIdSchema,
     project_name: z.string().trim().min(1).max(160),
-    project_description: z.string().trim().min(1).max(32000),
-    requirements: z.array(z.string().trim().min(1).max(2000)).min(1).max(120),
+    project_description: z.string().trim().min(1).max(128000),
+    requirements: z.array(z.string().trim().min(1).max(2000)).min(1).max(1000),
     approved_workspace_ref: z.string().trim().min(1).max(260),
     raw_features: z.string().max(32000).optional(),
     instructions: z.string().max(32000).optional(),

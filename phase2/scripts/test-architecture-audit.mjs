@@ -356,6 +356,14 @@ const bridge = new LocalBridgeServer({
   fetchFn: backendFetch,
   workspaceGuard: { allowedRoots: [allowedRoot] },
   env,
+  verifyProviderOverride: async (provider) => ({
+    ok: true,
+    provider,
+    connected: true,
+    status: 'Connected',
+    version: `${provider} test-only 0.2.2`,
+    error: ''
+  }),
   engineAdapters: parallelAwareAdapters,
   autoOrchestrateDelayMs: 40,
   maxParallelWorkers: 3

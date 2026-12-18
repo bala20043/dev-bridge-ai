@@ -19,6 +19,7 @@
     "test:resilience": "node --test dist/tests/resilience.test.js",
     "test:bundles": "node scripts/test-mcp-bundles.mjs",
     "test": "npm run build && npm run build:bundles && npm run test:unit && npm run test:comm && npm run test:mcp && npm run test:watcher && npm run test:resilience && npm run test:bundles",
+    "test:postgres": "node scripts/test-phase5-postgres-migration.mjs",
     "measure": "node scripts/measure-runtime.mjs",
     "benchmark": "node scripts/benchmark-orchestration.mjs"
   },

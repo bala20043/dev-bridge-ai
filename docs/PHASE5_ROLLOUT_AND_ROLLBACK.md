@@ -21,17 +21,20 @@
    - Open `edge://extensions` (or `chrome://extensions`), click **Reload** on **DevBridge AI**, and refresh open extension tabs (`workspace.html`, popup).
 
 ## Server-Authoritative Clock & Offline Drift Behavior
-- When `public.projects.status = 'RUNNING'`, `enforce_project_limits_and_ownership()` sets `last_started_at = now()`, `last_heartbeat_at = now()`, and `project_expires_at = now() + remainingBudget` using a single authoritative server clock (`now() - OLD.last_started_at`), eliminating client+server double counting.
-- **Distinction between effective expiry and stored status**: While a client or bridge machine is completely offline (e.g., 3 hours without internet), the database row retains `status = 'RUNNING'` until either `public.reconcile_project_clock(project_id)`, an authenticated heartbeat/transition, or an external scheduler (such as a Supabase Edge/pg_cron job) runs. On every authoritative read (`compute_project_effective_status(...)`) and every local bridge reconnect / startup, effective status transitions to `PAUSED` with zero extra elapsed work after `project_expires_at`. Maximum offline drift while disconnected is bounded to `<= 0` billable worker turns because no worker executes offline past local/server remaining budget.
+- When `public.projects.status = 'RUNNING'`, `enforce_project_limits_and_ownership()` sets `last_started_at = now()`, `last_heartbeat_at = now()`, `heartbeat_expires_at = now() + interval '15 minutes'`, and `project_expires_at = now() + remainingBudget` using a single authoritative server clock (`LEAST(now(), COALESCE(OLD.heartbeat_expires_at, now())) - OLD.last_started_at`), eliminating client+server double counting and ensuring prolonged offline intervals do not consume user development time.
+- **Bounded heartbeat lease**: Active runs extend `heartbeat_expires_at` via `public.renew_project_heartbeat_safe(project_id, lease_seconds)` (bounded 60–1800s). If a disconnected machine goes offline for e.g. 3 hours on a 300-minute project, active elapsed time freezes cleanly at `heartbeat_expires_at` (max 15m lease window). On reconnect/startup, `public.reconcile_project_clock(project_id)` or `compute_project_effective_status(...)` transitions the effective state to `PAUSED`, requiring explicit **Resume** after checkpoint reconciliation.
+- **Authoritative transactional completion**: `public.finalize_project_verified_tx(project_id, delivery_report)` locks the owned project row `FOR UPDATE`, verifies every mandatory brief requirement directly against `public.tasks`, `public.reports` (`evidence->'requirementChecks'` matching `task_id`, `attempt_number`, `brief_revision`), and `public.reviews` (`ACCEPTED`), inserts `FINAL_DELIVERY_REPORT` into `public.communication_events`, derives totals server-side, and transitions `status = 'COMPLETED'` atomically in a single PostgreSQL transaction.
 
 ## Rollback Steps
 If you need to revert the database gate cleanly while preserving user projects and wallets:
 1. Restore the trigger function from `supabase/migrations/20261205190000_free_plan_credits_based_creation.sql` (`private.enforce_project_limits_and_ownership()`).
 2. Optionally drop the additive helpers (keeps additive columns dormant with zero data loss):
    ```sql
+   DROP FUNCTION IF EXISTS public.finalize_project_verified_tx(uuid, jsonb);
+   DROP FUNCTION IF EXISTS public.renew_project_heartbeat_safe(uuid, integer);
    DROP FUNCTION IF EXISTS public.reconcile_project_clock(uuid);
-   DROP FUNCTION IF EXISTS public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz);
-   DROP FUNCTION IF EXISTS public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz);
+   DROP FUNCTION IF EXISTS public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz);
+   DROP FUNCTION IF EXISTS public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz);
    ```
 3. Check out the previous commit on `master`, run `npm run build` + `npm run build:bundles` in `phase2`, restart the Local Bridge, and reload the Edge extension.
 

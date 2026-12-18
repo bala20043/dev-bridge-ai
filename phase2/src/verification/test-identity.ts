@@ -13,6 +13,7 @@ export interface TestRunSummary {
   taskId: string;
   attemptNumber: number;
   sourceFingerprint?: string;
+  submittedAtMs?: number;
   passedCount: number;
   failedCount: number;
   skippedCount: number;
@@ -42,7 +43,10 @@ export function buildTestCaseKey(tc: Pick<TestCaseIdentity, 'file' | 'suite' | '
 
 /**
  * Separates distinct verified test cases in the final build (matching current sourceFingerprint when available)
- * from raw historical pass sums across prior task runs. Never fabricates a unique count when identities are absent.
+ * from raw historical pass sums across prior task runs.
+ * Sorts applicable runs chronologically ascending by (attemptNumber, submittedAtMs, index) so newer runs
+ * always supersede older runs regardless of database query sort order, and refuses to claim known distinct
+ * counts when any non-empty applicable run omits test identities.
  */
 export function summarizeDeduplicatedTests(
   runs: readonly TestRunSummary[],
@@ -53,25 +57,46 @@ export function summarizeDeduplicatedTests(
     historicalTestPasses += Math.max(0, Number(run.passedCount || 0));
   }
 
-  const applicableRuns = runs.filter(
+  const applicableRuns = runs
+    .map((run, originalIdx) => ({ run, originalIdx }))
+    .filter(
+      ({ run }) =>
+        !currentSourceFingerprint ||
+        !run.sourceFingerprint ||
+        run.sourceFingerprint === currentSourceFingerprint
+    )
+    .sort((a, b) => {
+      const attDiff = Number(a.run.attemptNumber ?? 0) - Number(b.run.attemptNumber ?? 0);
+      if (attDiff !== 0) return attDiff;
+      const timeDiff = Number(a.run.submittedAtMs ?? 0) - Number(b.run.submittedAtMs ?? 0);
+      if (timeDiff !== 0) return timeDiff;
+      return a.originalIdx - b.originalIdx;
+    })
+    .map(({ run }) => run);
+
+  const nonEmptyRuns = applicableRuns.filter(
     (run) =>
-      !currentSourceFingerprint ||
-      !run.sourceFingerprint ||
-      run.sourceFingerprint === currentSourceFingerprint
+      Math.max(0, Number(run.passedCount || 0)) +
+        Math.max(0, Number(run.failedCount || 0)) +
+        Math.max(0, Number(run.skippedCount || 0)) >
+        0 || (Array.isArray(run.testCases) && run.testCases.length > 0)
   );
 
+  const allRunsIdentifyTests =
+    nonEmptyRuns.length > 0 &&
+    nonEmptyRuns.every((run) => Array.isArray(run.testCases) && run.testCases.length > 0);
+
   const uniqueMap = new Map<string, TestCaseIdentity>();
-  let sawAnyIdentities = false;
-  for (const run of applicableRuns) {
-    if (!Array.isArray(run.testCases) || run.testCases.length === 0) continue;
-    sawAnyIdentities = true;
-    for (const tc of run.testCases) {
-      if (!tc.file || !tc.test) continue;
-      uniqueMap.set(buildTestCaseKey(tc), tc);
+  if (allRunsIdentifyTests) {
+    for (const run of nonEmptyRuns) {
+      for (const tc of run.testCases) {
+        if (!tc.file || !tc.test) continue;
+        uniqueMap.set(buildTestCaseKey(tc), tc);
+      }
     }
   }
 
-  if (!sawAnyIdentities) {
+  if (!allRunsIdentifyTests || uniqueMap.size === 0) {
     return {
       uniqueFinalTests: null,
       uniqueFinalPassed: null,
@@ -82,7 +107,7 @@ export function summarizeDeduplicatedTests(
       historicalRunCount: runs.length,
       note:
         runs.length > 0
-          ? `Distinct unique test count is unknown (test identities missing; ${historicalTestPasses} historical passes recorded across ${runs.length} run(s)).`
+          ? `Distinct unique test count is unknown (test identities missing or incomplete; ${historicalTestPasses} historical passes recorded across ${runs.length} run(s)).`
           : 'No test executions recorded.',
       cases: []
     };
@@ -105,4 +130,3 @@ export function summarizeDeduplicatedTests(
     cases
   };
 }
-

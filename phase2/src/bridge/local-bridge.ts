@@ -21,7 +21,12 @@ import {
   DEFAULT_SUPABASE_URL
 } from '../storage/supabase-store-sync.js';
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
-import { computeAuthoritativeElapsedSeconds, isProjectBudgetExceeded } from './elapsed-time.js';
+import {
+  computeAuthoritativeElapsedSeconds,
+  DEFAULT_HEARTBEAT_LEASE_SECONDS,
+  isHeartbeatLeaseExpired,
+  isProjectBudgetExceeded
+} from './elapsed-time.js';
 import { resolveAntigravityExecutable } from './real-engine-adapters.js';
 import { analyzeLegacyProjectRequirements } from '../verification/index.js';
 import {
@@ -183,6 +188,8 @@ export class LocalBridgeServer {
   private readonly scheduledJobs = new Map<string, ScheduledProjectJob>();
   private readonly activeConnectionAbort = new Map<string, ConnectionCheckOutcome>();
   private readonly liveProviderCache = new Map<string, { checkedAtMs: number; result: ProviderVerificationResult }>();
+  private readonly lastCloudSyncAtByProject = new Map<string, string>();
+  private readonly cloudSyncPendingByProject = new Map<string, boolean>();
 
   public constructor(options: LocalBridgeOptions = {}) {
     this.requestedPort = options.port ?? DEFAULT_BRIDGE_PORT;
@@ -435,9 +442,10 @@ export class LocalBridgeServer {
     projectId: string,
     accessToken: string,
     reason: string
-  ): Promise<void> {
-    if (!accessToken) return;
-    await this.fetchFn(
+  ): Promise<boolean> {
+    if (!accessToken) return false;
+    const key = `${userId}:${projectId}`;
+    const res = await this.fetchFn(
       `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(userId)}&status=eq.RUNNING`,
       {
         method: 'PATCH',
@@ -448,12 +456,20 @@ export class LocalBridgeServer {
         },
         body: JSON.stringify({ status: 'PAUSED' })
       }
-    ).catch(() => {});
+    ).catch(() => null);
+    const cloudSynced = Boolean(res && res.ok);
+    if (cloudSynced) {
+      this.lastCloudSyncAtByProject.set(key, new Date().toISOString());
+      this.cloudSyncPendingByProject.set(key, false);
+    } else {
+      this.cloudSyncPendingByProject.set(key, true);
+    }
     this.appendProjectLog(userId, projectId, {
-      eventType: 'SCHEDULER_FAILURE_PAUSED',
+      eventType: cloudSynced ? 'SCHEDULER_FAILURE_PAUSED' : 'SCHEDULER_PAUSE_CLOUD_PENDING',
       summary: reason.slice(0, 500),
-      metadata: { reason: reason.slice(0, 500) }
+      metadata: { reason: reason.slice(0, 500), cloudSynced }
     });
+    return cloudSynced;
   }
 
   private async executeScheduledCycle(job: ScheduledProjectJob): Promise<OrchestrationCycleResult> {
@@ -544,13 +560,42 @@ export class LocalBridgeServer {
         }
       )
         .then(async (r) => {
-          if (!r.ok) return;
+          if (!r.ok) {
+            this.cloudSyncPendingByProject.set(key, true);
+            return;
+          }
+          this.lastCloudSyncAtByProject.set(key, new Date().toISOString());
+          this.cloudSyncPendingByProject.set(key, false);
           const rows = (await r.json().catch(() => [])) as Record<string, unknown>[];
           const p = rows[0];
           if (!p) return;
           if (p.status !== 'RUNNING') {
             this.cancelProjectScheduler(job.userId, job.projectId, p.status === 'COMPLETED' ? 'completed' : 'paused');
             this.terminateProjectProcesses(job.userId, job.projectId);
+            return;
+          }
+          if (isHeartbeatLeaseExpired(p)) {
+            budgetAborted = true;
+            this.terminateProjectProcesses(job.userId, job.projectId);
+            await this.fetchFn(
+              `${this.supabaseUrl}/rest/v1/rpc/reconcile_project_clock`,
+              {
+                method: 'POST',
+                headers: {
+                  apikey: this.publishableKey,
+                  Authorization: `Bearer ${job.accessToken}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ p_project_id: job.projectId })
+              }
+            ).catch(() => {});
+            await this.pauseDatabaseProjectOnSchedulerFailure(
+              job.userId,
+              job.projectId,
+              job.accessToken,
+              'Server heartbeat lease expired while disconnected.'
+            );
+            this.cancelProjectScheduler(job.userId, job.projectId, 'paused');
             return;
           }
           if (isProjectBudgetExceeded(p)) {
@@ -569,9 +614,27 @@ export class LocalBridgeServer {
               }
             ).catch(() => {});
             this.cancelProjectScheduler(job.userId, job.projectId, 'paused');
+            return;
           }
+          await this.fetchFn(
+            `${this.supabaseUrl}/rest/v1/rpc/renew_project_heartbeat_safe`,
+            {
+              method: 'POST',
+              headers: {
+                apikey: this.publishableKey,
+                Authorization: `Bearer ${job.accessToken}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({
+                p_project_id: job.projectId,
+                p_lease_seconds: DEFAULT_HEARTBEAT_LEASE_SECONDS
+              })
+            }
+          ).catch(() => {});
         })
-        .catch(() => {});
+        .catch(() => {
+          this.cloudSyncPendingByProject.set(key, true);
+        });
     }, 1500);
     job.watchdogTimer.unref?.();
 
@@ -1700,6 +1763,7 @@ export class LocalBridgeServer {
         const currentProj = projRows[0];
         const currentStatus = String(currentProj.status ?? 'ACTIVE');
         const targetMinutes = Number(currentProj.target_duration_minutes ?? 0);
+        const heartbeatExpired = isHeartbeatLeaseExpired(currentProj);
         const effectiveElapsed = computeAuthoritativeElapsedSeconds(currentProj);
         const budgetExceeded = targetMinutes > 0 && effectiveElapsed >= targetMinutes * 60;
 
@@ -1708,6 +1772,7 @@ export class LocalBridgeServer {
           (action === 'start' || action === 'resume') &&
           currentStatus === 'RUNNING' &&
           !budgetExceeded &&
+          !heartbeatExpired &&
           (this.activeProcesses.has(key) || this.orchestrator.isCycleActive(verified.userId, projectId))
         ) {
           this.writeJson(
@@ -1718,6 +1783,7 @@ export class LocalBridgeServer {
               alreadyRunning: true,
               project: currentProj,
               budgetExceeded: false,
+              heartbeatExpired: false,
               terminatedProcesses: 0
             },
             origin
@@ -1739,40 +1805,75 @@ export class LocalBridgeServer {
         }
 
         let nextStatus = currentStatus;
-        if (action === 'pause' || budgetExceeded) {
+        if (action === 'pause' || budgetExceeded || (action === 'tick' && heartbeatExpired)) {
           nextStatus = 'PAUSED';
         } else if (action === 'start' || action === 'resume') {
           nextStatus = 'RUNNING';
         }
 
-        // Let the database trigger accumulate delta when leaving RUNNING so elapsed_seconds is never double-counted.
+        // Let the database trigger accumulate delta when leaving RUNNING so elapsed_seconds is never double-counted,
+        // except when heartbeat already expired offline (cap strictly at authoritative effectiveElapsed).
         const patchBody: Record<string, unknown> =
-          currentStatus === 'RUNNING'
+          currentStatus === 'RUNNING' && !heartbeatExpired
             ? { status: nextStatus }
             : { status: nextStatus, elapsed_seconds: effectiveElapsed };
 
-        const patchRes = await this.fetchFn(
-          `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(verified.userId)}&version=eq.${Number(currentProj.version ?? 1)}`,
-          {
-            method: 'PATCH',
-            headers: {
-              apikey: this.publishableKey,
-              Authorization: bearer,
-              'Content-Type': 'application/json',
-              Prefer: 'return=representation'
-            },
-            body: JSON.stringify(patchBody)
-          }
-        );
+        let patchRes: Response;
+        try {
+          patchRes = await this.fetchFn(
+            `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(verified.userId)}&version=eq.${Number(currentProj.version ?? 1)}`,
+            {
+              method: 'PATCH',
+              headers: {
+                apikey: this.publishableKey,
+                Authorization: bearer,
+                'Content-Type': 'application/json',
+                Prefer: 'return=representation'
+              },
+              body: JSON.stringify(patchBody)
+            }
+          );
+        } catch (netErr) {
+          this.cloudSyncPendingByProject.set(key, true);
+          throw new DevBridgeDomainError(
+            'CLOUD_SYNC_PENDING',
+            `Cloud ${action} sync failed offline; local state preserved and cloud sync is pending.`,
+            {
+              cloudSyncPending: true,
+              lastSyncedAt: this.lastCloudSyncAtByProject.get(key) ?? null,
+              technicalDetails: netErr instanceof Error ? netErr.message : String(netErr)
+            }
+          );
+        }
         const updatedRows = (await patchRes.json().catch(() => [])) as Record<string, unknown>[];
         if (!patchRes.ok) {
+          this.cloudSyncPendingByProject.set(key, true);
           const msg =
             updatedRows && typeof updatedRows === 'object' && 'message' in updatedRows
               ? String((updatedRows as { message: unknown }).message)
               : 'Lifecycle transition rejected.';
           throw new DevBridgeDomainError('INVALID_PROJECT_STATE_TRANSITION', msg);
         }
+        this.lastCloudSyncAtByProject.set(key, new Date().toISOString());
+        this.cloudSyncPendingByProject.set(key, false);
         const updatedProj = Array.isArray(updatedRows) && updatedRows[0] ? updatedRows[0] : currentProj;
+        if (updatedProj.status === 'RUNNING' && (action === 'start' || action === 'resume' || action === 'tick')) {
+          await this.fetchFn(
+            `${this.supabaseUrl}/rest/v1/rpc/renew_project_heartbeat_safe`,
+            {
+              method: 'POST',
+              headers: {
+                apikey: this.publishableKey,
+                Authorization: bearer,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({
+                p_project_id: projectId,
+                p_lease_seconds: DEFAULT_HEARTBEAT_LEASE_SECONDS
+              })
+            }
+          ).catch(() => {});
+        }
         let terminatedProcesses = 0;
         if (nextStatus === 'PAUSED' || budgetExceeded) {
           this.cancelProjectScheduler(verified.userId, projectId, 'paused');
@@ -2098,6 +2199,8 @@ export class LocalBridgeServer {
             progress: this.liveProgress.get(key) ?? null,
             activeProcessCount: activeCount,
             orchestratorActive,
+            cloudSyncPending: Boolean(this.cloudSyncPendingByProject.get(key)),
+            lastSyncedAt: this.lastCloudSyncAtByProject.get(key) ?? null,
             schedulerState: orchestratorActive ? 'running' : job?.state ?? 'idle',
             nextScheduledAt: job?.nextScheduledAt ?? null,
             activeTaskIds,

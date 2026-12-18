@@ -83,13 +83,13 @@ const INLINE_NUMBERED_SPLIT_RE = /(?=(?:^|\s)\d+[.)]\s+)/;
 const OPTIONAL_SIGNAL_RE =
   /\b(?:optional|nice[- ]to[- ]have|if supported|stretch goal|if time permits|bonus feature)\b/i;
 const CONSTRAINT_SIGNAL_RE =
-  /\b(?:never request real|must never|must not|do not ask for|do not store|never store|prohibit|exclude|without external api keys|no external api key|local-only|offline-only|simulated only|demo mode only|must remain safe)\b/i;
+  /\b(?:never request real|never collect|never ask for|never store|must never|must not|do not (?:ask|collect|store|request|send|charge|use|persist|expose|accept)|cannot request|prohibit(?:ed)?|forbid(?:den)?|exclude|without external api keys?|no external api keys?|local-only|offline-only|simulated only|demo mode only|must remain safe)\b/i;
 const BACKEND_SIGNAL_RE =
   /\b(?:rest|api|endpoint|route|routes|sqlite|sql|database|db|server|backend|postgres|express|fastify|order|orders|cart|checkout|stock|inventory|auth|authentication|login|role|rbac|admin|session|migration|persist)\b/i;
 const UI_BROWSER_SIGNAL_RE =
   /\b(?:ui|page|pages|homepage|storefront|product detail|comparison|wishlist|responsive|mobile|animation|accessibility|a11y|wcag|aria|keyboard|reduced[- ]motion|prefers-reduced-motion|browser|dom|layout|modal|wizard)\b/i;
 const SECURITY_SIGNAL_RE =
-  /\b(?:card credentials|credit card|cvv|pci|security|xss|csrf|rbac|role boundary|unauthorized|sanitize|rls|permission|auth boundary)\b/i;
+  /\b(?:card credentials?|payment credentials?|credit card|cvv|cvc|pci|security|xss|csrf|rbac|role boundary|unauthorized|sanitize|rls|permission|auth boundary)\b/i;
 const TEST_SIGNAL_RE =
   /\b(?:quality tests?|unit tests?|integration tests?|e2e|end-to-end|playwright|vitest|jest|node --test|test suite|automated tests?|regression tests?)\b/i;
 const DELIVERY_SIGNAL_RE =
@@ -159,6 +159,10 @@ function summarizeTitle(text: string): string {
   return `${trimmed.slice(0, 93).trimEnd()}...`;
 }
 
+export function normalizeBriefText(raw: unknown): string {
+  return String(raw ?? '').replace(/\r\n?/g, '\n').trim();
+}
+
 /**
  * Splits multiline project briefs into structured items by sections and bullets,
  * NEVER breaking inside commas (e.g. "Add, remove and update quantities.").
@@ -167,7 +171,7 @@ export function parseRawBriefEntries(
   rawText: string,
   defaultSection = 'Requirements'
 ): Array<{ section: string; text: string }> {
-  const normalized = String(rawText ?? '').replace(/\r\n/g, '\n').trim();
+  const normalized = normalizeBriefText(rawText);
   if (!normalized) return [];
 
   const entries: Array<{ section: string; text: string }> = [];
@@ -203,7 +207,6 @@ export function parseRawBriefEntries(
       continue;
     }
 
-    // Continuation line when indented under a bullet or clearly continuing lowercase/punctuation
     const isIndented = /^\s{2,}/.test(rawLine);
     const startsContinuation = /^[,.;:)\]]|^(?:and|or|with|including|without)\b/i.test(trimmed);
     if (pending && (isIndented || startsContinuation)) {
@@ -211,7 +214,6 @@ export function parseRawBriefEntries(
       continue;
     }
 
-    // Non-indented single-line item
     flushPending();
     if (/\d+[.)]\s+/.test(trimmed) && INLINE_NUMBERED_SPLIT_RE.test(trimmed)) {
       const parts = trimmed
@@ -238,17 +240,35 @@ export function computeBriefHash(payload: {
   instructions: string;
   targetDurationMinutes: number;
 }): string {
-  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  const canonical = JSON.stringify({
+    name: normalizeBriefText(payload.name),
+    description: normalizeBriefText(payload.description),
+    rawFeatures: normalizeBriefText(payload.rawFeatures),
+    projectTypes: Array.isArray(payload.projectTypes) ? payload.projectTypes.map((p) => String(p).trim()) : [],
+    languages: normalizeBriefText(payload.languages),
+    instructions: normalizeBriefText(payload.instructions),
+    targetDurationMinutes: Math.max(0, Math.round(Number(payload.targetDurationMinutes ?? 0) || 0))
+  });
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+function buildContentStableReqId(section: string, sourceText: string, seenCounts: Map<string, number>): string {
+  const norm = `${section.trim().toLowerCase()}\n${sourceText.replace(/\s+/g, ' ').trim().toLowerCase()}`;
+  const digest = createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 8);
+  const baseId = `REQ-${digest}`;
+  const prevCount = seenCounts.get(baseId) ?? 0;
+  seenCounts.set(baseId, prevCount + 1);
+  return prevCount === 0 ? baseId : `${baseId}-${prevCount + 1}`;
 }
 
 export function parseProjectBrief(input: ProjectBriefInput): ProjectBriefSpec {
-  const name = String(input.name ?? '').trim() || 'Untitled Project';
-  const description = String(input.description ?? '').trim();
+  const name = normalizeBriefText(input.name) || 'Untitled Project';
+  const description = normalizeBriefText(input.description);
   const explicitList = Array.isArray(input.featuresList)
-    ? input.featuresList.map((item) => String(item ?? '').trim()).filter(Boolean)
+    ? input.featuresList.map((item) => normalizeBriefText(item)).filter(Boolean)
     : [];
   const rawFeatures =
-    String(input.rawFeatures ?? '').trim() ||
+    normalizeBriefText(input.rawFeatures) ||
     (explicitList.length > 0 ? explicitList.map((item) => `- ${item}`).join('\n') : '');
   const projectTypes = Array.from(
     new Set(
@@ -260,8 +280,8 @@ export function parseProjectBrief(input: ProjectBriefInput): ProjectBriefSpec {
         .filter(Boolean)
     )
   );
-  const languages = String(input.languages ?? '').trim();
-  const instructions = String(input.instructions ?? '').trim();
+  const languages = normalizeBriefText(input.languages);
+  const instructions = normalizeBriefText(input.instructions);
   const targetDurationMinutes = Math.max(0, Math.round(Number(input.targetDurationMinutes ?? 0) || 0));
 
   const parsedEntries: Array<{ section: string; text: string }> = [];
@@ -276,7 +296,6 @@ export function parseProjectBrief(input: ProjectBriefInput): ProjectBriefSpec {
   if (instructions) {
     const instEntries = parseRawBriefEntries(instructions, 'Constraints & Instructions');
     for (const item of instEntries) {
-      // Avoid duplicating identical text already listed under Features
       if (!parsedEntries.some((existing) => existing.text === item.text)) {
         parsedEntries.push(item);
       }
@@ -287,10 +306,11 @@ export function parseProjectBrief(input: ProjectBriefInput): ProjectBriefSpec {
     parsedEntries.push({ section: 'Core Goal', text: description });
   }
 
-  const requirements: ParsedRequirement[] = parsedEntries.map((entry, idx) => {
+  const seenIdCounts = new Map<string, number>();
+  const requirements: ParsedRequirement[] = parsedEntries.map((entry) => {
     const cls = classifyRequirement(entry.text, entry.section);
     return {
-      id: `REQ-${String(idx + 1).padStart(3, '0')}`,
+      id: buildContentStableReqId(entry.section, entry.text, seenIdCounts),
       title: summarizeTitle(entry.text),
       sourceText: entry.text,
       section: entry.section,

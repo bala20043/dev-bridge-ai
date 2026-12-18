@@ -6,7 +6,7 @@ var __export = (target, all) => {
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
-// phase2/dist/src/common/logger.js
+// dist/src/common/logger.js
 var SENSITIVE_KEY_PATTERN = /(password|secret|token|apikey|api_key|authorization|cookie)/i;
 function sanitizeValue(value, depth = 0) {
   if (depth > 4)
@@ -46,10 +46,10 @@ function createStderrLogger(component, writeFn = (line) => process.stderr.write(
   };
 }
 
-// phase2/dist/src/mcp/server.js
+// dist/src/mcp/server.js
 import { randomUUID as randomUUID8 } from "node:crypto";
 
-// phase2/node_modules/@modelcontextprotocol/server/dist/chunk-vYduTEsO.mjs
+// node_modules/@modelcontextprotocol/server/dist/chunk-vYduTEsO.mjs
 var __create = Object.create;
 var __defProp2 = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -89,7 +89,7 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   enumerable: true
 }) : target, mod));
 
-// phase2/node_modules/@modelcontextprotocol/server/dist/dialects-CDpMbily.mjs
+// node_modules/@modelcontextprotocol/server/dist/dialects-CDpMbily.mjs
 var DRAFT_2020_12_URIS = /* @__PURE__ */ new Set(["https://json-schema.org/draft/2020-12/schema", "http://json-schema.org/draft/2020-12/schema"]);
 var DRAFT_2019_09_URIS = /* @__PURE__ */ new Set(["https://json-schema.org/draft/2019-09/schema", "http://json-schema.org/draft/2019-09/schema"]);
 var DRAFT_07_URIS = /* @__PURE__ */ new Set(["https://json-schema.org/draft-07/schema", "http://json-schema.org/draft-07/schema"]);
@@ -106,7 +106,7 @@ function declaredDialect(schema, remedy) {
   throw new Error(`JSON Schema declares an unsupported dialect ("$schema": "${schema.$schema.slice(0, 200)}"). The default validator supports JSON Schema 2020-12, 2019-09, draft-07, and draft-06; ${remedy}`);
 }
 
-// phase2/node_modules/zod/v4/core/util.js
+// node_modules/zod/v4/core/util.js
 var util_exports = {};
 __export(util_exports, {
   BIGINT_FORMAT_RANGES: () => BIGINT_FORMAT_RANGES,
@@ -962,7 +962,7 @@ function constantCatch(value) {
   return fn;
 }
 
-// phase2/node_modules/zod/v4/core/core.js
+// node_modules/zod/v4/core/core.js
 var _a;
 var NEVER = /* @__PURE__ */ Object.freeze({
   status: "aborted"
@@ -1083,7 +1083,7 @@ function config(newConfig) {
   return globalConfig;
 }
 
-// phase2/node_modules/zod/v4/core/errors.js
+// node_modules/zod/v4/core/errors.js
 function _getMessage() {
   const internals = this._zod;
   internals.message ?? (internals.message = JSON.stringify(internals.def, jsonStringifyReplacer, 2));
@@ -1198,7 +1198,7 @@ function formatError(error2, mapper = (issue2) => issue2.message) {
   return fieldErrors;
 }
 
-// phase2/node_modules/zod/v4/core/parse.js
+// node_modules/zod/v4/core/parse.js
 function finalizeParams(callee, params) {
   return { callee: params?.callee ?? callee, Err: params?.Err };
 }
@@ -1346,7 +1346,7 @@ var _safeDecodeAsync = (_Err) => async (schema, value, _ctx) => {
   return _safeParseAsync(_Err)(schema, value, _ctx);
 };
 
-// phase2/node_modules/zod/v4/core/regexes.js
+// node_modules/zod/v4/core/regexes.js
 var cuid = /^[cC][0-9a-z]{6,}$/;
 var cuid2 = /^[0-9a-z]+$/;
 var ulid = /^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$/;
@@ -1406,7 +1406,7 @@ var _null = /^null$/i;
 var lowercase = /^[^A-Z]*$/;
 var uppercase = /^[^a-z]*$/;
 
-// phase2/node_modules/zod/v4/core/checks.js
+// node_modules/zod/v4/core/checks.js
 var $ZodCheck = /* @__PURE__ */ $constructor("$ZodCheck", (inst, def) => {
   var _a3;
   inst._zod ?? (inst._zod = {});
@@ -1726,7 +1726,7 @@ var $ZodCheckOverwrite = /* @__PURE__ */ $constructor("$ZodCheckOverwrite", (ins
   };
 });
 
-// phase2/node_modules/zod/v4/core/doc.js
+// node_modules/zod/v4/core/doc.js
 var Doc = class {
   constructor(args = [], closed = {}) {
     this.content = [];
@@ -1767,14 +1767,14 @@ ${content.join("\n")}
   }
 };
 
-// phase2/node_modules/zod/v4/core/versions.js
+// node_modules/zod/v4/core/versions.js
 var version = {
   major: 4,
   minor: 6,
   patch: 7
 };
 
-// phase2/node_modules/zod/v4/core/schemas.js
+// node_modules/zod/v4/core/schemas.js
 var $ZodType = /* @__PURE__ */ $constructor("$ZodType", (inst, def) => {
   var _a3;
   inst ?? (inst = {});
@@ -3506,7 +3506,7 @@ function handleRefineResult(result, payload, input, inst) {
   }
 }
 
-// phase2/node_modules/zod/v4/core/memoizer.js
+// node_modules/zod/v4/core/memoizer.js
 var $ZodCyclicError = class extends Error {
   constructor() {
     super(`Cannot parse a reference cycle that closes through a transform`);
@@ -3780,7 +3780,7 @@ function isBackEdge(ctx, value) {
   return backEdges !== void 0 && isRef(value) && backEdges.has(value);
 }
 
-// phase2/node_modules/zod/v4/locales/en.js
+// node_modules/zod/v4/locales/en.js
 var error = () => {
   const Sizable = {
     string: { unit: "characters", verb: "to have" },
@@ -3905,7 +3905,7 @@ function en_default() {
   };
 }
 
-// phase2/node_modules/zod/v4/core/registries.js
+// node_modules/zod/v4/core/registries.js
 var _a2;
 var $ZodRegistry = class {
   constructor() {
@@ -3953,7 +3953,7 @@ function registry() {
 (_a2 = globalThis).__zod_globalRegistry ?? (_a2.__zod_globalRegistry = registry());
 var globalRegistry = globalThis.__zod_globalRegistry;
 
-// phase2/node_modules/zod/v4/core/api.js
+// node_modules/zod/v4/core/api.js
 function snapshotChecks(def) {
   if (def.checks)
     def.checks = [...def.checks];
@@ -4506,7 +4506,7 @@ function _check(fn, params) {
   return ch;
 }
 
-// phase2/node_modules/zod/v4/core/to-json-schema.js
+// node_modules/zod/v4/core/to-json-schema.js
 function assignProps(target, ...sources) {
   for (const source of sources) {
     for (const key of Reflect.ownKeys(source)) {
@@ -5036,7 +5036,7 @@ var createStandardJSONSchemaMethod = (schema, io, processors = {}) => (params) =
   return finalize(ctx, schema);
 };
 
-// phase2/node_modules/zod/v4/core/json-schema-processors.js
+// node_modules/zod/v4/core/json-schema-processors.js
 var narrowMin = (agg, key, value) => {
   if (agg[key] === void 0 || value > agg[key])
     agg[key] = value;
@@ -5784,7 +5784,7 @@ function toJSONSchema(input, params) {
   return finalize(ctx, input);
 }
 
-// phase2/node_modules/zod/v4/classic/errors.js
+// node_modules/zod/v4/classic/errors.js
 var _installedErrorProtos = /* @__PURE__ */ new WeakSet([Object.prototype, Error.prototype]);
 function _lazyMethod(proto, key, make) {
   Object.defineProperty(proto, key, {
@@ -5829,7 +5829,7 @@ var ZodRealError = /* @__PURE__ */ $constructor("ZodError", initializer2, void 0
   Parent: Error
 });
 
-// phase2/node_modules/zod/v4/classic/parse.js
+// node_modules/zod/v4/classic/parse.js
 var parse = /* @__PURE__ */ _parse(ZodRealError);
 var parseAsync = /* @__PURE__ */ _parseAsync(ZodRealError);
 var safeParse = /* @__PURE__ */ _safeParse(ZodRealError);
@@ -5843,7 +5843,7 @@ var safeDecode = /* @__PURE__ */ _safeDecode(ZodRealError);
 var safeEncodeAsync = /* @__PURE__ */ _safeEncodeAsync(ZodRealError);
 var safeDecodeAsync = /* @__PURE__ */ _safeDecodeAsync(ZodRealError);
 
-// phase2/node_modules/zod/v4/classic/schemas.js
+// node_modules/zod/v4/classic/schemas.js
 function _ensureDefaultLocale() {
   if (!globalConfig.localeError)
     config(en_default());
@@ -6877,7 +6877,7 @@ function preprocess(fn, schema) {
   });
 }
 
-// phase2/node_modules/zod/v4/classic/compat.js
+// node_modules/zod/v4/classic/compat.js
 var ZodIssueCode = {
   invalid_type: "invalid_type",
   too_big: "too_big",
@@ -6895,7 +6895,7 @@ var ZodFirstPartyTypeKind;
 /* @__PURE__ */ (function(ZodFirstPartyTypeKind2) {
 })(ZodFirstPartyTypeKind || (ZodFirstPartyTypeKind = {}));
 
-// phase2/node_modules/zod/v4/classic/iso.js
+// node_modules/zod/v4/classic/iso.js
 var iso_exports = {};
 __export(iso_exports, {
   ZodISODate: () => ZodISODate,
@@ -6920,7 +6920,7 @@ function duration2(params) {
   return _isoDuration(ZodISODuration, params);
 }
 
-// phase2/node_modules/zod/v4/classic/coerce.js
+// node_modules/zod/v4/classic/coerce.js
 var coerce_exports = {};
 __export(coerce_exports, {
   bigint: () => bigint2,
@@ -6945,7 +6945,7 @@ function date3(params) {
   return _coercedDate(ZodDate, params);
 }
 
-// phase2/node_modules/@modelcontextprotocol/core/dist/schemas-DscsoNZN.mjs
+// node_modules/@modelcontextprotocol/core/dist/schemas-DscsoNZN.mjs
 var LATEST_PROTOCOL_VERSION = "2025-11-25";
 var SUPPORTED_PROTOCOL_VERSIONS = [
   LATEST_PROTOCOL_VERSION,
@@ -7734,7 +7734,7 @@ var ServerResultSchema = union([
   SubscriptionsListenResultSchema
 ]);
 
-// phase2/node_modules/@modelcontextprotocol/core/dist/auth-UMQCo-ad.mjs
+// node_modules/@modelcontextprotocol/core/dist/auth-UMQCo-ad.mjs
 var SafeUrlSchema = url().superRefine((val, ctx) => {
   if (!URL.canParse(val)) {
     ctx.addIssue({
@@ -7888,7 +7888,7 @@ var OAuthTokenRevocationRequestSchema = object({
   token_type_hint: string2().optional()
 }).strip();
 
-// phase2/node_modules/@modelcontextprotocol/server/dist/src-DdvbAHrR.mjs
+// node_modules/@modelcontextprotocol/server/dist/src-DdvbAHrR.mjs
 var BRANDS = /* @__PURE__ */ Symbol.for("mcp.sdk.errorBrands");
 function stampErrorBrands(instance, ctor) {
   const brands = /* @__PURE__ */ new Set();
@@ -12559,7 +12559,7 @@ function normalizeRawShapeSchema(schema) {
   return schema;
 }
 
-// phase2/node_modules/@modelcontextprotocol/server/dist/ajvProvider-DyjnscPj.mjs
+// node_modules/@modelcontextprotocol/server/dist/ajvProvider-DyjnscPj.mjs
 var require_code$1 = /* @__PURE__ */ __commonJSMin(((exports) => {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.regexpCode = exports.getEsmExportName = exports.getProperty = exports.safeStringify = exports.stringify = exports.strConcat = exports.addCodeArg = exports.str = exports._ = exports.nil = exports._Code = exports.Name = exports.IDENTIFIER = exports._CodeOrName = void 0;
@@ -19922,10 +19922,10 @@ var AjvJsonSchemaValidator = class {
 };
 var Ajv = import_ajv.Ajv;
 
-// phase2/node_modules/@modelcontextprotocol/server/dist/shimsNode.mjs
+// node_modules/@modelcontextprotocol/server/dist/shimsNode.mjs
 import process2 from "node:process";
 
-// phase2/node_modules/@modelcontextprotocol/server/dist/mcp-oHn3ureC.mjs
+// node_modules/@modelcontextprotocol/server/dist/mcp-oHn3ureC.mjs
 var COMPLETABLE_SYMBOL = /* @__PURE__ */ Symbol.for("mcp.completable");
 function isCompletable(schema) {
   return !!schema && typeof schema === "object" && COMPLETABLE_SYMBOL in schema;
@@ -21590,7 +21590,7 @@ function unwrapOptionalSchema(schema) {
   return schema.def?.innerType ?? schema;
 }
 
-// phase2/node_modules/@modelcontextprotocol/server/dist/listenRouter-Bartj63y.mjs
+// node_modules/@modelcontextprotocol/server/dist/listenRouter-Bartj63y.mjs
 function listenFilterAccepts(filter, event) {
   switch (event.kind) {
     case "tools_list_changed":
@@ -21776,10 +21776,10 @@ function notificationToServerEvent(method, uri) {
   }
 }
 
-// phase2/node_modules/@modelcontextprotocol/server/dist/index.mjs
+// node_modules/@modelcontextprotocol/server/dist/index.mjs
 var DEFAULT_MAX_REQUEST_BODY_SIZE = 4 * 1024 * 1024;
 
-// phase2/node_modules/@modelcontextprotocol/server/dist/stdio.mjs
+// node_modules/@modelcontextprotocol/server/dist/stdio.mjs
 var swallowsErrorsAfterClose = /* @__PURE__ */ Symbol("swallowsErrorsAfterClose");
 var StdioServerTransport = class {
   _readBuffer;
@@ -22277,27 +22277,27 @@ function toError(value) {
   return value instanceof Error ? value : new Error(String(value));
 }
 
-// phase2/dist/src/common/config.js
+// dist/src/common/config.js
 var SERVICE_NAME = "devbridge-mcp-test";
 var SERVICE_VERSION = "0.2.2";
 
-// phase2/dist/src/communication/plan-service.js
+// dist/src/communication/plan-service.js
 import { randomUUID as randomUUID4 } from "node:crypto";
 
-// phase2/dist/src/storage/shared-store.js
+// dist/src/storage/shared-store.js
 import { randomUUID as randomUUID3 } from "node:crypto";
 import fs3 from "node:fs";
 
-// phase2/dist/src/communication/schemas.js
+// dist/src/communication/schemas.js
 import path from "node:path";
 var DEFAULT_PROJECT_ID = "proj_devbridge_comm_test";
 var DEFAULT_PROJECT_NAME = "DevBridge Communication Test";
 var DEFAULT_APPROVED_WORKSPACE_REF = "devbridge-ai/phase2/test-workspace";
-var MAX_TEXT_LEN = 8e3;
-var MAX_SUMMARY_LEN = 4e3;
+var MAX_TEXT_LEN = 128e3;
+var MAX_SUMMARY_LEN = 16e3;
 var MAX_EVENTS = 500;
-var MAX_TASKS = 200;
-var MAX_RECORDS = 200;
+var MAX_TASKS = 500;
+var MAX_RECORDS = 500;
 var TASK_STATUSES = [
   "CREATED",
   "READY",
@@ -22317,10 +22317,18 @@ var safeRelativeFilePathSchema = string2().trim().min(1).max(260).refine((val) =
 var projectRecordSchema = object({
   project_id: safeIdSchema,
   project_name: string2().trim().min(1).max(160),
-  project_description: string2().trim().min(1).max(2e3),
-  requirements: array(string2().trim().min(1).max(1e3)).min(1).max(30),
+  project_description: string2().trim().min(1).max(MAX_TEXT_LEN),
+  requirements: array(string2().trim().min(1).max(2e3)).min(1).max(1e3),
   approved_workspace_ref: string2().trim().min(1).max(260),
   project_status: _enum(["ACTIVE", "ARCHIVED"]),
+  raw_features: string2().max(MAX_TEXT_LEN).optional(),
+  instructions: string2().max(MAX_TEXT_LEN).optional(),
+  languages: string2().max(500).optional(),
+  project_types: array(string2().trim().min(1).max(120)).max(20).optional(),
+  target_duration_minutes: number2().int().min(0).optional(),
+  brief_revision: number2().int().positive().optional(),
+  brief_hash: string2().trim().max(128).optional(),
+  brief_spec: record(string2(), unknown()).optional(),
   created_at: string2(),
   updated_at: string2()
 }).strict();
@@ -22330,8 +22338,10 @@ var planRecordSchema = object({
   version: number2().int().positive(),
   title: string2().trim().min(1).max(160),
   summary: string2().trim().min(1).max(MAX_SUMMARY_LEN),
-  steps: array(string2().trim().min(1).max(1e3)).min(1).max(30),
-  acceptance_criteria: array(string2().trim().min(1).max(1e3)).min(1).max(20),
+  steps: array(string2().trim().min(1).max(2e3)).min(1).max(250),
+  acceptance_criteria: array(string2().trim().min(1).max(2e3)).min(1).max(200),
+  requirement_ids: array(safeIdSchema).max(1e3).optional(),
+  validation_summary: record(string2(), unknown()).optional(),
   created_by_role: literal("chatgpt"),
   idempotency_key: safeIdSchema,
   created_at: string2()
@@ -22349,7 +22359,13 @@ var taskRecordSchema = object({
   plan_id: safeIdSchema.nullable(),
   title: string2().trim().min(1).max(160),
   instructions: string2().trim().min(1).max(MAX_TEXT_LEN),
-  acceptance_criteria: array(string2().trim().min(1).max(1e3)).min(1).max(20),
+  acceptance_criteria: array(string2().trim().min(1).max(2e3)).min(1).max(200),
+  requirement_ids: array(safeIdSchema).max(1e3).optional(),
+  verification_method: string2().trim().min(1).max(120).optional(),
+  artifacts: array(string2().trim().min(1).max(260)).max(50).optional(),
+  target_files: array(safeRelativeFilePathSchema).max(50).optional(),
+  depends_on: array(safeIdSchema).max(50).optional(),
+  brief_revision: number2().int().positive().optional(),
   assigned_role: literal("antigravity"),
   created_by_role: literal("chatgpt"),
   status: _enum(TASK_STATUSES),
@@ -22381,6 +22397,9 @@ var reportRecordSchema = object({
   failed_tests: number2().int().min(0),
   known_issues: array(string2().trim().min(1).max(500)).max(20),
   completion_status: _enum(["READY_FOR_REVIEW", "BLOCKED", "FAILED"]),
+  evidence: record(string2(), unknown()).optional(),
+  verification_run_id: safeIdSchema.optional(),
+  source_fingerprint: string2().trim().max(128).optional(),
   submitted_at: string2()
 }).strict();
 var reviewRecordSchema = object({
@@ -22440,7 +22459,7 @@ var DevBridgeDomainError = class extends Error {
   }
 };
 
-// phase2/dist/src/storage/atomic-write.js
+// dist/src/storage/atomic-write.js
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path2 from "node:path";
@@ -22584,7 +22603,7 @@ function readJsonWithRecovery(primaryPath, backupPath, schema, onRecover) {
   return primary;
 }
 
-// phase2/dist/src/storage/locking.js
+// dist/src/storage/locking.js
 import { randomUUID as randomUUID2 } from "node:crypto";
 import fs2 from "node:fs";
 import path3 from "node:path";
@@ -22677,7 +22696,7 @@ function withStoreLock(lockFilePath, role, fn, options = {}) {
   }
 }
 
-// phase2/dist/src/storage/shared-store-path.js
+// dist/src/storage/shared-store-path.js
 import os from "node:os";
 import path4 from "node:path";
 var WINDOWS_HOME_FALLBACK_LABEL = "[USER_HOME]";
@@ -22725,7 +22744,7 @@ function sanitizeDiagnosticMessage(message) {
   return clean.replace(/[A-Za-z]:\\[^\s'"]+/g, "[PATH]").slice(0, 300);
 }
 
-// phase2/dist/src/storage/shared-store.js
+// dist/src/storage/shared-store.js
 function getCommStorePaths(env = process.env) {
   const { storeRoot, storeScope } = resolveSharedStoreLocation(env);
   const commDir = resolveSafeStorePath(storeRoot, "comm");
@@ -22899,16 +22918,24 @@ function mutateCommStore(actorRole, env, fn) {
   });
 }
 
-// phase2/dist/src/communication/project-service.js
+// dist/src/communication/project-service.js
 var getProjectInputSchema = object({
   project_id: safeIdSchema.optional().describe("Authorized project ID (defaults to the DevBridge Communication Test project)")
 }).strict();
 var registerProjectInputSchema = object({
   project_id: safeIdSchema,
   project_name: string2().trim().min(1).max(160),
-  project_description: string2().trim().min(1).max(2e3),
-  requirements: array(string2().trim().min(1).max(1e3)).min(1).max(30),
-  approved_workspace_ref: string2().trim().min(1).max(260)
+  project_description: string2().trim().min(1).max(128e3),
+  requirements: array(string2().trim().min(1).max(2e3)).min(1).max(1e3),
+  approved_workspace_ref: string2().trim().min(1).max(260),
+  raw_features: string2().max(32e3).optional(),
+  instructions: string2().max(32e3).optional(),
+  languages: string2().max(500).optional(),
+  project_types: array(string2().trim().min(1).max(120)).max(20).optional(),
+  target_duration_minutes: number2().int().min(0).optional(),
+  brief_revision: number2().int().positive().optional(),
+  brief_hash: string2().trim().max(128).optional(),
+  brief_spec: record(string2(), unknown()).optional()
 }).strict();
 function resolveAuthorizedProject(snapshot, requestedProjectId) {
   const targetId = requestedProjectId ?? DEFAULT_PROJECT_ID;
@@ -22948,13 +22975,15 @@ function getProject(callerRole, input = {}, env = process.env) {
   };
 }
 
-// phase2/dist/src/communication/plan-service.js
+// dist/src/communication/plan-service.js
 var submitPlanInputSchema = object({
   project_id: safeIdSchema.optional().describe("Target authorized project ID"),
   title: string2().trim().min(1).max(160),
   summary: string2().trim().min(1).max(MAX_SUMMARY_LEN),
-  steps: array(string2().trim().min(1).max(1e3)).min(1).max(30),
-  acceptance_criteria: array(string2().trim().min(1).max(1e3)).min(1).max(20).optional(),
+  steps: array(string2().trim().min(1).max(2e3)).min(1).max(250),
+  acceptance_criteria: array(string2().trim().min(1).max(2e3)).min(1).max(200).optional(),
+  requirement_ids: array(safeIdSchema).max(1e3).optional(),
+  validation_summary: record(string2(), unknown()).optional(),
   idempotency_key: safeIdSchema.optional()
 }).strict();
 function submitPlan(callerRole, input, env = process.env) {
@@ -22985,6 +23014,8 @@ function submitPlan(callerRole, input, env = process.env) {
       summary: parsed.summary,
       steps: parsed.steps,
       acceptance_criteria: parsed.acceptance_criteria ?? ["Plan reviewed and converted into tasks."],
+      ...parsed.requirement_ids !== void 0 ? { requirement_ids: parsed.requirement_ids } : {},
+      ...parsed.validation_summary !== void 0 ? { validation_summary: parsed.validation_summary } : {},
       created_by_role: "chatgpt",
       idempotency_key: idempKey,
       created_at: now
@@ -23008,13 +23039,13 @@ function submitPlan(callerRole, input, env = process.env) {
   };
 }
 
-// phase2/dist/src/communication/report-service.js
+// dist/src/communication/report-service.js
 import { randomUUID as randomUUID6 } from "node:crypto";
 
-// phase2/dist/src/communication/task-service.js
+// dist/src/communication/task-service.js
 import { randomUUID as randomUUID5 } from "node:crypto";
 
-// phase2/dist/src/communication/task-state-machine.js
+// dist/src/communication/task-state-machine.js
 var ALLOWED_TRANSITIONS = {
   CREATED: ["READY", "CANCELLED"],
   READY: ["CLAIMED", "BLOCKED", "CANCELLED"],
@@ -23097,7 +23128,7 @@ function expireStaleTaskClaims(snapshot, nowMs, markDirty) {
   return expiredCount;
 }
 
-// phase2/dist/src/communication/task-service.js
+// dist/src/communication/task-service.js
 var PRIORITY_WEIGHT = {
   CRITICAL: 4,
   HIGH: 3,
@@ -23139,7 +23170,13 @@ var createTaskInputSchema = object({
   plan_id: safeIdSchema.optional().describe("Optional associated plan ID within the same project"),
   title: string2().trim().min(1).max(160),
   instructions: string2().trim().min(1).max(MAX_TEXT_LEN),
-  acceptance_criteria: array(string2().trim().min(1).max(1e3)).min(1).max(20),
+  acceptance_criteria: array(string2().trim().min(1).max(2e3)).min(1).max(200),
+  requirement_ids: array(safeIdSchema).max(1e3).optional(),
+  verification_method: string2().trim().min(1).max(120).optional(),
+  artifacts: array(string2().trim().min(1).max(260)).max(50).optional(),
+  target_files: array(safeRelativeFilePathSchema).max(50).optional(),
+  depends_on: array(safeIdSchema).max(50).optional(),
+  brief_revision: number2().int().positive().optional(),
   priority: _enum(TASK_PRIORITIES).optional(),
   initial_status: _enum(["CREATED", "READY"]).optional(),
   requires_review: boolean2().optional(),
@@ -23218,6 +23255,12 @@ function createTask(callerRole, input, env = process.env) {
       title: parsed.title,
       instructions: parsed.instructions,
       acceptance_criteria: parsed.acceptance_criteria,
+      ...parsed.requirement_ids !== void 0 ? { requirement_ids: parsed.requirement_ids } : {},
+      ...parsed.verification_method !== void 0 ? { verification_method: parsed.verification_method } : {},
+      ...parsed.artifacts !== void 0 ? { artifacts: parsed.artifacts } : {},
+      ...parsed.target_files !== void 0 ? { target_files: parsed.target_files } : {},
+      ...parsed.depends_on !== void 0 ? { depends_on: parsed.depends_on } : {},
+      ...parsed.brief_revision !== void 0 ? { brief_revision: parsed.brief_revision } : {},
       assigned_role: "antigravity",
       created_by_role: "chatgpt",
       status: "CREATED",
@@ -23580,7 +23623,7 @@ function renewLease(callerRole, sessionId, input, env = process.env) {
   };
 }
 
-// phase2/dist/src/communication/report-service.js
+// dist/src/communication/report-service.js
 var submitReportInputSchema = object({
   project_id: safeIdSchema.optional().describe("Target authorized project ID"),
   task_id: safeIdSchema,
@@ -23592,6 +23635,9 @@ var submitReportInputSchema = object({
   failed_tests: number2().int().min(0).optional(),
   known_issues: array(string2().trim().min(1).max(500)).max(20).optional(),
   completion_status: _enum(["READY_FOR_REVIEW", "BLOCKED", "FAILED"]).optional(),
+  evidence: record(string2(), unknown()).optional(),
+  verification_run_id: safeIdSchema.optional(),
+  source_fingerprint: string2().trim().max(128).optional(),
   idempotency_key: safeIdSchema.optional(),
   compact: boolean2().optional().describe("Return compact confirmation omitting full implementation_summary and status_history")
 }).strict();
@@ -23648,6 +23694,9 @@ function submitReport(callerRole, sessionId, input, env = process.env) {
       failed_tests: parsed.failed_tests ?? 0,
       known_issues: parsed.known_issues ?? [],
       completion_status: completionStatus,
+      ...parsed.evidence !== void 0 ? { evidence: parsed.evidence } : {},
+      ...parsed.verification_run_id !== void 0 ? { verification_run_id: parsed.verification_run_id } : {},
+      ...parsed.source_fingerprint !== void 0 ? { source_fingerprint: parsed.source_fingerprint } : {},
       submitted_at: nowIso
     };
     snapshot.reports.push(report);
@@ -23736,7 +23785,7 @@ function getReport(callerRole, input = {}, env = process.env) {
   };
 }
 
-// phase2/dist/src/communication/review-service.js
+// dist/src/communication/review-service.js
 import { randomUUID as randomUUID7 } from "node:crypto";
 var submitReviewInputSchema = object({
   project_id: safeIdSchema.optional().describe("Target authorized project ID"),
@@ -23876,7 +23925,7 @@ function getReview(callerRole, input = {}, env = process.env) {
   };
 }
 
-// phase2/dist/src/mcp/ping-tool.js
+// dist/src/mcp/ping-tool.js
 var pingInputSchema = object({
   note: string2().trim().max(200, "Note must be 200 characters or fewer.").optional().describe("Optional short diagnostic note for connectivity verification")
 }).strict();
@@ -23904,7 +23953,7 @@ function buildPingPayload(role, sessionId, input = {}) {
   return payload;
 }
 
-// phase2/dist/src/mcp/server.js
+// dist/src/mcp/server.js
 function jsonToolSuccess(payload) {
   return {
     content: [
@@ -24167,7 +24216,7 @@ function startDevBridgeStdioServer(role) {
   return handle;
 }
 
-// phase2/dist/src/mcp/chatgpt-server.js
+// dist/src/mcp/chatgpt-server.js
 var logger = createStderrLogger("devbridge-mcp-chatgpt");
 var extraArgs = process.argv.slice(2);
 if (extraArgs.length > 0) {

@@ -11,6 +11,7 @@ ALTER TABLE public.projects
   ADD COLUMN IF NOT EXISTS additional_instructions text NOT NULL DEFAULT '',
   ADD COLUMN IF NOT EXISTS verification_summary jsonb NOT NULL DEFAULT '{}'::jsonb,
   ADD COLUMN IF NOT EXISTS last_heartbeat_at timestamptz,
+  ADD COLUMN IF NOT EXISTS heartbeat_expires_at timestamptz,
   ADD COLUMN IF NOT EXISTS project_expires_at timestamptz;
 
 ALTER TABLE public.tasks
@@ -26,12 +27,15 @@ ALTER TABLE public.reports
   ADD COLUMN IF NOT EXISTS verification_run_id text,
   ADD COLUMN IF NOT EXISTS source_fingerprint text;
 
--- Pure server-time computation of effective elapsed seconds without mutating stored rows
+-- Pure server-time computation of effective elapsed seconds without mutating stored rows,
+-- bounded by heartbeat_expires_at so disconnected/offline time never drains the user's budget.
+DROP FUNCTION IF EXISTS public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz);
 CREATE OR REPLACE FUNCTION public.compute_project_effective_elapsed_seconds(
   p_status text,
   p_elapsed_seconds bigint,
   p_last_started_at timestamptz,
-  p_at timestamptz DEFAULT now()
+  p_at timestamptz DEFAULT now(),
+  p_heartbeat_expires_at timestamptz DEFAULT NULL
 )
 RETURNS bigint
 LANGUAGE sql
@@ -40,40 +44,56 @@ AS $$
   SELECT CASE
     WHEN upper(COALESCE(p_status, '')) = 'RUNNING' AND p_last_started_at IS NOT NULL THEN
       GREATEST(0, COALESCE(p_elapsed_seconds, 0)) +
-      GREATEST(0, floor(extract(epoch FROM (COALESCE(p_at, now()) - p_last_started_at)))::bigint)
+      GREATEST(
+        0,
+        floor(
+          extract(
+            epoch FROM (
+              LEAST(COALESCE(p_at, now()), COALESCE(p_heartbeat_expires_at, COALESCE(p_at, now())))
+              - p_last_started_at
+            )
+          )
+        )::bigint
+      )
     ELSE
       GREATEST(0, COALESCE(p_elapsed_seconds, 0))
   END;
 $$;
 
-REVOKE ALL ON FUNCTION public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz) TO authenticated;
+REVOKE ALL ON FUNCTION public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz) TO authenticated;
 
 -- Computes effective runtime status when offline/idle clients have not yet flushed PAUSED to DB
+DROP FUNCTION IF EXISTS public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz);
 CREATE OR REPLACE FUNCTION public.compute_project_effective_status(
   p_status text,
   p_target_duration_minutes integer,
   p_elapsed_seconds bigint,
   p_last_started_at timestamptz,
-  p_at timestamptz DEFAULT now()
+  p_at timestamptz DEFAULT now(),
+  p_heartbeat_expires_at timestamptz DEFAULT NULL
 )
 RETURNS text
 LANGUAGE sql
 STABLE
 AS $$
   SELECT CASE
-    WHEN upper(COALESCE(p_status, '')) = 'RUNNING'
-     AND COALESCE(p_target_duration_minutes, 0) > 0
-     AND public.compute_project_effective_elapsed_seconds(
-           p_status, p_elapsed_seconds, p_last_started_at, p_at
-         ) >= (p_target_duration_minutes::bigint * 60)
+    WHEN upper(COALESCE(p_status, '')) = 'RUNNING' AND (
+      (p_heartbeat_expires_at IS NOT NULL AND COALESCE(p_at, now()) >= p_heartbeat_expires_at)
+      OR (
+        COALESCE(p_target_duration_minutes, 0) > 0
+        AND public.compute_project_effective_elapsed_seconds(
+              p_status, p_elapsed_seconds, p_last_started_at, p_at, p_heartbeat_expires_at
+            ) >= (p_target_duration_minutes::bigint * 60)
+      )
+    )
     THEN 'PAUSED'
     ELSE upper(COALESCE(p_status, 'ACTIVE'))
   END;
 $$;
 
-REVOKE ALL ON FUNCTION public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz) TO authenticated;
+REVOKE ALL ON FUNCTION public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz) TO authenticated;
 
 -- Enforce ownership, credit-based Free creation, single-clock elapsed time, and Phase 5 COMPLETED verification gate
 CREATE OR REPLACE FUNCTION private.enforce_project_limits_and_ownership()
@@ -88,16 +108,16 @@ DECLARE
   v_ref text := trim(COALESCE(NEW.approved_workspace_ref, ''));
   v_allowed boolean := false;
   v_delta bigint := 0;
+  v_clock_end timestamptz;
   v_brief_version integer := 1;
+  v_old_brief_version integer := 1;
   v_total_mandatory integer := 0;
   v_verified_mandatory integer := 0;
-  v_partial_cnt integer := 0;
-  v_missing_cnt integer := 0;
-  v_failed_cnt integer := 0;
-  v_blocked_cnt integer := 0;
-  v_unverified_cnt integer := 0;
   v_open_tasks integer := 0;
   v_total_tasks integer := 0;
+  v_delivery_id text := '';
+  v_missing_req text;
+  v_tx_finalizing text := '';
 BEGIN
   IF length(v_ref) < 2 OR v_ref LIKE '%..%' OR v_ref ~ '[\x00-\x1F]' THEN
     RAISE EXCEPTION 'INVALID_WORKSPACE_REF';
@@ -141,20 +161,47 @@ BEGIN
       END IF;
     END IF;
 
-    -- Single authoritative server clock calculation to avoid double counting when clients reconnect
+    -- Prevent silent downgrade of Phase 5 structured brief back to legacy or forged VERIFIED_COMPLETE
+    v_old_brief_version := COALESCE((OLD.brief_spec->>'version')::integer, 1);
+    v_brief_version := COALESCE((NEW.brief_spec->>'version')::integer, 1);
+    IF v_old_brief_version >= 2 AND v_brief_version < 2 THEN
+      RAISE EXCEPTION 'BRIEF_VERSION_DOWNGRADE_FORBIDDEN';
+    END IF;
+
+    BEGIN
+      v_tx_finalizing := COALESCE(current_setting('app.devbridge_tx_finalizing', true), '');
+    EXCEPTION WHEN OTHERS THEN
+      v_tx_finalizing := '';
+    END;
+    IF (SELECT auth.uid()) IS NOT NULL AND NOT private.is_admin() AND v_tx_finalizing <> 'true' THEN
+      IF NEW.verification_summary IS DISTINCT FROM OLD.verification_summary
+         AND COALESCE(NEW.verification_summary->>'releaseStatus', '') = 'VERIFIED_COMPLETE'
+         AND OLD.status IS DISTINCT FROM 'COMPLETED' THEN
+        RAISE EXCEPTION 'VERIFICATION_SUMMARY_FORGERY_FORBIDDEN';
+      END IF;
+    END IF;
+
+    -- Single authoritative server clock calculation bounded by heartbeat_expires_at so offline outages never drain budget
     IF OLD.status = 'RUNNING' AND OLD.last_started_at IS NOT NULL THEN
-      v_delta := GREATEST(0, floor(extract(epoch FROM (now() - OLD.last_started_at)))::bigint);
+      v_clock_end := LEAST(now(), COALESCE(OLD.heartbeat_expires_at, now()));
+      v_delta := GREATEST(0, floor(extract(epoch FROM (v_clock_end - OLD.last_started_at)))::bigint);
       NEW.elapsed_seconds := GREATEST(0, OLD.elapsed_seconds) + v_delta;
     ELSE
       NEW.elapsed_seconds := GREATEST(OLD.elapsed_seconds, NEW.elapsed_seconds);
     END IF;
 
-    -- Bump brief_revision automatically if structured brief hash changed before completion
+    -- Sync brief_revision without bumping 1->2 on initial post-create hash write; reset stale verification on edit
     IF COALESCE(NEW.brief_hash, '') <> '' AND NEW.brief_hash IS DISTINCT FROM OLD.brief_hash THEN
-      NEW.brief_revision := GREATEST(OLD.brief_revision + 1, COALESCE(NEW.brief_revision, 1));
+      IF COALESCE(OLD.brief_hash, '') = '' THEN
+        NEW.brief_revision := GREATEST(1, COALESCE(NEW.brief_revision, OLD.brief_revision, 1));
+      ELSE
+        NEW.brief_revision := GREATEST(1, OLD.brief_revision) + 1;
+        NEW.verification_summary := '{}'::jsonb;
+      END IF;
+      NEW.brief_spec := jsonb_set(COALESCE(NEW.brief_spec, '{}'::jsonb), '{revision}', to_jsonb(NEW.brief_revision), true);
     END IF;
 
-    -- Authoritative completion verification gate for Phase 5 structured briefs (brief_spec.version >= 2)
+    -- Authoritative completion verification gate verified directly against relational reports, reviews, and delivery events
     IF NEW.status = 'COMPLETED' AND OLD.status IS DISTINCT FROM 'COMPLETED' THEN
       v_brief_version := COALESCE((NEW.brief_spec->>'version')::integer, 1);
       IF v_brief_version >= 2 THEN
@@ -162,29 +209,9 @@ BEGIN
           RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: BRIEF_SOURCE_INCOMPLETE';
         END IF;
 
-        v_total_mandatory := COALESCE((NEW.verification_summary->>'totalMandatory')::integer, 0);
-        v_verified_mandatory := COALESCE((NEW.verification_summary->>'verifiedMandatory')::integer, 0);
-        v_partial_cnt := COALESCE((NEW.verification_summary->>'partialCount')::integer, 0);
-        v_missing_cnt := COALESCE((NEW.verification_summary->>'missingCount')::integer, 0);
-        v_failed_cnt := COALESCE((NEW.verification_summary->>'failedCount')::integer, 0);
-        v_blocked_cnt := COALESCE((NEW.verification_summary->>'blockedCount')::integer, 0);
-        v_unverified_cnt := COALESCE((NEW.verification_summary->>'unverifiedCount')::integer, 0);
-
-        IF v_total_mandatory <= 0 OR v_verified_mandatory <> v_total_mandatory THEN
-          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: MANDATORY_REQUIREMENTS_UNVERIFIED (%/%)',
-            v_verified_mandatory, v_total_mandatory;
-        END IF;
-
-        IF v_partial_cnt > 0 OR v_missing_cnt > 0 OR v_failed_cnt > 0 OR v_blocked_cnt > 0 OR v_unverified_cnt > 0 THEN
-          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: UNRESOLVED_REQUIREMENT_GAPS';
-        END IF;
-
-        IF COALESCE(NEW.verification_summary->>'releaseStatus', '') <> 'VERIFIED_COMPLETE' THEN
-          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: RELEASE_STATUS_NOT_VERIFIED';
-        END IF;
-
-        IF length(trim(COALESCE(NEW.verification_summary->>'deliveryReportId', ''))) = 0 THEN
-          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: DELIVERY_REPORT_MISSING';
+        IF jsonb_typeof(NEW.brief_spec->'mandatoryIds') IS DISTINCT FROM 'array'
+           OR jsonb_array_length(NEW.brief_spec->'mandatoryIds') = 0 THEN
+          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: MANDATORY_REQUIREMENTS_MISSING';
         END IF;
 
         SELECT
@@ -198,6 +225,70 @@ BEGIN
           RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: TASKS_NOT_COMPLETED (%/% open)',
             v_open_tasks, v_total_tasks;
         END IF;
+
+        -- Verify every mandatory requirement directly against completed tasks, current-attempt/revision reports,
+        -- passing requirementChecks evidence, and accepted review on latest report.
+        SELECT req_id
+        INTO v_missing_req
+        FROM jsonb_array_elements_text(NEW.brief_spec->'mandatoryIds') AS req_id
+        WHERE NOT EXISTS (
+          SELECT 1
+          FROM public.tasks t
+          JOIN public.reports r
+            ON r.project_id = t.project_id
+           AND r.task_id = t.id
+           AND r.attempt_number = t.attempt_number
+           AND r.failed_tests = 0
+           AND r.completion_status = 'READY_FOR_REVIEW'
+          WHERE t.project_id = NEW.id
+            AND t.status = 'COMPLETED'
+            AND t.requirement_ids @> to_jsonb(req_id)
+            AND jsonb_typeof(r.evidence->'requirementChecks') = 'array'
+            AND EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(r.evidence->'requirementChecks') AS chk
+              WHERE chk->>'requirementId' = req_id
+                AND COALESCE((chk->>'passed')::boolean, false) IS TRUE
+                AND COALESCE((chk->>'briefRevision')::integer, 0) = COALESCE(NEW.brief_revision, 1)
+                AND COALESCE((chk->>'attemptNumber')::integer, 0) = t.attempt_number
+                AND (chk->>'taskId' = t.id::text OR chk->>'taskId' = COALESCE(t.task_key, ''))
+            )
+            AND (
+              t.requires_review IS NOT TRUE
+              OR EXISTS (
+                SELECT 1
+                FROM public.reviews rv
+                WHERE rv.project_id = NEW.id
+                  AND rv.task_id = t.id
+                  AND rv.report_id = r.id
+                  AND rv.review_decision = 'ACCEPTED'
+              )
+            )
+        )
+        LIMIT 1;
+
+        IF v_missing_req IS NOT NULL THEN
+          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: REQUIREMENT_UNVERIFIED_IN_DB (%)', v_missing_req;
+        END IF;
+
+        IF COALESCE(NEW.verification_summary->>'releaseStatus', '') <> 'VERIFIED_COMPLETE' THEN
+          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: RELEASE_STATUS_NOT_VERIFIED';
+        END IF;
+
+        v_delivery_id := trim(COALESCE(NEW.verification_summary->>'deliveryReportId', ''));
+        IF length(v_delivery_id) = 0 THEN
+          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: DELIVERY_REPORT_MISSING';
+        END IF;
+
+        IF NOT EXISTS (
+          SELECT 1
+          FROM public.communication_events ce
+          WHERE ce.project_id = NEW.id
+            AND ce.event_type = 'FINAL_DELIVERY_REPORT'
+            AND COALESCE(ce.metadata->>'deliveryReportId', '') = v_delivery_id
+        ) THEN
+          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: FINAL_DELIVERY_EVENT_NOT_PERSISTED (%)', v_delivery_id;
+        END IF;
       END IF;
     END IF;
 
@@ -206,11 +297,15 @@ BEGIN
         NEW.status := 'PAUSED';
         NEW.last_started_at := NULL;
         NEW.last_heartbeat_at := NULL;
+        NEW.heartbeat_expires_at := NULL;
         NEW.project_expires_at := NULL;
         NEW.budget_exceeded_at := COALESCE(OLD.budget_exceeded_at, now());
       ELSE
         NEW.last_started_at := now();
         NEW.last_heartbeat_at := now();
+        IF OLD.status IS DISTINCT FROM 'RUNNING' OR NEW.heartbeat_expires_at IS NULL THEN
+          NEW.heartbeat_expires_at := now() + interval '15 minutes';
+        END IF;
         IF NEW.target_duration_minutes > 0 THEN
           NEW.project_expires_at := now() + make_interval(
             secs => GREATEST(0, (NEW.target_duration_minutes * 60) - NEW.elapsed_seconds)::double precision
@@ -221,6 +316,7 @@ BEGIN
       END IF;
     ELSE
       NEW.last_started_at := NULL;
+      NEW.heartbeat_expires_at := NULL;
       NEW.project_expires_at := NULL;
     END IF;
 
@@ -235,8 +331,10 @@ BEGIN
     NEW.elapsed_seconds := 0;
     NEW.last_started_at := NULL;
     NEW.last_heartbeat_at := NULL;
+    NEW.heartbeat_expires_at := NULL;
     NEW.project_expires_at := NULL;
     NEW.budget_exceeded_at := NULL;
+    NEW.verification_summary := '{}'::jsonb;
   END IF;
 
   SELECT *
@@ -301,7 +399,7 @@ $$;
 
 REVOKE ALL ON FUNCTION private.enforce_project_limits_and_ownership() FROM PUBLIC, anon, authenticated;
 
--- Reconciles overdue RUNNING project clocks for an authorized project or owner without client open
+-- Reconciles overdue or heartbeat-expired RUNNING project clocks for an authorized owner
 CREATE OR REPLACE FUNCTION public.reconcile_project_clock(p_project_id uuid)
 RETURNS public.projects
 LANGUAGE plpgsql
@@ -312,6 +410,7 @@ DECLARE
   v_uid uuid := (SELECT auth.uid());
   v_row public.projects;
   v_effective_elapsed bigint;
+  v_hb_expired boolean := false;
 BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'AUTHENTICATION_REQUIRED';
@@ -329,17 +428,25 @@ BEGIN
   END IF;
 
   IF v_row.status = 'RUNNING' THEN
+    v_hb_expired := v_row.heartbeat_expires_at IS NOT NULL AND v_row.heartbeat_expires_at <= now();
     v_effective_elapsed := public.compute_project_effective_elapsed_seconds(
       v_row.status,
       v_row.elapsed_seconds,
       v_row.last_started_at,
-      now()
+      now(),
+      v_row.heartbeat_expires_at
     );
 
     IF v_row.target_duration_minutes > 0 AND v_effective_elapsed >= (v_row.target_duration_minutes::bigint * 60) THEN
       UPDATE public.projects
       SET status = 'PAUSED',
           budget_exceeded_at = COALESCE(budget_exceeded_at, now())
+      WHERE id = p_project_id
+        AND owner_id = v_uid
+      RETURNING * INTO v_row;
+    ELSIF v_hb_expired THEN
+      UPDATE public.projects
+      SET status = 'PAUSED'
       WHERE id = p_project_id
         AND owner_id = v_uid
       RETURNING * INTO v_row;
@@ -358,4 +465,306 @@ $$;
 
 REVOKE ALL ON FUNCTION public.reconcile_project_clock(uuid) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.reconcile_project_clock(uuid) TO authenticated;
+
+-- Extends the active server heartbeat lease safely while online & before expiration
+CREATE OR REPLACE FUNCTION public.renew_project_heartbeat_safe(
+  p_project_id uuid,
+  p_lease_seconds integer DEFAULT 900
+)
+RETURNS public.projects
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+DECLARE
+  v_uid uuid := (SELECT auth.uid());
+  v_row public.projects;
+  v_lease integer := LEAST(1800, GREATEST(60, COALESCE(p_lease_seconds, 900)));
+  v_effective_elapsed bigint;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'AUTHENTICATION_REQUIRED';
+  END IF;
+
+  SELECT *
+  INTO v_row
+  FROM public.projects
+  WHERE id = p_project_id
+    AND owner_id = v_uid
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'PROJECT_NOT_FOUND';
+  END IF;
+
+  IF v_row.status <> 'RUNNING' THEN
+    RETURN v_row;
+  END IF;
+
+  IF v_row.heartbeat_expires_at IS NOT NULL AND v_row.heartbeat_expires_at <= now() THEN
+    UPDATE public.projects
+    SET status = 'PAUSED'
+    WHERE id = p_project_id
+      AND owner_id = v_uid
+    RETURNING * INTO v_row;
+    RETURN v_row;
+  END IF;
+
+  v_effective_elapsed := public.compute_project_effective_elapsed_seconds(
+    v_row.status,
+    v_row.elapsed_seconds,
+    v_row.last_started_at,
+    now(),
+    v_row.heartbeat_expires_at
+  );
+
+  IF v_row.target_duration_minutes > 0 AND v_effective_elapsed >= (v_row.target_duration_minutes::bigint * 60) THEN
+    UPDATE public.projects
+    SET status = 'PAUSED',
+        budget_exceeded_at = COALESCE(budget_exceeded_at, now())
+    WHERE id = p_project_id
+      AND owner_id = v_uid
+    RETURNING * INTO v_row;
+    RETURN v_row;
+  END IF;
+
+  UPDATE public.projects
+  SET last_heartbeat_at = now(),
+      heartbeat_expires_at = now() + make_interval(secs => v_lease)
+  WHERE id = p_project_id
+    AND owner_id = v_uid
+  RETURNING * INTO v_row;
+
+  RETURN v_row;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.renew_project_heartbeat_safe(uuid, integer) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.renew_project_heartbeat_safe(uuid, integer) TO authenticated;
+
+-- Owner-scoped, idempotent database transaction that derives verification totals server-side,
+-- persists the durable FINAL_DELIVERY_REPORT event, and marks the project COMPLETED in one unit of work.
+CREATE OR REPLACE FUNCTION public.finalize_project_verified_tx(
+  p_project_id uuid,
+  p_delivery_report jsonb DEFAULT '{}'::jsonb
+)
+RETURNS public.projects
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_uid uuid := (SELECT auth.uid());
+  v_proj public.projects;
+  v_brief_version integer := 1;
+  v_total_mandatory integer := 0;
+  v_verified_mandatory integer := 0;
+  v_total_tasks integer := 0;
+  v_open_tasks integer := 0;
+  v_delivery_id text;
+  v_missing_req text;
+  v_summary jsonb;
+  v_report jsonb;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'AUTHENTICATION_REQUIRED';
+  END IF;
+
+  SELECT *
+  INTO v_proj
+  FROM public.projects
+  WHERE id = p_project_id
+    AND owner_id = v_uid
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'PROJECT_NOT_FOUND';
+  END IF;
+
+  v_delivery_id := COALESCE(
+    NULLIF(trim(COALESCE(p_delivery_report->>'deliveryReportId', '')), ''),
+    'deliv-' || v_proj.id::text || '-r' || COALESCE(v_proj.brief_revision, 1)::text
+  );
+
+  -- Idempotent return when already verified and durably completed
+  IF v_proj.status = 'COMPLETED'
+     AND EXISTS (
+       SELECT 1
+       FROM public.communication_events ce
+       WHERE ce.project_id = v_proj.id
+         AND ce.event_type = 'FINAL_DELIVERY_REPORT'
+     ) THEN
+    RETURN v_proj;
+  END IF;
+
+  v_brief_version := COALESCE((v_proj.brief_spec->>'version')::integer, 1);
+  SELECT
+    COUNT(*)::integer,
+    COUNT(*) FILTER (WHERE t.status <> 'COMPLETED')::integer
+  INTO v_total_tasks, v_open_tasks
+  FROM public.tasks t
+  WHERE t.project_id = v_proj.id;
+
+  IF v_total_tasks = 0 OR v_open_tasks > 0 THEN
+    RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: TASKS_NOT_COMPLETED (%/% open)',
+      v_open_tasks, v_total_tasks;
+  END IF;
+
+  IF v_brief_version >= 2 THEN
+    IF COALESCE((v_proj.brief_spec->>'sourceComplete')::boolean, false) IS NOT TRUE THEN
+      RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: BRIEF_SOURCE_INCOMPLETE';
+    END IF;
+
+    IF jsonb_typeof(v_proj.brief_spec->'mandatoryIds') IS DISTINCT FROM 'array'
+       OR jsonb_array_length(v_proj.brief_spec->'mandatoryIds') = 0 THEN
+      RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: MANDATORY_REQUIREMENTS_MISSING';
+    END IF;
+
+    v_total_mandatory := jsonb_array_length(v_proj.brief_spec->'mandatoryIds');
+
+    SELECT COUNT(*)::integer
+    INTO v_verified_mandatory
+    FROM jsonb_array_elements_text(v_proj.brief_spec->'mandatoryIds') AS req_id
+    WHERE EXISTS (
+      SELECT 1
+      FROM public.tasks t
+      JOIN public.reports r
+        ON r.project_id = t.project_id
+       AND r.task_id = t.id
+       AND r.attempt_number = t.attempt_number
+       AND r.failed_tests = 0
+       AND r.completion_status = 'READY_FOR_REVIEW'
+      WHERE t.project_id = v_proj.id
+        AND t.status = 'COMPLETED'
+        AND t.requirement_ids @> to_jsonb(req_id)
+        AND jsonb_typeof(r.evidence->'requirementChecks') = 'array'
+        AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(r.evidence->'requirementChecks') AS chk
+          WHERE chk->>'requirementId' = req_id
+            AND COALESCE((chk->>'passed')::boolean, false) IS TRUE
+            AND COALESCE((chk->>'briefRevision')::integer, 0) = COALESCE(v_proj.brief_revision, 1)
+            AND COALESCE((chk->>'attemptNumber')::integer, 0) = t.attempt_number
+            AND (chk->>'taskId' = t.id::text OR chk->>'taskId' = COALESCE(t.task_key, ''))
+        )
+        AND (
+          t.requires_review IS NOT TRUE
+          OR EXISTS (
+            SELECT 1
+            FROM public.reviews rv
+            WHERE rv.project_id = v_proj.id
+              AND rv.task_id = t.id
+              AND rv.report_id = r.id
+              AND rv.review_decision = 'ACCEPTED'
+          )
+        )
+    );
+
+    IF v_verified_mandatory <> v_total_mandatory THEN
+      SELECT req_id
+      INTO v_missing_req
+      FROM jsonb_array_elements_text(v_proj.brief_spec->'mandatoryIds') AS req_id
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM public.tasks t
+        JOIN public.reports r
+          ON r.project_id = t.project_id
+         AND r.task_id = t.id
+         AND r.attempt_number = t.attempt_number
+         AND r.failed_tests = 0
+         AND r.completion_status = 'READY_FOR_REVIEW'
+        WHERE t.project_id = v_proj.id
+          AND t.status = 'COMPLETED'
+          AND t.requirement_ids @> to_jsonb(req_id)
+          AND jsonb_typeof(r.evidence->'requirementChecks') = 'array'
+          AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(r.evidence->'requirementChecks') AS chk
+            WHERE chk->>'requirementId' = req_id
+              AND COALESCE((chk->>'passed')::boolean, false) IS TRUE
+              AND COALESCE((chk->>'briefRevision')::integer, 0) = COALESCE(v_proj.brief_revision, 1)
+              AND COALESCE((chk->>'attemptNumber')::integer, 0) = t.attempt_number
+              AND (chk->>'taskId' = t.id::text OR chk->>'taskId' = COALESCE(t.task_key, ''))
+          )
+          AND (
+            t.requires_review IS NOT TRUE
+            OR EXISTS (
+              SELECT 1
+              FROM public.reviews rv
+              WHERE rv.project_id = v_proj.id
+                AND rv.task_id = t.id
+                AND rv.report_id = r.id
+                AND rv.review_decision = 'ACCEPTED'
+            )
+          )
+      )
+      LIMIT 1;
+      RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: MANDATORY_REQUIREMENTS_UNVERIFIED (%/% missing %)',
+        v_verified_mandatory, v_total_mandatory, COALESCE(v_missing_req, 'unknown');
+    END IF;
+  END IF;
+
+  v_summary := jsonb_build_object(
+    'briefRevision', COALESCE(v_proj.brief_revision, 1),
+    'briefHash', COALESCE(v_proj.brief_hash, ''),
+    'totalMandatory', v_total_mandatory,
+    'verifiedMandatory', v_verified_mandatory,
+    'partialCount', 0,
+    'missingCount', 0,
+    'failedCount', 0,
+    'blockedCount', 0,
+    'unverifiedCount', 0,
+    'completedTasks', v_total_tasks,
+    'totalTasks', v_total_tasks,
+    'releaseStatus', CASE WHEN v_brief_version >= 2 THEN 'VERIFIED_COMPLETE' ELSE 'LEGACY_COMPLETE' END,
+    'canMarkCompleted', true,
+    'deliveryReportId', v_delivery_id,
+    'serverDerived', true
+  );
+
+  v_report := COALESCE(p_delivery_report, '{}'::jsonb) || jsonb_build_object(
+    'projectId', v_proj.id::text,
+    'projectName', v_proj.name,
+    'status', 'COMPLETED',
+    'completedTasks', v_total_tasks,
+    'totalTasks', v_total_tasks,
+    'deliveryReportId', v_delivery_id,
+    'verificationSummary', v_summary
+  );
+
+  INSERT INTO public.communication_events (
+    project_id,
+    owner_id,
+    task_id,
+    event_type,
+    actor_role,
+    summary,
+    metadata
+  )
+  VALUES (
+    v_proj.id,
+    v_proj.owner_id,
+    NULL,
+    'FINAL_DELIVERY_REPORT',
+    'system',
+    format('Project "%s" verified and completed (%s/%s mandatory requirements verified).',
+      v_proj.name, v_verified_mandatory, v_total_mandatory),
+    v_report
+  );
+
+  PERFORM set_config('app.devbridge_tx_finalizing', 'true', true);
+
+  UPDATE public.projects
+  SET status = 'COMPLETED',
+      verification_summary = v_summary
+  WHERE id = v_proj.id
+    AND owner_id = v_uid
+  RETURNING * INTO v_proj;
+
+  RETURN v_proj;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.finalize_project_verified_tx(uuid, jsonb) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.finalize_project_verified_tx(uuid, jsonb) TO authenticated;
 

@@ -14,6 +14,7 @@ const {
   allocateStageTimeBudget,
   computeAuthoritativeElapsedSeconds,
   computeRemainingProjectMs,
+  isHeartbeatLeaseExpired,
   isProjectBudgetExceeded
 } = await import('../dist/src/bridge/elapsed-time.js');
 const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
@@ -62,7 +63,20 @@ const { parseProjectBrief } = await import('../dist/src/verification/index.js');
   const elapsed = computeAuthoritativeElapsedSeconds(offlineProject);
   assert.ok(elapsed >= 12_590 && elapsed <= 12_610, `Expected ~12600s single-clock total without double count, got ${elapsed}`);
   assert.equal(isProjectBudgetExceeded(offlineProject), true, '3-hour offline RUNNING project exceeds 120m budget immediately on authoritative check');
-  console.log('PASS TEST B: Single authoritative clock detects 3-hour offline budget expiry without double counting.');
+
+  // 300-minute project losing internet for 3 hours caps elapsed at heartbeat lease expiry (15m = 900s), preserving ~285 minutes!
+  const hbExpiredProject = {
+    status: 'RUNNING',
+    target_duration_minutes: 300,
+    elapsed_seconds: 0,
+    last_started_at: started3HoursAgo,
+    heartbeat_expires_at: new Date(Date.parse(started3HoursAgo) + 900 * 1000).toISOString()
+  };
+  const boundedElapsed = computeAuthoritativeElapsedSeconds(hbExpiredProject);
+  assert.ok(boundedElapsed >= 895 && boundedElapsed <= 905, `Expected ~900s bounded elapsed (not 10800s outage), got ${boundedElapsed}`);
+  assert.equal(isHeartbeatLeaseExpired(hbExpiredProject), true, 'Heartbeat expiration detected for disconnected 300m project');
+  assert.equal(isProjectBudgetExceeded(hbExpiredProject), false, 'Preserves ~285 minutes of user 300m budget instead of billing 3h outage');
+  console.log('PASS TEST B: Single authoritative clock & bounded heartbeat lease prevent billing 3h offline outage on 300m project.');
 }
 
 // ============================================================================

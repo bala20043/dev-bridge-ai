@@ -35,30 +35,48 @@ function getDirStats(dir) {
 }
 
 function getProcessMemory(pid) {
-  if (process.platform !== 'win32') return null;
-  const out = execFileSync(
-    'powershell.exe',
-    [
-      '-NoProfile',
-      '-Command',
-      `Get-Process -Id ${pid} -ErrorAction SilentlyContinue | Select-Object Id, WorkingSet64, PrivateMemorySize64 | ConvertTo-Json -Compress`
-    ],
-    { encoding: 'utf8' }
-  ).trim();
-  return out ? JSON.parse(out) : null;
+  if (!pid) return null;
+  if (process.platform === 'win32') {
+    const out = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        `Get-Process -Id ${pid} -ErrorAction SilentlyContinue | Select-Object Id, WorkingSet64, PrivateMemorySize64 | ConvertTo-Json -Compress`
+      ],
+      { encoding: 'utf8' }
+    ).trim();
+    return out ? JSON.parse(out) : null;
+  }
+  try {
+    const statusText = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+    const rssMatch = /^VmRSS:\s+(\d+)\s+kB/m.exec(statusText);
+    return { Id: pid, WorkingSet64: rssMatch ? Number(rssMatch[1]) * 1024 : null };
+  } catch {
+    return null;
+  }
 }
 
 function isPidAlive(pid) {
-  const out = execFileSync(
-    'powershell.exe',
-    [
-      '-NoProfile',
-      '-Command',
-      `if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { 'ALIVE' } else { 'EXITED' }`
-    ],
-    { encoding: 'utf8' }
-  ).trim();
-  return out === 'ALIVE';
+  if (!pid) return false;
+  if (process.platform === 'win32') {
+    const out = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        `if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { 'ALIVE' } else { 'EXITED' }`
+      ],
+      { encoding: 'utf8' }
+    ).trim();
+    return out === 'ALIVE';
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function resolvePluginRootVars(value, pluginRoot) {
@@ -66,11 +84,18 @@ function resolvePluginRootVars(value, pluginRoot) {
 }
 
 async function expectToolError(fn) {
+  let threw = false;
+  let res = null;
   try {
-    const res = await fn();
-    assert.equal(res.isError, true, 'Expected tool call to fail with isError: true or throw');
+    res = await fn();
   } catch (err) {
-    assert.ok(Boolean(err));
+    threw = true;
+    const msg = err instanceof Error ? err.message : String(err);
+    assert.ok(msg.length > 0, 'Tool rejection must have a non-empty error');
+    return;
+  }
+  if (!threw) {
+    assert.equal(res && res.isError, true, 'Expected tool call to fail with isError: true or throw ProtocolError');
   }
 }
 

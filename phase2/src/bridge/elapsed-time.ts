@@ -3,11 +3,29 @@ export interface ElapsedTimeProjectLike {
   elapsed_seconds?: unknown;
   last_started_at?: unknown;
   target_duration_minutes?: unknown;
+  heartbeat_expires_at?: unknown;
+}
+
+export const DEFAULT_HEARTBEAT_LEASE_SECONDS = 900;
+
+/**
+ * Returns true if the project is marked RUNNING but its server-authoritative heartbeat lease has expired.
+ */
+export function isHeartbeatLeaseExpired(
+  project: ElapsedTimeProjectLike,
+  nowMs = Date.now()
+): boolean {
+  if (String(project.status ?? '').toUpperCase() !== 'RUNNING' || !project.heartbeat_expires_at) {
+    return false;
+  }
+  const hbMs = Date.parse(String(project.heartbeat_expires_at));
+  return Number.isFinite(hbMs) && hbMs <= nowMs;
 }
 
 /**
  * Single authoritative elapsed-seconds calculation shared by bridge and orchestrator.
- * Adds live delta only while status === 'RUNNING' with a valid last_started_at timestamp.
+ * Adds live delta only while status === 'RUNNING' with a valid last_started_at timestamp,
+ * bounded by heartbeat_expires_at so offline/disconnected intervals never drain user time budget.
  */
 export function computeAuthoritativeElapsedSeconds(
   project: ElapsedTimeProjectLike,
@@ -21,7 +39,14 @@ export function computeAuthoritativeElapsedSeconds(
   if (!Number.isFinite(startedMs)) {
     return base;
   }
-  return base + Math.max(0, Math.floor((nowMs - startedMs) / 1000));
+  let effectiveEndMs = nowMs;
+  if (project.heartbeat_expires_at) {
+    const hbMs = Date.parse(String(project.heartbeat_expires_at));
+    if (Number.isFinite(hbMs)) {
+      effectiveEndMs = Math.min(nowMs, hbMs);
+    }
+  }
+  return base + Math.max(0, Math.floor((effectiveEndMs - startedMs) / 1000));
 }
 
 export type BudgetStage = 'plan' | 'develop' | 'test' | 'review';

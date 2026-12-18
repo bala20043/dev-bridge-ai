@@ -17,9 +17,9 @@ export const submitPlanInputSchema = z
     project_id: safeIdSchema.optional().describe('Target authorized project ID'),
     title: z.string().trim().min(1).max(160),
     summary: z.string().trim().min(1).max(MAX_SUMMARY_LEN),
-    steps: z.array(z.string().trim().min(1).max(2000)).min(1).max(80),
-    acceptance_criteria: z.array(z.string().trim().min(1).max(2000)).min(1).max(60).optional(),
-    requirement_ids: z.array(safeIdSchema).max(200).optional(),
+    steps: z.array(z.string().trim().min(1).max(2000)).min(1).max(250),
+    acceptance_criteria: z.array(z.string().trim().min(1).max(2000)).min(1).max(200).optional(),
+    requirement_ids: z.array(safeIdSchema).max(1000).optional(),
     validation_summary: z.record(z.string(), z.unknown()).optional(),
     idempotency_key: safeIdSchema.optional()
   })

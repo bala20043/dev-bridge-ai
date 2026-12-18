@@ -14,7 +14,17 @@ import { CodexReviewRunner } from '../watcher/codex-review-runner.js';
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
 import { computeElapsedSecondsGraceBuffer } from './elapsed-time.js';
 import { normalizeProviderTokenTelemetry, type RawProviderUsage } from './token-telemetry.js';
-import { computeWorkspaceSourceFingerprint, parseProjectBrief } from '../verification/index.js';
+import {
+  buildBoundedBriefChunks,
+  computeWorkspaceSourceFingerprint,
+  parseProjectBrief,
+  scanDemoPaymentSafety,
+  verifyManifestCompleteness,
+  verifyRealBackendService,
+  type ProjectBriefSpec,
+  type RequirementEvidenceRecord,
+  type TestCaseIdentity
+} from '../verification/index.js';
 import {
   WorkerPartialTimeoutError,
   type CreditDebitInput,
@@ -40,6 +50,7 @@ export interface RealEngineAdapterOptions {
   timeoutMs?: number | null;
   workerTimeoutMs?: number | null;
   cliMaxTurnTimeoutMs?: number | null;
+  leaseRenewalIntervalMs?: number | null;
   enableVerificationOnlyRecovery?: boolean;
   workspaceGuard?: WorkspaceGuardOptions;
   debitCredits?: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
@@ -731,22 +742,128 @@ export function parseExecutionReportJson(responseText: string): Partial<{
 
 const PLACEHOLDER_EVIDENCE_RE = /^(none|n\/a|na|todo|tbd|skipped|not run|unknown)$/i;
 
-/** Parse TAP/node:test pass/fail summary from deterministic test output. */
-function parseNodeTestSummary(output: string): { passed: number; failed: number } | null {
-  const passMatch = /(?:^|\n)ℹ\s+pass\s+(\d+)/m.exec(output) ?? /(?:^|\n)#\s+pass\s+(\d+)/m.exec(output);
-  const failMatch = /(?:^|\n)ℹ\s+fail\s+(\d+)/m.exec(output) ?? /(?:^|\n)#\s+fail\s+(\d+)/m.exec(output);
-  if (passMatch || failMatch) {
-    return {
-      passed: passMatch ? Number(passMatch[1]) : 0,
-      failed: failMatch ? Number(failMatch[1]) : 0
-    };
+/** Parse TAP / node:test pass, fail, skip counts and per-test identities cleanly. */
+function parseNodeTestSummary(output: string): {
+  passed: number;
+  failed: number;
+  skipped: number;
+  totalTests: number;
+  testCases: Omit<TestCaseIdentity, 'file'>[];
+} | null {
+  const passMatch = /(?:^|\n)(?:ℹ|#)\s+pass\s+(\d+)/m.exec(output);
+  const failMatch = /(?:^|\n)(?:ℹ|#)\s+fail\s+(\d+)/m.exec(output);
+  const skipMatch = /(?:^|\n)(?:ℹ|#)\s+skipped\s+(\d+)/m.exec(output);
+  const todoMatch = /(?:^|\n)(?:ℹ|#)\s+todo\s+(\d+)/m.exec(output);
+  const testsMatch = /(?:^|\n)(?:ℹ|#)\s+tests\s+(\d+)/m.exec(output);
+
+  const testCases: Omit<TestCaseIdentity, 'file'>[] = [];
+  let currentSuite = 'default';
+  const lines = output.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    const subMatch = /^\s*#\s+Subtest:\s+(.+?)\s*$/i.exec(line);
+    if (subMatch) {
+      currentSuite = subMatch[1].trim() || currentSuite;
+      continue;
+    }
+    const tapMatch = /^(\s*)(not\s+)?ok\s+\d+\s+-\s+(.+?)(?:\s+#\s*(SKIP|TODO)\b.*)?$/i.exec(line);
+    if (tapMatch) {
+      const indent = tapMatch[1] ?? '';
+      const isNotOk = Boolean(tapMatch[2]);
+      const rawName = tapMatch[3].trim();
+      const directive = tapMatch[4]?.toUpperCase();
+      const prevTrim = idx > 0 ? lines[idx - 1].trim() : '';
+      const isGroupSummary = indent.length === 0 && (prevTrim === '}' || /\{\s*$/.test(prevTrim));
+      if (isGroupSummary && testCases.length > 0) {
+        continue;
+      }
+      if (!/\.m?js$|\.cjs$/i.test(rawName) || !isGroupSummary) {
+        testCases.push({
+          suite: currentSuite,
+          test: rawName,
+          status: directive === 'SKIP' || directive === 'TODO' ? 'SKIP' : isNotOk ? 'FAIL' : 'PASS',
+          executionMode: 'node-test'
+        });
+      }
+    }
   }
+
+  if (passMatch || failMatch || skipMatch || testsMatch) {
+    const passed = passMatch ? Number(passMatch[1]) : 0;
+    const failed = failMatch ? Number(failMatch[1]) : 0;
+    const skipped = (skipMatch ? Number(skipMatch[1]) : 0) + (todoMatch ? Number(todoMatch[1]) : 0);
+    const totalTests = testsMatch ? Number(testsMatch[1]) : passed + failed + skipped;
+    return { passed, failed, skipped, totalTests, testCases };
+  }
+
   const tickCount = (output.match(/^✔\s+/gm) ?? []).length;
   const crossCount = (output.match(/^✖\s+/gm) ?? []).length;
   if (tickCount + crossCount > 0) {
-    return { passed: tickCount, failed: crossCount };
+    return { passed: tickCount, failed: crossCount, skipped: 0, totalTests: tickCount + crossCount, testCases };
+  }
+
+  if (testCases.length > 0) {
+    const passed = testCases.filter((c) => c.status === 'PASS').length;
+    const failed = testCases.filter((c) => c.status === 'FAIL').length;
+    const skipped = testCases.filter((c) => c.status === 'SKIP').length;
+    return { passed, failed, skipped, totalTests: testCases.length, testCases };
   }
   return null;
+}
+
+function buildTaskVerificationMeta(task: Record<string, unknown>) {
+  return {
+    targetFiles: Array.isArray(task.target_files)
+      ? (task.target_files as unknown[]).map(String)
+      : undefined,
+    verificationMethod:
+      typeof task.verification_method === 'string' ? task.verification_method : undefined,
+    acceptanceCriteria: Array.isArray(task.acceptance_criteria)
+      ? (task.acceptance_criteria as unknown[]).map(String)
+      : undefined,
+    instructions: String(task.instructions ?? '')
+  };
+}
+
+function isSubstantiveBackendFile(filePath: string): boolean {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size < 40) return false;
+    const body = fs.readFileSync(filePath, 'utf8').trim();
+    if (body.length < 40) return false;
+    return /\b(?:createServer|listen|http|https|express|fastify|hono|koa|DatabaseSync|better-sqlite3|sqlite|fetch|req|res|router|routes?)\b/i.test(
+      body
+    );
+  } catch {
+    return false;
+  }
+}
+
+function testsExerciseBackendTargets(
+  workspacePath: string,
+  testFiles: readonly string[],
+  requiredTargets: readonly string[]
+): boolean {
+  const nonTestTargets = requiredTargets.filter(
+    (rel) => !/(?:^|\/)[^/]+\.(?:test|spec)\.(?:js|mjs|cjs|ts)$/i.test(rel)
+  );
+  const targetBasenames = nonTestTargets.map((t) => path.basename(t).toLowerCase());
+  for (const rel of testFiles) {
+    try {
+      const text = fs.readFileSync(path.join(workspacePath, rel), 'utf8');
+      const referencesTarget =
+        targetBasenames.length === 0 || targetBasenames.some((base) => text.toLowerCase().includes(base));
+      const invokesHttpOrServer = /\b(?:fetch\(|http\.request|http\.get|createServer|listen\(|127\.0\.0\.1|localhost|spawn\(|DatabaseSync|sqlite|\/api\/)\b/i.test(
+        text
+      );
+      if (referencesTarget && invokesHttpOrServer) {
+        return true;
+      }
+    } catch {
+      // ignore unreadable test file
+    }
+  }
+  return false;
 }
 
 /**
@@ -769,8 +886,11 @@ export function runDeterministicWorkspaceVerification(
   testResults?: string;
   passedTests?: number;
   failedTests?: number;
+  skippedTests?: number;
+  testCases?: TestCaseIdentity[];
   failureHint?: string;
 } {
+  const resolvedRoot = fs.realpathSync(workspacePath);
   const existingSet = new Set(existingFiles.map((f) => f.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()));
   const requiredTargets = Array.isArray(taskMeta?.targetFiles)
     ? taskMeta.targetFiles.map((f) => String(f ?? '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()).filter(Boolean)
@@ -781,6 +901,20 @@ export function runDeterministicWorkspaceVerification(
       verified: false,
       failureHint: `Required target file "${missingTarget}" does not exist yet in workspace.`
     };
+  }
+
+  for (const relTarget of requiredTargets) {
+    const absTarget = path.resolve(resolvedRoot, relTarget);
+    if (!fs.existsSync(absTarget)) {
+      return { verified: false, failureHint: `Target file "${relTarget}" is missing.` };
+    }
+    const content = fs.readFileSync(absTarget, 'utf8').trim();
+    if (!content) {
+      return {
+        verified: false,
+        failureHint: `Required target file "${relTarget}" is empty (0 non-whitespace bytes).`
+      };
+    }
   }
 
   const combinedTaskContext = [
@@ -806,38 +940,372 @@ export function runDeterministicWorkspaceVerification(
     return { verified: false };
   }
 
-  const cmdArgs = ['--test', ...testFiles.slice(0, 10)];
-  try {
-    const stdout = execFileSync(process.execPath, cmdArgs, {
-      cwd: workspacePath,
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
-    const counts = parseNodeTestSummary(stdout);
-    const passed = counts && counts.passed > 0 ? counts.passed : testFiles.length;
-    const failed = counts ? counts.failed : 0;
-    if (failed === 0 && passed > 0) {
+  if (requiresBackendVerification) {
+    const serverTargets = requiredTargets.filter(
+      (t) =>
+        /(?:server|api|app|db|store|backend)/i.test(t) &&
+        !/(?:^|\/)[^/]+\.(?:test|spec)\./i.test(t)
+    );
+    const substantiveTarget =
+      serverTargets.length === 0 ||
+      serverTargets.every((t) => isSubstantiveBackendFile(path.resolve(resolvedRoot, t)));
+    if (!substantiveTarget) {
       return {
-        verified: true,
-        summary: `Verification-only recovery passed on existing workspace files (${appFiles.slice(0, 8).join(', ')}) without modifying code.`,
-        commandsExecuted: [`node ${cmdArgs.join(' ')}`],
-        testResults: `${passed} passed, 0 failed (${testFiles.join(', ')})`,
-        passedTests: passed,
-        failedTests: 0
+        verified: false,
+        failureHint: `Backend target file (${serverTargets.join(', ')}) lacks runnable server/API/persistence implementation.`
       };
     }
+    if (!testsExerciseBackendTargets(resolvedRoot, testFiles, requiredTargets)) {
+      return {
+        verified: false,
+        failureHint: `Existing tests (${testFiles.join(', ')}) do not exercise backend targets or HTTP/persistence endpoints (${requiredTargets.join(', ')}).`
+      };
+    }
+  }
+
+  let totalPassed = 0;
+  let totalFailed = 0;
+  let totalSkipped = 0;
+  const collectedCases: TestCaseIdentity[] = [];
+  const commandsExecuted: string[] = [];
+
+  for (const tf of testFiles.slice(0, 20)) {
+    const cmdArgs = ['--test', '--test-reporter=tap', tf];
+    commandsExecuted.push(`node ${cmdArgs.join(' ')}`);
+    const cleanTestEnv = { ...process.env };
+    delete cleanTestEnv.NODE_TEST_CONTEXT;
+    delete cleanTestEnv.NODE_CHANNEL_FD;
+    try {
+      const stdout = execFileSync(process.execPath, cmdArgs, {
+        cwd: resolvedRoot,
+        env: cleanTestEnv,
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      const counts = parseNodeTestSummary(stdout);
+      if (!counts) {
+        return {
+          verified: false,
+          failureHint: `Test file ${tf} emitted no parseable TAP/node:test counts.`
+        };
+      }
+      totalPassed += counts.passed;
+      totalFailed += counts.failed;
+      totalSkipped += counts.skipped;
+      for (const c of counts.testCases) {
+        collectedCases.push({ ...c, file: tf });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        verified: false,
+        failureHint: `Existing tests failed in ${tf} (${msg.slice(0, 200)}).`
+      };
+    }
+  }
+
+  if (totalFailed === 0 && totalPassed > 0 && totalSkipped === 0) {
     return {
-      verified: false,
-      failureHint: `Existing test run reported ${passed} passed, ${failed} failed.`
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      verified: false,
-      failureHint: `Existing tests failed (${msg.slice(0, 200)}).`
+      verified: true,
+      summary: `Verification-only recovery passed on existing workspace files (${appFiles.slice(0, 8).join(', ')}) without modifying code.`,
+      commandsExecuted,
+      testResults: `${totalPassed} passed, 0 failed (${testFiles.join(', ')})`,
+      passedTests: totalPassed,
+      failedTests: 0,
+      skippedTests: 0,
+      testCases: collectedCases
     };
   }
+  return {
+    verified: false,
+    passedTests: totalPassed,
+    failedTests: totalFailed,
+    skippedTests: totalSkipped,
+    testCases: collectedCases,
+    failureHint:
+      totalPassed === 0 && totalSkipped > 0
+        ? `Existing test run only skipped tests (${totalSkipped} skipped, 0 passed); skipped tests cannot satisfy verification.`
+        : `Existing test run did not pass (${totalPassed} passed, ${totalFailed} failed, ${totalSkipped} skipped).`
+  };
+}
+
+function isEcommerceStoreBackendContext(
+  workspacePath: string,
+  task: Record<string, unknown>,
+  briefSpec?: ProjectBriefSpec
+): boolean {
+  const combined = [
+    String(task.title ?? ''),
+    String(task.instructions ?? ''),
+    String(briefSpec?.description ?? ''),
+    ...(briefSpec?.requirements.map((r) => r.sourceText) ?? [])
+  ].join(' ');
+  const mentionsEcommerce =
+    /\b(?:\/api\/products|\/api\/cart|\/api\/orders|products?\b.*\bcart\b.*\border|e-?commerce|storefront)\b/i.test(
+      combined
+    );
+  const serverFile = ['server.mjs', 'server.js', 'src/server.mjs', 'src/server.js']
+    .map((f) => path.join(workspacePath, f))
+    .find((p) => fs.existsSync(p));
+  if (!mentionsEcommerce || !serverFile) return false;
+  try {
+    const body = fs.readFileSync(serverFile, 'utf8');
+    return body.includes('/api/products') && body.includes('/api/orders');
+  } catch {
+    return false;
+  }
+}
+
+function validateBackendTargetAndTests(
+  workspacePath: string,
+  targetFiles: readonly string[],
+  testFiles: readonly string[]
+): { ok: boolean; reason: string } {
+  const backendTargets = targetFiles.filter(
+    (t) =>
+      /(?:server|api|app|db|store|backend)/i.test(t) &&
+      !/(?:^|\/)[^/]+\.(?:test|spec)\./i.test(t)
+  );
+  for (const bt of backendTargets) {
+    if (!isSubstantiveBackendFile(path.join(workspacePath, bt))) {
+      return { ok: false, reason: `Backend target ${bt} is empty or lacks runnable HTTP/DB handler logic.` };
+    }
+  }
+  if (!testsExerciseBackendTargets(workspacePath, testFiles, targetFiles)) {
+    return { ok: false, reason: 'Workspace tests do not exercise backend endpoints or persistence targets.' };
+  }
+  return { ok: true, reason: 'ok' };
+}
+
+async function runRuntimeTaskVerification(params: {
+  workspacePath: string;
+  task: Record<string, unknown>;
+  briefSpec?: ProjectBriefSpec;
+  attemptNumber: number;
+  projectId: string;
+  briefRevision: number;
+  briefHash: string;
+  commandsExecuted: string[];
+  workRes: {
+    passedTests: number;
+    failedTests: number;
+    testResults: string;
+    modifiedFiles: string[];
+  };
+}): Promise<{
+  evidence: Record<string, unknown>;
+  verificationRunId: string;
+  sourceFingerprint: string;
+  runtimePassed: number;
+  runtimeFailed: number;
+  runtimeCommands: string[];
+  runtimeTestResults: string;
+}> {
+  const existingFiles = listWorkspaceFilesSummary(params.workspacePath);
+  const testFiles = existingFiles.filter((rel) => /(?:^|\/)[^/]+\.(?:test|spec)\.(?:js|mjs|cjs)$/i.test(rel));
+  const fullFingerprint = computeWorkspaceSourceFingerprint(params.workspacePath);
+  const targetFiles = Array.isArray(params.task.target_files)
+    ? (params.task.target_files as unknown[]).map(String).filter(Boolean)
+    : [];
+  const taskFingerprint =
+    targetFiles.length > 0
+      ? computeWorkspaceSourceFingerprint(params.workspacePath, targetFiles)
+      : fullFingerprint;
+  const reqIds = Array.isArray(params.task.requirement_ids)
+    ? (params.task.requirement_ids as unknown[]).map(String).filter(Boolean)
+    : [];
+  const localTaskId = String(params.task.id ?? params.task.task_id ?? params.task.task_key ?? '');
+  const nowIso = new Date().toISOString();
+  const verificationRunId = `vrun-${String(params.task.task_key ?? localTaskId)}-${params.attemptNumber}-${Date.now()}`;
+
+  const collectedCases: TestCaseIdentity[] = [];
+  const executedCommands: string[] = [];
+  const checkedOutputs: string[] = [];
+  let passedCount = 0;
+  let failedCount = 0;
+  let skippedCount = 0;
+
+  for (const tf of testFiles.slice(0, 20)) {
+    const cmdArgs = ['--test', '--test-reporter=tap', tf];
+    executedCommands.push(`node ${cmdArgs.join(' ')}`);
+    const cleanTestEnv = { ...process.env };
+    delete cleanTestEnv.NODE_TEST_CONTEXT;
+    delete cleanTestEnv.NODE_CHANNEL_FD;
+    try {
+      const stdout = execFileSync(process.execPath, cmdArgs, {
+        cwd: params.workspacePath,
+        env: cleanTestEnv,
+        encoding: 'utf8',
+        timeout: 15_000,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      const parsed = parseNodeTestSummary(stdout);
+      if (parsed) {
+        passedCount += parsed.passed;
+        failedCount += parsed.failed;
+        skippedCount += parsed.skipped;
+        for (const tc of parsed.testCases) {
+          collectedCases.push({ ...tc, file: tf });
+        }
+        checkedOutputs.push(`${tf}: ${parsed.passed} passed, ${parsed.failed} failed, ${parsed.skipped} skipped`);
+      } else {
+        failedCount += 1;
+        checkedOutputs.push(`${tf}: no TAP test results parsed`);
+      }
+    } catch (err: unknown) {
+      const e = err as { stdout?: string; stderr?: string; message?: string };
+      const rawOut = `${String(e?.stdout ?? '')}\n${String(e?.stderr ?? '')}`;
+      const parsed = parseNodeTestSummary(rawOut);
+      if (parsed) {
+        passedCount += parsed.passed;
+        failedCount += Math.max(1, parsed.failed);
+        skippedCount += parsed.skipped;
+        for (const tc of parsed.testCases) {
+          collectedCases.push({ ...tc, file: tf });
+        }
+      } else {
+        failedCount += 1;
+      }
+      checkedOutputs.push(`${tf} failed: ${String(e?.message ?? err).slice(0, 180)}`);
+    }
+  }
+
+  let backendVerifiedResult: Awaited<ReturnType<typeof verifyRealBackendService>> | null = null;
+  const verMethod = String(params.task.verification_method ?? '');
+  const taskNeedsBackend =
+    verMethod === 'http_api_and_db_restart' ||
+    reqIds.some((rid) => params.briefSpec?.requirements.find((r) => r.id === rid)?.category === 'backend');
+
+  if (taskNeedsBackend && isEcommerceStoreBackendContext(params.workspacePath, params.task, params.briefSpec)) {
+    const serverEntry = ['server.mjs', 'server.js', 'src/server.mjs', 'src/server.js'].find((f) =>
+      fs.existsSync(path.join(params.workspacePath, f))
+    );
+    if (serverEntry) {
+      backendVerifiedResult = await verifyRealBackendService({
+        workspaceDir: params.workspacePath,
+        serverCommand: process.execPath,
+        serverArgs: [serverEntry],
+        requireDemoPaymentSafety: true
+      }).catch((err) => ({
+        passed: false,
+        executionMode: 'http-integration' as const,
+        command: `node ${serverEntry}`,
+        checks: [],
+        failedChecks: ['backend_startup'],
+        diagnostics: [err instanceof Error ? err.message : String(err)]
+      }));
+      executedCommands.push(backendVerifiedResult.command);
+      for (const ch of backendVerifiedResult.checks) {
+        collectedCases.push({
+          file: serverEntry,
+          suite: 'http-integration',
+          test: ch.checkId,
+          status: ch.passed ? 'PASS' : 'FAIL',
+          executionMode: 'http-integration'
+        });
+        checkedOutputs.push(ch.detail);
+      }
+      if (!backendVerifiedResult.passed) {
+        failedCount += Math.max(1, backendVerifiedResult.failedChecks.length);
+      } else {
+        passedCount += Math.max(1, backendVerifiedResult.checks.length);
+      }
+    }
+  }
+
+  const safetyFinding = scanDemoPaymentSafety(params.workspacePath, { requireDemoLabel: true });
+  const testsPass =
+    failedCount === 0 &&
+    passedCount > 0 &&
+    skippedCount === 0 &&
+    (backendVerifiedResult === null || backendVerifiedResult.passed);
+
+  const requirementChecks: RequirementEvidenceRecord[] = reqIds.map((rid) => {
+    const reqObj = params.briefSpec?.requirements.find((r) => r.id === rid);
+    const isPaymentReq =
+      Boolean(reqObj?.isConstraint && /\b(?:card|cvv|cvc|payment|credential)\b/i.test(reqObj.sourceText)) ||
+      verMethod === 'security_and_payment_safety';
+    const isBackendReq = reqObj?.category === 'backend' || verMethod === 'http_api_and_db_restart';
+
+    let reqPassed = testsPass;
+    let execMode: RequirementEvidenceRecord['executionMode'] = 'node-test';
+    let diagnostics = checkedOutputs.join(' | ');
+    let outputsForReq = [...checkedOutputs];
+
+    if (isPaymentReq) {
+      execMode = 'static-check';
+      reqPassed = safetyFinding.passed && (testFiles.length === 0 ? true : testsPass);
+      outputsForReq = safetyFinding.passed
+        ? ['scanDemoPaymentSafety: 0 real credential inputs; simulated checkout demo verified.', ...checkedOutputs]
+        : safetyFinding.findings;
+      diagnostics = safetyFinding.passed ? 'Demo payment safety scan passed.' : safetyFinding.findings.join('; ');
+    } else if (isBackendReq) {
+      execMode = backendVerifiedResult ? 'http-integration' : 'node-test';
+      if (backendVerifiedResult) {
+        reqPassed = backendVerifiedResult.passed && failedCount === 0;
+        diagnostics = backendVerifiedResult.passed
+          ? `Isolated HTTP + restart persistence passed (${backendVerifiedResult.checks.length} checks).`
+          : `Backend verification failed: ${backendVerifiedResult.failedChecks.join(', ')}`;
+      } else {
+        const metaCheck = validateBackendTargetAndTests(params.workspacePath, targetFiles, testFiles);
+        if (!metaCheck.ok) {
+          reqPassed = false;
+          diagnostics = metaCheck.reason;
+        }
+      }
+    } else if (testFiles.length === 0) {
+      reqPassed = false;
+      diagnostics = 'No real workspace test files executed for this requirement.';
+    }
+
+    return {
+      requirementId: rid,
+      taskId: localTaskId,
+      attemptNumber: params.attemptNumber,
+      briefRevision: params.briefRevision,
+      briefHash: params.briefHash,
+      executionMode: execMode,
+      passed: reqPassed,
+      sourceFingerprint: fullFingerprint,
+      taskSourceFingerprint: taskFingerprint,
+      timestamp: nowIso,
+      command: executedCommands[0] ?? 'node --test --test-reporter=tap',
+      exitCode: reqPassed ? 0 : 1,
+      checkedOutputs: outputsForReq.slice(0, 12),
+      testCases: collectedCases,
+      diagnostics
+    };
+  });
+
+  const evidence: Record<string, unknown> = {
+    projectId: params.projectId,
+    briefRevision: params.briefRevision,
+    briefHash: params.briefHash,
+    verificationRunId,
+    executionMode: backendVerifiedResult ? 'http-integration' : 'node-test',
+    timestamp: nowIso,
+    sourceFingerprint: fullFingerprint,
+    taskSourceFingerprint: taskFingerprint,
+    testCases: collectedCases,
+    checkedOutputs: checkedOutputs.slice(0, 20),
+    requirementChecks
+  };
+
+  const finalPassed = testFiles.length > 0 || backendVerifiedResult ? passedCount : params.workRes.passedTests;
+  const finalFailed = testFiles.length > 0 || backendVerifiedResult ? failedCount : params.workRes.failedTests;
+  return {
+    evidence,
+    verificationRunId,
+    sourceFingerprint: fullFingerprint,
+    runtimePassed: finalPassed,
+    runtimeFailed: finalFailed,
+    runtimeCommands: executedCommands.length > 0 ? executedCommands : params.commandsExecuted,
+    runtimeTestResults:
+      executedCommands.length > 0
+        ? `${finalPassed} passed, ${finalFailed} failed${skippedCount > 0 ? `, ${skippedCount} skipped` : ''} (${testFiles.join(', ')})`
+        : params.workRes.testResults
+  };
 }
 
 /** Validate report fields before checking workspace containment and submitting evidence. */
@@ -1159,7 +1627,12 @@ async function runAntigravityCliStep(params: {
 
     // 2. If generated/updated workspace files already pass deterministic verification, recover without another AI call.
     if (changedFiles.length > 0 || (existingFiles.length === 0 && afterFiles.length > 0)) {
-      const recovery = runDeterministicWorkspaceVerification(params.workspacePath, afterFiles);
+      const recovery = runDeterministicWorkspaceVerification(
+        params.workspacePath,
+        afterFiles,
+        15_000,
+        buildTaskVerificationMeta(params.task)
+      );
       if (recovery.verified) {
         params.onProgress?.({
           projectId: params.projectId,
@@ -1351,6 +1824,17 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         effectiveBrief.requirements.length > 0
           ? effectiveBrief.requirements.map((r) => r.sourceText)
           : [goalSummary];
+      const briefChunks = buildBoundedBriefChunks(effectiveBrief, 12_000);
+      const manifestCheck = verifyManifestCompleteness(
+        effectiveBrief,
+        briefChunks.chunks.flatMap((c) => c.requirementIds)
+      );
+      if (!manifestCheck.complete) {
+        throw new DevBridgeDomainError(
+          'BRIEF_CHUNK_MANIFEST_INCOMPLETE',
+          `Bounded brief partition omitted requirement(s): ${manifestCheck.missingMandatoryIds.join(', ')}`
+        );
+      }
 
       await ensureLocalProjectRegistration({
         storeDir: options.storeDir,
@@ -1432,6 +1916,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       userId,
       projectId,
       task,
+      briefSpec: passedBriefSpec,
       workspacePath,
       attemptNumber,
       workspaceApproved,
@@ -1481,6 +1966,18 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           ? Math.min(3600, Math.max(120, Math.ceil(effectiveWorkerTimeoutMs / 1000) + 60))
           : 600;
 
+      const activeWorkerProcs = new Set<{ kill: (sig?: NodeJS.Signals | number) => boolean | void }>();
+      const trackedOnProcessSpawned: ProcessSpawnTracker | undefined = (proc) => {
+        activeWorkerProcs.add(proc);
+        const outerUnreg = onProcessSpawned?.(proc);
+        return () => {
+          activeWorkerProcs.delete(proc);
+          outerUnreg?.();
+        };
+      };
+      let leaseOwnershipError: Error | null = null;
+      let rejectOnLeaseLoss: ((err: Error) => void) | null = null;
+
       let leaseTimer: ReturnType<typeof setInterval> | null = null;
       try {
         const assertToolOk = (label: string, toolRes: unknown) => {
@@ -1516,6 +2013,10 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           })
         );
 
+        const renewEveryMs = Math.max(
+          25,
+          Number(options.leaseRenewalIntervalMs ?? 60_000) || 60_000
+        );
         leaseTimer = setInterval(() => {
           void client
             .callTool({
@@ -1526,8 +2027,34 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                 lease_seconds: leaseSec
               }
             })
-            .catch(() => {});
-        }, 60_000);
+            .then((toolRes) => {
+              const r = toolRes as { isError?: boolean; content?: Array<{ text?: string }> };
+              if (r && r.isError) {
+                const msg = r.content?.map((c) => c.text ?? '').join(' ') || 'renew_lease rejected';
+                throw new DevBridgeDomainError('LEASE_OWNERSHIP_LOST', `MCP renew_lease rejected: ${msg}`);
+              }
+            })
+            .catch((err) => {
+              if (leaseOwnershipError) return;
+              leaseOwnershipError =
+                err instanceof Error
+                  ? new DevBridgeDomainError('LEASE_OWNERSHIP_LOST', `Task lease renewal failed: ${err.message}`)
+                  : new DevBridgeDomainError('LEASE_OWNERSHIP_LOST', `Task lease renewal failed: ${String(err)}`);
+              if (leaseTimer) {
+                clearInterval(leaseTimer);
+                leaseTimer = null;
+              }
+              for (const proc of activeWorkerProcs) {
+                try {
+                  proc.kill('SIGKILL');
+                } catch {
+                  // ignore kill error
+                }
+              }
+              rejectOnLeaseLoss?.(leaseOwnershipError);
+            });
+        }, renewEveryMs);
+        leaseTimer.unref?.();
 
         let workRes: {
           summary: string;
@@ -1543,28 +2070,30 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           conversationId?: string | null;
         };
         try {
-          if (options.executeWorkspaceStep) {
-            workRes = await options.executeWorkspaceStep({
-              workspacePath: canonicalWorkspace,
-              task,
-              attemptNumber
-            });
-          } else {
+          const leaseAbortPromise = new Promise<never>((_, reject) => {
+            rejectOnLeaseLoss = reject;
+            if (leaseOwnershipError) {
+              reject(leaseOwnershipError);
+            }
+          });
+          const executeStepPromise = (async () => {
+            if (options.executeWorkspaceStep) {
+              return await options.executeWorkspaceStep({
+                workspacePath: canonicalWorkspace,
+                task,
+                attemptNumber
+              });
+            }
             const existingFiles = listWorkspaceFilesSummary(canonicalWorkspace);
             const allowPrecheck = options.enableVerificationOnlyRecovery !== false;
             const precheck =
               allowPrecheck && existingFiles.length > 0 && attemptNumber > 1
-                ? runDeterministicWorkspaceVerification(canonicalWorkspace, existingFiles, 15_000, {
-                    targetFiles: Array.isArray(task.target_files)
-                      ? (task.target_files as unknown[]).map(String)
-                      : undefined,
-                    verificationMethod:
-                      typeof task.verification_method === 'string' ? task.verification_method : undefined,
-                    acceptanceCriteria: Array.isArray(task.acceptance_criteria)
-                      ? (task.acceptance_criteria as unknown[]).map(String)
-                      : undefined,
-                    instructions: String(task.instructions ?? '')
-                  })
+                ? runDeterministicWorkspaceVerification(
+                    canonicalWorkspace,
+                    existingFiles,
+                    15_000,
+                    buildTaskVerificationMeta(task)
+                  )
                 : { verified: false };
 
             if (precheck.verified) {
@@ -1574,7 +2103,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                 phase: 'testing',
                 message: `Verification-only recovery passed (${precheck.testResults}); skipping redundant AI execution.`
               });
-              workRes = {
+              return {
                 summary: precheck.summary!,
                 modifiedFiles: [],
                 commandsExecuted: precheck.commandsExecuted!,
@@ -1587,15 +2116,45 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                 verificationOnly: true,
                 conversationId: conversationId ?? null
               };
-            } else {
-              const agyExe = resolveAntigravityExecutable(options.antigravityExecutable);
-              const safeConvId =
-                CLI_PROVIDER_CAPABILITIES.antigravity.supportsConversationResume &&
-                isValidConversationId(conversationId)
-                  ? conversationId.trim()
-                  : null;
-              try {
-                workRes = await runAntigravityCliStep({
+            }
+            const agyExe = resolveAntigravityExecutable(options.antigravityExecutable);
+            const safeConvId =
+              CLI_PROVIDER_CAPABILITIES.antigravity.supportsConversationResume &&
+              isValidConversationId(conversationId)
+                ? conversationId.trim()
+                : null;
+            try {
+              return await runAntigravityCliStep({
+                agyExe,
+                agyArgsPrefix: options.antigravityArgsPrefix,
+                projectId,
+                taskId: String(task.id ?? localTaskId),
+                workspacePath: canonicalWorkspace,
+                task,
+                attemptNumber,
+                timeoutMs: effectiveWorkerTimeoutMs,
+                verificationFailureHint: precheck.failureHint,
+                conversationId: safeConvId,
+                changedFilesHint,
+                partialSummaryHint,
+                divideRecommended,
+                logger,
+                onProcessSpawned: trackedOnProcessSpawned,
+                onProgress
+              });
+            } catch (cliErr) {
+              const msg = cliErr instanceof Error ? cliErr.message : String(cliErr);
+              if (
+                safeConvId &&
+                !(cliErr instanceof WorkerPartialTimeoutError) &&
+                /conversation|session|not found|invalid.*flag|unknown flag/i.test(msg)
+              ) {
+                logger.warn('antigravity_conversation_resume_fallback', {
+                  taskId: localTaskId,
+                  conversationId: safeConvId,
+                  reason: msg.slice(0, 200)
+                });
+                return await runAntigravityCliStep({
                   agyExe,
                   agyArgsPrefix: options.antigravityArgsPrefix,
                   projectId,
@@ -1605,58 +2164,29 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                   attemptNumber,
                   timeoutMs: effectiveWorkerTimeoutMs,
                   verificationFailureHint: precheck.failureHint,
-                  conversationId: safeConvId,
+                  conversationId: null,
                   changedFilesHint,
                   partialSummaryHint,
                   divideRecommended,
                   logger,
-                  onProcessSpawned,
+                  onProcessSpawned: trackedOnProcessSpawned,
                   onProgress
                 });
-              } catch (cliErr) {
-                const msg = cliErr instanceof Error ? cliErr.message : String(cliErr);
-                // Safe single fallback only if CLI rejects a stale/unsupported conversation ID.
-                if (
-                  safeConvId &&
-                  !(cliErr instanceof WorkerPartialTimeoutError) &&
-                  /conversation|session|not found|invalid.*flag|unknown flag/i.test(msg)
-                ) {
-                  logger.warn('antigravity_conversation_resume_fallback', {
-                    taskId: localTaskId,
-                    conversationId: safeConvId,
-                    reason: msg.slice(0, 200)
-                  });
-                  workRes = await runAntigravityCliStep({
-                    agyExe,
-                    agyArgsPrefix: options.antigravityArgsPrefix,
-                    projectId,
-                    taskId: String(task.id ?? localTaskId),
-                    workspacePath: canonicalWorkspace,
-                    task,
-                    attemptNumber,
-                    timeoutMs: effectiveWorkerTimeoutMs,
-                    verificationFailureHint: precheck.failureHint,
-                    conversationId: null,
-                    changedFilesHint,
-                    partialSummaryHint,
-                    divideRecommended,
-                    logger,
-                    onProcessSpawned,
-                    onProgress
-                  });
-                } else {
-                  throw cliErr;
-                }
               }
+              throw cliErr;
             }
-          }
+          })();
+          workRes = await Promise.race([executeStepPromise, leaseAbortPromise]);
         } catch (workerErr) {
           if (leaseTimer) {
             clearInterval(leaseTimer);
             leaseTimer = null;
           }
           const localStatus =
-            workerErr instanceof WorkerPartialTimeoutError ? 'BLOCKED' : 'FAILED';
+            workerErr instanceof WorkerPartialTimeoutError ||
+            (workerErr instanceof DevBridgeDomainError && workerErr.code === 'LEASE_OWNERSHIP_LOST')
+              ? 'BLOCKED'
+              : 'FAILED';
           await client
             .callTool({
               name: 'update_status',
@@ -1675,6 +2205,9 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           clearInterval(leaseTimer);
           leaseTimer = null;
         }
+        if (leaseOwnershipError) {
+          throw leaseOwnershipError;
+        }
 
         assertToolOk(
           'update_status(TESTING)',
@@ -1689,7 +2222,28 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           })
         );
 
-        const postWorkspaceFingerprint = computeWorkspaceSourceFingerprint(canonicalWorkspace);
+        const { snapshot: preRepSnap } = await readCommStoreSnapshot('antigravity', env);
+        const localProj = preRepSnap.projects.find((p) => p.project_id === projectId);
+        const storedBriefSpec =
+          passedBriefSpec ??
+          (localProj?.brief_spec && typeof localProj.brief_spec === 'object'
+            ? (localProj.brief_spec as unknown as ProjectBriefSpec)
+            : undefined);
+        const effectiveBriefRevision = Number(task.brief_revision ?? localProj?.brief_revision ?? 1);
+        const effectiveBriefHash = String(localProj?.brief_hash ?? storedBriefSpec?.hash ?? '');
+
+        const runtimeVer = await runRuntimeTaskVerification({
+          workspacePath: canonicalWorkspace,
+          task,
+          briefSpec: storedBriefSpec,
+          attemptNumber,
+          projectId,
+          briefRevision: effectiveBriefRevision,
+          briefHash: effectiveBriefHash,
+          commandsExecuted: workRes.commandsExecuted,
+          workRes
+        });
+
         const rawRepRes = await client.callTool({
           name: 'submit_report',
           arguments: {
@@ -1698,12 +2252,14 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
             idempotency_key: `ag-rep-${localTaskId}-${attemptNumber}`,
             implementation_summary: workRes.summary,
             modified_files: workRes.modifiedFiles,
-            commands_executed: workRes.commandsExecuted,
-            test_results: workRes.testResults,
-            passed_tests: workRes.passedTests,
-            failed_tests: workRes.failedTests,
-            source_fingerprint: postWorkspaceFingerprint,
-            completion_status: 'READY_FOR_REVIEW'
+            commands_executed: runtimeVer.runtimeCommands,
+            test_results: runtimeVer.runtimeTestResults,
+            passed_tests: runtimeVer.runtimePassed,
+            failed_tests: runtimeVer.runtimeFailed,
+            evidence: runtimeVer.evidence,
+            verification_run_id: runtimeVer.verificationRunId,
+            source_fingerprint: runtimeVer.sourceFingerprint,
+            completion_status: runtimeVer.runtimeFailed > 0 ? 'FAILED' : 'READY_FOR_REVIEW'
           }
         });
         assertToolOk('submit_report', rawRepRes);
@@ -1728,12 +2284,14 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           reportKey: reportId,
           implementationSummary: workRes.summary,
           modifiedFiles: workRes.modifiedFiles,
-          commandsExecuted: workRes.commandsExecuted,
-          testResults: workRes.testResults,
-          passedTests: workRes.passedTests,
-          failedTests: workRes.failedTests,
-          completionStatus: 'READY_FOR_REVIEW',
-          sourceFingerprint: postWorkspaceFingerprint,
+          commandsExecuted: runtimeVer.runtimeCommands,
+          testResults: runtimeVer.runtimeTestResults,
+          passedTests: runtimeVer.runtimePassed,
+          failedTests: runtimeVer.runtimeFailed,
+          completionStatus: runtimeVer.runtimeFailed > 0 ? 'FAILED' : 'READY_FOR_REVIEW',
+          evidence: runtimeVer.evidence,
+          verificationRunId: runtimeVer.verificationRunId,
+          sourceFingerprint: runtimeVer.sourceFingerprint,
           creditsUsed: computedCredits,
           providerInputTokens: inTok,
           providerCachedTokens: cachedTok,

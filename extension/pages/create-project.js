@@ -477,10 +477,10 @@
               el('div', { className: 'meta-value', text: data.instructions.trim() || 'None provided' })
             ]),
             (() => {
-              if (!DevBridge.BriefParser || typeof DevBridge.BriefParser.parseProjectBrief !== 'function') {
+              if (!DevBridge.BriefParser || typeof (DevBridge.BriefParser.parseProjectBriefSync || DevBridge.BriefParser.parseProjectBrief) !== 'function') {
                 return null;
               }
-              const previewBrief = DevBridge.BriefParser.parseProjectBrief({
+              const previewBrief = (DevBridge.BriefParser.parseProjectBriefSync || DevBridge.BriefParser.parseProjectBrief)({
                 name: data.name,
                 description: data.description,
                 rawFeatures: data.features,

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { createOfflineFetchGuard } from './lib/offline-guard.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
@@ -45,9 +46,53 @@ function createStorageMock() {
 }
 
 const extLocalStorage = createStorageMock();
+const IS_LIVE_OPT_IN = process.env.DEVBRIDGE_LIVE_AUTH_TEST === '1';
+
+const authMockUsers = new Map();
+const authGuard = createOfflineFetchGuard({
+  routeHandler: async (uStr, opts = {}) => {
+    const u = new URL(uStr);
+    const body = opts.body ? JSON.parse(String(opts.body)) : {};
+    const jsonRes = (status, data) =>
+      new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+
+    if (u.pathname.endsWith('/auth/v1/settings')) {
+      return jsonRes(200, { external: { google: true, email: true }, disable_signup: false });
+    }
+    if (u.pathname.endsWith('/auth/v1/signup')) {
+      return jsonRes(200, { user: { id: 'offline-user-new', email: body.email } });
+    }
+    if (u.pathname.endsWith('/auth/v1/recover')) {
+      return jsonRes(200, {});
+    }
+    if (u.pathname.endsWith('/auth/v1/user') && String(opts.method || 'GET').toUpperCase() === 'PUT') {
+      return jsonRes(200, { id: 'aaaa1111-1111-4111-8111-111111111111' });
+    }
+    if (u.pathname.endsWith('/auth/v1/token') && u.searchParams.get('grant_type') === 'password') {
+      if (body.email === 'nonexistent-user@example.com') {
+        return jsonRes(400, { error: 'invalid_grant', error_description: 'Invalid login credentials' });
+      }
+      const isA = body.email === 'usera@example.com';
+      return jsonRes(200, {
+        access_token: isA ? 'jwt-a' : 'jwt-b',
+        refresh_token: isA ? 'ref-a' : 'ref-b',
+        expires_in: 3600,
+        user: {
+          id: isA ? 'aaaa1111-1111-4111-8111-111111111111' : 'bbbb2222-2222-4222-8222-222222222222',
+          email: body.email
+        }
+      });
+    }
+    if (u.pathname.endsWith('/rest/v1/profiles') || u.pathname.endsWith('/rest/v1/token_wallets')) {
+      return jsonRes(200, []);
+    }
+    return undefined;
+  }
+});
+
 const extSandbox = {
   window: null,
-  fetch: globalThis.fetch,
+  fetch: IS_LIVE_OPT_IN ? globalThis.fetch : authGuard.fetch,
   crypto: crypto.webcrypto,
   TextEncoder,
   URL,
@@ -76,12 +121,12 @@ const AuthService = extSandbox.DevBridge.AuthService;
 const PaymentService = extSandbox.DevBridge.PaymentService;
 const TokenService = extSandbox.DevBridge.TokenService;
 
-// Test Google OAuth PKCE detection against live Supabase /auth/v1/settings (now enabled -> reaches chrome.identity check)
+// Test Google OAuth PKCE detection against isolated auth fixture (or opt-in live Supabase when DEVBRIDGE_LIVE_AUTH_TEST=1)
 const googleRes = await AuthService.initiateGoogleOAuth();
 assert.equal(googleRes.ok, false);
 assert.equal(googleRes.code, 'CHROME_IDENTITY_UNAVAILABLE');
 
-// Test validation & invalid login against live Supabase Auth
+// Test validation & invalid login against isolated auth fixture (no hosted network calls in offline mode)
 const shortPass = await AuthService.signUpWithEmail('test@example.com', '123');
 assert.equal(shortPass.ok, false);
 assert.equal(shortPass.code, 'VALIDATION_ERROR');
@@ -96,6 +141,9 @@ assert.equal(shortUpdatePwd.code, 'VALIDATION_ERROR');
 
 const badLogin = await AuthService.signInWithEmail('nonexistent-user@example.com', 'WrongPass123!');
 assert.equal(badLogin.ok, false);
+if (!IS_LIVE_OPT_IN) {
+  authGuard.assertZeroLiveCalls();
+}
 
 // Test two-account switching, demo-control lockout when signed_in, and logout cache wipe
 const realFetch = globalThis.fetch;

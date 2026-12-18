@@ -4,6 +4,11 @@ import path from 'node:path';
 import { createStderrLogger, type StderrLogger } from '../common/logger.js';
 import { getProject } from '../communication/project-service.js';
 import {
+  buildBoundedBriefChunks,
+  parseProjectBrief,
+  verifyManifestCompleteness
+} from '../verification/brief-parser.js';
+import {
   type CodexMcpCallRecord,
   type CodexTokenUsage,
   PersistentDedupStore,
@@ -15,6 +20,7 @@ export interface PlanningTriggerEvent {
   request_id: string;
   project_id: string;
   goal_summary?: string;
+  brief_revision?: number;
   timeoutMs?: number | null;
 }
 
@@ -77,19 +83,24 @@ export class CodexPlannerRunner {
   public async handlePlanningEvent(
     event: PlanningTriggerEvent
   ): Promise<CodexPlannerRunResult | null> {
-    const dedupKey = `${event.project_id}:${event.request_id}`;
+    const env = this.storeDirOverride
+      ? { ...process.env, DEVBRIDGE_STORE_DIR: this.storeDirOverride }
+      : process.env;
+    const projectInfo = getProject('chatgpt', { project_id: event.project_id }, env);
+    const activeRevision = Number(
+      event.brief_revision ?? projectInfo.project.brief_revision ?? 1
+    );
+    const dedupKey = `${event.project_id}:r${activeRevision}:${event.request_id}`;
     if (this.handledPlanKeys.has(dedupKey) || this.inFlightKeys.has(dedupKey)) {
       this.logger.info('codex_planner_duplicate_suppressed', { dedup_key: dedupKey });
       return null;
     }
 
-    // Zero-token pre-check: avoid invoking Codex if both plan and task already exist;
+    // Zero-token pre-check: avoid invoking Codex if both plan and task for current revision already exist;
     // if plan_count > 0 && task_count === 0, recover the partial plan by creating only the READY task.
-    const env = this.storeDirOverride
-      ? { ...process.env, DEVBRIDGE_STORE_DIR: this.storeDirOverride }
-      : process.env;
-    const projectInfo = getProject('chatgpt', { project_id: event.project_id }, env);
-    if (projectInfo.summary.plan_count > 0 && projectInfo.summary.task_count > 0) {
+    const tasksAtCurrentRevision = projectInfo.summary.task_count > 0;
+    if (projectInfo.summary.plan_count > 0 && tasksAtCurrentRevision && activeRevision <= Number(projectInfo.project.brief_revision ?? 1)) {
+      // Only skip if existing tasks match current revision (or legacy 1)
       this.logger.info('codex_planner_skipped_existing_plan', {
         project_id: event.project_id,
         plan_count: projectInfo.summary.plan_count,
@@ -105,19 +116,45 @@ export class CodexPlannerRunner {
 
     this.inFlightKeys.add(dedupKey);
     try {
-      const planKey = `plan_${event.request_id}`;
-      const taskKey = `task_${event.request_id}`;
+      const planKey = `plan_${event.request_id}_r${activeRevision}`;
+      const taskKey = `task_${event.request_id}_r${activeRevision}`;
+      const parsedBrief = parseProjectBrief({
+        projectId: event.project_id,
+        name: projectInfo.project.project_name,
+        description: projectInfo.project.project_description,
+        rawFeatures: projectInfo.project.raw_features,
+        featuresList: projectInfo.project.requirements,
+        instructions: projectInfo.project.instructions,
+        languages: projectInfo.project.languages,
+        projectTypes: projectInfo.project.project_types,
+        targetDurationMinutes: projectInfo.project.target_duration_minutes,
+        revision: activeRevision
+      });
+      const chunkManifest = buildBoundedBriefChunks(parsedBrief, 2500);
+      const completenessCheck = verifyManifestCompleteness(
+        parsedBrief,
+        chunkManifest.chunks.flatMap((c) => c.requirementIds)
+      );
+      if (!completenessCheck.complete) {
+        throw new Error(
+          `Bounded brief manifest incomplete before planning: missing ${completenessCheck.missingMandatoryIds.join(', ')}`
+        );
+      }
+      const chunkSummaryText = chunkManifest.chunks
+        .map((ch) => `[Chunk ${ch.index}/${chunkManifest.chunks.length} · ${ch.sectionTitle}]: ${ch.text}`)
+        .join('\n')
+        .slice(0, 12000);
       const briefSummaryBlock = [
         projectInfo.project.project_description
-          ? `Full Description: ${projectInfo.project.project_description}`
+          ? `Full Description (rev ${activeRevision}, hash ${parsedBrief.hash.slice(0, 12)}): ${projectInfo.project.project_description}`
           : '',
-        Array.isArray(projectInfo.project.requirements) && projectInfo.project.requirements.length > 0
-          ? `Mandatory/Optional Requirements (${projectInfo.project.requirements.length}): ${projectInfo.project.requirements.join(' | ')}`
+        chunkSummaryText
+          ? `Bounded Brief Sections (${parsedBrief.requirements.length} reqs, ${chunkManifest.chunks.length} chunks):\n${chunkSummaryText}`
           : '',
         projectInfo.project.instructions ? `Constraints & Instructions: ${projectInfo.project.instructions}` : ''
       ]
         .filter(Boolean)
-        .join(' ');
+        .join('\n');
       const prompt = isPartialPlanRecovery
         ? [
             `Recover partial plan for project_id="${event.project_id}" (plan_id="${existingPlanId}", 0 tasks).`,

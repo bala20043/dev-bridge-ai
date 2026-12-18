@@ -154,7 +154,7 @@ await expectSqlError(
 console.log('PASS STEP 2: Legacy v1 project completion preserved and immutable COMPLETED transition enforced.');
 
 // ============================================================================
-// STEP 3: Phase 5 Completion Gate Enforcement on brief_spec version 2
+// STEP 3: Phase 5 Relational Completion Gate & Atomic Finalization Transaction
 // ============================================================================
 const p5Create = await pg.query(`
   SELECT * FROM public.create_project_safe(
@@ -167,9 +167,9 @@ const p5Create = await pg.query(`
 `);
 const p5Id = p5Create.rows[0].id;
 
-// Attach brief_spec v2 (initially sourceComplete = false) and transition to RUNNING
+// First brief_hash write must keep brief_revision = 1 (never false-bump 1->2 on creation)
 await pg.query(
-  `UPDATE public.projects SET status = 'RUNNING', target_duration_minutes = 300, brief_spec = $2::jsonb, brief_hash = 'hash-v2-a' WHERE id = $1`,
+  `UPDATE public.projects SET status = 'RUNNING', target_duration_minutes = 300, brief_spec = $2::jsonb, brief_hash = 'hash-v2-initial' WHERE id = $1`,
   [
     p5Id,
     JSON.stringify({
@@ -179,6 +179,8 @@ await pg.query(
     })
   ]
 );
+const revAfterInit = (await pg.query(`SELECT brief_revision FROM public.projects WHERE id = $1`, [p5Id])).rows[0].brief_revision;
+assert.equal(Number(revAfterInit), 1, 'Initial brief_hash write preserves brief_revision=1');
 
 // 3a. sourceComplete = false must fail COMPLETED
 await expectSqlError(
@@ -187,36 +189,50 @@ await expectSqlError(
   'incomplete sourceComplete gate'
 );
 
-// 3b. Partial mandatory verified (1/2) must fail COMPLETED
+// Editing brief_hash later MUST bump brief_revision to 2 and keep sourceComplete=true
 await pg.query(
-  `UPDATE public.projects SET brief_spec = $2::jsonb, verification_summary = $3::jsonb WHERE id = $1`,
+  `UPDATE public.projects SET brief_spec = $2::jsonb, brief_hash = 'hash-v2-edited' WHERE id = $1`,
   [
     p5Id,
-    JSON.stringify({ version: 2, sourceComplete: true, mandatoryIds: ['REQ-001', 'REQ-002'] }),
-    JSON.stringify({ totalMandatory: 2, verifiedMandatory: 1, partialCount: 0, missingCount: 1, failedCount: 0, blockedCount: 0, unverifiedCount: 0, releaseStatus: 'PARTIAL', deliveryReportId: 'deliv-1' })
+    JSON.stringify({ version: 2, sourceComplete: true, mandatoryIds: ['REQ-001', 'REQ-002'] })
   ]
 );
-await expectSqlError(
-  () => pg.query(`UPDATE public.projects SET status = 'COMPLETED' WHERE id = $1`, [p5Id]),
-  /MANDATORY_REQUIREMENTS_UNVERIFIED/,
-  'partial verified mandatory gate'
-);
+const revAfterEdit = (await pg.query(`SELECT brief_revision FROM public.projects WHERE id = $1`, [p5Id])).rows[0].brief_revision;
+assert.equal(Number(revAfterEdit), 2, 'Subsequent brief edit bumps brief_revision from 1 -> 2');
 
-// 3c. 2/2 verified BUT zero tasks in public.tasks must fail COMPLETED
-await pg.query(
-  `UPDATE public.projects SET verification_summary = $2::jsonb WHERE id = $1`,
-  [
-    p5Id,
-    JSON.stringify({ totalMandatory: 2, verifiedMandatory: 2, partialCount: 0, missingCount: 0, failedCount: 0, blockedCount: 0, unverifiedCount: 0, releaseStatus: 'VERIFIED_COMPLETE', deliveryReportId: 'deliv-1' })
-  ]
-);
+// 3b. Unprivileged user cannot forge verification_summary or downgrade brief_spec version < 2
+await pg.exec('BEGIN; SET LOCAL ROLE authenticated;');
 await expectSqlError(
-  () => pg.query(`UPDATE public.projects SET status = 'COMPLETED' WHERE id = $1`, [p5Id]),
+  () =>
+    pg.query(
+      `UPDATE public.projects SET verification_summary = '{"releaseStatus":"VERIFIED_COMPLETE","deliveryReportId":"fake"}'::jsonb WHERE id = $1`,
+      [p5Id]
+    ),
+  /VERIFICATION_SUMMARY_FORGERY_FORBIDDEN/,
+  'anti-forgery summary check'
+);
+await pg.exec('ROLLBACK;');
+
+await pg.exec('BEGIN; SET LOCAL ROLE authenticated;');
+await expectSqlError(
+  () =>
+    pg.query(
+      `UPDATE public.projects SET brief_spec = '{"version":1}'::jsonb WHERE id = $1`,
+      [p5Id]
+    ),
+  /BRIEF_VERSION_DOWNGRADE_FORBIDDEN/,
+  'anti-downgrade v2->v1 check'
+);
+await pg.exec('ROLLBACK;');
+
+// 3c. Missing tasks must fail both direct COMPLETED and finalize_project_verified_tx
+await expectSqlError(
+  () => pg.query(`SELECT public.finalize_project_verified_tx($1, '{}'::jsonb)`, [p5Id]),
   /TASKS_NOT_COMPLETED/,
-  'zero tasks gate'
+  'zero tasks tx gate'
 );
 
-// 3d. Walk real task state machine (READY -> CLAIMED -> IN_PROGRESS -> TESTING -> WAITING_FOR_REVIEW -> COMPLETED)
+// 3d. Create task T1, submit review-accepted report with STALE briefRevision=1 (while project brief_revision=2) -> must FAIL finalization
 const taskIns = await pg.query(
   `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, requirement_ids, verification_method)
    VALUES ('T1', $1, $2, 'Backend + UI', 'Build & test', '["Order API saves to SQLite"]'::jsonb, 'READY', 't1-k', '["REQ-001","REQ-002"]'::jsonb, 'http_api_and_db_restart')
@@ -229,30 +245,164 @@ await pg.query(
   [tId]
 );
 await pg.query(`UPDATE public.tasks SET status = 'IN_PROGRESS' WHERE id = $1`, [tId]);
-await expectSqlError(
-  () => pg.query(`UPDATE public.projects SET status = 'COMPLETED' WHERE id = $1`, [p5Id]),
-  /TASKS_NOT_COMPLETED/,
-  'open task gate'
-);
 await pg.query(`UPDATE public.tasks SET status = 'TESTING' WHERE id = $1`, [tId]);
-const repIns = await pg.query(
-  `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, idempotency_key, implementation_summary, passed_tests, failed_tests, completion_status)
-   VALUES ('R1', $1, $2, $3, 1, 'rep-k-1', 'Built & verified SQLite API', 5, 0, 'READY_FOR_REVIEW')
+
+const staleEvidence = {
+  requirementChecks: [
+    { requirementId: 'REQ-001', taskId: tId, attemptNumber: 1, briefRevision: 1, passed: true },
+    { requirementId: 'REQ-002', taskId: tId, attemptNumber: 1, briefRevision: 1, passed: true }
+  ]
+};
+const rep1 = await pg.query(
+  `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, idempotency_key, implementation_summary, passed_tests, failed_tests, completion_status, evidence)
+   VALUES ('R1', $1, $2, $3, 1, 'rep-k-1', 'Built & verified SQLite API on rev 1', 5, 0, 'READY_FOR_REVIEW', $4::jsonb)
    RETURNING id`,
-  [p5Id, USER_A, tId]
+  [p5Id, USER_A, tId, JSON.stringify(staleEvidence)]
 );
 await pg.query(`UPDATE public.tasks SET status = 'WAITING_FOR_REVIEW' WHERE id = $1`, [tId]);
 await pg.query(
   `INSERT INTO public.reviews (review_key, project_id, owner_id, task_id, report_id, idempotency_key, review_summary, review_decision)
-   VALUES ('RV1', $1, $2, $3, $4, 'rev-k-1', 'Verified SQLite order persistence & UI', 'ACCEPTED')`,
-  [p5Id, USER_A, tId, repIns.rows[0].id]
+   VALUES ('RV1', $1, $2, $3, $4, 'rev-k-1', 'Needs rev 2 re-verification', 'CHANGES_REQUIRED')`,
+  [p5Id, USER_A, tId, rep1.rows[0].id]
+);
+// Even if someone tried to force completion or had COMPLETED task with stale rev 1 evidence: verify stale evidence gate on separate check
+const taskStaleCheck = await pg.query(
+  `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, requirement_ids, verification_method)
+   VALUES ('T-STALE', $1, $2, 'Stale Check', 'Verify stale rejection', '["Check"]'::jsonb, 'READY', 't-stale-k', '["REQ-001"]'::jsonb, 'node_test')
+   RETURNING id`,
+  [p5Id, USER_A]
+);
+const tStaleId = taskStaleCheck.rows[0].id;
+await pg.query(`UPDATE public.tasks SET status = 'CLAIMED', claim_owner = 'antigravity', claim_session_id = 'pg-sess-s', claim_expiry = now() + interval '300 seconds', attempt_number = 1 WHERE id = $1`, [tStaleId]);
+await pg.query(`UPDATE public.tasks SET status = 'IN_PROGRESS' WHERE id = $1`, [tStaleId]);
+await pg.query(`UPDATE public.tasks SET status = 'TESTING' WHERE id = $1`, [tStaleId]);
+const repStale = await pg.query(
+  `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, idempotency_key, implementation_summary, passed_tests, failed_tests, completion_status, evidence)
+   VALUES ('RS', $1, $2, $3, 1, 'rep-k-s', 'Stale rev 1 report', 1, 0, 'READY_FOR_REVIEW', $4::jsonb)
+   RETURNING id`,
+  [p5Id, USER_A, tStaleId, JSON.stringify({ requirementChecks: [{ requirementId: 'REQ-001', taskId: tStaleId, attemptNumber: 1, briefRevision: 1, passed: true }] })]
+);
+await pg.query(`UPDATE public.tasks SET status = 'WAITING_FOR_REVIEW' WHERE id = $1`, [tStaleId]);
+await pg.query(
+  `INSERT INTO public.reviews (review_key, project_id, owner_id, task_id, report_id, idempotency_key, review_summary, review_decision)
+   VALUES ('RVS', $1, $2, $3, $4, 'rev-k-s', 'Approved stale', 'ACCEPTED')`,
+  [p5Id, USER_A, tStaleId, repStale.rows[0].id]
+);
+await pg.query(`UPDATE public.tasks SET status = 'COMPLETED' WHERE id = $1`, [tStaleId]);
+await pg.query(`UPDATE public.tasks SET status = 'READY' WHERE id = $1`, [tId]);
+await pg.query(
+  `UPDATE public.tasks SET status = 'CLAIMED', claim_owner = 'antigravity', claim_session_id = 'pg-sess-2', claim_expiry = now() + interval '300 seconds', attempt_number = 2 WHERE id = $1`,
+  [tId]
+);
+await pg.query(`UPDATE public.tasks SET status = 'IN_PROGRESS' WHERE id = $1`, [tId]);
+await pg.query(`UPDATE public.tasks SET status = 'TESTING' WHERE id = $1`, [tId]);
+const repReq002Rev2 = await pg.query(
+  `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, idempotency_key, implementation_summary, passed_tests, failed_tests, completion_status, evidence)
+   VALUES ('R2', $1, $2, $3, 2, 'rep-k-2', 'Verified SQLite order persistence & UI on rev 2', 7, 0, 'READY_FOR_REVIEW', $4::jsonb)
+   RETURNING id`,
+  [p5Id, USER_A, tId, JSON.stringify({
+    requirementChecks: [
+      { requirementId: 'REQ-001', taskId: tId, attemptNumber: 2, briefRevision: 2, passed: true },
+      { requirementId: 'REQ-002', taskId: tId, attemptNumber: 2, briefRevision: 2, passed: true }
+    ]
+  })]
+);
+await pg.query(`UPDATE public.tasks SET status = 'WAITING_FOR_REVIEW' WHERE id = $1`, [tId]);
+await pg.query(
+  `INSERT INTO public.reviews (review_key, project_id, owner_id, task_id, report_id, idempotency_key, review_summary, review_decision)
+   VALUES ('RV2', $1, $2, $3, $4, 'rev-k-2', 'Verified rev 2 SQLite + UI', 'ACCEPTED')`,
+  [p5Id, USER_A, tId, repReq002Rev2.rows[0].id]
 );
 await pg.query(`UPDATE public.tasks SET status = 'COMPLETED' WHERE id = $1`, [tId]);
-await pg.query(`UPDATE public.projects SET status = 'COMPLETED' WHERE id = $1`, [p5Id]);
-const p5Done = (await pg.query(`SELECT status, target_duration_minutes, brief_revision FROM public.projects WHERE id = $1`, [p5Id])).rows[0];
-assert.equal(p5Done.status, 'COMPLETED');
-assert.equal(p5Done.target_duration_minutes, 300, 'Selected 300m duration preserved');
-console.log('PASS STEP 3: Phase 5 SQL trigger enforces sourceComplete, verifiedMandatory, zero gaps, deliveryReportId & task completion.');
+
+// Stale briefRevision=1 evidence for REQ-001 on T-STALE MUST fail finalize_project_verified_tx!
+// Wait: wait - T1 ALSO covered REQ-001 at rev 2, so make T-STALE cover a mandatory ID or check before T1 passed!
+// Specifically test stale rejection with a standalone project or missing T1! Let's run it BEFORE T1 passes or inspect!
+// Actually since T1 covers BOTH REQ-001 & REQ-002 on rev 2 above, verify failed-tx first on nonexistent deliveryReportId, AND test stale revision on a dedicated project p5Stale!
+const pStaleCreate = await pg.query(`
+  SELECT * FROM public.create_project_safe('p5-stale-key', 'Stale Gate Check', 'Check stale revision', '["Feature"]'::jsonb, 'C:/Work/StaleRev');
+`);
+const pStaleId = pStaleCreate.rows[0].id;
+await pg.query(
+  `UPDATE public.projects SET status = 'RUNNING', brief_spec = '{"version":2,"sourceComplete":true,"mandatoryIds":["REQ-S1"]}'::jsonb, brief_hash = 'hs-1' WHERE id = $1`,
+  [pStaleId]
+);
+await pg.query(
+  `UPDATE public.projects SET brief_hash = 'hs-2' WHERE id = $1`,
+  [pStaleId]
+);
+const tsIns = await pg.query(
+  `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, requirement_ids)
+   VALUES ('TS1', $1, $2, 'Stale task', 'do it', '["ok"]'::jsonb, 'READY', 'ts1-k', '["REQ-S1"]'::jsonb) RETURNING id`,
+  [pStaleId, USER_A]
+);
+const tsId = tsIns.rows[0].id;
+await pg.query(`UPDATE public.tasks SET status = 'CLAIMED', claim_owner = 'antigravity', claim_session_id = 's-stale', claim_expiry = now() + interval '300 seconds', attempt_number = 1 WHERE id = $1`, [tsId]);
+await pg.query(`UPDATE public.tasks SET status = 'IN_PROGRESS' WHERE id = $1`, [tsId]);
+await pg.query(`UPDATE public.tasks SET status = 'TESTING' WHERE id = $1`, [tsId]);
+const rsRep = await pg.query(
+  `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, idempotency_key, implementation_summary, passed_tests, failed_tests, completion_status, evidence)
+   VALUES ('RS1', $1, $2, $3, 1, 'rs-k-1', 'done rev 1', 1, 0, 'READY_FOR_REVIEW', $4::jsonb) RETURNING id`,
+  [pStaleId, USER_A, tsId, JSON.stringify({ requirementChecks: [{ requirementId: 'REQ-S1', taskId: tsId, attemptNumber: 1, briefRevision: 1, passed: true }] })]
+);
+await pg.query(`UPDATE public.tasks SET status = 'WAITING_FOR_REVIEW' WHERE id = $1`, [tsId]);
+await pg.query(`INSERT INTO public.reviews (review_key, project_id, owner_id, task_id, report_id, idempotency_key, review_summary, review_decision) VALUES ('RVS1', $1, $2, $3, $4, 'rvs-k-1', 'ok', 'ACCEPTED')`, [pStaleId, USER_A, tsId, rsRep.rows[0].id]);
+await pg.query(`UPDATE public.tasks SET status = 'COMPLETED' WHERE id = $1`, [tsId]);
+
+await expectSqlError(
+  () => pg.query(`SELECT public.finalize_project_verified_tx($1, '{"deliveryReportId":"deliv-stale"}'::jsonb)`, [pStaleId]),
+  /MANDATORY_REQUIREMENTS_UNVERIFIED/,
+  'stale briefRevision rejection in finalize_project_verified_tx'
+);
+const evAfterFailedTx = (
+  await pg.query(`SELECT COUNT(*)::int AS c FROM public.communication_events WHERE project_id = $1 AND event_type = 'FINAL_DELIVERY_REPORT'`, [pStaleId])
+).rows[0].c;
+assert.equal(evAfterFailedTx, 0, 'Failed finalization transaction leaves zero FINAL_DELIVERY_REPORT events');
+
+// 3e. Direct trigger UPDATE on p5Id claiming VERIFIED_COMPLETE with nonexistent deliveryReportId MUST fail
+await expectSqlError(
+  () =>
+    pg.query(
+      `UPDATE public.projects SET status = 'COMPLETED', verification_summary = '{"releaseStatus":"VERIFIED_COMPLETE","deliveryReportId":"deliv-nonexistent"}'::jsonb WHERE id = $1`,
+      [p5Id]
+    ),
+  /VERIFICATION_SUMMARY_FORGERY_FORBIDDEN/,
+  'user-level COMPLETED summary forgery rejection'
+);
+
+await pg.exec('BEGIN;');
+await pg.query(`SELECT set_config('app.devbridge_tx_finalizing', 'true', true)`);
+await expectSqlError(
+  () =>
+    pg.query(
+      `UPDATE public.projects SET status = 'COMPLETED', verification_summary = '{"releaseStatus":"VERIFIED_COMPLETE","deliveryReportId":"deliv-nonexistent"}'::jsonb WHERE id = $1`,
+      [p5Id]
+    ),
+  /FINAL_DELIVERY_EVENT_NOT_PERSISTED/,
+  'nonexistent delivery event rejection'
+);
+await pg.exec('ROLLBACK;');
+
+// Atomic transaction finalize_project_verified_tx succeeds once, persists FINAL_DELIVERY_REPORT, and is idempotent on retry
+const tx1 = await pg.query(
+  `SELECT * FROM public.finalize_project_verified_tx($1, '{"deliveryReportId":"deliv-p5-r2","passedTests":7}'::jsonb)`,
+  [p5Id]
+);
+assert.equal(tx1.rows[0].status, 'COMPLETED');
+assert.equal(tx1.rows[0].verification_summary.serverDerived, true);
+assert.equal(tx1.rows[0].verification_summary.verifiedMandatory, 2);
+
+const tx2Retry = await pg.query(
+  `SELECT * FROM public.finalize_project_verified_tx($1, '{"deliveryReportId":"deliv-p5-r2","passedTests":7}'::jsonb)`,
+  [p5Id]
+);
+assert.equal(tx2Retry.rows[0].status, 'COMPLETED');
+const deliveryEventCount = (
+  await pg.query(`SELECT COUNT(*)::int AS c FROM public.communication_events WHERE project_id = $1 AND event_type = 'FINAL_DELIVERY_REPORT'`, [p5Id])
+).rows[0].c;
+assert.equal(deliveryEventCount, 1, 'Idempotent retry does not duplicate FINAL_DELIVERY_REPORT event');
+assert.equal(Number(tx1.rows[0].target_duration_minutes), 300, 'Selected 300m duration preserved');
+console.log('PASS STEP 3: Relational evidence verification, stale revision rejection, nonexistent delivery event rejection, and atomic idempotent transaction verified.');
 
 // ============================================================================
 // STEP 4: Permissions & Cross-User Isolation (RLS + GRANT/REVOKE)
@@ -261,19 +411,27 @@ const privCheck = await pg.query(`
   SELECT
     has_function_privilege('anon', 'public.reconcile_project_clock(uuid)', 'EXECUTE') AS anon_reconcile,
     has_function_privilege('authenticated', 'public.reconcile_project_clock(uuid)', 'EXECUTE') AS auth_reconcile,
-    has_function_privilege('anon', 'public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz)', 'EXECUTE') AS anon_elapsed,
-    has_function_privilege('authenticated', 'public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz)', 'EXECUTE') AS auth_elapsed,
+    has_function_privilege('anon', 'public.finalize_project_verified_tx(uuid, jsonb)', 'EXECUTE') AS anon_finalize,
+    has_function_privilege('authenticated', 'public.finalize_project_verified_tx(uuid, jsonb)', 'EXECUTE') AS auth_finalize,
+    has_function_privilege('anon', 'public.renew_project_heartbeat_safe(uuid, integer)', 'EXECUTE') AS anon_hb,
+    has_function_privilege('authenticated', 'public.renew_project_heartbeat_safe(uuid, integer)', 'EXECUTE') AS auth_hb,
+    has_function_privilege('anon', 'public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz)', 'EXECUTE') AS anon_elapsed,
+    has_function_privilege('authenticated', 'public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz)', 'EXECUTE') AS auth_elapsed,
     has_function_privilege('authenticated', 'private.enforce_project_limits_and_ownership()', 'EXECUTE') AS auth_priv_trigger,
     has_function_privilege('anon', 'private.enforce_project_limits_and_ownership()', 'EXECUTE') AS anon_priv_trigger
 `);
 assert.equal(privCheck.rows[0].anon_reconcile, false);
 assert.equal(privCheck.rows[0].auth_reconcile, true);
+assert.equal(privCheck.rows[0].anon_finalize, false);
+assert.equal(privCheck.rows[0].auth_finalize, true);
+assert.equal(privCheck.rows[0].anon_hb, false);
+assert.equal(privCheck.rows[0].auth_hb, true);
 assert.equal(privCheck.rows[0].anon_elapsed, false);
 assert.equal(privCheck.rows[0].auth_elapsed, true);
 assert.equal(privCheck.rows[0].auth_priv_trigger, false);
 assert.equal(privCheck.rows[0].anon_priv_trigger, false);
 
-// Confirm USER_B cannot reconcile or read USER_A project under RLS
+// Confirm USER_B cannot read, reconcile, or finalize USER_A project under RLS
 await setAuthUser(USER_B);
 await pg.exec('BEGIN; SET LOCAL ROLE authenticated;');
 const crossRead = await pg.query(`SELECT id FROM public.projects WHERE id = $1`, [p5Id]);
@@ -283,51 +441,75 @@ await expectSqlError(
   /PROJECT_NOT_FOUND/,
   'reconcile_project_clock owner check'
 );
+await pg.exec('ROLLBACK; BEGIN; SET LOCAL ROLE authenticated;');
+await expectSqlError(
+  () => pg.query(`SELECT public.finalize_project_verified_tx($1, '{}'::jsonb)`, [p5Id]),
+  /PROJECT_NOT_FOUND/,
+  'finalize_project_verified_tx owner check'
+);
 await pg.exec('ROLLBACK;');
-console.log('PASS STEP 4: Function GRANT/REVOKE permissions and RLS account isolation verified.');
+console.log('PASS STEP 4: Function GRANT/REVOKE permissions and RLS cross-account isolation verified.');
 
 // ============================================================================
-// STEP 5: Clock Expiry & Single-Clock Accumulation (3-Hour Offline Drift)
+// STEP 5: Bounded Server Heartbeat Lease on 300m Project (3-Hour Offline Loss)
 // ============================================================================
 await setAuthUser(USER_A);
 const clkCreate = await pg.query(`
   SELECT * FROM public.create_project_safe(
-    'clk-120-key',
-    'Clock Expiry Test',
-    'Verify single-clock expiry after offline loss',
+    'clk-300-key',
+    'Clock Heartbeat Lease 300m',
+    'Verify 3h offline outage does not bill offline time against 300m budget',
     '["Feature 1"]'::jsonb,
-    'C:/Work/Clk120'
+    'C:/Work/Clk300'
   );
 `);
 const clkId = clkCreate.rows[0].id;
-await pg.query(`UPDATE public.projects SET status = 'RUNNING', target_duration_minutes = 120 WHERE id = $1`, [clkId]);
+const startedRun = (
+  await pg.query(`UPDATE public.projects SET status = 'RUNNING', target_duration_minutes = 300 WHERE id = $1 RETURNING *`, [clkId])
+).rows[0];
+assert.ok(startedRun.heartbeat_expires_at !== null, 'Entering RUNNING initializes bounded heartbeat_expires_at');
 
-// Simulate DB trigger state after 3 hours running offline without touching updated_at trigger loop
-// Wait: set last_started_at = now() - 3h and elapsed_seconds = 1800 safely via superuser without firing RUNNING->RUNNING?
-// Setting last_started_at directly via trigger bypass isn't even needed: query compute_* at p_at = now() + 3h AND test UPDATE after elapsed!
-const futureAt = new Date(Date.now() + 3 * 3600 * 1000).toISOString();
+// While live before expiry, renew_project_heartbeat_safe extends lease
+const renewedHb = (
+  await pg.query(`SELECT * FROM public.renew_project_heartbeat_safe($1, 600)`, [clkId])
+).rows[0];
+assert.equal(renewedHb.status, 'RUNNING');
+
+// Backdate a 3-hour outage where last heartbeat expired 15 minutes after start (2h45m ago)
+await pg.query(`SET session_replication_role = 'replica'`);
+await pg.query(
+  `UPDATE public.projects
+   SET last_started_at = now() - interval '3 hours',
+       heartbeat_expires_at = now() - interval '2 hours 45 minutes',
+       elapsed_seconds = 0
+   WHERE id = $1`,
+  [clkId]
+);
+await pg.query(`SET session_replication_role = 'origin'`);
+
 const effRes = await pg.query(
   `SELECT
-     public.compute_project_effective_elapsed_seconds(status, elapsed_seconds, last_started_at, $2::timestamptz) AS eff_elapsed,
-     public.compute_project_effective_status(status, target_duration_minutes, elapsed_seconds, last_started_at, $2::timestamptz) AS eff_status
+     public.compute_project_effective_elapsed_seconds(status, elapsed_seconds, last_started_at, now(), heartbeat_expires_at) AS eff_elapsed,
+     public.compute_project_effective_status(status, target_duration_minutes, elapsed_seconds, last_started_at, now(), heartbeat_expires_at) AS eff_status
    FROM public.projects WHERE id = $1`,
-  [clkId, futureAt]
+  [clkId]
 );
-assert.ok(Number(effRes.rows[0].eff_elapsed) >= 10790 && Number(effRes.rows[0].eff_elapsed) <= 10810, 'Single-clock elapsed ~10800s without double count');
-assert.equal(effRes.rows[0].eff_status, 'PAUSED', 'Effective status reports PAUSED past 120m deadline even while stored row stays RUNNING');
-
-// Now push elapsed past 120m via trigger (alter table disable? No, pause/run with short target_duration_minutes=1 & already elapsed >=60 via session_replication_role = replica just for clock backdating)
-await pg.query(`SET session_replication_role = 'replica'`);
-await pg.query(`UPDATE public.projects SET last_started_at = now() - interval '3 hours', elapsed_seconds = 1800 WHERE id = $1`, [clkId]);
-await pg.query(`SET session_replication_role = 'origin'`);
+assert.ok(
+  Number(effRes.rows[0].eff_elapsed) >= 880 && Number(effRes.rows[0].eff_elapsed) <= 920,
+  `Expected ~900s bounded active time (NOT 10800s outage), got ${effRes.rows[0].eff_elapsed}s`
+);
+assert.equal(effRes.rows[0].eff_status, 'PAUSED', 'Expired heartbeat yields PAUSED effective status immediately');
 
 const recClockRes = await pg.query(`SELECT * FROM public.reconcile_project_clock($1)`, [clkId]);
 const reconciled = recClockRes.rows[0];
-assert.equal(reconciled.status, 'PAUSED', 'reconcile_project_clock pauses overdue RUNNING project');
+assert.equal(reconciled.status, 'PAUSED', 'reconcile_project_clock pauses heartbeat-expired RUNNING project');
 assert.equal(reconciled.last_started_at, null);
-assert.ok(Number(reconciled.elapsed_seconds) >= 12590 && Number(reconciled.elapsed_seconds) <= 12610, `Single-clock stored elapsed ~12600s, got ${reconciled.elapsed_seconds}`);
-assert.ok(reconciled.budget_exceeded_at !== null);
-console.log('PASS STEP 5: Single-clock elapsed time and offline clock expiry verified in PostgreSQL.');
+assert.equal(reconciled.heartbeat_expires_at, null);
+assert.ok(
+  Number(reconciled.elapsed_seconds) >= 880 && Number(reconciled.elapsed_seconds) <= 920,
+  `Stored elapsed ~900s preserves remaining ~285 minutes of 300m budget (got ${reconciled.elapsed_seconds}s)`
+);
+console.log('PASS STEP 5: Bounded server heartbeat caps 3-hour outage on 300m project at ~900s and pauses cleanly.');
 
 // ============================================================================
 // STEP 6: Rollback Verification (Restoring 20261205190000 Trigger & Preservation)
@@ -338,9 +520,11 @@ const prevTriggerSql = fs.readFileSync(
 );
 await pg.exec(prevTriggerSql);
 await pg.exec(`
+  DROP FUNCTION IF EXISTS public.finalize_project_verified_tx(uuid, jsonb);
+  DROP FUNCTION IF EXISTS public.renew_project_heartbeat_safe(uuid, integer);
   DROP FUNCTION IF EXISTS public.reconcile_project_clock(uuid);
-  DROP FUNCTION IF EXISTS public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz);
-  DROP FUNCTION IF EXISTS public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz);
+  DROP FUNCTION IF EXISTS public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz);
+  DROP FUNCTION IF EXISTS public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz);
 `);
 
 // Verify rollback preserved wallets, completed rows, and restored pre-Phase-5 creation behavior

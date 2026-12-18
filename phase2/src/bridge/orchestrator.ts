@@ -7,6 +7,8 @@ import {
 import {
   allocateStageTimeBudget,
   computeRemainingProjectMs,
+  DEFAULT_HEARTBEAT_LEASE_SECONDS,
+  isHeartbeatLeaseExpired,
   isProjectBudgetExceeded
 } from './elapsed-time.js';
 import { normalizeTelemetryForDebitRpc } from './token-telemetry.js';
@@ -196,6 +198,7 @@ export interface EngineAdapters {
     userId: string;
     projectId: string;
     task: Record<string, unknown>;
+    briefSpec?: ProjectBriefSpec;
     workspacePath: string;
     attemptNumber: number;
     workspaceApproved?: boolean;
@@ -1082,18 +1085,23 @@ export class EngineOrchestrator {
     };
 
     if (params.emitEvent !== false) {
-      await this.rest(accessTokenSafe(params.accessToken), '/rest/v1/communication_events', {
-        method: 'POST',
-        body: {
-          project_id: params.projectId,
-          owner_id: params.userId,
-          task_id: null,
-          event_type: 'FINAL_DELIVERY_REPORT',
-          actor_role: 'system',
-          summary: `Project "${report.projectName}" verified and completed (${report.completedTasks}/${report.totalTasks} tasks, ${report.passedTests} verified tests).`,
-          metadata: report
-        }
-      }).catch(() => {});
+      await this.mustRest(
+        accessTokenSafe(params.accessToken),
+        '/rest/v1/communication_events',
+        {
+          method: 'POST',
+          body: {
+            project_id: params.projectId,
+            owner_id: params.userId,
+            task_id: null,
+            event_type: 'FINAL_DELIVERY_REPORT',
+            actor_role: 'system',
+            summary: `Project "${report.projectName}" verified and completed (${report.completedTasks}/${report.totalTasks} tasks, ${report.passedTests} verified tests).`,
+            metadata: report
+          }
+        },
+        'persist_final_delivery_report'
+      );
     }
 
     return report;
@@ -1131,6 +1139,7 @@ export class EngineOrchestrator {
     userId: string;
     accessToken: string;
     projectId: string;
+    project?: Record<string, unknown> | null;
     workspacePath: string;
     task: Record<string, unknown>;
     stepTimeoutMs: number | null;
@@ -1298,6 +1307,7 @@ export class EngineOrchestrator {
     userId: string;
     accessToken: string;
     projectId: string;
+    project?: Record<string, unknown> | null;
     workspacePath: string;
     workspaceApproved?: boolean;
     task: Record<string, unknown>;
@@ -1484,7 +1494,10 @@ export class EngineOrchestrator {
     curVer = Number(inProgressRow.version ?? curVer + 1);
 
     // On retry attempts, inject compact prior review corrections so the worker fixes exact defects immediately
-    const taskForWorker: Record<string, unknown> = { ...inProgressRow };
+    const taskForWorker: Record<string, unknown> = {
+      ...inProgressRow,
+      ...(params.project ? { project_brief_spec: this.buildProjectBriefSpec(params.project) } : {})
+    };
     if (nextAttempt > 1) {
       const priorRevRes = await this.rest(
         params.accessToken,
@@ -1500,9 +1513,11 @@ export class EngineOrchestrator {
     }
 
     let leaseQueue: Promise<void> = Promise.resolve();
+    let leaseRenewError: Error | null = null;
     const leaseRenewTimer = setInterval(() => {
       leaseQueue = leaseQueue
         .then(async () => {
+          if (leaseRenewError) return;
           const newExpiry = new Date(Date.now() + 15 * 60 * 1000).toISOString();
           const renewed = await this.patchTaskChecked(
             params.accessToken,
@@ -1514,8 +1529,14 @@ export class EngineOrchestrator {
           );
           curVer = Number(renewed.version ?? curVer + 1);
         })
-        .catch(() => {});
+        .catch((err) => {
+          leaseRenewError =
+            err instanceof Error
+              ? new DevBridgeDomainError('LEASE_OWNERSHIP_LOST', `Lease renewal rejected: ${err.message}`)
+              : new DevBridgeDomainError('LEASE_OWNERSHIP_LOST', `Lease renewal rejected: ${String(err)}`);
+        });
     }, 60_000);
+    leaseRenewTimer.unref?.();
 
     params.emitProgress({
       taskId,
@@ -1528,6 +1549,7 @@ export class EngineOrchestrator {
         userId: params.userId,
         projectId: params.projectId,
         task: taskForWorker,
+        briefSpec: params.project ? this.buildProjectBriefSpec(params.project) : undefined,
         workspacePath: params.workspacePath,
         attemptNumber: nextAttempt,
         workspaceApproved: params.workspaceApproved,
@@ -1543,6 +1565,9 @@ export class EngineOrchestrator {
     } catch (err) {
       clearInterval(leaseRenewTimer);
       await leaseQueue;
+    if (leaseRenewError) {
+      throw leaseRenewError;
+    }
       this.setTaskActive(params.lockKey, taskId, false);
 
       if (err instanceof WorkerPartialTimeoutError) {
@@ -1809,6 +1834,9 @@ export class EngineOrchestrator {
       workOut.passedTests > 0;
 
     await leaseQueue;
+    if (leaseRenewError) {
+      throw leaseRenewError;
+    }
     const testingRow = await this.patchTaskChecked(
       params.accessToken,
       params.userId,
@@ -1939,7 +1967,14 @@ export class EngineOrchestrator {
     const isPhase5Verification =
       Boolean(briefObj && Number(briefObj.version ?? 1) >= 2) ||
       tasks.some((t) => Array.isArray(t.requirement_ids) && (t.requirement_ids as unknown[]).length > 0) ||
-      reports.some((r) => Boolean(r.evidence && Array.isArray((r.evidence as any).requirementChecks)));
+      reports.some(
+        (r) =>
+          Boolean(
+            r.evidence &&
+              Array.isArray((r.evidence as any).requirementChecks) &&
+              (r.evidence as any).requirementChecks.length > 0
+          )
+      );
 
     if (!isPhase5Verification) {
       await this.mustRest(
@@ -2000,7 +2035,8 @@ export class EngineOrchestrator {
       return { deliveryReport: null, verificationSummary };
     }
 
-    // Persist durable delivery report FIRST so DB trigger sees a complete verified state and never emits premature completion
+    // Build delivery payload without emitting first, then execute atomic PostgreSQL transaction
+    // (or durable event-then-transition fallback for local in-memory mock fixtures).
     const deliveryReport = await this.buildAndPersistDeliveryReport({
       accessToken: params.accessToken,
       userId: params.userId,
@@ -2010,21 +2046,69 @@ export class EngineOrchestrator {
       knownReports: reports,
       knownReviews: reviews,
       verificationSummary,
-      deliveryReportId
+      deliveryReportId,
+      emitEvent: false
     });
 
-    await this.mustRest(
+    const txRes = await this.rest(
       params.accessToken,
-      `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+      '/rest/v1/rpc/finalize_project_verified_tx',
       {
-        method: 'PATCH',
+        method: 'POST',
         body: {
-          status: 'COMPLETED',
-          verification_summary: verificationSummary
+          p_project_id: params.projectId,
+          p_delivery_report: deliveryReport
         }
-      },
-      'complete_project'
-    );
+      }
+    ).catch(() => ({ ok: false, status: 0, data: null }));
+
+    const txErrMsg =
+      txRes.data && typeof txRes.data === 'object' && 'message' in txRes.data
+        ? String((txRes.data as { message: unknown }).message)
+        : '';
+    const rpcMissing =
+      !txRes.ok &&
+      (txRes.status === 404 || /PGRST202|Could not find the function|finalize_project_verified_tx/i.test(txErrMsg));
+
+    if (!txRes.ok) {
+      if (!rpcMissing) {
+        throw new DevBridgeDomainError(
+          'COMPLETION_TRANSACTION_FAILED',
+          `Project completion transaction failed: ${txErrMsg || `HTTP ${txRes.status}`}`
+        );
+      }
+      // Fallback for in-memory test doubles without SQL RPC: persist FINAL_DELIVERY_REPORT first (must succeed),
+      // then transition project to COMPLETED, never emitting success before commit.
+      await this.mustRest(
+        params.accessToken,
+        '/rest/v1/communication_events',
+        {
+          method: 'POST',
+          body: {
+            project_id: params.projectId,
+            owner_id: params.userId,
+            task_id: null,
+            event_type: 'FINAL_DELIVERY_REPORT',
+            actor_role: 'system',
+            summary: `Project "${deliveryReport.projectName}" verified and completed (${deliveryReport.completedTasks}/${deliveryReport.totalTasks} tasks, ${deliveryReport.passedTests} verified tests).`,
+            metadata: deliveryReport
+          }
+        },
+        'persist_final_delivery_report'
+      );
+      await this.mustRest(
+        params.accessToken,
+        `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+        {
+          method: 'PATCH',
+          body: {
+            status: 'COMPLETED',
+            verification_summary: verificationSummary
+          }
+        },
+        'complete_project'
+      );
+    }
     params.emitProgress({
       phase: 'completed',
       message: `Project verified and completed (${verificationSummary.verifiedMandatory}/${verificationSummary.totalMandatory} mandatory requirements verified).`
@@ -2049,6 +2133,7 @@ export class EngineOrchestrator {
     userId: string;
     accessToken: string;
     projectId: string;
+    project?: Record<string, unknown> | null;
     workspacePath: string;
     workspaceApproved?: boolean;
     adapters: EngineAdapters;
@@ -2237,6 +2322,44 @@ export class EngineOrchestrator {
             blockedTasks
           };
         }
+        if (isHeartbeatLeaseExpired(project)) {
+          await this.rest(params.accessToken, '/rest/v1/rpc/reconcile_project_clock', {
+            method: 'POST',
+            body: { p_project_id: params.projectId }
+          }).catch(() => {});
+          await this.pauseProjectOnBlockingFailure(
+            params.accessToken,
+            params.userId,
+            params.projectId,
+            'Server heartbeat lease expired while offline; resume explicitly after reconnecting.',
+            null
+          );
+          return {
+            ok: true,
+            idle: aiCalls === 0,
+            aiCalls,
+            tokensUsedThisCycle,
+            plannedTasks,
+            executedTasks,
+            reviewedTasks,
+            recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
+            partialTimeoutContinuations,
+            completedProject: false,
+            hasMoreRunnableWork: false,
+            pausedReason: 'HEARTBEAT_EXPIRED',
+            blockedTasks
+          };
+        }
+        // Renew server-authoritative heartbeat lease cleanly on active cycle entry
+        await this.rest(params.accessToken, '/rest/v1/rpc/renew_project_heartbeat_safe', {
+          method: 'POST',
+          body: {
+            p_project_id: params.projectId,
+            p_lease_seconds: DEFAULT_HEARTBEAT_LEASE_SECONDS
+          }
+        }).catch(() => {});
         if (this.isBudgetExceeded(project)) {
           await this.pauseProjectOnBlockingFailure(
             params.accessToken,
@@ -2540,6 +2663,7 @@ export class EngineOrchestrator {
             }
             tokensUsedThisCycle +=
               Number(planOut.providerInputTokens ?? 0) + Number(planOut.providerOutputTokens ?? 0);
+            const revSuffix = effectiveBrief.revision > 1 ? `:r${effectiveBrief.revision}` : '';
             await this.mustRest(
               params.accessToken,
               `/rest/v1/plans?on_conflict=project_id,idempotency_key`,
@@ -2552,7 +2676,7 @@ export class EngineOrchestrator {
                   owner_id: params.userId,
                   title: planOut.title,
                   summary: planOut.summary,
-                  idempotency_key: `plan:${params.projectId}:${planOut.planKey}`
+                  idempotency_key: `plan:${params.projectId}${revSuffix}:${planOut.planKey}`
                 }
               },
               'upsert_plan'
@@ -2579,7 +2703,7 @@ export class EngineOrchestrator {
                 priority: t.priority ?? 'MEDIUM',
                 requires_review: t.requiresReview ?? true,
                 status: 'READY',
-                idempotency_key: `task:${params.projectId}:${t.taskKey}`,
+                idempotency_key: `task:${params.projectId}${revSuffix}:${t.taskKey}`,
                 ...(criteriaList.length > 0 ? { acceptance_criteria: criteriaList } : {}),
                 ...(Array.isArray(t.requirementIds) && t.requirementIds.length > 0
                   ? { requirement_ids: t.requirementIds }
@@ -3052,6 +3176,7 @@ export class EngineOrchestrator {
                 userId: params.userId,
                 accessToken: params.accessToken,
                 projectId: params.projectId,
+                project,
                 workspacePath: params.workspacePath,
                 workspaceApproved: params.workspaceApproved,
                 task,
