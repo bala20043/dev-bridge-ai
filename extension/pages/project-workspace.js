@@ -40,6 +40,8 @@
               !prev ||
               prev.schedulerState !== pRes.schedulerState ||
               prev.activeProcessCount !== pRes.activeProcessCount ||
+              Boolean(prev.cloudSyncPending) !== Boolean(pRes.cloudSyncPending) ||
+              (prev.lastSyncedAt || null) !== (pRes.lastSyncedAt || null) ||
               (prevProg && prevProg.updatedAt) !== (nextProg && nextProg.updatedAt) ||
               (prevProg && prevProg.message) !== (nextProg && nextProg.message);
             liveProgressByProject[project.id] = pRes;
@@ -413,10 +415,19 @@
       reqMandatoryTotal > 0 ? Number(project.verificationProgress || 0) : project.progress;
     const reqOptTotal = Number(project.optionalTotal || 0);
     const reqOptVerified = Number(project.optionalVerified || 0);
+    const cloudSyncPending = Boolean(
+      (liveSnap && liveSnap.cloudSyncPending) ||
+      (s.syncStatus && (s.syncStatus.stale || s.syncStatus.cloudSyncPending))
+    );
+    const effectiveLastSyncedAt =
+      (liveSnap && liveSnap.lastSyncedAt) ||
+      (s.syncStatus && s.syncStatus.lastSuccessAt) ||
+      null;
     const syncNote =
-      s.syncStatus && s.syncStatus.lastSuccessAt
-        ? `Last synced: ${formatDate(s.syncStatus.lastSuccessAt)}`
-        : 'Not synced yet';
+      (cloudSyncPending ? 'Cloud sync pending · ' : '') +
+      (effectiveLastSyncedAt
+        ? `Last synced: ${formatDate(effectiveLastSyncedAt)}`
+        : 'Not synced yet');
 
     const kpis = el('section', { className: 'grid grid-4' }, [
       el('div', { className: 'stat-card' }, [

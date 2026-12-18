@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import * as z from 'zod';
 import {
   ParsedRequirement,
   ProjectBriefSpec,
@@ -32,12 +33,18 @@ export type ReleaseVerificationStatus =
 export interface RequirementEvidenceRecord {
   requirementId: string;
   taskId: string;
+  projectId?: string;
   attemptNumber: number;
   briefRevision: number;
   briefHash?: string;
   sourceFingerprint?: string;
   taskSourceFingerprint?: string;
   reportId?: string;
+  verifierIdentity?: string;
+  testMapping?: {
+    matchedTestIds: string[];
+    missingCapabilities?: string[];
+  };
   executionMode:
     | 'real-browser'
     | 'http-integration'
@@ -50,11 +57,98 @@ export interface RequirementEvidenceRecord {
   command?: string;
   exitCode?: number;
   passed: boolean;
+  validationError?: string;
   checkedOutputs?: string[];
   diagnostics?: string;
   timestamp: string;
   testCases?: TestCaseIdentity[];
 }
+
+export const strictTestCaseIdentitySchema = z
+  .object({
+    file: z.string().trim().min(1),
+    suite: z.string().trim().min(1),
+    test: z.string().trim().min(1),
+    paramCase: z.string().trim().optional(),
+    status: z.enum(['PASS', 'FAIL', 'SKIP', 'UNAVAILABLE']),
+    executionMode: z
+      .enum(['real-browser', 'node-test', 'http-integration', 'jsdom', 'mock', 'static-check', 'unknown'])
+      .optional(),
+    durationMs: z.number().nonnegative().optional()
+  })
+  .strict();
+
+export const strictRequirementCheckSchema = z
+  .object({
+    requirementId: z.string().trim().min(1),
+    taskId: z.string().trim().min(1),
+    projectId: z.string().trim().min(1).optional(),
+    attemptNumber: z.number().int().positive(),
+    briefRevision: z.number().int().positive(),
+    briefHash: z.string().trim().min(16),
+    sourceFingerprint: z.string().trim().min(16),
+    taskSourceFingerprint: z.string().trim().min(16).optional(),
+    reportId: z.string().trim().min(1).optional(),
+    verifierIdentity: z.string().trim().min(1).optional(),
+    testMapping: z
+      .object({
+        matchedTestIds: z.array(z.string()),
+        missingCapabilities: z.array(z.string()).optional()
+      })
+      .optional(),
+    executionMode: z.enum([
+      'real-browser',
+      'http-integration',
+      'node-test',
+      'jsdom',
+      'mock',
+      'static-check',
+      'command-check',
+      'unknown'
+    ]),
+    command: z.string().trim().min(1),
+    exitCode: z.number().int(),
+    passed: z.boolean(),
+    checkedOutputs: z.array(z.string()).optional(),
+    diagnostics: z.string().optional(),
+    timestamp: z.string().refine((s) => Number.isFinite(Date.parse(s)), 'Invalid ISO timestamp'),
+    testCases: z.array(strictTestCaseIdentitySchema).optional()
+  })
+  .superRefine((val, ctx) => {
+    if (val.sourceFingerprint === 'no-workspace') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'sourceFingerprint cannot be no-workspace on verified checks'
+      });
+    }
+    if (val.passed && val.exitCode !== 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Contradictory check: passed=true requires exitCode === 0'
+      });
+    }
+    if (
+      val.passed &&
+      Array.isArray(val.testCases) &&
+      val.testCases.some((tc) => tc.status === 'FAIL' || tc.status === 'SKIP' || tc.status === 'UNAVAILABLE')
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Contradictory check: passed=true with FAIL/SKIP/UNAVAILABLE test case'
+      });
+    }
+    if (
+      val.passed &&
+      val.testMapping &&
+      Array.isArray(val.testMapping.missingCapabilities) &&
+      val.testMapping.missingCapabilities.length > 0
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Contradictory check: passed=true despite missingCapabilities (${val.testMapping.missingCapabilities.join(', ')})`
+      });
+    }
+  });
 
 export interface RequirementEvaluation {
   id: string;
@@ -124,6 +218,67 @@ function streamFileIntoHash(filePath: string, hasher: ReturnType<typeof createHa
  * in chunks (detecting same-size edits in >1 MiB files), excluding generated artifacts, and enforcing
  * workspace containment & symlink rejection.
  */
+const SOURCE_EXTENSIONS = ['', '.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '/index.js', '/index.mjs', '/index.ts'];
+const LOCAL_IMPORT_RE = /(?:import\s+(?:[^'"]+?\s+from\s+)?|import\s*\(|require\s*\(|export\s+[^'"]*?\s+from\s+)['"](\.[^'"]+)['"]/g;
+
+/**
+ * Resolves the workspace-relative dependency closure starting from seed files so edits to any imported
+ * helper or test file invalidate scoped task fingerprints cleanly.
+ */
+export function collectWorkspaceDependencyClosure(
+  workspaceDir: string,
+  seedRelativeFiles: readonly string[]
+): string[] {
+  if (!workspaceDir || !existsSync(workspaceDir)) return [];
+  const canonicalRoot = realpathSync(workspaceDir);
+  const visited = new Set<string>();
+  const queue: string[] = [];
+  const normRoot = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot;
+  const sep = process.platform === 'win32' ? '\\' : '/';
+
+  const enqueueRel = (rawRel: string) => {
+    const cleanRel = String(rawRel ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!cleanRel || visited.has(cleanRel.toLowerCase())) return;
+    const abs = resolve(canonicalRoot, cleanRel);
+    if (!existsSync(abs)) return;
+    const lst = lstatSync(abs);
+    if (lst.isSymbolicLink() || !lst.isFile()) return;
+    const real = realpathSync(abs);
+    const nReal = process.platform === 'win32' ? real.toLowerCase() : real;
+    if (nReal !== normRoot && !nReal.startsWith(`${normRoot}${sep}`)) return;
+    visited.add(cleanRel.toLowerCase());
+    queue.push(cleanRel);
+  };
+
+  for (const s of seedRelativeFiles) enqueueRel(s);
+
+  while (queue.length > 0) {
+    const rel = queue.shift()!;
+    const abs = resolve(canonicalRoot, rel);
+    try {
+      const content = readFileSync(abs, 'utf8');
+      let match: RegExpExecArray | null;
+      LOCAL_IMPORT_RE.lastIndex = 0;
+      while ((match = LOCAL_IMPORT_RE.exec(content)) !== null) {
+        const spec = match[1];
+        const baseDir = dirname(abs);
+        for (const ext of SOURCE_EXTENSIONS) {
+          const candidate = resolve(baseDir, `${spec}${ext}`);
+          if (existsSync(candidate) && !lstatSync(candidate).isDirectory()) {
+            const relCand = relative(canonicalRoot, candidate).replace(/\\/g, '/');
+            enqueueRel(relCand);
+            break;
+          }
+        }
+      }
+    } catch {
+      // ignore non-UTF8 / unreadable content during dependency scan
+    }
+  }
+
+  return Array.from(visited).sort();
+}
+
 export function computeWorkspaceSourceFingerprint(
   workspaceDir: string,
   targetRelativeFiles?: readonly string[]
@@ -132,10 +287,14 @@ export function computeWorkspaceSourceFingerprint(
     return 'no-workspace';
   }
   const canonicalRoot = realpathSync(workspaceDir);
+  const expandedTargets =
+    Array.isArray(targetRelativeFiles) && targetRelativeFiles.length > 0
+      ? collectWorkspaceDependencyClosure(canonicalRoot, targetRelativeFiles)
+      : [];
   const targetFilter =
     Array.isArray(targetRelativeFiles) && targetRelativeFiles.length > 0
       ? new Set(
-          targetRelativeFiles
+          (expandedTargets.length > 0 ? expandedTargets : targetRelativeFiles)
             .map((f) => String(f ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase())
             .filter(Boolean)
         )
@@ -353,10 +512,13 @@ function evaluateSingleRequirement(params: {
 
     if (workspaceDir && Array.isArray(t.target_files) && t.target_files.length > 0) {
       try {
-        scopedFpByTaskId.set(
-          tid,
-          computeWorkspaceSourceFingerprint(workspaceDir, (t.target_files as unknown[]).map(String))
+        const closure = collectWorkspaceDependencyClosure(
+          workspaceDir,
+          (t.target_files as unknown[]).map(String)
         );
+        if (closure.length > 0) {
+          scopedFpByTaskId.set(tid, computeWorkspaceSourceFingerprint(workspaceDir, closure));
+        }
       } catch {
         // leave unset so full workspace fingerprint comparison applies
       }
@@ -368,24 +530,59 @@ function evaluateSingleRequirement(params: {
     (Array.isArray(ev.checkedOutputs) && ev.checkedOutputs.length > 0) ||
     (Boolean(ev.command) && typeof ev.exitCode === 'number');
 
-  // Inspect fresh evidence bound strictly to mapped task, latest attempt, brief hash/revision, and workspace digest
+  // Inspect fresh evidence bound strictly to owning project, mapped task, latest attempt, brief hash/revision, and workspace digest
+  const invalidEvidenceDiagnostics: string[] = [];
   const matchingEvidence = evidenceList.filter((ev) => {
     if (ev.requirementId !== req.id) return false;
     if (!matchingTaskIds.has(ev.taskId)) return false;
+    if (ev.validationError) {
+      invalidEvidenceDiagnostics.push(ev.validationError);
+      return false;
+    }
+    if (brief.projectId && ev.projectId && ev.projectId !== brief.projectId) {
+      invalidEvidenceDiagnostics.push(`Evidence projectId "${ev.projectId}" does not match "${brief.projectId}".`);
+      return false;
+    }
     const expectedAttempt = latestAttemptByTaskId.get(ev.taskId);
-    if (expectedAttempt && ev.attemptNumber !== expectedAttempt) return false;
-    if (ev.briefRevision !== brief.revision) return false;
-    if (ev.briefHash && ev.briefHash !== brief.hash) return false;
-    if (currentFingerprint !== 'no-workspace' && ev.sourceFingerprint) {
+    if (!expectedAttempt || ev.attemptNumber !== expectedAttempt) return false;
+    if (!Number.isInteger(ev.briefRevision) || ev.briefRevision !== brief.revision) return false;
+    if (brief.hash && (!ev.briefHash || ev.briefHash !== brief.hash)) {
+      invalidEvidenceDiagnostics.push(`Evidence for ${ev.taskId} is missing or mismatched briefHash.`);
+      return false;
+    }
+    if (!Number.isFinite(Date.parse(ev.timestamp))) {
+      invalidEvidenceDiagnostics.push(`Evidence for ${ev.taskId} lacks a valid timestamp.`);
+      return false;
+    }
+    if (ev.executionMode === 'unknown') {
+      invalidEvidenceDiagnostics.push(`Evidence for ${ev.taskId} has unknown executionMode.`);
+      return false;
+    }
+    if (currentFingerprint !== 'no-workspace') {
+      if (!ev.sourceFingerprint || ev.sourceFingerprint === 'no-workspace') {
+        invalidEvidenceDiagnostics.push(`Evidence for ${ev.taskId} is missing a sourceFingerprint digest.`);
+        return false;
+      }
       const scopedFp = scopedFpByTaskId.get(ev.taskId);
       const matchesFull = ev.sourceFingerprint === currentFingerprint;
       const matchesScoped = Boolean(scopedFp && ev.taskSourceFingerprint && ev.taskSourceFingerprint === scopedFp);
       if (!matchesFull && !matchesScoped) {
+        invalidEvidenceDiagnostics.push(`Evidence for ${ev.taskId} is stale relative to current source/test dependencies.`);
         return false;
       }
     }
     const latestRep = latestReportByTaskId.get(ev.taskId);
-    if (!latestRep && !ev.passed) return false;
+    if (!latestRep) {
+      invalidEvidenceDiagnostics.push(`No latest report found for task ${ev.taskId}.`);
+      return false;
+    }
+    if (ev.reportId) {
+      const latestRepId = String(latestRep.id ?? latestRep.report_id ?? '');
+      if (latestRepId && ev.reportId !== latestRepId) {
+        invalidEvidenceDiagnostics.push(`Evidence reportId "${ev.reportId}" does not match latest report "${latestRepId}".`);
+        return false;
+      }
+    }
     const repEv = (latestRep?.evidence as Record<string, unknown> | undefined) ?? {};
     const repHasTestCases = Array.isArray(repEv.testCases) && repEv.testCases.length > 0;
     if (!hasConcreteProof(ev) && !repHasTestCases) return false;
@@ -397,6 +594,7 @@ function evaluateSingleRequirement(params: {
     const anyTaskReports = matchingTasks.some(
       (t) => (reportsByTask.get(String(t.id ?? t.task_id ?? ''))?.length ?? 0) > 0
     );
+    const diagSuffix = invalidEvidenceDiagnostics.length > 0 ? ` (${invalidEvidenceDiagnostics[0]})` : '';
     return {
       id: req.id,
       title: req.title,
@@ -407,8 +605,10 @@ function evaluateSingleRequirement(params: {
       verificationMethod: req.verificationMethod,
       status: completedLinked || anyTaskReports ? 'UNVERIFIED' : 'MISSING',
       reason: completedLinked
-        ? 'Task closed without current requirement-bound verification evidence matching the latest attempt, mapped task, brief revision, and workspace files.'
-        : 'Task has not produced current verification evidence yet.',
+        ? `Task closed without valid requirement-bound verification evidence${diagSuffix}.`
+        : invalidEvidenceDiagnostics.length > 0
+          ? `Verification evidence rejected${diagSuffix}.`
+          : 'Task has not produced current verification evidence yet.',
       nextAction: `Run ${req.verificationMethod} checks for ${req.id} against the current workspace.`,
       evidenceRefs: []
     };
@@ -456,6 +656,7 @@ function evaluateSingleRequirement(params: {
 
   if (req.category === 'ui') {
     const needsRealBrowser =
+      req.verificationMethod === 'browser_dom_and_a11y' ||
       /\b(?:responsive|keyboard|reduced[- ]motion|prefers-reduced-motion|accessibility|a11y|wcag|aria|animation|browser)\b/i.test(
         req.sourceText
       );
@@ -474,7 +675,7 @@ function evaluateSingleRequirement(params: {
       matchingEvidence.some((ev) => ev.executionMode === 'jsdom' || ev.executionMode === 'mock') &&
       !hasRealBrowserProof;
 
-    if (!hasDirectTestProof || hasMockOrJsdomOnly || (needsRealBrowser && !hasRealBrowserProof && hasMockOrJsdomOnly)) {
+    if (!hasDirectTestProof || hasMockOrJsdomOnly || (needsRealBrowser && !hasRealBrowserProof)) {
       return {
         id: req.id,
         title: req.title,
@@ -485,7 +686,9 @@ function evaluateSingleRequirement(params: {
         verificationMethod: req.verificationMethod,
         status: 'UNVERIFIED',
         reason:
-          'Browser/UI verification used simulated DOM/mocks or lacks real browser verification.',
+          needsRealBrowser && !hasRealBrowserProof
+            ? 'UI requirement requires real headless browser verification (DOM, responsive viewport, keyboard focus/a11y, reduced-motion); no passing real-browser proof recorded.'
+            : 'Browser/UI verification used simulated DOM/mocks or lacks executable test proof.',
         nextAction: `Run real headless browser DOM, keyboard, responsive, and reduced-motion verification for ${req.id}.`,
         evidenceRefs: matchingEvidence.map((e) => e.taskId)
       };
@@ -576,26 +779,117 @@ export function evaluateProjectVerification(params: {
 
     const rawEvidence = rep.evidence as Record<string, unknown> | undefined;
     if (rawEvidence && Array.isArray(rawEvidence.requirementChecks)) {
-      for (const item of rawEvidence.requirementChecks as any[]) {
+      for (const rawItem of rawEvidence.requirementChecks as unknown[]) {
+        const item = rawItem && typeof rawItem === 'object' ? (rawItem as Record<string, unknown>) : {};
+        const reqIdVal = typeof item.requirementId === 'string' ? item.requirementId.trim() : '';
+        const itemTaskId = typeof item.taskId === 'string' ? item.taskId.trim() : '';
+        const itemProjectId =
+          typeof item.projectId === 'string'
+            ? item.projectId.trim()
+            : typeof rawEvidence.projectId === 'string'
+              ? String(rawEvidence.projectId).trim()
+              : typeof rep.project_id === 'string'
+                ? String(rep.project_id).trim()
+                : undefined;
+        const itemAttempt =
+          typeof item.attemptNumber === 'number' && Number.isInteger(item.attemptNumber) && item.attemptNumber > 0
+            ? item.attemptNumber
+            : NaN;
+        const itemBriefRev =
+          typeof item.briefRevision === 'number' && Number.isInteger(item.briefRevision) && item.briefRevision > 0
+            ? item.briefRevision
+            : NaN;
+        const itemBriefHash =
+          typeof item.briefHash === 'string' && item.briefHash.trim()
+            ? item.briefHash.trim()
+            : typeof rawEvidence.briefHash === 'string' && String(rawEvidence.briefHash).trim()
+              ? String(rawEvidence.briefHash).trim()
+              : undefined;
+        const itemSourceFp =
+          typeof item.sourceFingerprint === 'string' && item.sourceFingerprint.trim()
+            ? item.sourceFingerprint.trim()
+            : typeof rawEvidence.sourceFingerprint === 'string' && String(rawEvidence.sourceFingerprint).trim()
+              ? String(rawEvidence.sourceFingerprint).trim()
+              : typeof rep.source_fingerprint === 'string' && String(rep.source_fingerprint).trim()
+                ? String(rep.source_fingerprint).trim()
+                : undefined;
+        const itemTaskFp =
+          typeof item.taskSourceFingerprint === 'string' && item.taskSourceFingerprint.trim()
+            ? item.taskSourceFingerprint.trim()
+            : typeof rawEvidence.taskSourceFingerprint === 'string' && String(rawEvidence.taskSourceFingerprint).trim()
+              ? String(rawEvidence.taskSourceFingerprint).trim()
+              : undefined;
+
+        const strictBooleanPassed = typeof item.passed === 'boolean' ? item.passed : false;
+        const strictExitCode = typeof item.exitCode === 'number' && Number.isInteger(item.exitCode) ? item.exitCode : undefined;
+        const repCases: TestCaseIdentity[] | undefined = Array.isArray(item.testCases)
+          ? (item.testCases as TestCaseIdentity[])
+          : Array.isArray(rawEvidence.testCases)
+            ? (rawEvidence.testCases as TestCaseIdentity[])
+            : undefined;
+        const contradictoryTestFailure = Boolean(
+          repCases && repCases.some((tc) => tc && (tc.status === 'FAIL' || tc.status === 'SKIP' || tc.status === 'UNAVAILABLE'))
+        );
+        const contradictoryReportFail =
+          Number(rep.failed_tests ?? 0) > 0 ||
+          ['FAILED', 'BLOCKED'].includes(String(rep.completion_status ?? ''));
+        const contradictoryExitCode = strictBooleanPassed && typeof strictExitCode === 'number' && strictExitCode !== 0;
+
+        let validationError: string | undefined;
+        if (!reqIdVal || !itemTaskId) {
+          validationError = 'Evidence item omitted required requirementId or taskId identity.';
+        } else if (itemTaskId !== taskId) {
+          validationError = `Evidence item taskId "${itemTaskId}" does not match owning report task "${taskId}".`;
+        } else if (!Number.isInteger(itemAttempt)) {
+          validationError = 'Evidence item omitted valid integer attemptNumber.';
+        } else if (!Number.isInteger(itemBriefRev)) {
+          validationError = 'Evidence item omitted valid integer briefRevision.';
+        } else if (typeof item.passed !== 'boolean') {
+          validationError = `Invalid passed field type (${typeof item.passed}); expected strict boolean.`;
+        } else if (item.passed === true && (contradictoryExitCode || contradictoryTestFailure || contradictoryReportFail)) {
+          validationError = 'Contradictory check: passed=true alongside non-zero exitCode or failed/skipped test cases.';
+        } else if (
+          item.testMapping &&
+          typeof item.testMapping === 'object' &&
+          Array.isArray((item.testMapping as { missingCapabilities?: unknown[] }).missingCapabilities) &&
+          (item.testMapping as { missingCapabilities: unknown[] }).missingCapabilities.length > 0 &&
+          item.passed === true
+        ) {
+          validationError = 'Contradictory check: passed=true despite missingCapabilities.';
+        }
+
+        const rawTimestamp = typeof item.timestamp === 'string' && item.timestamp.trim() ? item.timestamp.trim() : '';
+
         evidenceList.push({
-          requirementId: String(item.requirementId ?? ''),
-          taskId: String(item.taskId ?? taskId),
-          attemptNumber: Number(item.attemptNumber ?? rep.attempt_number ?? 1),
-          briefRevision: Number(item.briefRevision ?? rawEvidence.briefRevision ?? params.brief.revision),
-          briefHash: item.briefHash ? String(item.briefHash) : (rawEvidence.briefHash ? String(rawEvidence.briefHash) : undefined),
-          sourceFingerprint: item.sourceFingerprint
-            ? String(item.sourceFingerprint)
-            : (rep.source_fingerprint ? String(rep.source_fingerprint) : undefined),
-          taskSourceFingerprint: item.taskSourceFingerprint ? String(item.taskSourceFingerprint) : undefined,
+          requirementId: reqIdVal,
+          taskId: itemTaskId || taskId,
+          projectId: itemProjectId,
+          attemptNumber: Number.isInteger(itemAttempt) ? itemAttempt : -1,
+          briefRevision: Number.isInteger(itemBriefRev) ? itemBriefRev : -1,
+          briefHash: itemBriefHash,
+          sourceFingerprint: itemSourceFp,
+          taskSourceFingerprint: itemTaskFp,
           reportId: String(rep.id ?? rep.report_id ?? ''),
-          executionMode: (item.executionMode || rawEvidence.executionMode || 'unknown') as RequirementEvidenceRecord['executionMode'],
-          command: item.command ? String(item.command) : undefined,
-          exitCode: typeof item.exitCode === 'number' ? item.exitCode : undefined,
-          passed: Boolean(item.passed),
+          verifierIdentity: typeof item.verifierIdentity === 'string' ? item.verifierIdentity : undefined,
+          testMapping:
+            item.testMapping && typeof item.testMapping === 'object'
+              ? (item.testMapping as RequirementEvidenceRecord['testMapping'])
+              : undefined,
+          executionMode: (typeof item.executionMode === 'string' && item.executionMode
+            ? item.executionMode
+            : typeof rawEvidence.executionMode === 'string' && rawEvidence.executionMode
+              ? rawEvidence.executionMode
+              : 'unknown') as RequirementEvidenceRecord['executionMode'],
+          command: typeof item.command === 'string' ? item.command : undefined,
+          exitCode: strictExitCode,
+          passed: validationError ? false : strictBooleanPassed,
+          validationError,
           checkedOutputs: Array.isArray(item.checkedOutputs) ? item.checkedOutputs.map(String) : undefined,
-          diagnostics: item.diagnostics ? String(item.diagnostics) : undefined,
-          timestamp: String(item.timestamp ?? rep.submitted_at ?? new Date().toISOString()),
-          testCases: Array.isArray(item.testCases) ? item.testCases : undefined
+          diagnostics:
+            validationError ??
+            (typeof item.diagnostics === 'string' ? item.diagnostics : undefined),
+          timestamp: rawTimestamp || String(rep.submitted_at ?? ''),
+          testCases: repCases
         });
       }
     }

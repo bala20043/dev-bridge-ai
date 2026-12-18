@@ -22390,8 +22390,8 @@ var reportRecordSchema = object({
   submitted_by_role: literal("antigravity"),
   idempotency_key: safeIdSchema,
   implementation_summary: string2().trim().min(1).max(MAX_TEXT_LEN),
-  modified_files: array(safeRelativeFilePathSchema).max(50),
-  commands_executed: array(string2().trim().min(1).max(500)).max(30),
+  modified_files: array(safeRelativeFilePathSchema).max(500),
+  commands_executed: array(string2().trim().min(1).max(500)).max(200),
   test_results: string2().trim().min(1).max(MAX_SUMMARY_LEN),
   passed_tests: number2().int().min(0),
   failed_tests: number2().int().min(0),
@@ -23623,13 +23623,82 @@ function renewLease(callerRole, sessionId, input, env = process.env) {
   };
 }
 
+// dist/src/verification/evidence-verifier.js
+var strictTestCaseIdentitySchema = object({
+  file: string2().trim().min(1),
+  suite: string2().trim().min(1),
+  test: string2().trim().min(1),
+  paramCase: string2().trim().optional(),
+  status: _enum(["PASS", "FAIL", "SKIP", "UNAVAILABLE"]),
+  executionMode: _enum(["real-browser", "node-test", "http-integration", "jsdom", "mock", "static-check", "unknown"]).optional(),
+  durationMs: number2().nonnegative().optional()
+}).strict();
+var strictRequirementCheckSchema = object({
+  requirementId: string2().trim().min(1),
+  taskId: string2().trim().min(1),
+  projectId: string2().trim().min(1).optional(),
+  attemptNumber: number2().int().positive(),
+  briefRevision: number2().int().positive(),
+  briefHash: string2().trim().min(16),
+  sourceFingerprint: string2().trim().min(16),
+  taskSourceFingerprint: string2().trim().min(16).optional(),
+  reportId: string2().trim().min(1).optional(),
+  verifierIdentity: string2().trim().min(1).optional(),
+  testMapping: object({
+    matchedTestIds: array(string2()),
+    missingCapabilities: array(string2()).optional()
+  }).optional(),
+  executionMode: _enum([
+    "real-browser",
+    "http-integration",
+    "node-test",
+    "jsdom",
+    "mock",
+    "static-check",
+    "command-check",
+    "unknown"
+  ]),
+  command: string2().trim().min(1),
+  exitCode: number2().int(),
+  passed: boolean2(),
+  checkedOutputs: array(string2()).optional(),
+  diagnostics: string2().optional(),
+  timestamp: string2().refine((s) => Number.isFinite(Date.parse(s)), "Invalid ISO timestamp"),
+  testCases: array(strictTestCaseIdentitySchema).optional()
+}).superRefine((val, ctx) => {
+  if (val.sourceFingerprint === "no-workspace") {
+    ctx.addIssue({
+      code: ZodIssueCode.custom,
+      message: "sourceFingerprint cannot be no-workspace on verified checks"
+    });
+  }
+  if (val.passed && val.exitCode !== 0) {
+    ctx.addIssue({
+      code: ZodIssueCode.custom,
+      message: "Contradictory check: passed=true requires exitCode === 0"
+    });
+  }
+  if (val.passed && Array.isArray(val.testCases) && val.testCases.some((tc) => tc.status === "FAIL" || tc.status === "SKIP" || tc.status === "UNAVAILABLE")) {
+    ctx.addIssue({
+      code: ZodIssueCode.custom,
+      message: "Contradictory check: passed=true with FAIL/SKIP/UNAVAILABLE test case"
+    });
+  }
+  if (val.passed && val.testMapping && Array.isArray(val.testMapping.missingCapabilities) && val.testMapping.missingCapabilities.length > 0) {
+    ctx.addIssue({
+      code: ZodIssueCode.custom,
+      message: `Contradictory check: passed=true despite missingCapabilities (${val.testMapping.missingCapabilities.join(", ")})`
+    });
+  }
+});
+
 // dist/src/communication/report-service.js
 var submitReportInputSchema = object({
   project_id: safeIdSchema.optional().describe("Target authorized project ID"),
   task_id: safeIdSchema,
   implementation_summary: string2().trim().min(1).max(MAX_TEXT_LEN),
-  modified_files: array(safeRelativeFilePathSchema).max(50).optional(),
-  commands_executed: array(string2().trim().min(1).max(500)).max(30).optional(),
+  modified_files: array(safeRelativeFilePathSchema).max(500).optional(),
+  commands_executed: array(string2().trim().min(1).max(500)).max(200).optional(),
   test_results: string2().trim().min(1).max(MAX_SUMMARY_LEN).optional(),
   passed_tests: number2().int().min(0).optional(),
   failed_tests: number2().int().min(0).optional(),
@@ -23675,6 +23744,15 @@ function submitReport(callerRole, sessionId, input, env = process.env) {
     const completionStatus = parsed.completion_status ?? "READY_FOR_REVIEW";
     const nextTaskStatus = completionStatus === "READY_FOR_REVIEW" ? "WAITING_FOR_REVIEW" : completionStatus === "BLOCKED" ? "BLOCKED" : "FAILED";
     assertAuthorizedTransition(task.status, nextTaskStatus, callerRole, task.requires_review);
+    if (parsed.evidence && Array.isArray(parsed.evidence.requirementChecks)) {
+      const checks = parsed.evidence.requirementChecks;
+      for (const chk of checks) {
+        const res = strictRequirementCheckSchema.safeParse(chk);
+        if (!res.success) {
+          throw new DevBridgeDomainError("INVALID_EVIDENCE_SCHEMA", `Report evidence.requirementChecks failed strict validation: ${res.error.issues.map((i) => i.message).join("; ")}`);
+        }
+      }
+    }
     if (snapshot.reports.length >= MAX_RECORDS) {
       throw new DevBridgeDomainError("STORE_LIMIT_REACHED", `Report limit (${MAX_RECORDS}) reached in temporary shared test store.`);
     }

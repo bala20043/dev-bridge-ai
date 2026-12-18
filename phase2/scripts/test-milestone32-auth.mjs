@@ -68,8 +68,14 @@ const authGuard = createOfflineFetchGuard({
     if (u.pathname.endsWith('/auth/v1/user') && String(opts.method || 'GET').toUpperCase() === 'PUT') {
       return jsonRes(200, { id: 'aaaa1111-1111-4111-8111-111111111111' });
     }
+    if (u.pathname.endsWith('/auth/v1/token') && u.searchParams.get('grant_type') === 'refresh_token') {
+      return jsonRes(400, { error: 'invalid_grant', error_description: 'Invalid Refresh Token' });
+    }
+    if (u.pathname.endsWith('/auth/v1/logout')) {
+      return new Response('', { status: 204 });
+    }
     if (u.pathname.endsWith('/auth/v1/token') && u.searchParams.get('grant_type') === 'password') {
-      if (body.email === 'nonexistent-user@example.com') {
+      if (body.email === 'nonexistent-user@example.com' || body.email === 'nonexistent-admin@example.com') {
         return jsonRes(400, { error: 'invalid_grant', error_description: 'Invalid login credentials' });
       }
       const isA = body.email === 'usera@example.com';
@@ -146,7 +152,7 @@ if (!IS_LIVE_OPT_IN) {
 }
 
 // Test two-account switching, demo-control lockout when signed_in, and logout cache wipe
-const realFetch = globalThis.fetch;
+const offlineGuardFetch = IS_LIVE_OPT_IN ? globalThis.fetch : authGuard.fetch;
 extSandbox.fetch = async (url, opts) => {
   const u = String(url);
   if (u.includes('/auth/v1/token?grant_type=password')) {
@@ -219,7 +225,7 @@ assert.equal(extSandbox.DevBridge.State.get().auth.status, 'signed_out');
 assert.equal(extSandbox.DevBridge.State.get().projects.length, 0, 'Logout must wipe cached projects');
 
 // Test session expiry + invalid refresh token fails closed and signs out
-extSandbox.fetch = realFetch;
+extSandbox.fetch = offlineGuardFetch;
 await extSandbox.DevBridge.State.update((d) => {
   d.auth = {
     status: 'signed_in',
@@ -238,7 +244,7 @@ assert.equal(extSandbox.DevBridge.State.get().auth.status, 'signed_out');
 const adminSessionStore = createStorageMock();
 const adminSandbox = {
   window: null,
-  fetch: globalThis.fetch,
+  fetch: offlineGuardFetch,
   sessionStorage: adminSessionStore,
   setTimeout
 };
@@ -287,6 +293,9 @@ assert.equal(ownerIntoAdmin.ok, false);
 assert.equal(ownerIntoAdmin.code, 'FORBIDDEN_NOT_ADMIN');
 assert.equal(logoutCalled, true, 'Non-admin token must be revoked immediately');
 assert.equal(adminSessionStore.getItem('devbridge_admin_supabase_session_v1'), null);
+if (!IS_LIVE_OPT_IN) {
+  authGuard.assertZeroLiveCalls();
+}
 
 console.log(
   'MILESTONE_32_AUTH_VERIFIED:',

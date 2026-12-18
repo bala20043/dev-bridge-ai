@@ -370,7 +370,15 @@ try {
     fetchFn: backendFetch,
     workspaceGuard: { allowedRoots: [allowedRoot] },
     env,
-    engineAdapters: adapters
+    engineAdapters: adapters,
+    verifyProviderOverride: async (provider) => ({
+      ok: true,
+      provider,
+      connected: true,
+      status: 'Connected',
+      error: '',
+      accountLabel: `offline-${provider}`
+    })
   });
   const addr = await bridge.start();
 

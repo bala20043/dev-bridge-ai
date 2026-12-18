@@ -12,7 +12,8 @@ ALTER TABLE public.projects
   ADD COLUMN IF NOT EXISTS verification_summary jsonb NOT NULL DEFAULT '{}'::jsonb,
   ADD COLUMN IF NOT EXISTS last_heartbeat_at timestamptz,
   ADD COLUMN IF NOT EXISTS heartbeat_expires_at timestamptz,
-  ADD COLUMN IF NOT EXISTS project_expires_at timestamptz;
+  ADD COLUMN IF NOT EXISTS project_expires_at timestamptz,
+  ADD COLUMN IF NOT EXISTS elapsed_ms_remainder integer NOT NULL DEFAULT 0 CHECK (elapsed_ms_remainder >= 0 AND elapsed_ms_remainder < 1000);
 
 ALTER TABLE public.tasks
   ADD COLUMN IF NOT EXISTS requirement_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
@@ -28,14 +29,19 @@ ALTER TABLE public.reports
   ADD COLUMN IF NOT EXISTS source_fingerprint text;
 
 -- Pure server-time computation of effective elapsed seconds without mutating stored rows,
--- bounded by heartbeat_expires_at so disconnected/offline time never drains the user's budget.
+-- bounded by the earlier of heartbeat_expires_at and remaining user target_duration_minutes,
+-- while preserving historical base elapsed seconds and sub-second millisecond remainder.
 DROP FUNCTION IF EXISTS public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz);
+DROP FUNCTION IF EXISTS public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz);
+DROP FUNCTION IF EXISTS public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz, integer, integer);
 CREATE OR REPLACE FUNCTION public.compute_project_effective_elapsed_seconds(
   p_status text,
   p_elapsed_seconds bigint,
   p_last_started_at timestamptz,
   p_at timestamptz DEFAULT now(),
-  p_heartbeat_expires_at timestamptz DEFAULT NULL
+  p_heartbeat_expires_at timestamptz DEFAULT NULL,
+  p_target_duration_minutes integer DEFAULT 0,
+  p_elapsed_ms_remainder integer DEFAULT 0
 )
 RETURNS bigint
 LANGUAGE sql
@@ -43,35 +49,66 @@ STABLE
 AS $$
   SELECT CASE
     WHEN upper(COALESCE(p_status, '')) = 'RUNNING' AND p_last_started_at IS NOT NULL THEN
-      GREATEST(0, COALESCE(p_elapsed_seconds, 0)) +
-      GREATEST(
-        0,
-        floor(
-          extract(
-            epoch FROM (
-              LEAST(COALESCE(p_at, now()), COALESCE(p_heartbeat_expires_at, COALESCE(p_at, now())))
-              - p_last_started_at
+      CASE
+        WHEN COALESCE(p_target_duration_minutes, 0) > 0 THEN
+          GREATEST(
+            GREATEST(0, COALESCE(p_elapsed_seconds, 0)),
+            LEAST(
+              p_target_duration_minutes::bigint * 60,
+              floor((
+                GREATEST(0, COALESCE(p_elapsed_seconds, 0)) * 1000
+                + LEAST(999, GREATEST(0, COALESCE(p_elapsed_ms_remainder, 0)))
+                + GREATEST(
+                    0,
+                    floor(
+                      extract(
+                        epoch FROM (
+                          LEAST(COALESCE(p_at, now()), COALESCE(p_heartbeat_expires_at, COALESCE(p_at, now())))
+                          - p_last_started_at
+                        )
+                      ) * 1000
+                    )::bigint
+                  )
+              ) / 1000)::bigint
             )
           )
-        )::bigint
-      )
+        ELSE
+          floor((
+            GREATEST(0, COALESCE(p_elapsed_seconds, 0)) * 1000
+            + LEAST(999, GREATEST(0, COALESCE(p_elapsed_ms_remainder, 0)))
+            + GREATEST(
+                0,
+                floor(
+                  extract(
+                    epoch FROM (
+                      LEAST(COALESCE(p_at, now()), COALESCE(p_heartbeat_expires_at, COALESCE(p_at, now())))
+                      - p_last_started_at
+                    )
+                  ) * 1000
+                )::bigint
+              )
+          ) / 1000)::bigint
+      END
     ELSE
       GREATEST(0, COALESCE(p_elapsed_seconds, 0))
   END;
 $$;
 
-REVOKE ALL ON FUNCTION public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz) TO authenticated;
+REVOKE ALL ON FUNCTION public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz, integer, integer) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz, integer, integer) TO authenticated;
 
 -- Computes effective runtime status when offline/idle clients have not yet flushed PAUSED to DB
 DROP FUNCTION IF EXISTS public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz);
+DROP FUNCTION IF EXISTS public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz);
+DROP FUNCTION IF EXISTS public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz, integer);
 CREATE OR REPLACE FUNCTION public.compute_project_effective_status(
   p_status text,
   p_target_duration_minutes integer,
   p_elapsed_seconds bigint,
   p_last_started_at timestamptz,
   p_at timestamptz DEFAULT now(),
-  p_heartbeat_expires_at timestamptz DEFAULT NULL
+  p_heartbeat_expires_at timestamptz DEFAULT NULL,
+  p_elapsed_ms_remainder integer DEFAULT 0
 )
 RETURNS text
 LANGUAGE sql
@@ -83,7 +120,8 @@ AS $$
       OR (
         COALESCE(p_target_duration_minutes, 0) > 0
         AND public.compute_project_effective_elapsed_seconds(
-              p_status, p_elapsed_seconds, p_last_started_at, p_at, p_heartbeat_expires_at
+              p_status, p_elapsed_seconds, p_last_started_at, p_at, p_heartbeat_expires_at,
+              p_target_duration_minutes, p_elapsed_ms_remainder
             ) >= (p_target_duration_minutes::bigint * 60)
       )
     )
@@ -92,8 +130,8 @@ AS $$
   END;
 $$;
 
-REVOKE ALL ON FUNCTION public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz) TO authenticated;
+REVOKE ALL ON FUNCTION public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz, integer) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz, integer) TO authenticated;
 
 -- Enforce ownership, credit-based Free creation, single-clock elapsed time, and Phase 5 COMPLETED verification gate
 CREATE OR REPLACE FUNCTION private.enforce_project_limits_and_ownership()
@@ -108,6 +146,10 @@ DECLARE
   v_ref text := trim(COALESCE(NEW.approved_workspace_ref, ''));
   v_allowed boolean := false;
   v_delta bigint := 0;
+  v_base_ms bigint := 0;
+  v_delta_ms bigint := 0;
+  v_total_ms bigint := 0;
+  v_effective_elapsed bigint := 0;
   v_clock_end timestamptz;
   v_brief_version integer := 1;
   v_old_brief_version integer := 1;
@@ -181,13 +223,44 @@ BEGIN
       END IF;
     END IF;
 
-    -- Single authoritative server clock calculation bounded by heartbeat_expires_at so offline outages never drain budget
+    -- Single authoritative server clock calculation:
+    -- 1. Staying RUNNING on heartbeats/meta updates does NOT round/reset last_started_at unless budget expired.
+    -- 2. Transitions out of RUNNING flush millisecond-accurate delta capped at min(heartbeat_expires_at, target_duration_minutes * 60).
     IF OLD.status = 'RUNNING' AND OLD.last_started_at IS NOT NULL THEN
-      v_clock_end := LEAST(now(), COALESCE(OLD.heartbeat_expires_at, now()));
-      v_delta := GREATEST(0, floor(extract(epoch FROM (v_clock_end - OLD.last_started_at)))::bigint);
-      NEW.elapsed_seconds := GREATEST(0, OLD.elapsed_seconds) + v_delta;
+      v_effective_elapsed := public.compute_project_effective_elapsed_seconds(
+        OLD.status,
+        OLD.elapsed_seconds,
+        OLD.last_started_at,
+        now(),
+        OLD.heartbeat_expires_at,
+        NEW.target_duration_minutes,
+        OLD.elapsed_ms_remainder
+      );
+      IF NEW.status IS DISTINCT FROM 'RUNNING'
+         OR (NEW.target_duration_minutes > 0 AND v_effective_elapsed >= (NEW.target_duration_minutes::bigint * 60)) THEN
+        v_clock_end := LEAST(now(), COALESCE(OLD.heartbeat_expires_at, now()));
+        v_delta_ms := GREATEST(0, floor(extract(epoch FROM (v_clock_end - OLD.last_started_at)) * 1000)::bigint);
+        v_base_ms := GREATEST(0, COALESCE(OLD.elapsed_seconds, 0)) * 1000
+                   + LEAST(999, GREATEST(0, COALESCE(OLD.elapsed_ms_remainder, 0)));
+        v_total_ms := v_base_ms + v_delta_ms;
+        IF NEW.target_duration_minutes > 0 THEN
+          v_total_ms := GREATEST(v_base_ms, LEAST(NEW.target_duration_minutes::bigint * 60000, v_total_ms));
+        END IF;
+        NEW.elapsed_seconds := floor(v_total_ms / 1000)::bigint;
+        NEW.elapsed_ms_remainder := mod(v_total_ms, 1000)::integer;
+        IF NEW.status = 'RUNNING' AND NEW.target_duration_minutes > 0
+           AND NEW.elapsed_seconds >= (NEW.target_duration_minutes::bigint * 60) THEN
+          NEW.status := 'PAUSED';
+        END IF;
+      ELSE
+        NEW.elapsed_seconds := OLD.elapsed_seconds;
+        NEW.elapsed_ms_remainder := OLD.elapsed_ms_remainder;
+      END IF;
     ELSE
       NEW.elapsed_seconds := GREATEST(OLD.elapsed_seconds, NEW.elapsed_seconds);
+      IF NEW.elapsed_ms_remainder IS NULL OR NEW.elapsed_ms_remainder < 0 OR NEW.elapsed_ms_remainder >= 1000 THEN
+        NEW.elapsed_ms_remainder := COALESCE(OLD.elapsed_ms_remainder, 0);
+      END IF;
     END IF;
 
     -- Sync brief_revision without bumping 1->2 on initial post-create hash write; reset stale verification on edit
@@ -248,10 +321,35 @@ BEGIN
               SELECT 1
               FROM jsonb_array_elements(r.evidence->'requirementChecks') AS chk
               WHERE chk->>'requirementId' = req_id
-                AND COALESCE((chk->>'passed')::boolean, false) IS TRUE
-                AND COALESCE((chk->>'briefRevision')::integer, 0) = COALESCE(NEW.brief_revision, 1)
-                AND COALESCE((chk->>'attemptNumber')::integer, 0) = t.attempt_number
+                AND jsonb_typeof(chk->'passed') = 'boolean'
+                AND (chk->'passed') = 'true'::jsonb
+                AND jsonb_typeof(chk->'briefRevision') = 'number'
+                AND (chk->>'briefRevision')::integer = COALESCE(NEW.brief_revision, 1)
+                AND COALESCE(trim(NEW.brief_hash), '') <> ''
+                AND trim(COALESCE(chk->>'briefHash', '')) = trim(NEW.brief_hash)
+                AND jsonb_typeof(chk->'attemptNumber') = 'number'
+                AND (chk->>'attemptNumber')::integer = t.attempt_number
                 AND (chk->>'taskId' = t.id::text OR chk->>'taskId' = COALESCE(t.task_key, ''))
+                AND (chk->>'executionMode') IN ('real-browser', 'http-integration', 'node-test', 'static-check', 'command-check')
+                AND length(trim(COALESCE(NULLIF(chk->>'sourceFingerprint', ''), NULLIF(r.source_fingerprint, ''), ''))) >= 16
+                AND lower(trim(COALESCE(NULLIF(chk->>'sourceFingerprint', ''), NULLIF(r.source_fingerprint, ''), ''))) <> 'no-workspace'
+                AND NOT (chk ? 'exitCode' AND jsonb_typeof(chk->'exitCode') = 'number' AND (chk->>'exitCode')::integer <> 0)
+                AND (
+                  (jsonb_typeof(chk->'testCases') = 'array' AND jsonb_array_length(chk->'testCases') > 0)
+                  OR (jsonb_typeof(r.evidence->'testCases') = 'array' AND jsonb_array_length(r.evidence->'testCases') > 0)
+                  OR (
+                    (chk->>'executionMode') = 'static-check'
+                    AND jsonb_typeof(chk->'checkedOutputs') = 'array'
+                    AND jsonb_array_length(chk->'checkedOutputs') > 0
+                  )
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(chk->'testCases') = 'array' THEN chk->'testCases' ELSE '[]'::jsonb END
+                  ) AS tc
+                  WHERE upper(COALESCE(tc->>'status', '')) IN ('FAIL', 'FAILED', 'ERROR', 'SKIP', 'SKIPPED', 'TIMED_OUT', 'UNRUN')
+                )
             )
             AND (
               t.requires_review IS NOT TRUE
@@ -301,7 +399,11 @@ BEGIN
         NEW.project_expires_at := NULL;
         NEW.budget_exceeded_at := COALESCE(OLD.budget_exceeded_at, now());
       ELSE
-        NEW.last_started_at := now();
+        IF OLD.status IS DISTINCT FROM 'RUNNING' OR OLD.last_started_at IS NULL THEN
+          NEW.last_started_at := now();
+        ELSE
+          NEW.last_started_at := OLD.last_started_at;
+        END IF;
         NEW.last_heartbeat_at := now();
         IF OLD.status IS DISTINCT FROM 'RUNNING' OR NEW.heartbeat_expires_at IS NULL THEN
           NEW.heartbeat_expires_at := now() + interval '15 minutes';
@@ -329,6 +431,7 @@ BEGIN
   IF (SELECT auth.uid()) IS NOT NULL AND NOT private.is_admin() THEN
     NEW.local_workspace_verified := false;
     NEW.elapsed_seconds := 0;
+    NEW.elapsed_ms_remainder := 0;
     NEW.last_started_at := NULL;
     NEW.last_heartbeat_at := NULL;
     NEW.heartbeat_expires_at := NULL;
@@ -434,7 +537,9 @@ BEGIN
       v_row.elapsed_seconds,
       v_row.last_started_at,
       now(),
-      v_row.heartbeat_expires_at
+      v_row.heartbeat_expires_at,
+      v_row.target_duration_minutes,
+      v_row.elapsed_ms_remainder
     );
 
     IF v_row.target_duration_minutes > 0 AND v_effective_elapsed >= (v_row.target_duration_minutes::bigint * 60) THEN
@@ -515,7 +620,9 @@ BEGIN
     v_row.elapsed_seconds,
     v_row.last_started_at,
     now(),
-    v_row.heartbeat_expires_at
+    v_row.heartbeat_expires_at,
+    v_row.target_duration_minutes,
+    v_row.elapsed_ms_remainder
   );
 
   IF v_row.target_duration_minutes > 0 AND v_effective_elapsed >= (v_row.target_duration_minutes::bigint * 60) THEN
@@ -563,6 +670,10 @@ DECLARE
   v_open_tasks integer := 0;
   v_delivery_id text;
   v_missing_req text;
+  v_passed_tests integer := 0;
+  v_failed_tests integer := 0;
+  v_unique_final_tests integer := NULL;
+  v_test_identities_known boolean := false;
   v_summary jsonb;
   v_report jsonb;
 BEGIN
@@ -642,10 +753,35 @@ BEGIN
           SELECT 1
           FROM jsonb_array_elements(r.evidence->'requirementChecks') AS chk
           WHERE chk->>'requirementId' = req_id
-            AND COALESCE((chk->>'passed')::boolean, false) IS TRUE
-            AND COALESCE((chk->>'briefRevision')::integer, 0) = COALESCE(v_proj.brief_revision, 1)
-            AND COALESCE((chk->>'attemptNumber')::integer, 0) = t.attempt_number
+            AND jsonb_typeof(chk->'passed') = 'boolean'
+            AND (chk->'passed') = 'true'::jsonb
+            AND jsonb_typeof(chk->'briefRevision') = 'number'
+            AND (chk->>'briefRevision')::integer = COALESCE(v_proj.brief_revision, 1)
+            AND COALESCE(trim(v_proj.brief_hash), '') <> ''
+            AND trim(COALESCE(chk->>'briefHash', '')) = trim(v_proj.brief_hash)
+            AND jsonb_typeof(chk->'attemptNumber') = 'number'
+            AND (chk->>'attemptNumber')::integer = t.attempt_number
             AND (chk->>'taskId' = t.id::text OR chk->>'taskId' = COALESCE(t.task_key, ''))
+            AND (chk->>'executionMode') IN ('real-browser', 'http-integration', 'node-test', 'static-check', 'command-check')
+            AND length(trim(COALESCE(NULLIF(chk->>'sourceFingerprint', ''), NULLIF(r.source_fingerprint, ''), ''))) >= 16
+            AND lower(trim(COALESCE(NULLIF(chk->>'sourceFingerprint', ''), NULLIF(r.source_fingerprint, ''), ''))) <> 'no-workspace'
+            AND NOT (chk ? 'exitCode' AND jsonb_typeof(chk->'exitCode') = 'number' AND (chk->>'exitCode')::integer <> 0)
+            AND (
+              (jsonb_typeof(chk->'testCases') = 'array' AND jsonb_array_length(chk->'testCases') > 0)
+              OR (jsonb_typeof(r.evidence->'testCases') = 'array' AND jsonb_array_length(r.evidence->'testCases') > 0)
+              OR (
+                (chk->>'executionMode') = 'static-check'
+                AND jsonb_typeof(chk->'checkedOutputs') = 'array'
+                AND jsonb_array_length(chk->'checkedOutputs') > 0
+              )
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(
+                CASE WHEN jsonb_typeof(chk->'testCases') = 'array' THEN chk->'testCases' ELSE '[]'::jsonb END
+              ) AS tc
+              WHERE upper(COALESCE(tc->>'status', '')) IN ('FAIL', 'FAILED', 'ERROR', 'SKIP', 'SKIPPED', 'TIMED_OUT', 'UNRUN')
+            )
         )
         AND (
           t.requires_review IS NOT TRUE
@@ -681,10 +817,35 @@ BEGIN
             SELECT 1
             FROM jsonb_array_elements(r.evidence->'requirementChecks') AS chk
             WHERE chk->>'requirementId' = req_id
-              AND COALESCE((chk->>'passed')::boolean, false) IS TRUE
-              AND COALESCE((chk->>'briefRevision')::integer, 0) = COALESCE(v_proj.brief_revision, 1)
-              AND COALESCE((chk->>'attemptNumber')::integer, 0) = t.attempt_number
+              AND jsonb_typeof(chk->'passed') = 'boolean'
+              AND (chk->'passed') = 'true'::jsonb
+              AND jsonb_typeof(chk->'briefRevision') = 'number'
+              AND (chk->>'briefRevision')::integer = COALESCE(v_proj.brief_revision, 1)
+              AND COALESCE(trim(v_proj.brief_hash), '') <> ''
+              AND trim(COALESCE(chk->>'briefHash', '')) = trim(v_proj.brief_hash)
+              AND jsonb_typeof(chk->'attemptNumber') = 'number'
+              AND (chk->>'attemptNumber')::integer = t.attempt_number
               AND (chk->>'taskId' = t.id::text OR chk->>'taskId' = COALESCE(t.task_key, ''))
+              AND (chk->>'executionMode') IN ('real-browser', 'http-integration', 'node-test', 'static-check', 'command-check')
+              AND length(trim(COALESCE(NULLIF(chk->>'sourceFingerprint', ''), NULLIF(r.source_fingerprint, ''), ''))) >= 16
+              AND lower(trim(COALESCE(NULLIF(chk->>'sourceFingerprint', ''), NULLIF(r.source_fingerprint, ''), ''))) <> 'no-workspace'
+              AND NOT (chk ? 'exitCode' AND jsonb_typeof(chk->'exitCode') = 'number' AND (chk->>'exitCode')::integer <> 0)
+              AND (
+                (jsonb_typeof(chk->'testCases') = 'array' AND jsonb_array_length(chk->'testCases') > 0)
+                OR (jsonb_typeof(r.evidence->'testCases') = 'array' AND jsonb_array_length(r.evidence->'testCases') > 0)
+                OR (
+                  (chk->>'executionMode') = 'static-check'
+                  AND jsonb_typeof(chk->'checkedOutputs') = 'array'
+                  AND jsonb_array_length(chk->'checkedOutputs') > 0
+                )
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(
+                  CASE WHEN jsonb_typeof(chk->'testCases') = 'array' THEN chk->'testCases' ELSE '[]'::jsonb END
+                ) AS tc
+                WHERE upper(COALESCE(tc->>'status', '')) IN ('FAIL', 'FAILED', 'ERROR', 'SKIP', 'SKIPPED', 'TIMED_OUT', 'UNRUN')
+              )
           )
           AND (
             t.requires_review IS NOT TRUE
@@ -704,6 +865,111 @@ BEGIN
     END IF;
   END IF;
 
+  -- Derive unique/passed/failed test counts server-side from validated current-attempt reports ONLY (never trust client counts)
+  WITH current_reports AS (
+    SELECT r.id, r.passed_tests, r.failed_tests, r.evidence
+    FROM public.tasks t
+    JOIN public.reports r
+      ON r.project_id = t.project_id
+     AND r.task_id = t.id
+     AND r.attempt_number = t.attempt_number
+    WHERE t.project_id = v_proj.id
+      AND t.status = 'COMPLETED'
+      AND (
+        v_brief_version < 2
+        OR EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(r.evidence->'requirementChecks') = 'array' THEN r.evidence->'requirementChecks' ELSE '[]'::jsonb END
+          ) AS chk_cur
+          WHERE jsonb_typeof(chk_cur->'briefRevision') = 'number'
+            AND (chk_cur->>'briefRevision')::integer = COALESCE(v_proj.brief_revision, 1)
+        )
+      )
+      AND (
+        t.requires_review IS NOT TRUE
+        OR EXISTS (
+          SELECT 1
+          FROM public.reviews rv
+          WHERE rv.project_id = v_proj.id
+            AND rv.task_id = t.id
+            AND rv.report_id = r.id
+            AND rv.review_decision = 'ACCEPTED'
+        )
+      )
+  ),
+  raw_identities AS (
+    SELECT
+      trim(COALESCE(tc->>'file', '')) AS f,
+      COALESCE(NULLIF(trim(COALESCE(tc->>'suite', '')), ''), 'default') AS s,
+      trim(COALESCE(tc->>'test', '')) AS tname,
+      trim(COALESCE(tc->>'paramCase', '')) AS pcase,
+      upper(COALESCE(tc->>'status', '')) AS st
+    FROM current_reports cr
+    CROSS JOIN LATERAL (
+      SELECT elem AS tc
+      FROM jsonb_array_elements(
+        CASE WHEN jsonb_typeof(cr.evidence->'testCases') = 'array' THEN cr.evidence->'testCases' ELSE '[]'::jsonb END
+      ) AS elem
+      UNION ALL
+      SELECT elem AS tc
+      FROM jsonb_array_elements(
+        CASE WHEN jsonb_typeof(cr.evidence->'requirementChecks') = 'array' THEN cr.evidence->'requirementChecks' ELSE '[]'::jsonb END
+      ) AS chk_elem
+      CROSS JOIN LATERAL jsonb_array_elements(
+        CASE WHEN jsonb_typeof(chk_elem->'testCases') = 'array' THEN chk_elem->'testCases' ELSE '[]'::jsonb END
+      ) AS elem
+    ) sub
+    WHERE length(trim(COALESCE(tc->>'test', ''))) > 0
+  ),
+  dedup_identities AS (
+    SELECT f, s, tname, pcase,
+      CASE
+        WHEN bool_or(st IN ('FAIL', 'FAILED', 'ERROR', 'TIMED_OUT', 'UNRUN')) THEN 'FAIL'
+        WHEN bool_or(st IN ('SKIP', 'SKIPPED')) AND NOT bool_or(st = 'PASS') THEN 'SKIP'
+        WHEN bool_or(st = 'PASS') THEN 'PASS'
+        ELSE 'UNKNOWN'
+      END AS final_status
+    FROM raw_identities
+    GROUP BY f, s, tname, pcase
+  ),
+  report_flags AS (
+    SELECT
+      COUNT(*)::integer AS total_reports,
+      bool_or(
+        (COALESCE(passed_tests, 0) + COALESCE(failed_tests, 0)) > 0
+        AND (
+          jsonb_typeof(evidence->'testCases') IS DISTINCT FROM 'array'
+          OR jsonb_array_length(evidence->'testCases') = 0
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(evidence->'requirementChecks') = 'array' THEN evidence->'requirementChecks' ELSE '[]'::jsonb END
+          ) AS chk_elem
+          WHERE jsonb_typeof(chk_elem->'testCases') = 'array' AND jsonb_array_length(chk_elem->'testCases') > 0
+        )
+      ) AS has_unidentified_tests
+    FROM current_reports
+  )
+  SELECT
+    CASE WHEN (SELECT total_reports FROM report_flags) > 0
+              AND NOT COALESCE((SELECT has_unidentified_tests FROM report_flags), false)
+              AND (SELECT COUNT(*) FROM dedup_identities) > 0
+         THEN true ELSE false END,
+    CASE WHEN (SELECT total_reports FROM report_flags) > 0
+              AND NOT COALESCE((SELECT has_unidentified_tests FROM report_flags), false)
+              AND (SELECT COUNT(*) FROM dedup_identities) > 0
+         THEN (SELECT COUNT(*)::integer FROM dedup_identities)
+         ELSE NULL END,
+    CASE WHEN (SELECT COUNT(*) FROM dedup_identities) > 0
+         THEN (SELECT COUNT(*) FILTER (WHERE final_status = 'PASS')::integer FROM dedup_identities)
+         ELSE (SELECT COALESCE(SUM(GREATEST(0, COALESCE(passed_tests, 0))), 0)::integer FROM current_reports) END,
+    CASE WHEN (SELECT COUNT(*) FROM dedup_identities) > 0
+         THEN (SELECT COUNT(*) FILTER (WHERE final_status IN ('FAIL', 'SKIP'))::integer FROM dedup_identities)
+         ELSE (SELECT COALESCE(SUM(GREATEST(0, COALESCE(failed_tests, 0))), 0)::integer FROM current_reports) END
+  INTO v_test_identities_known, v_unique_final_tests, v_passed_tests, v_failed_tests;
+
   v_summary := jsonb_build_object(
     'briefRevision', COALESCE(v_proj.brief_revision, 1),
     'briefHash', COALESCE(v_proj.brief_hash, ''),
@@ -722,15 +988,23 @@ BEGIN
     'serverDerived', true
   );
 
-  v_report := COALESCE(p_delivery_report, '{}'::jsonb) || jsonb_build_object(
-    'projectId', v_proj.id::text,
-    'projectName', v_proj.name,
-    'status', 'COMPLETED',
-    'completedTasks', v_total_tasks,
-    'totalTasks', v_total_tasks,
-    'deliveryReportId', v_delivery_id,
-    'verificationSummary', v_summary
-  );
+  v_report := (COALESCE(p_delivery_report, '{}'::jsonb)
+    - 'passedTests' - 'failedTests' - 'uniqueFinalTests' - 'testIdentitiesKnown'
+    - 'completedTasks' - 'totalTasks' - 'verificationSummary' - 'status')
+    || jsonb_build_object(
+      'projectId', v_proj.id::text,
+      'projectName', v_proj.name,
+      'status', 'COMPLETED',
+      'completedTasks', v_total_tasks,
+      'totalTasks', v_total_tasks,
+      'passedTests', v_passed_tests,
+      'failedTests', v_failed_tests,
+      'uniqueFinalTests', CASE WHEN v_test_identities_known THEN to_jsonb(v_unique_final_tests) ELSE 'null'::jsonb END,
+      'testIdentitiesKnown', v_test_identities_known,
+      'deliveryReportId', v_delivery_id,
+      'serverDerived', true,
+      'verificationSummary', v_summary
+    );
 
   INSERT INTO public.communication_events (
     project_id,

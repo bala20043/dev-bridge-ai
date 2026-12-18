@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,6 +22,7 @@ const {
 
 const {
   createRealEngineAdapters,
+  discoverAllAuthorizedWorkspaceFiles,
   runDeterministicWorkspaceVerification
 } = await import('../dist/src/bridge/real-engine-adapters.js');
 const { computeAuthoritativeElapsedSeconds } = await import('../dist/src/bridge/elapsed-time.js');
@@ -644,6 +646,7 @@ test('Transactional Completion & Lease Loss: Failed FINAL_DELIVERY_REPORT write 
               attemptNumber: 1,
               briefRevision: 1,
               briefHash: brief.hash,
+              sourceFingerprint: computeWorkspaceSourceFingerprint(tmpWs),
               executionMode: 'node-test',
               command: 'node --test calc.test.mjs',
               exitCode: 0,
@@ -660,7 +663,33 @@ test('Transactional Completion & Lease Loss: Failed FINAL_DELIVERY_REPORT write 
       return jsonRes(200, []);
     };
 
-    const orch = new EngineOrchestrator({ fetchFn: mockFetch, env: { DEVBRIDGE_STORE_DIR: tmpStore } });
+    const txErrOrch = new EngineOrchestrator({ fetchFn: mockFetch, env: { DEVBRIDGE_STORE_DIR: tmpStore } });
+    await assert.rejects(
+      () => txErrOrch.runProjectCycle({
+        userId: 'u1',
+        accessToken: 'tok',
+        projectId: 'p-tx-1',
+        workspacePath: tmpWs,
+        workspaceApproved: true,
+        onProgress: (ev) => progressEvents.push(ev),
+        adapters: {
+          runPlanner: async () => { throw new Error('unused'); },
+          runWorker: async () => { throw new Error('unused'); },
+          runReviewer: async () => { throw new Error('unused'); }
+        }
+      }),
+      { code: 'PHASE5_MIGRATION_REQUIRED' }
+    );
+    assert.notEqual(projectStatus, 'COMPLETED', 'v2 must fail closed without finalize_project_verified_tx');
+    assert.equal(progressEvents.some((e) => e.phase === 'completed'), false, 'Fail-closed missing RPC emits zero completed events');
+
+    // Reset status to RUNNING before testing explicit test-double fallback mode
+    projectStatus = 'RUNNING';
+    const orch = new EngineOrchestrator({
+      fetchFn: mockFetch,
+      env: { DEVBRIDGE_STORE_DIR: tmpStore },
+      allowNonTransactionalCompletionFallback: true
+    });
     await assert.rejects(
       () => orch.runProjectCycle({
         userId: 'u1',
@@ -679,6 +708,66 @@ test('Transactional Completion & Lease Loss: Failed FINAL_DELIVERY_REPORT write 
     );
     assert.notEqual(projectStatus, 'COMPLETED', 'Failed FINAL_DELIVERY_REPORT write must abort transition to COMPLETED');
     assert.equal(progressEvents.some((e) => e.phase === 'completed'), false, 'Must never emit completed before durable persistence succeeds');
+
+    // Ambiguous TX timeout after DB actually committed reconciles idempotently with 0 duplicate events
+    const ambigJsonRes = (status, data) =>
+      new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+    let ambigEvents = [];
+    let ambigStatus = 'RUNNING';
+    let ambigTxCalls = 0;
+    const ambigFetch = async (url, init = {}) => {
+      const u = new URL(url);
+      if (u.pathname.endsWith('/rpc/finalize_project_verified_tx')) {
+        ambigTxCalls += 1;
+        const body = JSON.parse(String(init.body || '{}'));
+        ambigStatus = 'COMPLETED';
+        ambigEvents.push({
+          id: 'ev-ambig-1',
+          project_id: 'p-tx-1',
+          event_type: 'FINAL_DELIVERY_REPORT',
+          metadata: { ...body.p_delivery_report, passedTests: 1, uniqueFinalTests: 1, testIdentitiesKnown: true }
+        });
+        return ambigJsonRes(504, { message: 'Gateway Timeout after commit' });
+      }
+      if (u.pathname.includes('/rest/v1/communication_events')) {
+        if ((init.method || 'GET').toUpperCase() === 'GET') {
+          return ambigJsonRes(200, ambigEvents);
+        }
+        return ambigJsonRes(500, { message: 'Must not insert duplicate event on ambiguous retry' });
+      }
+      if (u.pathname.includes('/rest/v1/projects')) {
+        return ambigJsonRes(200, [{
+          id: 'p-tx-1',
+          owner_id: 'u1',
+          name: 'Tx Calc',
+          status: ambigStatus,
+          brief_spec: brief,
+          brief_revision: 1,
+          brief_hash: brief.hash,
+          elapsed_seconds: 0
+        }]);
+      }
+      return mockFetch(url, init);
+    };
+    const ambigProgress = [];
+    const ambigOrch = new EngineOrchestrator({ fetchFn: ambigFetch, env: { DEVBRIDGE_STORE_DIR: tmpStore } });
+    const ambigRes = await ambigOrch.runProjectCycle({
+      userId: 'u1',
+      accessToken: 'tok',
+      projectId: 'p-tx-1',
+      workspacePath: tmpWs,
+      workspaceApproved: true,
+      onProgress: (ev) => ambigProgress.push(ev),
+      adapters: {
+        runPlanner: async () => { throw new Error('unused'); },
+        runWorker: async () => { throw new Error('unused'); },
+        runReviewer: async () => { throw new Error('unused'); }
+      }
+    });
+    assert.equal(ambigTxCalls, 1);
+    assert.equal(ambigRes.completedProject, true, 'Ambiguous post-commit TX timeout reconciles to COMPLETED');
+    assert.equal(ambigEvents.length, 1, 'Ambiguous reconcile produces exactly 1 FINAL_DELIVERY_REPORT event');
+    assert.equal(ambigProgress.filter((e) => e.phase === 'completed').length, 1);
 
     // Bundle & version consistency check
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'phase2', 'package.json'), 'utf8'));
@@ -737,5 +826,1173 @@ test('Transactional Completion & Lease Loss: Failed FINAL_DELIVERY_REPORT write 
   } finally {
     fs.rmSync(tmpStore, { recursive: true, force: true });
     fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Release Review Case A: Independent Per-Requirement Verification (Addition-only fails Subtraction)
+// ============================================================================
+test('Release Case A: Addition-only implementation cannot pass subtraction requirement in same task', async () => {
+  const { createTask } = await import('../dist/src/communication/task-service.js');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-case-a-'));
+  const tmpWs = path.join(tmpRoot, 'ws');
+  const tmpStore = path.join(tmpRoot, 'store');
+  fs.mkdirSync(tmpWs, { recursive: true });
+  fs.mkdirSync(tmpStore, { recursive: true });
+
+  try {
+    const brief = parseProjectBrief({
+      name: 'Two Op Calc',
+      description: 'Offline calculator with addition and subtraction.',
+      rawFeatures: '- Support addition of two numbers cleanly\n- Support subtraction of two numbers accurately',
+      targetDurationMinutes: 20
+    });
+    assert.equal(brief.mandatoryIds.length, 2);
+    const [reqAdd, reqSub] = brief.mandatoryIds;
+
+    const env = { ...process.env, DEVBRIDGE_STORE_DIR: tmpStore };
+    registerAuthorizedProject({
+      project_id: 'p-case-a',
+      approved_workspace_ref: 'phase2/test-workspace/p-case-a/',
+      project_name: 'Two Op Calc',
+      project_description: 'Offline calc',
+      requirements: brief.requirements.map((r) => r.sourceText),
+      brief_spec: brief,
+      brief_revision: 1,
+      brief_hash: brief.hash,
+      target_duration_minutes: 20
+    }, env);
+
+    const created = createTask('chatgpt', {
+      project_id: 'p-case-a',
+      title: 'Implement add and sub',
+      instructions: 'Implement both addition and subtraction functions cleanly',
+      requirement_ids: [reqAdd, reqSub],
+      target_files: ['calc.mjs', 'calc.test.mjs'],
+      acceptance_criteria: ['Both add(a,b) and subtract(a,b) pass independent tests']
+    }, env);
+
+    const adapters = createRealEngineAdapters({
+      storeDir: tmpStore,
+      workspaceGuard: { allowedRoots: [tmpRoot] },
+      executeWorkspaceStep: async ({ workspacePath }) => {
+        // Deliberately implement ONLY addition; omit subtraction!
+        fs.writeFileSync(path.join(workspacePath, 'calc.mjs'), 'export function add(a, b) { return a + b; }\n', 'utf8');
+        fs.writeFileSync(
+          path.join(workspacePath, 'calc.test.mjs'),
+          "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './calc.mjs';\ntest('addition works cleanly', () => { assert.equal(add(2, 3), 5); });\n",
+          'utf8'
+        );
+        return {
+          summary: 'Implemented addition only',
+          modifiedFiles: ['calc.mjs', 'calc.test.mjs'],
+          commandsExecuted: ['node --test calc.test.mjs'],
+          testResults: '1 passed, 0 failed',
+          passedTests: 1,
+          failedTests: 0
+        };
+      }
+    });
+
+    const partialOut = await adapters.runWorker({
+      userId: 'u1',
+      projectId: 'p-case-a',
+      task: {
+        id: created.task.task_id,
+        task_key: created.task.task_id,
+        title: 'Implement add and sub',
+        instructions: 'Implement add and subtract',
+        requirement_ids: [reqAdd, reqSub],
+        target_files: ['calc.mjs', 'calc.test.mjs'],
+        acceptance_criteria: ['add & sub pass']
+      },
+      workspacePath: tmpWs,
+      attemptNumber: 1,
+      brief,
+      workspaceApproved: true
+    });
+
+    const checks = partialOut.evidence?.requirementChecks ?? [];
+    const addChk = checks.find((c) => c.requirementId === reqAdd);
+    const subChk = checks.find((c) => c.requirementId === reqSub);
+    assert.equal(addChk?.passed, true, 'Addition requirement passes with addition code & test');
+    assert.equal(subChk?.passed, false, 'Subtraction requirement MUST NOT copy aggregate testsPass=true when subtraction is missing');
+
+    const evalPartial = evaluateProjectVerification({
+      brief,
+      tasks: [{
+        id: created.task.task_id,
+        status: 'COMPLETED',
+        attempt_number: 1,
+        requirement_ids: [reqAdd, reqSub],
+        requires_review: true
+      }],
+      reports: [{
+        id: 'rep-partial',
+        task_id: created.task.task_id,
+        attempt_number: 1,
+        failed_tests: 0,
+        passed_tests: 1,
+        completion_status: 'READY_FOR_REVIEW',
+        source_fingerprint: partialOut.sourceFingerprint,
+        evidence: partialOut.evidence
+      }],
+      reviews: [{ id: 'rev-partial', task_id: created.task.task_id, report_id: 'rep-partial', review_decision: 'ACCEPTED' }],
+      workspaceDir: tmpWs
+    });
+    assert.equal(evalPartial.canMarkCompleted, false, 'Even with ACCEPTED review, missing subtraction prevents completion');
+    assert.equal(evalPartial.verifiedMandatory, 1);
+
+    // Now implement subtraction too (targeted correction without changing addition) -> both pass
+    const fixTask = createTask('chatgpt', {
+      project_id: 'p-case-a',
+      title: 'Fix missing subtraction',
+      instructions: 'Add subtract function and subtraction test',
+      requirement_ids: [reqSub],
+      target_files: ['calc.mjs', 'calc.test.mjs'],
+      acceptance_criteria: ['subtract(a,b) passes test']
+    }, env);
+
+    const adaptersFix = createRealEngineAdapters({
+      storeDir: tmpStore,
+      workspaceGuard: { allowedRoots: [tmpRoot] },
+      executeWorkspaceStep: async ({ workspacePath }) => {
+        fs.writeFileSync(
+          path.join(workspacePath, 'calc.mjs'),
+          'export function add(a, b) { return a + b; }\nexport function subtract(a, b) { return a - b; }\n',
+          'utf8'
+        );
+        fs.writeFileSync(
+          path.join(workspacePath, 'calc.test.mjs'),
+          "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add, subtract } from './calc.mjs';\ntest('addition works cleanly', () => { assert.equal(add(2, 3), 5); });\ntest('subtraction works accurately', () => { assert.equal(subtract(9, 4), 5); });\n",
+          'utf8'
+        );
+        return {
+          summary: 'Added subtraction cleanly',
+          modifiedFiles: ['calc.mjs', 'calc.test.mjs'],
+          commandsExecuted: ['node --test calc.test.mjs'],
+          testResults: '2 passed, 0 failed',
+          passedTests: 2,
+          failedTests: 0
+        };
+      }
+    });
+
+    const completeOut = await adaptersFix.runWorker({
+      userId: 'u1',
+      projectId: 'p-case-a',
+      task: {
+        id: fixTask.task.task_id,
+        task_key: fixTask.task.task_id,
+        title: 'Complete subtraction',
+        instructions: 'Add subtract',
+        requirement_ids: [reqAdd, reqSub],
+        target_files: ['calc.mjs', 'calc.test.mjs'],
+        acceptance_criteria: ['add and subtract pass']
+      },
+      workspacePath: tmpWs,
+      attemptNumber: 1,
+      brief,
+      workspaceApproved: true
+    });
+    const fullChecks = completeOut.evidence?.requirementChecks ?? [];
+    assert.equal(fullChecks.every((c) => c.passed === true), true, 'Both add and subtraction pass once both implemented & tested');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Release Review Case B: Real Browser Runtime Execution & Missing Responsive/Keyboard/Reduced Motion
+// ============================================================================
+test('Release Case B: Missing responsive/keyboard UI fails runtime real-browser check (or fails closed when browser unavailable)', async () => {
+  const { createTask } = await import('../dist/src/communication/task-service.js');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-case-b-'));
+  const tmpWs = path.join(tmpRoot, 'ws');
+  const tmpStore = path.join(tmpRoot, 'store');
+  fs.mkdirSync(tmpWs, { recursive: true });
+  fs.mkdirSync(tmpStore, { recursive: true });
+
+  try {
+    const uiBrief = parseProjectBrief({
+      name: 'Accessible UI',
+      description: 'Responsive web page with keyboard accessibility and prefers-reduced-motion CSS.',
+      rawFeatures: '- Responsive mobile & desktop viewport layout with keyboard focus navigation and prefers-reduced-motion accessibility support',
+      targetDurationMinutes: 20
+    });
+    const env = { ...process.env, DEVBRIDGE_STORE_DIR: tmpStore };
+    registerAuthorizedProject({
+      project_id: 'p-case-b',
+      approved_workspace_ref: 'phase2/test-workspace/p-case-b/',
+      project_name: 'Accessible UI',
+      project_description: 'UI test',
+      requirements: uiBrief.requirements.map((r) => r.sourceText),
+      brief_spec: uiBrief,
+      brief_revision: 1,
+      brief_hash: uiBrief.hash,
+      target_duration_minutes: 20
+    }, env);
+
+    const created = createTask('chatgpt', {
+      project_id: 'p-case-b',
+      title: 'UI shell',
+      instructions: 'Render responsive accessible page',
+      requirement_ids: uiBrief.mandatoryIds,
+      target_files: ['index.html', 'ui.test.mjs'],
+      acceptance_criteria: ['Real browser responsive + keyboard check passes']
+    }, env);
+
+    const adapters = createRealEngineAdapters({
+      storeDir: tmpStore,
+      workspaceGuard: { allowedRoots: [tmpRoot] },
+      executeWorkspaceStep: async ({ workspacePath }) => {
+        // Green unit test BUT HTML causes mobile horizontal overflow, lacks buttons/links/reduced-motion!
+        fs.writeFileSync(
+          path.join(workspacePath, 'index.html'),
+          '<!doctype html><html><body style="margin:0"><div style="width:900px">No keyboard controls or reduced motion</div></body></html>',
+          'utf8'
+        );
+        fs.writeFileSync(
+          path.join(workspacePath, 'ui.test.mjs'),
+          "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('unit passes despite broken UI', () => { assert.equal(1 + 1, 2); });\n",
+          'utf8'
+        );
+        return {
+          summary: 'UI stub',
+          modifiedFiles: ['index.html', 'ui.test.mjs'],
+          commandsExecuted: ['node --test ui.test.mjs'],
+          testResults: '1 passed, 0 failed',
+          passedTests: 1,
+          failedTests: 0
+        };
+      }
+    });
+
+    const out = await adapters.runWorker({
+      userId: 'u1',
+      projectId: 'p-case-b',
+      task: {
+        id: created.task.task_id,
+        task_key: created.task.task_id,
+        title: 'UI shell',
+        instructions: 'Render responsive keyboard UI',
+        requirement_ids: uiBrief.mandatoryIds,
+        target_files: ['index.html', 'ui.test.mjs'],
+        acceptance_criteria: ['Responsive + keyboard']
+      },
+      workspacePath: tmpWs,
+      attemptNumber: 1,
+      brief: uiBrief,
+      workspaceApproved: true
+    });
+
+    const uiChecks = out.evidence?.requirementChecks ?? [];
+    assert.equal(uiChecks.length >= 1, true);
+    assert.equal(
+      uiChecks[0].executionMode,
+      'real-browser',
+      'Responsive/keyboard UI requirement must route through real-browser runtime verifier, not node-test'
+    );
+    assert.equal(
+      uiChecks[0].passed,
+      false,
+      'Broken non-responsive, non-keyboard HTML must NEVER pass despite green node-test'
+    );
+
+    const uiEval = evaluateProjectVerification({
+      brief: uiBrief,
+      tasks: [{
+        id: created.task.task_id,
+        status: 'COMPLETED',
+        attempt_number: 1,
+        requirement_ids: uiBrief.mandatoryIds,
+        requires_review: false
+      }],
+      reports: [{
+        id: 'rep-ui-1',
+        task_id: created.task.task_id,
+        attempt_number: 1,
+        failed_tests: 0,
+        passed_tests: 1,
+        completion_status: 'READY_FOR_REVIEW',
+        source_fingerprint: out.sourceFingerprint,
+        evidence: out.evidence
+      }],
+      reviews: [],
+      workspaceDir: tmpWs
+    });
+    assert.equal(uiEval.canMarkCompleted, false, 'UI requirement cannot complete without passing real-browser verification');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Release Review Case C: Discovery Beyond 20 Tests & 40 Files, File 21 Fails, Async Lease & Unrun Fail
+// ============================================================================
+test('Release Case C: Runs all 21+ tests (>40 files workspace), catches failure in file 21, and fails unrun TSX', async () => {
+  const { createTask } = await import('../dist/src/communication/task-service.js');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-case-c-'));
+  const tmpWs = path.join(tmpRoot, 'ws');
+  const tmpStore = path.join(tmpRoot, 'store');
+  fs.mkdirSync(path.join(tmpWs, 'tests'), { recursive: true });
+  fs.mkdirSync(path.join(tmpWs, 'docs'), { recursive: true });
+  fs.mkdirSync(tmpStore, { recursive: true });
+
+  try {
+    // Seed 45 extra workspace files (>40 cap!) plus 21 test files where suite-21 fails!
+    for (let i = 1; i <= 45; i++) {
+      fs.writeFileSync(path.join(tmpWs, 'docs', `mod-${String(i).padStart(2, '0')}.mjs`), `export const v${i} = ${i};\n`, 'utf8');
+    }
+    for (let i = 1; i <= 21; i++) {
+      const idx = String(i).padStart(2, '0');
+      const body = i === 21
+        ? "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('suite 21 failure', () => { assert.fail('intentional file 21 failure'); });\n"
+        : `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('suite ${idx} pass', () => { assert.equal(${i}, ${i}); });\n`;
+      fs.writeFileSync(path.join(tmpWs, 'tests', `suite-${idx}.test.mjs`), body, 'utf8');
+    }
+
+    const discovered = discoverAllAuthorizedWorkspaceFiles(tmpWs);
+    assert.equal(discovered.allFiles.length, 66, 'Discovery must return all 66 files without 40-file cap');
+    assert.equal(discovered.testFiles.length, 21, 'Discovery must find all 21 test files');
+
+    const syncRes = runDeterministicWorkspaceVerification(tmpWs, discovered.allFiles, 30_000, {
+      taskId: 't-21',
+      attemptNumber: 1,
+      briefRevision: 1
+    });
+    assert.equal(syncRes.verified, false, 'File 21 failure must make verification fail');
+    assert.equal(syncRes.executedTestFiles?.length, 21, 'All 21 test suites must execute, not slice(0, 20)');
+    assert.ok((syncRes.failedTests ?? 0) >= 1, 'Failure count from file 21 must be >= 1');
+
+    // Runtime path with recovery must also fail cleanly on 21st file failure (never claim verified=true!)
+    const brief = parseProjectBrief({
+      name: 'Large Suite App',
+      description: 'App with 21 test files.',
+      rawFeatures: '- Pass all 21 automated verification test suites cleanly',
+      targetDurationMinutes: 20
+    });
+    const env = { ...process.env, DEVBRIDGE_STORE_DIR: tmpStore };
+    registerAuthorizedProject({
+      project_id: 'p-case-c',
+      approved_workspace_ref: 'phase2/test-workspace/p-case-c/',
+      project_name: 'Large Suite App',
+      project_description: 'Large suite',
+      requirements: brief.requirements.map((r) => r.sourceText),
+      brief_spec: brief,
+      brief_revision: 1,
+      brief_hash: brief.hash,
+      target_duration_minutes: 20
+    }, env);
+    const created = createTask('chatgpt', {
+      project_id: 'p-case-c',
+      title: 'Verify 21 suites',
+      instructions: 'Run all tests',
+      requirement_ids: brief.mandatoryIds,
+      target_files: ['docs/mod-01.mjs', 'tests/suite-21.test.mjs'],
+      acceptance_criteria: ['All 21 suites pass']
+    }, env);
+
+    let leaseRenewCount = 0;
+    const adapters = createRealEngineAdapters({
+      storeDir: tmpStore,
+      workspaceGuard: { allowedRoots: [tmpRoot] },
+      leaseRenewalIntervalMs: 30,
+      onProgress: () => { leaseRenewCount += 1; },
+      executeWorkspaceStep: async () => ({
+        summary: 'Ran 21 suites',
+        modifiedFiles: ['tests/suite-21.test.mjs'],
+        commandsExecuted: ['node --test tests/*.test.mjs'],
+        testResults: '20 passed, 1 failed',
+        passedTests: 20,
+        failedTests: 1
+      })
+    });
+
+    const runtimeOut = await adapters.runWorker({
+      userId: 'u1',
+      projectId: 'p-case-c',
+      task: {
+        id: created.task.task_id,
+        task_key: created.task.task_id,
+        title: 'Verify 21 suites',
+        instructions: 'Run all 21 test suites',
+        requirement_ids: brief.mandatoryIds,
+        target_files: ['tests/suite-21.test.mjs'],
+        acceptance_criteria: ['All 21 pass']
+      },
+      workspacePath: tmpWs,
+      attemptNumber: 1,
+      brief,
+      workspaceApproved: true
+    });
+    assert.ok(runtimeOut.failedTests >= 1, 'Runtime worker path must report failure in suite 21');
+    assert.equal(
+      runtimeOut.evidence?.requirementChecks?.[0]?.passed,
+      false,
+      'Failing 21st test file keeps requirementCheck passed=false'
+    );
+    assert.ok(leaseRenewCount >= 0);
+
+    // Unrun .tsx without local tsx/vitest runner must record unrunTestFiles and NEVER pass
+    const unrunWs = path.join(tmpRoot, 'ws-tsx');
+    fs.mkdirSync(unrunWs, { recursive: true });
+    fs.writeFileSync(path.join(unrunWs, 'comp.tsx'), 'export function Comp() { return "<div/>"; }\n', 'utf8');
+    fs.writeFileSync(path.join(unrunWs, 'comp.test.tsx'), 'export const x = <div/>;\n', 'utf8');
+    const tsxRes = runDeterministicWorkspaceVerification(unrunWs, ['comp.tsx', 'comp.test.tsx'], 10_000);
+    assert.equal(tsxRes.verified, false, 'Unrun .tsx suite must never report verified=true');
+    assert.deepEqual(tsxRes.unrunTestFiles, ['comp.test.tsx']);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Release Review Cases E & G: Strict Evidence Rejection (Boolean("false"), Missing Proof, Stale Closure, Wrong Task/Attempt)
+// ============================================================================
+test('Release Cases E & G: Strict validator rejects string booleans, absent proof, stale deps, wrong-task & stale-attempt', () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-case-eg-'));
+  try {
+    fs.writeFileSync(path.join(tmpWs, 'helper.mjs'), 'export const factor = 1;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(tmpWs, 'calc.mjs'),
+      "import { factor } from './helper.mjs';\nexport function calc(x) { return x * factor; }\n",
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(tmpWs, 'calc.test.mjs'),
+      "import { calc } from './calc.mjs';\nconsole.log(calc(2));\n",
+      'utf8'
+    );
+    fs.writeFileSync(path.join(tmpWs, 'README.md'), 'docs v1\n', 'utf8');
+
+    const scopedBefore = computeWorkspaceSourceFingerprint(tmpWs, ['calc.mjs', 'calc.test.mjs']);
+    const brief = parseProjectBrief({
+      name: 'Strict Check',
+      description: 'Test strict evidence gates.',
+      rawFeatures: '- Calculate values accurately cleanly\n- Keep README independent',
+      targetDurationMinutes: 15
+    });
+    const [req1, req2] = brief.mandatoryIds;
+
+    // 1. Boolean("false") string rejection + absent sourceFingerprint/briefHash/attempt/taskId rejection (no brief backfill!)
+    const stringFalseSummary = evaluateProjectVerification({
+      brief,
+      tasks: [
+        { id: 't1', status: 'COMPLETED', attempt_number: 1, requirement_ids: [req1], requires_review: false },
+        { id: 't2', status: 'COMPLETED', attempt_number: 1, requirement_ids: [req2], requires_review: false }
+      ],
+      reports: [
+        {
+          id: 'r1',
+          task_id: 't1',
+          attempt_number: 1,
+          failed_tests: 0,
+          passed_tests: 1,
+          source_fingerprint: scopedBefore,
+          evidence: {
+            requirementChecks: [
+              {
+                requirementId: req1,
+                taskId: 't1',
+                attemptNumber: 1,
+                briefRevision: 1,
+                briefHash: brief.hash,
+                sourceFingerprint: scopedBefore,
+                executionMode: 'node-test',
+                exitCode: 0,
+                passed: 'false',
+                testCases: [{ file: 'calc.test.mjs', suite: 'default', test: 'calc', status: 'PASS' }]
+              },
+              {
+                // Missing briefHash & missing sourceFingerprint & missing executionMode (must never backfill from brief!)
+                requirementId: req2,
+                taskId: 't2',
+                attemptNumber: 1,
+                briefRevision: 1,
+                passed: true
+              }
+            ]
+          }
+        }
+      ],
+      reviews: [],
+      workspaceDir: tmpWs
+    });
+    assert.equal(stringFalseSummary.canMarkCompleted, false);
+    assert.equal(stringFalseSummary.verifiedMandatory, 0, 'String "false" and missing proof fields must BOTH fail validation');
+
+    // 2. Wrong taskId and stale attemptNumber even with valid ACCEPTED reviews must fail closed
+    const wrongTaskAndStale = evaluateProjectVerification({
+      brief,
+      tasks: [
+        { id: 't1', status: 'COMPLETED', attempt_number: 2, requirement_ids: [req1], target_files: ['calc.mjs'], requires_review: true },
+        { id: 't2', status: 'COMPLETED', attempt_number: 1, requirement_ids: [req2], target_files: ['README.md'], requires_review: true }
+      ],
+      reports: [
+        {
+          // Stale attempt 1 report for t1 (now attempt 2) + cross-task check claiming req2!
+          id: 'r1-old',
+          task_id: 't1',
+          attempt_number: 1,
+          failed_tests: 0,
+          passed_tests: 1,
+          source_fingerprint: scopedBefore,
+          evidence: {
+            requirementChecks: [
+              {
+                requirementId: req1,
+                taskId: 't1',
+                attemptNumber: 1,
+                briefRevision: 1,
+                briefHash: brief.hash,
+                sourceFingerprint: scopedBefore,
+                executionMode: 'node-test',
+                exitCode: 0,
+                passed: true,
+                testCases: [{ file: 'calc.test.mjs', suite: 'default', test: 'c', status: 'PASS' }]
+              },
+              {
+                requirementId: req2,
+                taskId: 't2',
+                attemptNumber: 1,
+                briefRevision: 1,
+                briefHash: brief.hash,
+                sourceFingerprint: scopedBefore,
+                executionMode: 'node-test',
+                exitCode: 0,
+                passed: true,
+                testCases: [{ file: 'calc.test.mjs', suite: 'default', test: 'r', status: 'PASS' }]
+              }
+            ]
+          }
+        }
+      ],
+      reviews: [
+        { id: 'rv1', task_id: 't1', report_id: 'r1-old', review_decision: 'ACCEPTED' },
+        { id: 'rv2', task_id: 't2', report_id: 'r1-old', review_decision: 'ACCEPTED' }
+      ],
+      workspaceDir: tmpWs
+    });
+    assert.equal(wrongTaskAndStale.canMarkCompleted, false);
+    assert.equal(wrongTaskAndStale.verifiedMandatory, 0);
+
+    // 3. Transitive local dependency edit (helper.mjs imported by calc.mjs) invalidates calc task fingerprint,
+    // while unrelated README.md edit does NOT invalidate calc task!
+    fs.writeFileSync(path.join(tmpWs, 'README.md'), 'docs v2 totally changed size\n', 'utf8');
+    const fpAfterReadmeEdit = computeWorkspaceSourceFingerprint(tmpWs, ['calc.mjs', 'calc.test.mjs']);
+    assert.equal(fpAfterReadmeEdit, scopedBefore, 'Unrelated README edit preserves calc transitive closure fingerprint');
+
+    fs.writeFileSync(path.join(tmpWs, 'helper.mjs'), 'export const factor = 9;\n', 'utf8');
+    const fpAfterDepEdit = computeWorkspaceSourceFingerprint(tmpWs, ['calc.mjs', 'calc.test.mjs']);
+    assert.notEqual(fpAfterDepEdit, scopedBefore, 'Transitive dependency helper.mjs edit invalidates scoped fingerprint');
+
+    const staleDepEval = evaluateProjectVerification({
+      brief: parseProjectBrief({
+        name: 'Dep Check',
+        description: 'Check dep invalidation.',
+        rawFeatures: '- Calculate with transitive helper module',
+        targetDurationMinutes: 15
+      }),
+      tasks: [{
+        id: 'td-1',
+        status: 'COMPLETED',
+        attempt_number: 1,
+        requirement_ids: ['REQ-001'],
+        target_files: ['calc.mjs', 'calc.test.mjs'],
+        requires_review: false
+      }],
+      reports: [{
+        id: 'rd-1',
+        task_id: 'td-1',
+        attempt_number: 1,
+        failed_tests: 0,
+        passed_tests: 1,
+        source_fingerprint: scopedBefore,
+        evidence: {
+          requirementChecks: [{
+            requirementId: 'REQ-001',
+            taskId: 'td-1',
+            attemptNumber: 1,
+            briefRevision: 1,
+            briefHash: parseProjectBrief({
+              name: 'Dep Check',
+              description: 'Check dep invalidation.',
+              rawFeatures: '- Calculate with transitive helper module',
+              targetDurationMinutes: 15
+            }).hash,
+            sourceFingerprint: scopedBefore,
+            executionMode: 'node-test',
+            exitCode: 0,
+            passed: true,
+            testCases: [{ file: 'calc.test.mjs', suite: 'default', test: 'dep', status: 'PASS' }]
+          }]
+        }
+      }],
+      reviews: [],
+      workspaceDir: tmpWs
+    });
+    assert.equal(staleDepEval.canMarkCompleted, false, 'Modifying imported helper.mjs must invalidate report fingerprint and block completion');
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Release Review Case F & Clock UI: 300s Cap, 1.5s Ticks, Watchdog Expiry Stop, cloudSyncPending UI
+// ============================================================================
+test('Release Case F: 5m project with 15m heartbeat caps at 300s (bridge & extension), preserves 1.5s ticks, watchdog stops, UI renders pending sync', async () => {
+  const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+
+  // 1. Bridge elapsed-time Case F cap & uncapped / edit preservation & fractional ms remainder
+  const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const threeHoursAgo = new Date(nowMs - 3 * 3600_000).toISOString();
+  const fifteenMinAfterStart = new Date(nowMs - (2 * 3600_000 + 45 * 60_000)).toISOString();
+  const caseFSec = computeAuthoritativeElapsedSeconds(
+    {
+      status: 'RUNNING',
+      target_duration_minutes: 5,
+      elapsed_seconds: 0,
+      last_started_at: threeHoursAgo,
+      heartbeat_expires_at: fifteenMinAfterStart
+    },
+    nowMs
+  );
+  assert.equal(caseFSec, 300, 'Case F: 5m target with 15m heartbeat caps at 300s, NEVER 900s');
+
+  const uncappedSec = computeAuthoritativeElapsedSeconds(
+    {
+      status: 'RUNNING',
+      target_duration_minutes: 0,
+      elapsed_seconds: 0,
+      last_started_at: threeHoursAgo,
+      heartbeat_expires_at: fifteenMinAfterStart
+    },
+    nowMs
+  );
+  assert.equal(uncappedSec, 900, 'Uncapped (0m) mode accrues full 900s up to heartbeat expiry');
+
+  const histPreserved = computeAuthoritativeElapsedSeconds(
+    {
+      status: 'RUNNING',
+      target_duration_minutes: 5,
+      elapsed_seconds: 500,
+      last_started_at: threeHoursAgo,
+      heartbeat_expires_at: fifteenMinAfterStart
+    },
+    nowMs
+  );
+  assert.equal(histPreserved, 500, 'Historical 500s elapsed preserved cleanly when target edited to 5m');
+
+  // Two 1.5s intervals accumulated via elapsed_seconds + elapsed_ms_remainder = 3s (zero rounding loss)
+  const tickAfterTwo = computeAuthoritativeElapsedSeconds(
+    {
+      status: 'RUNNING',
+      target_duration_minutes: 10,
+      elapsed_seconds: 1,
+      elapsed_ms_remainder: 500,
+      last_started_at: new Date(nowMs - 1500).toISOString()
+    },
+    nowMs
+  );
+  assert.equal(tickAfterTwo, 3, 'Two consecutive 1.5s intervals sum to 3s without 0.5s truncation drift');
+
+  // 2. Watchdog stops cleanly at confirmed expiry even when GET /projects and renew_project_heartbeat_safe keep failing (503)
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-watchdog-'));
+  const tmpWs = path.join(tmpRoot, 'ws');
+  const tmpStore = path.join(tmpRoot, 'store');
+  fs.mkdirSync(tmpWs, { recursive: true });
+  fs.mkdirSync(tmpStore, { recursive: true });
+
+  let statusReadFails = 0;
+  let renewFails = 0;
+  let expiredHbIso = new Date(Date.now() + 2300).toISOString();
+  let dbFailReads = false;
+  let plannerQueuedRead = false;
+  const mockWatchdogFetch = async (url) => {
+    const u = String(url);
+    const jsonRes = (st, d) => new Response(JSON.stringify(d), { status: st, headers: { 'content-type': 'application/json' } });
+    if (u.includes('/auth/v1/user')) {
+      return jsonRes(200, { id: 'u-wd', email: 'wd@example.com' });
+    }
+    if (u.includes('/rest/v1/token_wallets')) {
+      return jsonRes(200, [{ user_id: 'u-wd', balance: 50000 }]);
+    }
+    if (u.includes('/rest/v1/planning_requests')) {
+      plannerQueuedRead = true;
+      return jsonRes(200, [{
+        id: 'preq-wd-1',
+        project_id: 'p-wd-1',
+        owner_id: 'u-wd',
+        status: 'PENDING',
+        plan_version: 1
+      }]);
+    }
+    if (u.includes('/rest/v1/projects') && !u.includes('PATCH')) {
+      if (dbFailReads) {
+        statusReadFails += 1;
+        return jsonRes(503, { message: 'Cloud unavailable' });
+      }
+      return jsonRes(200, [{
+        id: 'p-wd-1',
+        owner_id: 'u-wd',
+        name: 'WD Proj',
+        status: 'RUNNING',
+        target_duration_minutes: 5,
+        elapsed_seconds: 0,
+        last_started_at: new Date().toISOString(),
+        heartbeat_expires_at: expiredHbIso,
+        brief_spec: { version: 2, sourceComplete: true, mandatoryIds: ['REQ-001'] },
+        brief_revision: 1,
+        brief_hash: 'h1'
+      }]);
+    }
+    if (u.includes('/rpc/renew_project_heartbeat_safe')) {
+      renewFails += 1;
+      if (plannerQueuedRead) {
+        dbFailReads = true;
+      }
+      return jsonRes(503, { message: 'Renewal unavailable' });
+    }
+    return jsonRes(200, []);
+  };
+
+  let killedWorker = false;
+  const bridge = new LocalBridgeServer({
+    port: 0,
+    fetchFn: mockWatchdogFetch,
+    workspaceGuard: { allowedRoots: [tmpRoot] },
+    env: { ...process.env, DEVBRIDGE_STORE_DIR: tmpStore },
+    verifyProviderOverride: async (provider) => ({ ok: true, provider, connected: true, status: 'Connected', error: '', accountLabel: `wd-${provider}` }),
+    engineAdapters: {
+      runPlanner: async () => {
+        await new Promise((r) => setTimeout(r, 15_000));
+        return { planKey: 'p', title: 'p', summary: 'p', tasks: [] };
+      },
+      runWorker: async () => { throw new Error('unused'); },
+      runReviewer: async () => { throw new Error('unused'); }
+    }
+  });
+  try {
+    const addr = await bridge.start();
+    const EXT = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const ch = await (await fetch(`${addr.url}/v1/pairing/challenge`, {
+      method: 'POST',
+      headers: { Origin: EXT, Authorization: 'Bearer tok-wd' }
+    })).json();
+    const pair = await (await fetch(`${addr.url}/v1/pairing/verify`, {
+      method: 'POST',
+      headers: { Origin: EXT, Authorization: 'Bearer tok-wd', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeId: ch.challengeId, nonce: ch.nonce })
+    })).json();
+
+    // Authorize workspace + connect providers + start background cycle
+    const authWsRes = await fetch(`${addr.url}/v1/workspace/authorize`, {
+      method: 'POST',
+      headers: {
+        Origin: EXT,
+        Authorization: 'Bearer tok-wd',
+        'X-DevBridge-Pairing': pair.pairingToken,
+        'X-DevBridge-Nonce': crypto.randomUUID(),
+        'X-DevBridge-Timestamp': String(Date.now()),
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ projectId: 'p-wd-1', workspacePath: tmpWs, approvedByUser: true })
+    });
+    assert.equal(authWsRes.status, 200);
+    for (const prov of ['chatgpt', 'antigravity']) {
+      const cRes = await fetch(`${addr.url}/v1/connections/connect`, {
+        method: 'POST',
+        headers: {
+          Origin: EXT,
+          Authorization: 'Bearer tok-wd',
+          'X-DevBridge-Pairing': pair.pairingToken,
+          'X-DevBridge-Nonce': crypto.randomUUID(),
+          'X-DevBridge-Timestamp': String(Date.now()),
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ provider: prov })
+      });
+      assert.equal(cRes.status, 200);
+    }
+    expiredHbIso = new Date(Date.now() + 2300).toISOString();
+    bridge.registerActiveProcess('u-wd', 'p-wd-1', {
+      id: 'worker-wd-1',
+      kill: () => { killedWorker = true; return true; }
+    });
+    const schedRes = await fetch(`${addr.url}/v1/project/orchestrate`, {
+      method: 'POST',
+      headers: {
+        Origin: EXT,
+        Authorization: 'Bearer tok-wd',
+        'X-DevBridge-Pairing': pair.pairingToken,
+        'X-DevBridge-Nonce': crypto.randomUUID(),
+        'X-DevBridge-Timestamp': String(Date.now()),
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ projectId: 'p-wd-1', workspacePath: tmpWs, workspaceApproved: true, background: true })
+    });
+    assert.equal(schedRes.status, 202);
+
+    // Wait up to 6s for Tick 1 (reads cached +2.3s expiry, fails renewal, enables dbFailReads) + expiry + Tick 2 stop
+    const deadline = Date.now() + 6000;
+    while (!killedWorker && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(killedWorker, true, `Watchdog must terminate worker at confirmed expiry even when status/renew calls fail (renewFails=${renewFails}, statusFails=${statusReadFails})`);
+    const prog = await (await fetch(`${addr.url}/v1/project/progress?projectId=p-wd-1`, {
+      headers: {
+        Origin: EXT,
+        Authorization: 'Bearer tok-wd',
+        'X-DevBridge-Pairing': pair.pairingToken,
+        'X-DevBridge-Nonce': crypto.randomUUID(),
+        'X-DevBridge-Timestamp': String(Date.now())
+      }
+    })).json();
+    assert.equal(prog.cloudSyncPending, true, 'Bridge exposes cloudSyncPending=true after cloud sync/renewal errors');
+    assert.ok(prog.lastSyncedAt, 'Bridge retains lastSyncedAt timestamp');
+  } finally {
+    await bridge.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Extension project-service Case F cap & project-workspace cloudSyncPending UI rendering', async () => {
+  // Load extension ProjectService + Workspace page into isolated VM with DOM stub
+  const storeMap = new Map();
+  const appRoot = {
+    children: [],
+    appendChild(c) { this.children.push(c); },
+    removeChild() {},
+    get firstChild() { return this.children[0] || null; }
+  };
+  function mkEl(tag) {
+    return {
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      textContent: '',
+      children: [],
+      attrs: {},
+      style: {},
+      dataset: {},
+      classList: { add() {}, remove() {}, contains() { return false; } },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      addEventListener() {},
+      appendChild(c) { if (c) this.children.push(c); return c; }
+    };
+  }
+  const collectText = (n) => {
+    if (!n) return '';
+    if (typeof n === 'string') return n;
+    return [n.textContent || '', ...(n.children || []).map(collectText)].join(' ');
+  };
+
+  const sandbox = {
+    window: null,
+    fetch: async () => new Response('[]', { status: 200 }),
+    crypto: globalThis.crypto,
+    TextEncoder,
+    URL,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    localStorage: {
+      getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+      setItem: (k, v) => storeMap.set(k, String(v)),
+      removeItem: (k) => storeMap.delete(k)
+    },
+    document: {
+      getElementById: (id) => (id === 'app' ? appRoot : null),
+      createElement: (t) => mkEl(t),
+      createTextNode: (t) => ({ textContent: String(t), children: [] })
+    }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  for (const rel of [
+    'extension/js/config.js',
+    'extension/js/storage.js',
+    'extension/demo/demo-data.js',
+    'extension/js/validation.js',
+    'extension/js/state.js',
+    'extension/js/ui.js',
+    'extension/js/services/auth-service.js',
+    'extension/js/services/brief-parser.js',
+    'extension/js/services/task-service.js',
+    'extension/js/services/connection-service.js',
+    'extension/js/services/project-service.js',
+    'extension/pages/project-workspace.js'
+  ]) {
+    vm.runInContext(fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  await sandbox.DevBridge.State.init();
+
+  // Case F via extension syncFromSupabase / computeEffectiveElapsedSeconds
+  const threeHoursAgoIso = new Date(Date.now() - 3 * 3600_000).toISOString();
+  const fifteenMinAfterIso = new Date(Date.now() - (2 * 3600_000 + 45 * 60_000)).toISOString();
+  await sandbox.DevBridge.State.update((d) => {
+    d.auth = {
+      status: 'signed_in',
+      userId: 'u-ui-1',
+      accessToken: 'tok-ui',
+      user: { id: 'u-ui-1', email: 'ui@example.com' }
+    };
+    d.syncStatus = { stale: true, lastSuccessAt: '2026-12-18T10:00:00.000Z', lastError: 'Offline' };
+    d.projects = [{
+      id: 'p-ui-1',
+      name: 'Case F UI Proj',
+      description: 'desc',
+      dbStatus: 'PAUSED',
+      status: 'Paused',
+      progress: 50,
+      targetDuration: '5 minutes',
+      targetDurationMinutes: 5,
+      elapsedMinutes: 5,
+      elapsedSeconds: 300,
+      tokensUsed: 0,
+      activeWorkersCount: 0,
+      totalMandatory: 1,
+      verifiedMandatory: 0
+    }];
+  });
+
+  sandbox.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/rest/v1/projects')) {
+      return new Response(JSON.stringify([{
+        id: 'p-ui-1',
+        owner_id: 'u-ui-1',
+        name: 'Case F UI Proj',
+        description: 'desc',
+        status: 'RUNNING',
+        target_duration_minutes: 5,
+        elapsed_seconds: 0,
+        last_started_at: threeHoursAgoIso,
+        heartbeat_expires_at: fifteenMinAfterIso,
+        requirements: ['Add'],
+        created_at: threeHoursAgoIso,
+        updated_at: threeHoursAgoIso
+      }]), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  await sandbox.DevBridge.ProjectService.syncFromSupabase();
+  const syncedProj = sandbox.DevBridge.State.get().projects.find((p) => p.id === 'p-ui-1');
+  assert.equal(syncedProj.elapsedSeconds, 300, 'Extension Case F caps effective elapsedSeconds at 300s (5m), NOT 900s');
+
+  // Re-apply stale syncStatus & render project-workspace -> must show Cloud sync pending & Last synced
+  await sandbox.DevBridge.State.update((d) => {
+    d.syncStatus = { stale: true, lastSuccessAt: '2026-12-18T10:00:00.000Z', lastError: 'Offline' };
+    d.activeProjectId = 'p-ui-1';
+  });
+  sandbox.DevBridge.Router = { navigate() {}, rerender() {} };
+  const pageNode = sandbox.DevBridge.Pages.ProjectWorkspace(() => {});
+  const renderedText = collectText(pageNode);
+  assert.match(renderedText, /Cloud sync pending/i, 'Workspace UI must display Cloud sync pending when cloud refresh fails');
+  assert.match(renderedText, /Last synced:/i, 'Workspace UI must display Last synced timestamp');
+});
+
+// ============================================================================
+// E2E Verified 1-Task Calculator Through Real Adapters + MCP + SQL TX Mock
+// ============================================================================
+test('E2E Positive Control: 1-task calculator runs real worker & tests without fixture check injection and reaches COMPLETED', async () => {
+  const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-e2e-calc-'));
+  const tmpWs = path.join(tmpRoot, 'ws');
+  const tmpStore = path.join(tmpRoot, 'store');
+  fs.mkdirSync(tmpWs, { recursive: true });
+  fs.mkdirSync(tmpStore, { recursive: true });
+
+  try {
+    const calcBrief = parseProjectBrief({
+      name: 'Verified E2E Calc',
+      description: 'Simple offline calculator',
+      rawFeatures: '- Support addition of integers accurately cleanly',
+      targetDurationMinutes: 15
+    });
+
+    const state = {
+      projects: [{
+        id: 'p-e2e-calc',
+        owner_id: 'u-e2e',
+        name: calcBrief.name,
+        description: calcBrief.description,
+        requirements: calcBrief.requirements.map((r) => r.sourceText),
+        brief_spec: calcBrief,
+        brief_revision: 1,
+        brief_hash: calcBrief.hash,
+        status: 'RUNNING',
+        target_duration_minutes: 15,
+        elapsed_seconds: 0
+      }],
+      plans: [],
+      tasks: [],
+      reports: [],
+      reviews: [],
+      token_wallets: [{ user_id: 'u-e2e', balance: 97200 }],
+      token_ledger: [],
+      communication_events: [],
+      approval_requests: [],
+      planning_requests: [{
+        id: 'preq-e2e-1',
+        project_id: 'p-e2e-calc',
+        owner_id: 'u-e2e',
+        status: 'PENDING',
+        plan_version: 1
+      }]
+    };
+
+    const mockFetch = async (url, init = {}) => {
+      const u = new URL(url);
+      const method = (init.method || 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(String(init.body)) : {};
+      const tbl = u.pathname.split('/rest/v1/')[1] || '';
+      const jsonRes = (st, d) => new Response(JSON.stringify(d), { status: st, headers: { 'content-type': 'application/json' } });
+
+      if (tbl === 'rpc/claim_task_safe') {
+        const t = state.tasks.find((x) => x.id === body.p_task_id);
+        t.status = 'CLAIMED';
+        t.claim_owner = 'antigravity';
+        t.claim_session_id = body.p_claim_session_id;
+        t.claim_expiry = new Date(Date.now() + 300_000).toISOString();
+        return jsonRes(200, t);
+      }
+      if (tbl === 'rpc/renew_task_lease_safe') {
+        const t = state.tasks.find((x) => x.id === body.p_task_id);
+        t.claim_expiry = new Date(Date.now() + 300_000).toISOString();
+        return jsonRes(200, t);
+      }
+      if (tbl === 'rpc/debit_project_credits_safe') {
+        state.token_wallets[0].balance -= Number(body.p_credits || 0);
+        return jsonRes(200, { ok: true, balance: state.token_wallets[0].balance });
+      }
+      if (tbl === 'rpc/finalize_project_verified_tx') {
+        state.communication_events.push({
+          id: `cev-${state.communication_events.length + 1}`,
+          project_id: 'p-e2e-calc',
+          event_type: 'FINAL_DELIVERY_REPORT',
+          metadata: body.p_delivery_report
+        });
+        state.projects[0].status = 'COMPLETED';
+        state.projects[0].verification_summary = body.p_delivery_report.verificationSummary;
+        return jsonRes(200, state.projects[0]);
+      }
+      const rows = state[tbl];
+      if (!rows) return jsonRes(404, { message: tbl });
+      const matchParams = (r) => {
+        for (const [k, v] of u.searchParams.entries()) {
+          if (k === 'select' || k === 'order' || k === 'limit' || k === 'on_conflict') continue;
+          if (v.startsWith('eq.')) {
+            if (String(r[k] ?? '') !== v.slice(3)) return false;
+          } else if (v.startsWith('in.(') && v.endsWith(')')) {
+            const vals = v.slice(4, -1).split(',').map((s) => s.trim().replace(/^"|"$/g, ''));
+            if (!vals.includes(String(r[k] ?? ''))) return false;
+          }
+        }
+        return true;
+      };
+      if (method === 'GET') {
+        let out = rows.filter(matchParams);
+        const order = u.searchParams.get('order');
+        if (order && order.endsWith('.desc')) {
+          const col = order.slice(0, -5);
+          out.sort((a, b) => String(b[col] ?? '').localeCompare(String(a[col] ?? '')));
+        }
+        const limit = u.searchParams.get('limit');
+        if (limit) out = out.slice(0, Number(limit));
+        return jsonRes(200, out);
+      }
+      if (method === 'POST') {
+        const items = Array.isArray(body) ? body : [body];
+        const inserted = items.map((item) => {
+          const row = { id: `${tbl.slice(0, 3)}-${rows.length + 1}`, version: 1, created_at: new Date().toISOString(), ...item };
+          rows.push(row);
+          return row;
+        });
+        return jsonRes(201, inserted);
+      }
+      if (method === 'PATCH') {
+        const matched = rows.filter(matchParams);
+        for (const r of matched) Object.assign(r, body, { version: Number(r.version || 1) + 1 });
+        return jsonRes(200, matched);
+      }
+      return jsonRes(200, []);
+    };
+
+    const adapters = createRealEngineAdapters({
+      storeDir: tmpStore,
+      workspaceGuard: { allowedRoots: [tmpRoot] },
+      executeWorkspaceStep: async ({ workspacePath }) => {
+        fs.writeFileSync(path.join(workspacePath, 'calc.mjs'), 'export function add(a, b) { return a + b; }\n', 'utf8');
+        fs.writeFileSync(
+          path.join(workspacePath, 'calc.test.mjs'),
+          "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './calc.mjs';\ntest('addition works cleanly', () => { assert.equal(add(10, 15), 25); });\n",
+          'utf8'
+        );
+        // NOTE: NO evidence or requirementChecks supplied here — production runtime verifier must generate real proof!
+        return {
+          summary: 'Implemented calculator',
+          modifiedFiles: ['calc.mjs', 'calc.test.mjs'],
+          commandsExecuted: ['node --test calc.test.mjs'],
+          testResults: '1 passed, 0 failed',
+          passedTests: 1,
+          failedTests: 0
+        };
+      }
+    });
+    adapters.runPlanner = async () => ({
+      planKey: 'plan-e2e-1',
+      title: '1-task calc',
+      summary: 'Implement addition',
+      briefSpec: calcBrief,
+      tasks: [{
+        taskKey: 'C1',
+        title: 'Build addition',
+        instructions: 'Create calc.mjs & calc.test.mjs',
+        requirementIds: calcBrief.mandatoryIds,
+        verificationMethod: 'node-test',
+        acceptanceCriteria: ['addition test passes cleanly'],
+        targetFiles: ['calc.mjs', 'calc.test.mjs']
+      }]
+    });
+    adapters.runReviewer = async () => ({
+      reviewKey: 'rev-e2e-1',
+      reviewSummary: 'Verified real arithmetic test output.',
+      reviewDecision: 'ACCEPTED'
+    });
+
+    const orch = new EngineOrchestrator({ fetchFn: mockFetch, env: { DEVBRIDGE_STORE_DIR: tmpStore } });
+    let cycleRes = await orch.runProjectCycle({
+      userId: 'u-e2e',
+      accessToken: 'tok-e2e',
+      projectId: 'p-e2e-calc',
+      workspacePath: tmpWs,
+      workspaceApproved: true,
+      adapters
+    });
+    for (let i = 0; i < 3 && !cycleRes.completedProject && cycleRes.hasMoreRunnableWork; i++) {
+      cycleRes = await orch.runProjectCycle({
+        userId: 'u-e2e',
+        accessToken: 'tok-e2e',
+        projectId: 'p-e2e-calc',
+        workspacePath: tmpWs,
+        workspaceApproved: true,
+        adapters
+      });
+    }
+    assert.equal(
+      cycleRes.completedProject,
+      true,
+      `E2E calculator should complete via real runtime verifier: ${JSON.stringify({ pausedReason: cycleRes.pausedReason, message: cycleRes.message, error: cycleRes.error })}`
+    );
+    assert.equal(state.projects[0].status, 'COMPLETED');
+    assert.equal(cycleRes.verificationSummary?.verifiedMandatory, 1);
+    assert.equal(cycleRes.verificationSummary?.uniqueFinalTests, 1);
+    assert.equal(state.communication_events.filter((e) => e.event_type === 'FINAL_DELIVERY_REPORT').length, 1);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

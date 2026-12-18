@@ -1,6 +1,7 @@
 export interface ElapsedTimeProjectLike {
   status?: unknown;
   elapsed_seconds?: unknown;
+  elapsed_ms_remainder?: unknown;
   last_started_at?: unknown;
   target_duration_minutes?: unknown;
   heartbeat_expires_at?: unknown;
@@ -32,6 +33,7 @@ export function computeAuthoritativeElapsedSeconds(
   nowMs = Date.now()
 ): number {
   const base = Math.max(0, Math.floor(Number(project.elapsed_seconds ?? 0) || 0));
+  const remainderMs = Math.max(0, Math.min(999, Math.floor(Number(project.elapsed_ms_remainder ?? 0) || 0)));
   if (String(project.status ?? '').toUpperCase() !== 'RUNNING' || !project.last_started_at) {
     return base;
   }
@@ -46,7 +48,14 @@ export function computeAuthoritativeElapsedSeconds(
       effectiveEndMs = Math.min(nowMs, hbMs);
     }
   }
-  return base + Math.max(0, Math.floor((effectiveEndMs - startedMs) / 1000));
+  const deltaMs = Math.max(0, Math.floor(effectiveEndMs - startedMs));
+  const rawSec = Math.floor((base * 1000 + remainderMs + deltaMs) / 1000);
+  const targetMinutes = Number(project.target_duration_minutes ?? 0);
+  if (Number.isFinite(targetMinutes) && targetMinutes > 0) {
+    const capSec = Math.round(targetMinutes * 60);
+    return Math.max(base, Math.min(capSec, rawSec));
+  }
+  return rawSec;
 }
 
 export type BudgetStage = 'plan' | 'develop' | 'test' | 'review';

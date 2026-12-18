@@ -115,7 +115,15 @@ const bridge = new LocalBridgeServer({
   port: 0,
   fetchFn: backendFetch,
   workspaceGuard: { allowedRoots: [allowedRoot] },
-  env: { ...process.env, DEVBRIDGE_STORE_DIR: storeDir }
+  env: { ...process.env, DEVBRIDGE_STORE_DIR: storeDir },
+  verifyProviderOverride: async (provider) => ({
+    ok: true,
+    provider,
+    connected: true,
+    status: 'Connected',
+    error: '',
+    accountLabel: `offline-${provider}`
+  })
 });
 const addr = await bridge.start();
 

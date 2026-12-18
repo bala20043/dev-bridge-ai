@@ -134,6 +134,37 @@ function createStatefulSupabaseMock(initialProject, initialWalletBalance = 97200
       return jsonRes(200, task);
     }
 
+    if (table === 'rpc/finalize_project_verified_tx') {
+      const proj = state.projects.find((p) => p.id === body.p_project_id);
+      if (!proj) return jsonRes(404, { message: 'PROJECT_NOT_FOUND' });
+      const gateErr = sqlGateCheckCompleted({
+        ...proj,
+        status: 'COMPLETED',
+        verification_summary: body.p_delivery_report?.verificationSummary ?? proj.verification_summary
+      });
+      if (gateErr) {
+        return jsonRes(400, { message: `VERIFICATION_INCOMPLETE_FOR_COMPLETION: ${gateErr}` });
+      }
+      const deliveryReport = body.p_delivery_report ?? {};
+      state.communication_events.push({
+        id: `cev-${state.communication_events.length + 1}`,
+        project_id: proj.id,
+        owner_id: proj.owner_id,
+        task_id: null,
+        event_type: 'FINAL_DELIVERY_REPORT',
+        actor_role: 'system',
+        summary: `Verified completion for ${proj.name}`,
+        metadata: deliveryReport,
+        created_at: new Date().toISOString()
+      });
+      proj.status = 'COMPLETED';
+      if (deliveryReport.verificationSummary) {
+        proj.verification_summary = deliveryReport.verificationSummary;
+      }
+      proj.version = Number(proj.version || 1) + 1;
+      return jsonRes(200, proj);
+    }
+
     if (table === 'rpc/debit_project_credits_safe') {
       const dup = state.token_ledger.find((l) => l.idempotency_key === body.p_idempotency_key);
       if (dup) {
@@ -525,8 +556,8 @@ function buildNovaXSyntheticBrief() {
           briefRevision: 1,
           briefHash: brief.hash,
           sourceFingerprint: brokenFp,
-          executionMode: 'node-test',
-          command: 'node --test storefront.test.mjs',
+          executionMode: 'real-browser',
+          command: 'verifyInRealBrowser',
           exitCode: 0,
           passed: true,
           timestamp: new Date().toISOString()

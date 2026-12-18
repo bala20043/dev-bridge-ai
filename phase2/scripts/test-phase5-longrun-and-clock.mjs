@@ -61,8 +61,13 @@ const { parseProjectBrief } = await import('../dist/src/verification/index.js');
     last_started_at: started3HoursAgo
   };
   const elapsed = computeAuthoritativeElapsedSeconds(offlineProject);
-  assert.ok(elapsed >= 12_590 && elapsed <= 12_610, `Expected ~12600s single-clock total without double count, got ${elapsed}`);
+  assert.equal(elapsed, 7200, `Expected capped 7200s (120m budget) single-clock total without overrun, got ${elapsed}`);
   assert.equal(isProjectBudgetExceeded(offlineProject), true, '3-hour offline RUNNING project exceeds 120m budget immediately on authoritative check');
+  const uncappedElapsed = computeAuthoritativeElapsedSeconds({
+    ...offlineProject,
+    target_duration_minutes: 0
+  });
+  assert.ok(uncappedElapsed >= 12_590 && uncappedElapsed <= 12_610, `Uncapped (0m) single-clock total ~12600s without double count, got ${uncappedElapsed}`);
 
   // 300-minute project losing internet for 3 hours caps elapsed at heartbeat lease expiry (15m = 900s), preserving ~285 minutes!
   const hbExpiredProject = {

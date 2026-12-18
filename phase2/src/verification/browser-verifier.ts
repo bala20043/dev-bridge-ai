@@ -7,7 +7,10 @@ import { join } from 'node:path';
 export interface BrowserVerificationOptions {
   url: string;
   viewport?: { width: number; height: number };
+  responsiveViewports?: Array<{ width: number; height: number }>;
   reducedMotion?: boolean;
+  checkKeyboardAccessibility?: boolean;
+  requiredTextPatterns?: string[];
   evaluateExpression?: string;
   timeoutMs?: number;
 }
@@ -252,14 +255,109 @@ export async function verifyInRealBrowser(
       evaluatedResult = evalRes?.result?.value;
     }
 
+    const builtInGaps: string[] = [];
+    if (options.responsiveViewports && options.responsiveViewports.length > 0) {
+      for (const vp of options.responsiveViewports) {
+        await client.send('Emulation.setDeviceMetricsOverride', {
+          width: vp.width,
+          height: vp.height,
+          deviceScaleFactor: 1,
+          mobile: vp.width < 600
+        });
+        const vpEval = await client.send('Runtime.evaluate', {
+          expression: `(() => ({ overflowX: document.documentElement.scrollWidth > window.innerWidth, textLen: (document.body?.innerText || '').trim().length }))()`,
+          returnByValue: true
+        });
+        const val = vpEval?.result?.value as { overflowX?: boolean; textLen?: number } | undefined;
+        if (!val || val.textLen === 0) {
+          builtInGaps.push(`Empty rendered UI body at ${vp.width}x${vp.height}`);
+        } else if (val.overflowX) {
+          builtInGaps.push(`Horizontal overflow detected at ${vp.width}x${vp.height}`);
+        }
+      }
+    }
+
+    if (options.checkKeyboardAccessibility) {
+      const a11yEval = await client.send('Runtime.evaluate', {
+        expression: `(() => {
+          const focusables = Array.from(document.querySelectorAll('a[href],button,input,select,textarea,[tabindex]:not([tabindex="-1"])'))
+            .filter(el => !el.disabled && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden');
+          const unlabelledInteractive = Array.from(document.querySelectorAll('button,a[href]')).filter(el => {
+            const label = (el.textContent || '').trim() || el.getAttribute('aria-label') || el.getAttribute('title') || '';
+            return label.length === 0;
+          }).length;
+          let focusWorked = false;
+          if (focusables.length > 0 && typeof focusables[0].focus === 'function') {
+            focusables[0].focus();
+            focusWorked = document.activeElement === focusables[0];
+          }
+          let reducedMotionCss = false;
+          try {
+            for (const sheet of Array.from(document.styleSheets)) {
+              for (const rule of Array.from(sheet.cssRules || [])) {
+                if (rule.media && /prefers-reduced-motion/i.test(rule.media.mediaText || '')) {
+                  reducedMotionCss = true;
+                }
+              }
+            }
+          } catch {}
+          return {
+            focusableCount: focusables.length,
+            unlabelledInteractive,
+            focusWorked,
+            reducedMotionCss
+          };
+        })()`,
+        returnByValue: true
+      });
+      const a11yVal = a11yEval?.result?.value as
+        | { focusableCount: number; unlabelledInteractive: number; focusWorked: boolean; reducedMotionCss: boolean }
+        | undefined;
+      if (!a11yVal || a11yVal.focusableCount === 0 || !a11yVal.focusWorked) {
+        builtInGaps.push('No keyboard-focusable interactive controls responded to focus() in DOM.');
+      }
+      if (a11yVal && a11yVal.unlabelledInteractive > 0) {
+        builtInGaps.push(`${a11yVal.unlabelledInteractive} interactive button/link(s) missing accessible text/aria-label.`);
+      }
+      if (options.reducedMotion && a11yVal && !a11yVal.reducedMotionCss) {
+        const emulCheck = await client.send('Runtime.evaluate', {
+          expression: `window.matchMedia('(prefers-reduced-motion: reduce)').matches`,
+          returnByValue: true
+        });
+        if (!emulCheck?.result?.value) {
+          builtInGaps.push('Reduced-motion media query/emulation check failed.');
+        }
+      }
+    }
+
+    if (options.requiredTextPatterns && options.requiredTextPatterns.length > 0) {
+      const bodyTextRes = await client.send('Runtime.evaluate', {
+        expression: `(document.body?.innerText || '') + '\\n' + (document.body?.innerHTML || '')`,
+        returnByValue: true
+      });
+      const hay = String(bodyTextRes?.result?.value ?? '');
+      for (const pat of options.requiredTextPatterns) {
+        const re = new RegExp(pat, 'i');
+        if (!re.test(hay)) {
+          builtInGaps.push(`Rendered DOM did not match expected pattern: ${pat}`);
+        }
+      }
+    }
+
     const hasErrors = client.pageErrors.length > 0 || client.consoleErrors.length > 0;
     const evalFailed =
       evaluatedResult &&
       typeof evaluatedResult === 'object' &&
       (evaluatedResult as Record<string, unknown>).ok === false;
+    const allFailedReasons = [
+      ...client.pageErrors,
+      ...client.consoleErrors,
+      ...builtInGaps,
+      ...(evalFailed ? [JSON.stringify(evaluatedResult)] : [])
+    ];
 
     return {
-      passed: !hasErrors && !evalFailed,
+      passed: !hasErrors && !evalFailed && builtInGaps.length === 0,
       executionMode: 'real-browser',
       unsupportedEnvironment: false,
       browserPath,
@@ -268,9 +366,9 @@ export async function verifyInRealBrowser(
       pageErrors: client.pageErrors,
       evaluatedResult,
       reason:
-        !hasErrors && !evalFailed
+        allFailedReasons.length === 0
           ? `Real headless browser check passed (${title || options.url}).`
-          : `Real browser check detected errors: ${[...client.pageErrors, ...client.consoleErrors].join('; ') || JSON.stringify(evaluatedResult)}`
+          : `Real browser check failed: ${allFailedReasons.join('; ')}`
     };
   } finally {
     client?.close();

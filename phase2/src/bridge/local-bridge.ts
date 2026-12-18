@@ -23,6 +23,7 @@ import {
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
 import {
   computeAuthoritativeElapsedSeconds,
+  computeRemainingProjectMs,
   DEFAULT_HEARTBEAT_LEASE_SECONDS,
   isHeartbeatLeaseExpired,
   isProjectBudgetExceeded
@@ -512,8 +513,47 @@ export class LocalBridgeServer {
     this.activeConnectionAbort.delete(key);
     let budgetAborted = false;
     let lastLiveHealthCheckMs = 0;
+    let lastConfirmedHeartbeatExpiresAtMs: number | null =
+      Date.now() + DEFAULT_HEARTBEAT_LEASE_SECONDS * 1000;
+    let lastConfirmedProjectExpiresAtMs: number | null = null;
+    let consecutiveRenewalFailures = 0;
+
+    const triggerConfirmedExpiryStop = (reason: string) => {
+      if (budgetAborted) return;
+      budgetAborted = true;
+      this.cloudSyncPendingByProject.set(key, true);
+      this.liveProgress.set(key, {
+        projectId: job.projectId,
+        phase: 'paused',
+        message: reason,
+        updatedAt: new Date().toISOString()
+      });
+      this.terminateProjectProcesses(job.userId, job.projectId);
+      if (job.accessToken) {
+        void this.pauseDatabaseProjectOnSchedulerFailure(job.userId, job.projectId, job.accessToken, reason).catch(() => {});
+      }
+      this.cancelProjectScheduler(job.userId, job.projectId, 'paused');
+    };
+
+    const getEffectiveConfirmedExpiryMs = (): number | null => {
+      if (lastConfirmedHeartbeatExpiresAtMs !== null && lastConfirmedProjectExpiresAtMs !== null) {
+        return Math.min(lastConfirmedHeartbeatExpiresAtMs, lastConfirmedProjectExpiresAtMs);
+      }
+      return lastConfirmedHeartbeatExpiresAtMs ?? lastConfirmedProjectExpiresAtMs;
+    };
+
     job.watchdogTimer = setInterval(() => {
       if (!job.accessToken || budgetAborted) return;
+      const tickNowMs = Date.now();
+      const confirmedExpiryMs = getEffectiveConfirmedExpiryMs();
+      if (confirmedExpiryMs !== null && tickNowMs >= confirmedExpiryMs) {
+        const expiredReason =
+          lastConfirmedProjectExpiresAtMs !== null && tickNowMs >= lastConfirmedProjectExpiresAtMs
+            ? 'User-selected project duration expired.'
+            : 'Confirmed server heartbeat lease expired before cloud renewal could be confirmed.';
+        triggerConfirmedExpiryStop(expiredReason);
+        return;
+      }
       if (this.hasManualDisconnect(job.userId)) {
         budgetAborted = true;
         void (async () => {
@@ -562,6 +602,13 @@ export class LocalBridgeServer {
         .then(async (r) => {
           if (!r.ok) {
             this.cloudSyncPendingByProject.set(key, true);
+            consecutiveRenewalFailures += 1;
+            const expiryMs = getEffectiveConfirmedExpiryMs();
+            if (expiryMs !== null && Date.now() >= expiryMs) {
+              triggerConfirmedExpiryStop(
+                `Project status read failed (HTTP ${r.status}) and confirmed expiry deadline elapsed.`
+              );
+            }
             return;
           }
           this.lastCloudSyncAtByProject.set(key, new Date().toISOString());
@@ -574,7 +621,20 @@ export class LocalBridgeServer {
             this.terminateProjectProcesses(job.userId, job.projectId);
             return;
           }
-          if (isHeartbeatLeaseExpired(p)) {
+          if (p.heartbeat_expires_at) {
+            const hbMs = Date.parse(String(p.heartbeat_expires_at));
+            if (Number.isFinite(hbMs)) {
+              lastConfirmedHeartbeatExpiresAtMs = hbMs;
+            }
+          }
+          const readNowMs = Date.now();
+          const remainingMs = computeRemainingProjectMs(p, readNowMs);
+          if (remainingMs !== null) {
+            lastConfirmedProjectExpiresAtMs = readNowMs + remainingMs;
+          } else {
+            lastConfirmedProjectExpiresAtMs = null;
+          }
+          if (isHeartbeatLeaseExpired(p, readNowMs)) {
             budgetAborted = true;
             this.terminateProjectProcesses(job.userId, job.projectId);
             await this.fetchFn(
@@ -598,7 +658,7 @@ export class LocalBridgeServer {
             this.cancelProjectScheduler(job.userId, job.projectId, 'paused');
             return;
           }
-          if (isProjectBudgetExceeded(p)) {
+          if (isProjectBudgetExceeded(p, readNowMs)) {
             budgetAborted = true;
             this.terminateProjectProcesses(job.userId, job.projectId);
             await this.fetchFn(
@@ -616,24 +676,84 @@ export class LocalBridgeServer {
             this.cancelProjectScheduler(job.userId, job.projectId, 'paused');
             return;
           }
-          await this.fetchFn(
-            `${this.supabaseUrl}/rest/v1/rpc/renew_project_heartbeat_safe`,
-            {
-              method: 'POST',
-              headers: {
-                apikey: this.publishableKey,
-                Authorization: `Bearer ${job.accessToken}`,
-                'Content-Type': 'application/json'
-              },
-              body: JSON.stringify({
-                p_project_id: job.projectId,
-                p_lease_seconds: DEFAULT_HEARTBEAT_LEASE_SECONDS
-              })
+          try {
+            const hbRes = await this.fetchFn(
+              `${this.supabaseUrl}/rest/v1/rpc/renew_project_heartbeat_safe`,
+              {
+                method: 'POST',
+                headers: {
+                  apikey: this.publishableKey,
+                  Authorization: `Bearer ${job.accessToken}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                  p_project_id: job.projectId,
+                  p_lease_seconds: DEFAULT_HEARTBEAT_LEASE_SECONDS
+                })
+              }
+            );
+            if (!hbRes.ok) {
+              this.cloudSyncPendingByProject.set(key, true);
+              consecutiveRenewalFailures += 1;
+              const expiryMs = getEffectiveConfirmedExpiryMs();
+              if (
+                (expiryMs !== null && Date.now() >= expiryMs) ||
+                hbRes.status === 401 ||
+                hbRes.status === 403 ||
+                hbRes.status === 409
+              ) {
+                triggerConfirmedExpiryStop(
+                  `Project heartbeat renewal rejected (HTTP ${hbRes.status}); stopped safely to prevent unconfirmed run.`
+                );
+              }
+              return;
             }
-          ).catch(() => {});
+            const hbData = (await hbRes.json().catch(() => null)) as
+              | Record<string, unknown>
+              | Array<Record<string, unknown>>
+              | null;
+            const hbRow = Array.isArray(hbData) ? hbData[0] : hbData;
+            if (hbRow && typeof hbRow === 'object' && hbRow.status && String(hbRow.status) !== 'RUNNING') {
+              budgetAborted = true;
+              this.terminateProjectProcesses(job.userId, job.projectId);
+              this.cancelProjectScheduler(
+                job.userId,
+                job.projectId,
+                String(hbRow.status) === 'COMPLETED' ? 'completed' : 'paused'
+              );
+              return;
+            }
+            consecutiveRenewalFailures = 0;
+            this.lastCloudSyncAtByProject.set(key, new Date().toISOString());
+            this.cloudSyncPendingByProject.set(key, false);
+            if (hbRow && typeof hbRow === 'object' && hbRow.heartbeat_expires_at) {
+              const nextHbMs = Date.parse(String(hbRow.heartbeat_expires_at));
+              if (Number.isFinite(nextHbMs)) {
+                lastConfirmedHeartbeatExpiresAtMs = nextHbMs;
+              }
+            } else {
+              lastConfirmedHeartbeatExpiresAtMs = Date.now() + DEFAULT_HEARTBEAT_LEASE_SECONDS * 1000;
+            }
+          } catch {
+            this.cloudSyncPendingByProject.set(key, true);
+            consecutiveRenewalFailures += 1;
+            const expiryMs = getEffectiveConfirmedExpiryMs();
+            if (expiryMs !== null && Date.now() >= expiryMs) {
+              triggerConfirmedExpiryStop(
+                `Project heartbeat renewal failed (${consecutiveRenewalFailures}x) and confirmed lease expired.`
+              );
+            }
+          }
         })
         .catch(() => {
           this.cloudSyncPendingByProject.set(key, true);
+          consecutiveRenewalFailures += 1;
+          const expiryMs = getEffectiveConfirmedExpiryMs();
+          if (expiryMs !== null && Date.now() >= expiryMs) {
+            triggerConfirmedExpiryStop(
+              `Status polling failed (${consecutiveRenewalFailures}x) and confirmed deadline expired.`
+            );
+          }
         });
     }, 1500);
     job.watchdogTimer.unref?.();

@@ -296,14 +296,78 @@ await pg.query(
 );
 await pg.query(`UPDATE public.tasks SET status = 'IN_PROGRESS' WHERE id = $1`, [tId]);
 await pg.query(`UPDATE public.tasks SET status = 'TESTING' WHERE id = $1`, [tId]);
+// Verify unproofed check (missing executionMode/briefHash/sourceFingerprint/testCases or string "true") MUST FAIL finalize_project_verified_tx
+const pBadProofCreate = await pg.query(`
+  SELECT * FROM public.create_project_safe('p5-badproof-key', 'Bad Proof Check', 'Reject missing proof fields', '["Feature"]'::jsonb, 'C:/Work/BadProof');
+`);
+const pBadProofId = pBadProofCreate.rows[0].id;
+await pg.query(
+  `UPDATE public.projects SET status = 'RUNNING', brief_spec = '{"version":2,"sourceComplete":true,"mandatoryIds":["REQ-BP1"]}'::jsonb, brief_hash = 'hash-bp-1' WHERE id = $1`,
+  [pBadProofId]
+);
+const tbpId = (
+  await pg.query(
+    `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, requirement_ids)
+     VALUES ('TBP1', $1, $2, 'Unproofed task', 'do it', '["ok"]'::jsonb, 'READY', 'tbp1-k', '["REQ-BP1"]'::jsonb) RETURNING id`,
+    [pBadProofId, USER_A]
+  )
+).rows[0].id;
+await pg.query(`UPDATE public.tasks SET status = 'CLAIMED', claim_owner = 'antigravity', claim_session_id = 's-bp', claim_expiry = now() + interval '300 seconds', attempt_number = 1 WHERE id = $1`, [tbpId]);
+await pg.query(`UPDATE public.tasks SET status = 'IN_PROGRESS' WHERE id = $1`, [tbpId]);
+await pg.query(`UPDATE public.tasks SET status = 'TESTING' WHERE id = $1`, [tbpId]);
+const rbpId = (
+  await pg.query(
+    `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, idempotency_key, implementation_summary, passed_tests, failed_tests, completion_status, evidence)
+     VALUES ('RBP1', $1, $2, $3, 1, 'rbp1-k', 'unproofed', 7, 0, 'READY_FOR_REVIEW', $4::jsonb) RETURNING id`,
+    [pBadProofId, USER_A, tbpId, JSON.stringify({ requirementChecks: [{ requirementId: 'REQ-BP1', taskId: tbpId, attemptNumber: 1, briefRevision: 1, passed: true }] })]
+  )
+).rows[0].id;
+await pg.query(`UPDATE public.tasks SET status = 'WAITING_FOR_REVIEW' WHERE id = $1`, [tbpId]);
+await pg.query(`INSERT INTO public.reviews (review_key, project_id, owner_id, task_id, report_id, idempotency_key, review_summary, review_decision) VALUES ('RVBP1', $1, $2, $3, $4, 'rvbp1-k', 'ok', 'ACCEPTED')`, [pBadProofId, USER_A, tbpId, rbpId]);
+await pg.query(`UPDATE public.tasks SET status = 'COMPLETED' WHERE id = $1`, [tbpId]);
+await expectSqlError(
+  () => pg.query(`SELECT public.finalize_project_verified_tx($1, '{"deliveryReportId":"deliv-bp"}'::jsonb)`, [pBadProofId]),
+  /MANDATORY_REQUIREMENTS_UNVERIFIED/,
+  'unproofed requirementCheck (missing mode/digest/hash/testCases) rejection'
+);
+
+const rev2TestCases = Array.from({ length: 7 }, (_, i) => ({
+  file: 'tests/api.test.mjs',
+  suite: 'orders',
+  test: `sqlite case ${i + 1}`,
+  status: 'PASS'
+}));
 const repReq002Rev2 = await pg.query(
-  `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, idempotency_key, implementation_summary, passed_tests, failed_tests, completion_status, evidence)
-   VALUES ('R2', $1, $2, $3, 2, 'rep-k-2', 'Verified SQLite order persistence & UI on rev 2', 7, 0, 'READY_FOR_REVIEW', $4::jsonb)
+  `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, idempotency_key, implementation_summary, passed_tests, failed_tests, completion_status, source_fingerprint, evidence)
+   VALUES ('R2', $1, $2, $3, 2, 'rep-k-2', 'Verified SQLite order persistence & UI on rev 2', 7, 0, 'READY_FOR_REVIEW', 'sha256:0123456789abcdef0123456789abcdef', $4::jsonb)
    RETURNING id`,
   [p5Id, USER_A, tId, JSON.stringify({
+    testCases: rev2TestCases,
     requirementChecks: [
-      { requirementId: 'REQ-001', taskId: tId, attemptNumber: 2, briefRevision: 2, passed: true },
-      { requirementId: 'REQ-002', taskId: tId, attemptNumber: 2, briefRevision: 2, passed: true }
+      {
+        requirementId: 'REQ-001',
+        taskId: tId,
+        attemptNumber: 2,
+        briefRevision: 2,
+        briefHash: 'hash-v2-edited',
+        sourceFingerprint: 'sha256:0123456789abcdef0123456789abcdef',
+        executionMode: 'http-integration',
+        exitCode: 0,
+        passed: true,
+        testCases: rev2TestCases.slice(0, 4)
+      },
+      {
+        requirementId: 'REQ-002',
+        taskId: tId,
+        attemptNumber: 2,
+        briefRevision: 2,
+        briefHash: 'hash-v2-edited',
+        sourceFingerprint: 'sha256:0123456789abcdef0123456789abcdef',
+        executionMode: 'http-integration',
+        exitCode: 0,
+        passed: true,
+        testCases: rev2TestCases.slice(4)
+      }
     ]
   })]
 );
@@ -383,24 +447,30 @@ await expectSqlError(
 );
 await pg.exec('ROLLBACK;');
 
-// Atomic transaction finalize_project_verified_tx succeeds once, persists FINAL_DELIVERY_REPORT, and is idempotent on retry
+// Atomic transaction finalize_project_verified_tx succeeds once under SET LOCAL ROLE authenticated,
+// persists FINAL_DELIVERY_REPORT, IGNORES client-spoofed passedTests=1234 in favor of server-derived 7, and is idempotent on retry
+await pg.exec('BEGIN; SET LOCAL ROLE authenticated;');
 const tx1 = await pg.query(
-  `SELECT * FROM public.finalize_project_verified_tx($1, '{"deliveryReportId":"deliv-p5-r2","passedTests":7}'::jsonb)`,
+  `SELECT * FROM public.finalize_project_verified_tx($1, '{"deliveryReportId":"deliv-p5-r2","passedTests":1234}'::jsonb)`,
   [p5Id]
 );
+await pg.exec('COMMIT;');
 assert.equal(tx1.rows[0].status, 'COMPLETED');
 assert.equal(tx1.rows[0].verification_summary.serverDerived, true);
 assert.equal(tx1.rows[0].verification_summary.verifiedMandatory, 2);
 
 const tx2Retry = await pg.query(
-  `SELECT * FROM public.finalize_project_verified_tx($1, '{"deliveryReportId":"deliv-p5-r2","passedTests":7}'::jsonb)`,
+  `SELECT * FROM public.finalize_project_verified_tx($1, '{"deliveryReportId":"deliv-p5-r2","passedTests":1234}'::jsonb)`,
   [p5Id]
 );
 assert.equal(tx2Retry.rows[0].status, 'COMPLETED');
-const deliveryEventCount = (
-  await pg.query(`SELECT COUNT(*)::int AS c FROM public.communication_events WHERE project_id = $1 AND event_type = 'FINAL_DELIVERY_REPORT'`, [p5Id])
-).rows[0].c;
-assert.equal(deliveryEventCount, 1, 'Idempotent retry does not duplicate FINAL_DELIVERY_REPORT event');
+const deliveryEvents = (
+  await pg.query(`SELECT metadata FROM public.communication_events WHERE project_id = $1 AND event_type = 'FINAL_DELIVERY_REPORT'`, [p5Id])
+).rows;
+assert.equal(deliveryEvents.length, 1, 'Idempotent retry does not duplicate FINAL_DELIVERY_REPORT event');
+assert.equal(deliveryEvents[0].metadata.passedTests, 7, 'Server derives passedTests=7 and ignores spoofed client passedTests=1234');
+assert.equal(deliveryEvents[0].metadata.uniqueFinalTests, 7, 'Server derives uniqueFinalTests=7 from validated testCases');
+assert.equal(deliveryEvents[0].metadata.testIdentitiesKnown, true);
 assert.equal(Number(tx1.rows[0].target_duration_minutes), 300, 'Selected 300m duration preserved');
 console.log('PASS STEP 3: Relational evidence verification, stale revision rejection, nonexistent delivery event rejection, and atomic idempotent transaction verified.');
 
@@ -415,8 +485,8 @@ const privCheck = await pg.query(`
     has_function_privilege('authenticated', 'public.finalize_project_verified_tx(uuid, jsonb)', 'EXECUTE') AS auth_finalize,
     has_function_privilege('anon', 'public.renew_project_heartbeat_safe(uuid, integer)', 'EXECUTE') AS anon_hb,
     has_function_privilege('authenticated', 'public.renew_project_heartbeat_safe(uuid, integer)', 'EXECUTE') AS auth_hb,
-    has_function_privilege('anon', 'public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz)', 'EXECUTE') AS anon_elapsed,
-    has_function_privilege('authenticated', 'public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz)', 'EXECUTE') AS auth_elapsed,
+    has_function_privilege('anon', 'public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz, integer, integer)', 'EXECUTE') AS anon_elapsed,
+    has_function_privilege('authenticated', 'public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz, integer, integer)', 'EXECUTE') AS auth_elapsed,
     has_function_privilege('authenticated', 'private.enforce_project_limits_and_ownership()', 'EXECUTE') AS auth_priv_trigger,
     has_function_privilege('anon', 'private.enforce_project_limits_and_ownership()', 'EXECUTE') AS anon_priv_trigger
 `);
@@ -489,8 +559,8 @@ await pg.query(`SET session_replication_role = 'origin'`);
 
 const effRes = await pg.query(
   `SELECT
-     public.compute_project_effective_elapsed_seconds(status, elapsed_seconds, last_started_at, now(), heartbeat_expires_at) AS eff_elapsed,
-     public.compute_project_effective_status(status, target_duration_minutes, elapsed_seconds, last_started_at, now(), heartbeat_expires_at) AS eff_status
+     public.compute_project_effective_elapsed_seconds(status, elapsed_seconds, last_started_at, now(), heartbeat_expires_at, target_duration_minutes, elapsed_ms_remainder) AS eff_elapsed,
+     public.compute_project_effective_status(status, target_duration_minutes, elapsed_seconds, last_started_at, now(), heartbeat_expires_at, elapsed_ms_remainder) AS eff_status
    FROM public.projects WHERE id = $1`,
   [clkId]
 );
@@ -509,7 +579,49 @@ assert.ok(
   Number(reconciled.elapsed_seconds) >= 880 && Number(reconciled.elapsed_seconds) <= 920,
   `Stored elapsed ~900s preserves remaining ~285 minutes of 300m budget (got ${reconciled.elapsed_seconds}s)`
 );
-console.log('PASS STEP 5: Bounded server heartbeat caps 3-hour outage on 300m project at ~900s and pauses cleanly.');
+
+// Case F: target_duration_minutes=5, started 3h ago, heartbeat_expires_at 15m after start -> MUST cap at 300s (NOT 900s!)
+const caseFRes = await pg.query(
+  `SELECT
+     public.compute_project_effective_elapsed_seconds(
+       'RUNNING', 0, now() - interval '3 hours', now(), now() - interval '2 hours 45 minutes', 5, 0
+     ) AS eff_elapsed,
+     public.compute_project_effective_status(
+       'RUNNING', 5, 0, now() - interval '3 hours', now(), now() - interval '2 hours 45 minutes', 0
+     ) AS eff_status,
+     public.compute_project_effective_elapsed_seconds(
+       'RUNNING', 500, now() - interval '3 hours', now(), now() - interval '2 hours 45 minutes', 5, 0
+     ) AS preserved_hist,
+     public.compute_project_effective_elapsed_seconds(
+       'RUNNING', 0, now() - interval '3 hours', now(), now() - interval '2 hours 45 minutes', 0, 0
+     ) AS uncapped_elapsed`
+);
+assert.equal(Number(caseFRes.rows[0].eff_elapsed), 300, 'Case F: 5m project with 15m heartbeat caps at 300s, NOT 900s');
+assert.equal(caseFRes.rows[0].eff_status, 'PAUSED');
+assert.equal(Number(caseFRes.rows[0].preserved_hist), 500, 'Budget edit down preserves historical 500s elapsed');
+assert.ok(
+  Number(caseFRes.rows[0].uncapped_elapsed) >= 880 && Number(caseFRes.rows[0].uncapped_elapsed) <= 920,
+  'Uncapped (0m) mode accrues full active delta up to heartbeat expiry'
+);
+
+// Fractional millisecond remainder across consecutive 1.5s RUNNING->PAUSED ticks prevents truncation drift
+const pFracId = (
+  await pg.query(`SELECT id FROM public.create_project_safe('clk-frac-key', 'Frac Drift', 'Sub-second clock test', '["Feat 1"]'::jsonb, 'C:/Work/FracDrift')`)
+).rows[0].id;
+await pg.query(`UPDATE public.projects SET status = 'RUNNING', target_duration_minutes = 10 WHERE id = $1`, [pFracId]);
+await pg.query(`SET session_replication_role = 'replica'`);
+await pg.query(`UPDATE public.projects SET last_started_at = now() - interval '1500 milliseconds' WHERE id = $1`, [pFracId]);
+await pg.query(`SET session_replication_role = 'origin'`);
+const tick1 = (await pg.query(`UPDATE public.projects SET status = 'PAUSED' WHERE id = $1 RETURNING elapsed_seconds, elapsed_ms_remainder`, [pFracId])).rows[0];
+assert.equal(Number(tick1.elapsed_seconds), 1);
+assert.ok(Number(tick1.elapsed_ms_remainder) >= 450 && Number(tick1.elapsed_ms_remainder) <= 800, `First 1.5s tick retains remainder=${tick1.elapsed_ms_remainder}ms`);
+await pg.query(`UPDATE public.projects SET status = 'RUNNING' WHERE id = $1`, [pFracId]);
+await pg.query(`SET session_replication_role = 'replica'`);
+await pg.query(`UPDATE public.projects SET last_started_at = now() - interval '1500 milliseconds' WHERE id = $1`, [pFracId]);
+await pg.query(`SET session_replication_role = 'origin'`);
+const tick2 = (await pg.query(`UPDATE public.projects SET status = 'PAUSED' WHERE id = $1 RETURNING elapsed_seconds, elapsed_ms_remainder`, [pFracId])).rows[0];
+assert.ok(Number(tick2.elapsed_seconds) >= 3, `Two consecutive 1.5s ticks accumulate >=3s with zero truncation drift (got ${tick2.elapsed_seconds}s + ${tick2.elapsed_ms_remainder}ms)`);
+console.log('PASS STEP 5: Bounded server heartbeat (incl. Case F 300s cap & 1.5s fractional preservation) verified.');
 
 // ============================================================================
 // STEP 6: Rollback Verification (Restoring 20261205190000 Trigger & Preservation)
@@ -523,8 +635,8 @@ await pg.exec(`
   DROP FUNCTION IF EXISTS public.finalize_project_verified_tx(uuid, jsonb);
   DROP FUNCTION IF EXISTS public.renew_project_heartbeat_safe(uuid, integer);
   DROP FUNCTION IF EXISTS public.reconcile_project_clock(uuid);
-  DROP FUNCTION IF EXISTS public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz);
-  DROP FUNCTION IF EXISTS public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz);
+  DROP FUNCTION IF EXISTS public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz, integer);
+  DROP FUNCTION IF EXISTS public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz, integer, integer);
 `);
 
 // Verify rollback preserved wallets, completed rows, and restored pre-Phase-5 creation behavior

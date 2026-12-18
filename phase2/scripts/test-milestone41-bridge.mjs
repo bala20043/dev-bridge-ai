@@ -187,7 +187,8 @@ try {
 
   // 8. Workspace guard checks: explicit approval, outside root, symlink/junction, sensitive path
   assert.throws(() => validateAndAuthorizeWorkspacePath('relative/path'), { code: 'RELATIVE_PATH_FORBIDDEN' });
-  assert.throws(() => validateAndAuthorizeWorkspacePath('C:\\Windows\\System32'), { code: 'SENSITIVE_PATH_FORBIDDEN' });
+  const sensitivePath = process.platform === 'win32' ? 'C:\\Windows\\System32' : '/etc';
+  assert.throws(() => validateAndAuthorizeWorkspacePath(sensitivePath), { code: 'SENSITIVE_PATH_FORBIDDEN' });
   assert.throws(
     () => validateAndAuthorizeWorkspacePath(outsideDir, { allowedRoots: [allowedRoot] }),
     { code: 'OUTSIDE_ALLOWED_ROOT' }

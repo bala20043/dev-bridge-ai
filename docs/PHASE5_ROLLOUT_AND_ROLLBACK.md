@@ -33,8 +33,8 @@ If you need to revert the database gate cleanly while preserving user projects a
    DROP FUNCTION IF EXISTS public.finalize_project_verified_tx(uuid, jsonb);
    DROP FUNCTION IF EXISTS public.renew_project_heartbeat_safe(uuid, integer);
    DROP FUNCTION IF EXISTS public.reconcile_project_clock(uuid);
-   DROP FUNCTION IF EXISTS public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz);
-   DROP FUNCTION IF EXISTS public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz);
+   DROP FUNCTION IF EXISTS public.compute_project_effective_status(text, integer, bigint, timestamptz, timestamptz, timestamptz, integer);
+   DROP FUNCTION IF EXISTS public.compute_project_effective_elapsed_seconds(text, bigint, timestamptz, timestamptz, timestamptz, integer, integer);
    ```
 3. Check out the previous commit on `master`, run `npm run build` + `npm run build:bundles` in `phase2`, restart the Local Bridge, and reload the Edge extension.
 

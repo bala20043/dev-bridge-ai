@@ -19,14 +19,15 @@ import {
   expireStaleTaskClaims,
   recordTaskTransition
 } from './task-state-machine.js';
+import { strictRequirementCheckSchema } from '../verification/evidence-verifier.js';
 
 export const submitReportInputSchema = z
   .object({
     project_id: safeIdSchema.optional().describe('Target authorized project ID'),
     task_id: safeIdSchema,
     implementation_summary: z.string().trim().min(1).max(MAX_TEXT_LEN),
-    modified_files: z.array(safeRelativeFilePathSchema).max(50).optional(),
-    commands_executed: z.array(z.string().trim().min(1).max(500)).max(30).optional(),
+    modified_files: z.array(safeRelativeFilePathSchema).max(500).optional(),
+    commands_executed: z.array(z.string().trim().min(1).max(500)).max(200).optional(),
     test_results: z.string().trim().min(1).max(MAX_SUMMARY_LEN).optional(),
     passed_tests: z.number().int().min(0).optional(),
     failed_tests: z.number().int().min(0).optional(),
@@ -123,6 +124,19 @@ export function submitReport(
           : 'FAILED';
 
     assertAuthorizedTransition(task.status, nextTaskStatus, callerRole, task.requires_review);
+
+    if (parsed.evidence && Array.isArray((parsed.evidence as { requirementChecks?: unknown[] }).requirementChecks)) {
+      const checks = (parsed.evidence as { requirementChecks: unknown[] }).requirementChecks;
+      for (const chk of checks) {
+        const res = strictRequirementCheckSchema.safeParse(chk);
+        if (!res.success) {
+          throw new DevBridgeDomainError(
+            'INVALID_EVIDENCE_SCHEMA',
+            `Report evidence.requirementChecks failed strict validation: ${res.error.issues.map((i) => i.message).join('; ')}`
+          );
+        }
+      }
+    }
 
     if (snapshot.reports.length >= MAX_RECORDS) {
       throw new DevBridgeDomainError(

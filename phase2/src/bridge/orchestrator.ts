@@ -269,6 +269,8 @@ export interface OrchestratorOptions {
   maxParallelWorkers?: number;
   cliMaxTurnTimeoutMs?: number | null;
   autoRetryOnFailure?: boolean;
+  /** Explicit test-double opt-in ONLY: allow event-then-PATCH completion if transactional RPC is absent. Production leaves false (fail-closed). */
+  allowNonTransactionalCompletionFallback?: boolean;
   env?: Record<string, string | undefined>;
 }
 
@@ -451,6 +453,7 @@ export class EngineOrchestrator {
   private readonly maxParallelWorkers: number;
   private readonly cliMaxTurnTimeoutMs: number | null;
   private readonly autoRetryOnFailure: boolean;
+  private readonly allowNonTransactionalCompletionFallback: boolean;
   private readonly env: Record<string, string | undefined>;
   private readonly activeCycles = new Set<string>();
   private readonly activeTaskIdsByProject = new Map<string, Set<string>>();
@@ -499,6 +502,7 @@ export class EngineOrchestrator {
     this.cliMaxTurnTimeoutMs =
       options.cliMaxTurnTimeoutMs !== undefined ? options.cliMaxTurnTimeoutMs : null;
     this.autoRetryOnFailure = options.autoRetryOnFailure ?? false;
+    this.allowNonTransactionalCompletionFallback = options.allowNonTransactionalCompletionFallback === true;
     this.env = options.env ?? process.env;
   }
 
@@ -2035,9 +2039,9 @@ export class EngineOrchestrator {
       return { deliveryReport: null, verificationSummary };
     }
 
-    // Build delivery payload without emitting first, then execute atomic PostgreSQL transaction
-    // (or durable event-then-transition fallback for local in-memory mock fixtures).
-    const deliveryReport = await this.buildAndPersistDeliveryReport({
+    // Build delivery payload without emitting first, then execute atomic PostgreSQL transaction.
+    // v2 requires transactional completion in production; ambiguous failures reconcile against committed DB state.
+    let deliveryReport = await this.buildAndPersistDeliveryReport({
       accessToken: params.accessToken,
       userId: params.userId,
       projectId: params.projectId,
@@ -2060,7 +2064,36 @@ export class EngineOrchestrator {
           p_delivery_report: deliveryReport
         }
       }
-    ).catch(() => ({ ok: false, status: 0, data: null }));
+    ).catch((err) => ({
+      ok: false,
+      status: 0,
+      data: { message: err instanceof Error ? err.message : String(err) }
+    }));
+
+    const mergeServerDeliverySummary = (rowOrMeta: Record<string, unknown> | null | undefined) => {
+      if (!rowOrMeta || typeof rowOrMeta !== 'object') return;
+      const targetReport = deliveryReport as unknown as Record<string, unknown>;
+      const meta =
+        rowOrMeta.delivery_report && typeof rowOrMeta.delivery_report === 'object'
+          ? (rowOrMeta.delivery_report as Record<string, unknown>)
+          : rowOrMeta;
+      if (typeof meta.passedTests === 'number') {
+        deliveryReport.passedTests = meta.passedTests;
+      }
+      if (typeof meta.failedTests === 'number') deliveryReport.failedTests = meta.failedTests;
+      if (typeof meta.uniqueFinalTests === 'number' || meta.uniqueFinalTests === null) {
+        targetReport.uniqueFinalTests = meta.uniqueFinalTests;
+      }
+      if (typeof meta.testIdentitiesKnown === 'boolean') {
+        targetReport.testIdentitiesKnown = meta.testIdentitiesKnown;
+      }
+      const rowPassed = rowOrMeta.passed_tests ?? rowOrMeta.passedTests;
+      const rowFailed = rowOrMeta.failed_tests ?? rowOrMeta.failedTests;
+      const rowUnique = rowOrMeta.unique_final_tests ?? rowOrMeta.uniqueFinalTests;
+      if (typeof rowPassed === 'number') deliveryReport.passedTests = rowPassed;
+      if (typeof rowFailed === 'number') deliveryReport.failedTests = rowFailed;
+      if (typeof rowUnique === 'number') targetReport.uniqueFinalTests = rowUnique;
+    };
 
     const txErrMsg =
       txRes.data && typeof txRes.data === 'object' && 'message' in txRes.data
@@ -2070,44 +2103,92 @@ export class EngineOrchestrator {
       !txRes.ok &&
       (txRes.status === 404 || /PGRST202|Could not find the function|finalize_project_verified_tx/i.test(txErrMsg));
 
-    if (!txRes.ok) {
-      if (!rpcMissing) {
+    if (txRes.ok) {
+      const firstRow = Array.isArray(txRes.data)
+        ? (txRes.data[0] as Record<string, unknown> | undefined)
+        : (txRes.data as Record<string, unknown> | null);
+      mergeServerDeliverySummary(firstRow);
+    } else {
+      // Reconcile ambiguous network/timeout/retry: check if server already committed atomically.
+      const [projCheckRes, eventCheckRes] = await Promise.all([
+        this.rest(
+          params.accessToken,
+          `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&select=id,status,brief_revision,verification_summary`
+        ).catch(() => ({ ok: false, status: 0, data: null })),
+        this.rest(
+          params.accessToken,
+          `/rest/v1/communication_events?project_id=eq.${encodeURIComponent(params.projectId)}&event_type=eq.FINAL_DELIVERY_REPORT&order=created_at.desc&limit=3`
+        ).catch(() => ({ ok: false, status: 0, data: null }))
+      ]);
+      const projRow =
+        projCheckRes.ok && Array.isArray(projCheckRes.data) ? (projCheckRes.data[0] as Record<string, unknown> | undefined) : undefined;
+      const eventRows =
+        eventCheckRes.ok && Array.isArray(eventCheckRes.data) ? (eventCheckRes.data as Array<Record<string, unknown>>) : [];
+      const matchingEvent = eventRows.find((ev) => {
+        const meta = ev.metadata && typeof ev.metadata === 'object' ? (ev.metadata as Record<string, unknown>) : null;
+        return (
+          meta &&
+          (meta.deliveryReportId === deliveryReportId || Number(meta.briefRevision ?? 0) === brief.revision)
+        );
+      });
+
+      if (String(projRow?.status ?? '') === 'COMPLETED' && matchingEvent) {
+        mergeServerDeliverySummary(
+          matchingEvent.metadata && typeof matchingEvent.metadata === 'object'
+            ? (matchingEvent.metadata as Record<string, unknown>)
+            : null
+        );
+        params.emitProgress({
+          phase: 'completed',
+          message: `Project verified and completed (${verificationSummary.verifiedMandatory}/${verificationSummary.totalMandatory} mandatory requirements verified).`
+        });
+        return { deliveryReport, verificationSummary };
+      }
+
+      if (rpcMissing) {
+        if (!this.allowNonTransactionalCompletionFallback) {
+          throw new DevBridgeDomainError(
+            'PHASE5_MIGRATION_REQUIRED',
+            'Transactional completion RPC finalize_project_verified_tx is unavailable. Apply the Phase 5 database migration before completing projects.'
+          );
+        }
+        // Explicit test-double opt-in only: persist FINAL_DELIVERY_REPORT first (must succeed),
+        // then transition project to COMPLETED, never emitting success before commit.
+        await this.mustRest(
+          params.accessToken,
+          '/rest/v1/communication_events',
+          {
+            method: 'POST',
+            body: {
+              project_id: params.projectId,
+              owner_id: params.userId,
+              task_id: null,
+              event_type: 'FINAL_DELIVERY_REPORT',
+              actor_role: 'system',
+              summary: `Project "${deliveryReport.projectName}" verified and completed (${deliveryReport.completedTasks}/${deliveryReport.totalTasks} tasks, ${deliveryReport.passedTests} verified tests).`,
+              metadata: deliveryReport
+            }
+          },
+          'persist_final_delivery_report'
+        );
+        await this.mustRest(
+          params.accessToken,
+          `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+          {
+            method: 'PATCH',
+            body: {
+              status: 'COMPLETED',
+              verification_summary: verificationSummary
+            }
+          },
+          'complete_project'
+        );
+      } else {
         throw new DevBridgeDomainError(
           'COMPLETION_TRANSACTION_FAILED',
           `Project completion transaction failed: ${txErrMsg || `HTTP ${txRes.status}`}`
         );
       }
-      // Fallback for in-memory test doubles without SQL RPC: persist FINAL_DELIVERY_REPORT first (must succeed),
-      // then transition project to COMPLETED, never emitting success before commit.
-      await this.mustRest(
-        params.accessToken,
-        '/rest/v1/communication_events',
-        {
-          method: 'POST',
-          body: {
-            project_id: params.projectId,
-            owner_id: params.userId,
-            task_id: null,
-            event_type: 'FINAL_DELIVERY_REPORT',
-            actor_role: 'system',
-            summary: `Project "${deliveryReport.projectName}" verified and completed (${deliveryReport.completedTasks}/${deliveryReport.totalTasks} tasks, ${deliveryReport.passedTests} verified tests).`,
-            metadata: deliveryReport
-          }
-        },
-        'persist_final_delivery_report'
-      );
-      await this.mustRest(
-        params.accessToken,
-        `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
-        {
-          method: 'PATCH',
-          body: {
-            status: 'COMPLETED',
-            verification_summary: verificationSummary
-          }
-        },
-        'complete_project'
-      );
     }
     params.emitProgress({
       phase: 'completed',

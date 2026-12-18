@@ -86,6 +86,7 @@
 
   function computeEffectiveElapsedSeconds(p) {
     const base = Math.max(0, Math.floor(Number(p.elapsed_seconds || 0)));
+    const remainderMs = Math.max(0, Math.min(999, Math.floor(Number(p.elapsed_ms_remainder || 0))));
     if (String(p.status || '').toUpperCase() === 'RUNNING' && p.last_started_at) {
       const startedMs = Date.parse(p.last_started_at);
       if (Number.isFinite(startedMs)) {
@@ -96,7 +97,14 @@
             effectiveEndMs = Math.min(effectiveEndMs, hbMs);
           }
         }
-        return base + Math.max(0, Math.floor((effectiveEndMs - startedMs) / 1000));
+        const deltaMs = Math.max(0, Math.floor(effectiveEndMs - startedMs));
+        const rawSec = Math.floor((base * 1000 + remainderMs + deltaMs) / 1000);
+        const targetMinutes = Number(p.target_duration_minutes || 0);
+        if (Number.isFinite(targetMinutes) && targetMinutes > 0) {
+          const capSec = Math.round(targetMinutes * 60);
+          return Math.max(base, Math.min(capSec, rawSec));
+        }
+        return rawSec;
       }
     }
     return base;

@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
@@ -16,11 +17,14 @@ import { computeElapsedSecondsGraceBuffer } from './elapsed-time.js';
 import { normalizeProviderTokenTelemetry, type RawProviderUsage } from './token-telemetry.js';
 import {
   buildBoundedBriefChunks,
+  collectWorkspaceDependencyClosure,
   computeWorkspaceSourceFingerprint,
   parseProjectBrief,
   scanDemoPaymentSafety,
+  verifyInRealBrowser,
   verifyManifestCompleteness,
   verifyRealBackendService,
+  type BrowserVerificationResult,
   type ProjectBriefSpec,
   type RequirementEvidenceRecord,
   type TestCaseIdentity
@@ -483,6 +487,70 @@ export function diffWorkspaceSnapshots(
   return changed.sort();
 }
 
+export const TEST_FILE_PATTERN_RE = /(?:^|\/)[^/]+\.(?:test|spec)\.(?:js|mjs|cjs|ts|mts|cts|jsx|tsx)$/i;
+const NODE_RUNNABLE_TEST_RE = /(?:^|\/)[^/]+\.(?:test|spec)\.(?:js|mjs|cjs|ts|mts|cts)$/i;
+const TSX_TEST_RE = /(?:^|\/)[^/]+\.(?:test|spec)\.(?:jsx|tsx)$/i;
+const DISCOVERY_EXCLUDED_DIRS = new Set(['.git', 'node_modules', 'dist', 'coverage', '.next', 'build']);
+
+/**
+ * Discovers ALL authorized workspace files (no arbitrary 40-file cap), rejecting symlinks and escapes.
+ * Prompt formatting uses compact/truncated lists separately so verification never misses test file 21+.
+ */
+export function discoverAllAuthorizedWorkspaceFiles(workspacePath: string): {
+  allFiles: string[];
+  sourceFiles: string[];
+  testFiles: string[];
+} {
+  if (!workspacePath || !fs.existsSync(workspacePath)) {
+    return { allFiles: [], sourceFiles: [], testFiles: [] };
+  }
+  const canonicalRoot = fs.realpathSync(workspacePath);
+  const normRoot = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot;
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  const allFiles: string[] = [];
+
+  const walk = (dir: string, relBase: string) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (DISCOVERY_EXCLUDED_DIRS.has(entry.name) || entry.name.startsWith('.devbridge-verify')) {
+        continue;
+      }
+      if (entry.name.startsWith('.')) {
+        continue;
+      }
+      const full = path.join(dir, entry.name);
+      const lst = fs.lstatSync(full);
+      if (lst.isSymbolicLink()) {
+        throw new DevBridgeDomainError(
+          'SYMLINK_FORBIDDEN_IN_WORKSPACE',
+          `Symbolic link detected inside authorized workspace at "${full}".`
+        );
+      }
+      const realFull = fs.realpathSync(full);
+      const normFull = process.platform === 'win32' ? realFull.toLowerCase() : realFull;
+      if (normFull !== normRoot && !normFull.startsWith(`${normRoot}${sep}`)) {
+        throw new DevBridgeDomainError(
+          'WORKSPACE_ESCAPE_DETECTED',
+          `Path "${full}" resolves outside authorized workspace.`
+        );
+      }
+      const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walk(full, rel);
+      } else {
+        allFiles.push(rel);
+      }
+    }
+  };
+
+  walk(canonicalRoot, '');
+  allFiles.sort();
+  const testFiles = allFiles.filter((rel) => TEST_FILE_PATTERN_RE.test(rel));
+  const testSet = new Set(testFiles);
+  const sourceFiles = allFiles.filter((rel) => !testSet.has(rel));
+  return { allFiles, sourceFiles, testFiles };
+}
+
 export function listWorkspaceFilesSummary(workspacePath: string, limit = 40): string[] {
   if (!fs.existsSync(workspacePath)) return [];
   const results: string[] = [];
@@ -866,8 +934,412 @@ function testsExerciseBackendTargets(
   return false;
 }
 
+function resolveFrameworkTestCommand(
+  workspaceRoot: string,
+  relTestFile: string
+): { supported: boolean; command?: string; args?: string[]; displayCmd: string; reason?: string } {
+  if (NODE_RUNNABLE_TEST_RE.test(relTestFile)) {
+    const args = ['--test', '--test-reporter=tap', relTestFile];
+    return {
+      supported: true,
+      command: process.execPath,
+      args,
+      displayCmd: `node ${args.join(' ')}`
+    };
+  }
+  if (TSX_TEST_RE.test(relTestFile)) {
+    const binExt = process.platform === 'win32' ? '.cmd' : '';
+    const localVitest = path.join(workspaceRoot, 'node_modules', '.bin', `vitest${binExt}`);
+    if (fs.existsSync(localVitest)) {
+      const args = ['run', relTestFile];
+      return {
+        supported: true,
+        command: localVitest,
+        args,
+        displayCmd: `vitest ${args.join(' ')}`
+      };
+    }
+    const localTsx = path.join(workspaceRoot, 'node_modules', '.bin', `tsx${binExt}`);
+    if (fs.existsSync(localTsx)) {
+      const args = ['--test', '--test-reporter=tap', relTestFile];
+      return {
+        supported: true,
+        command: localTsx,
+        args,
+        displayCmd: `tsx ${args.join(' ')}`
+      };
+    }
+    return {
+      supported: false,
+      displayCmd: `unrun ${relTestFile}`,
+      reason: `TSX/JSX test "${relTestFile}" requires a local vitest or tsx runner in workspace node_modules.`
+    };
+  }
+  return {
+    supported: false,
+    displayCmd: `unrun ${relTestFile}`,
+    reason: `No supported local test runner found for "${relTestFile}".`
+  };
+}
+
+interface SingleSuiteRunOutcome {
+  file: string;
+  command: string;
+  ran: boolean;
+  timedOut: boolean;
+  passed: number;
+  failed: number;
+  skipped: number;
+  testCases: TestCaseIdentity[];
+  outputSummary: string;
+  errorReason?: string;
+}
+
+function runSingleTestSuiteSync(
+  resolvedRoot: string,
+  tf: string,
+  timeoutMs: number
+): SingleSuiteRunOutcome {
+  const spec = resolveFrameworkTestCommand(resolvedRoot, tf);
+  if (!spec.supported || !spec.command || !spec.args) {
+    return {
+      file: tf,
+      command: spec.displayCmd,
+      ran: false,
+      timedOut: false,
+      passed: 0,
+      failed: 0,
+      skipped: 0,
+      testCases: [],
+      outputSummary: spec.reason ?? `Skipped unsupported runner for ${tf}`,
+      errorReason: spec.reason
+    };
+  }
+  const cleanTestEnv = { ...process.env };
+  delete cleanTestEnv.NODE_TEST_CONTEXT;
+  delete cleanTestEnv.NODE_CHANNEL_FD;
+  try {
+    const stdout = execFileSync(spec.command, spec.args, {
+      cwd: resolvedRoot,
+      env: cleanTestEnv,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      shell: spec.command.endsWith('.cmd'),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const counts = parseNodeTestSummary(stdout);
+    if (!counts) {
+      return {
+        file: tf,
+        command: spec.displayCmd,
+        ran: true,
+        timedOut: false,
+        passed: 0,
+        failed: 1,
+        skipped: 0,
+        testCases: [],
+        outputSummary: `${tf}: no parseable TAP/test output`,
+        errorReason: `Test file ${tf} emitted no parseable TAP/node:test counts.`
+      };
+    }
+    return {
+      file: tf,
+      command: spec.displayCmd,
+      ran: true,
+      timedOut: false,
+      passed: counts.passed,
+      failed: counts.failed,
+      skipped: counts.skipped,
+      testCases: counts.testCases.map((c) => ({ ...c, file: tf })),
+      outputSummary: `${tf}: ${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} skipped`
+    };
+  } catch (err: unknown) {
+    const e = err as { stdout?: string; stderr?: string; message?: string; killed?: boolean; signal?: string };
+    const timedOut = Boolean(e?.killed || /ETIMEDOUT|timed out/i.test(String(e?.message ?? '')));
+    const rawOut = `${String(e?.stdout ?? '')}\n${String(e?.stderr ?? '')}`;
+    const counts = parseNodeTestSummary(rawOut);
+    if (counts && !timedOut) {
+      return {
+        file: tf,
+        command: spec.displayCmd,
+        ran: true,
+        timedOut: false,
+        passed: counts.passed,
+        failed: Math.max(1, counts.failed),
+        skipped: counts.skipped,
+        testCases: counts.testCases.map((c) => ({ ...c, file: tf })),
+        outputSummary: `${tf} failed (${counts.passed} passed, ${Math.max(1, counts.failed)} failed)`,
+        errorReason: `Tests failed in ${tf}`
+      };
+    }
+    return {
+      file: tf,
+      command: spec.displayCmd,
+      ran: !timedOut,
+      timedOut,
+      passed: 0,
+      failed: timedOut ? 0 : 1,
+      skipped: 0,
+      testCases: [],
+      outputSummary: `${tf} ${timedOut ? 'timed out' : 'failed'}: ${String(e?.message ?? err).slice(0, 180)}`,
+      errorReason: `${timedOut ? 'Timed out' : 'Failed'} in ${tf}: ${String(e?.message ?? err).slice(0, 180)}`
+    };
+  }
+}
+
+async function runSingleTestSuiteAsync(
+  resolvedRoot: string,
+  tf: string,
+  timeoutMs: number,
+  abortSignal?: AbortSignal
+): Promise<SingleSuiteRunOutcome> {
+  const spec = resolveFrameworkTestCommand(resolvedRoot, tf);
+  if (!spec.supported || !spec.command || !spec.args) {
+    return {
+      file: tf,
+      command: spec.displayCmd,
+      ran: false,
+      timedOut: false,
+      passed: 0,
+      failed: 0,
+      skipped: 0,
+      testCases: [],
+      outputSummary: spec.reason ?? `Unsupported runner for ${tf}`,
+      errorReason: spec.reason
+    };
+  }
+  if (abortSignal?.aborted) {
+    return {
+      file: tf,
+      command: spec.displayCmd,
+      ran: false,
+      timedOut: true,
+      passed: 0,
+      failed: 0,
+      skipped: 0,
+      testCases: [],
+      outputSummary: `${tf}: cancelled before execution`,
+      errorReason: `Cancelled before running ${tf}`
+    };
+  }
+
+  const cleanTestEnv = { ...process.env };
+  delete cleanTestEnv.NODE_TEST_CONTEXT;
+  delete cleanTestEnv.NODE_CHANNEL_FD;
+
+  return await new Promise<SingleSuiteRunOutcome>((resolvePromise) => {
+    const child = spawn(spec.command!, spec.args!, {
+      cwd: resolvedRoot,
+      env: cleanTestEnv,
+      shell: spec.command!.endsWith('.cmd'),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+
+    const killChild = () => {
+      try {
+        if (process.platform === 'win32' && child.pid) {
+          execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+        } else {
+          child.kill('SIGKILL');
+        }
+      } catch {
+        // ignore kill error
+      }
+    };
+
+    const onAbort = () => {
+      timedOut = true;
+      killChild();
+    };
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killChild();
+    }, Math.max(1000, timeoutMs));
+    timer.unref?.();
+
+    child.stdout?.on('data', (d) => {
+      stdout += Buffer.isBuffer(d) ? d.toString('utf8') : String(d);
+    });
+    child.stderr?.on('data', (d) => {
+      stderr += Buffer.isBuffer(d) ? d.toString('utf8') : String(d);
+    });
+
+    const finalize = (code: number | null, errObj?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      abortSignal?.removeEventListener('abort', onAbort);
+      const rawOut = `${stdout}\n${stderr}`;
+      const counts = parseNodeTestSummary(rawOut);
+      if (timedOut) {
+        resolvePromise({
+          file: tf,
+          command: spec.displayCmd,
+          ran: true,
+          timedOut: true,
+          passed: 0,
+          failed: 0,
+          skipped: 0,
+          testCases: [],
+          outputSummary: `${tf}: timed out/cancelled after ${timeoutMs}ms`,
+          errorReason: `${tf} timed out or cancelled before completion.`
+        });
+        return;
+      }
+      if (code === 0 && counts) {
+        resolvePromise({
+          file: tf,
+          command: spec.displayCmd,
+          ran: true,
+          timedOut: false,
+          passed: counts.passed,
+          failed: counts.failed,
+          skipped: counts.skipped,
+          testCases: counts.testCases.map((c) => ({ ...c, file: tf })),
+          outputSummary: `${tf}: ${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} skipped`
+        });
+        return;
+      }
+      if (counts) {
+        resolvePromise({
+          file: tf,
+          command: spec.displayCmd,
+          ran: true,
+          timedOut: false,
+          passed: counts.passed,
+          failed: Math.max(code === 0 ? 0 : 1, counts.failed),
+          skipped: counts.skipped,
+          testCases: counts.testCases.map((c) => ({ ...c, file: tf })),
+          outputSummary: `${tf}: ${counts.passed} passed, ${Math.max(1, counts.failed)} failed`,
+          errorReason: `Tests failed in ${tf}`
+        });
+        return;
+      }
+      const errDetail = errObj?.message ?? (stderr.trim() || `exit code ${code}`);
+      resolvePromise({
+        file: tf,
+        command: spec.displayCmd,
+        ran: true,
+        timedOut: false,
+        passed: 0,
+        failed: 1,
+        skipped: 0,
+        testCases: [],
+        outputSummary: `${tf} failed (${errDetail.slice(0, 160)})`,
+        errorReason: `Tests failed or produced unparseable output in ${tf}: ${errDetail.slice(0, 160)}`
+      });
+    };
+
+    child.on('error', (err) => finalize(1, err));
+    child.on('close', (code) => finalize(code));
+  });
+}
+
+async function runAllWorkspaceTestSuitesAsync(params: {
+  resolvedRoot: string;
+  testFiles: readonly string[];
+  perSuiteTimeoutMs: number;
+  overallBudgetMs: number;
+  concurrency?: number;
+  abortSignal?: AbortSignal;
+}): Promise<{
+  executedTestFiles: string[];
+  unrunTestFiles: string[];
+  timedOutTestFiles: string[];
+  commandsExecuted: string[];
+  checkedOutputs: string[];
+  passedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  testCases: TestCaseIdentity[];
+}> {
+  const deadlineMs = Date.now() + Math.max(2_000, params.overallBudgetMs);
+  const maxConc = Math.max(1, Math.min(4, params.concurrency ?? 4));
+  const outcomes: Array<SingleSuiteRunOutcome | null> = new Array(params.testFiles.length).fill(null);
+  let nextIdx = 0;
+
+  const worker = async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= params.testFiles.length) break;
+      const tf = params.testFiles[idx];
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs < 500 || params.abortSignal?.aborted) {
+        outcomes[idx] = {
+          file: tf,
+          command: `unrun ${tf}`,
+          ran: false,
+          timedOut: true,
+          passed: 0,
+          failed: 0,
+          skipped: 0,
+          testCases: [],
+          outputSummary: `${tf}: unrun (overall verification budget exhausted or cancelled)`,
+          errorReason: `Overall verification budget exhausted before running ${tf}`
+        };
+        continue;
+      }
+      const suiteBudget = Math.min(params.perSuiteTimeoutMs, remainingMs);
+      outcomes[idx] = await runSingleTestSuiteAsync(params.resolvedRoot, tf, suiteBudget, params.abortSignal);
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(maxConc, Math.max(1, params.testFiles.length)) }, () => worker()));
+
+  const executedTestFiles: string[] = [];
+  const unrunTestFiles: string[] = [];
+  const timedOutTestFiles: string[] = [];
+  const commandsExecuted: string[] = [];
+  const checkedOutputs: string[] = [];
+  const testCases: TestCaseIdentity[] = [];
+  let passedCount = 0;
+  let failedCount = 0;
+  let skippedCount = 0;
+
+  for (const out of outcomes) {
+    if (!out) continue;
+    checkedOutputs.push(out.outputSummary);
+    if (out.ran) {
+      executedTestFiles.push(out.file);
+      commandsExecuted.push(out.command);
+    }
+    if (out.timedOut) {
+      timedOutTestFiles.push(out.file);
+    }
+    if (!out.ran) {
+      unrunTestFiles.push(out.file);
+    }
+    passedCount += out.passed;
+    failedCount += out.failed;
+    skippedCount += out.skipped;
+    for (const tc of out.testCases) {
+      testCases.push(tc);
+    }
+  }
+
+  return {
+    executedTestFiles,
+    unrunTestFiles,
+    timedOutTestFiles,
+    commandsExecuted,
+    checkedOutputs,
+    passedCount,
+    failedCount,
+    skippedCount,
+    testCases
+  };
+}
+
 /**
  * Zero-token deterministic local test verification for retries/recovery when working app + test files already exist.
+ * Discovers ALL workspace files without 40-entry or 20-test-file truncation and enforces exact ran coverage.
  */
 export function runDeterministicWorkspaceVerification(
   workspacePath: string,
@@ -883,6 +1355,9 @@ export function runDeterministicWorkspaceVerification(
   verified: boolean;
   summary?: string;
   commandsExecuted?: string[];
+  executedTestFiles?: string[];
+  unrunTestFiles?: string[];
+  timedOutTestFiles?: string[];
   testResults?: string;
   passedTests?: number;
   failedTests?: number;
@@ -891,7 +1366,9 @@ export function runDeterministicWorkspaceVerification(
   failureHint?: string;
 } {
   const resolvedRoot = fs.realpathSync(workspacePath);
-  const existingSet = new Set(existingFiles.map((f) => f.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()));
+  const discovered = discoverAllAuthorizedWorkspaceFiles(resolvedRoot);
+  const effectiveFiles = discovered.allFiles.length > 0 ? discovered.allFiles : existingFiles;
+  const existingSet = new Set(effectiveFiles.map((f) => f.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()));
   const requiredTargets = Array.isArray(taskMeta?.targetFiles)
     ? taskMeta.targetFiles.map((f) => String(f ?? '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()).filter(Boolean)
     : [];
@@ -932,10 +1409,8 @@ export function runDeterministicWorkspaceVerification(
     };
   }
 
-  const testFiles = existingFiles.filter(
-    (rel) => /(?:^|\/)[^/]+\.(?:test|spec)\.(?:js|mjs|cjs)$/i.test(rel)
-  );
-  const appFiles = existingFiles.filter((rel) => !testFiles.includes(rel));
+  const testFiles = effectiveFiles.filter((rel) => TEST_FILE_PATTERN_RE.test(rel));
+  const appFiles = effectiveFiles.filter((rel) => !TEST_FILE_PATTERN_RE.test(rel));
   if (testFiles.length === 0 || appFiles.length === 0) {
     return { verified: false };
   }
@@ -944,7 +1419,7 @@ export function runDeterministicWorkspaceVerification(
     const serverTargets = requiredTargets.filter(
       (t) =>
         /(?:server|api|app|db|store|backend)/i.test(t) &&
-        !/(?:^|\/)[^/]+\.(?:test|spec)\./i.test(t)
+        !TEST_FILE_PATTERN_RE.test(t)
     );
     const substantiveTarget =
       serverTargets.length === 0 ||
@@ -968,49 +1443,51 @@ export function runDeterministicWorkspaceVerification(
   let totalSkipped = 0;
   const collectedCases: TestCaseIdentity[] = [];
   const commandsExecuted: string[] = [];
+  const executedTestFiles: string[] = [];
+  const unrunTestFiles: string[] = [];
+  const timedOutTestFiles: string[] = [];
+  const failureHints: string[] = [];
 
-  for (const tf of testFiles.slice(0, 20)) {
-    const cmdArgs = ['--test', '--test-reporter=tap', tf];
-    commandsExecuted.push(`node ${cmdArgs.join(' ')}`);
-    const cleanTestEnv = { ...process.env };
-    delete cleanTestEnv.NODE_TEST_CONTEXT;
-    delete cleanTestEnv.NODE_CHANNEL_FD;
-    try {
-      const stdout = execFileSync(process.execPath, cmdArgs, {
-        cwd: resolvedRoot,
-        env: cleanTestEnv,
-        encoding: 'utf8',
-        timeout: timeoutMs,
-        stdio: ['ignore', 'pipe', 'pipe']
-      });
-      const counts = parseNodeTestSummary(stdout);
-      if (!counts) {
-        return {
-          verified: false,
-          failureHint: `Test file ${tf} emitted no parseable TAP/node:test counts.`
-        };
-      }
-      totalPassed += counts.passed;
-      totalFailed += counts.failed;
-      totalSkipped += counts.skipped;
-      for (const c of counts.testCases) {
-        collectedCases.push({ ...c, file: tf });
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        verified: false,
-        failureHint: `Existing tests failed in ${tf} (${msg.slice(0, 200)}).`
-      };
+  for (const tf of testFiles) {
+    const res = runSingleTestSuiteSync(resolvedRoot, tf, timeoutMs);
+    if (res.ran) {
+      executedTestFiles.push(tf);
+      commandsExecuted.push(res.command);
+    } else {
+      unrunTestFiles.push(tf);
+    }
+    if (res.timedOut) {
+      timedOutTestFiles.push(tf);
+    }
+    totalPassed += res.passed;
+    totalFailed += res.failed;
+    totalSkipped += res.skipped;
+    for (const c of res.testCases) {
+      collectedCases.push(c);
+    }
+    if (res.errorReason) {
+      failureHints.push(res.errorReason);
     }
   }
 
-  if (totalFailed === 0 && totalPassed > 0 && totalSkipped === 0) {
+  const allFilesVerified =
+    unrunTestFiles.length === 0 &&
+    timedOutTestFiles.length === 0 &&
+    failureHints.length === 0 &&
+    executedTestFiles.length === testFiles.length &&
+    totalFailed === 0 &&
+    totalPassed > 0 &&
+    totalSkipped === 0;
+
+  if (allFilesVerified) {
     return {
       verified: true,
-      summary: `Verification-only recovery passed on existing workspace files (${appFiles.slice(0, 8).join(', ')}) without modifying code.`,
+      summary: `Verification-only recovery passed across all ${executedTestFiles.length} test file(s) (${appFiles.slice(0, 8).join(', ')}) without modifying code.`,
       commandsExecuted,
-      testResults: `${totalPassed} passed, 0 failed (${testFiles.join(', ')})`,
+      executedTestFiles,
+      unrunTestFiles: [],
+      timedOutTestFiles: [],
+      testResults: `${totalPassed} passed, 0 failed across ${executedTestFiles.length} executed file(s): ${executedTestFiles.join(', ')}`,
       passedTests: totalPassed,
       failedTests: 0,
       skippedTests: 0,
@@ -1019,14 +1496,186 @@ export function runDeterministicWorkspaceVerification(
   }
   return {
     verified: false,
+    commandsExecuted,
+    executedTestFiles,
+    unrunTestFiles,
+    timedOutTestFiles,
     passedTests: totalPassed,
     failedTests: totalFailed,
     skippedTests: totalSkipped,
     testCases: collectedCases,
     failureHint:
-      totalPassed === 0 && totalSkipped > 0
+      failureHints[0] ??
+      (totalPassed === 0 && totalSkipped > 0
         ? `Existing test run only skipped tests (${totalSkipped} skipped, 0 passed); skipped tests cannot satisfy verification.`
-        : `Existing test run did not pass (${totalPassed} passed, ${totalFailed} failed, ${totalSkipped} skipped).`
+        : `Incomplete or failing test coverage (${executedTestFiles.length}/${testFiles.length} ran, ${totalPassed} passed, ${totalFailed} failed, ${totalSkipped} skipped).`)
+  };
+}
+
+const CAPABILITY_MATCHERS: Array<{
+  name: string;
+  reqRe: RegExp;
+  testRe: RegExp;
+  implRe: RegExp;
+}> = [
+  {
+    name: 'addition',
+    reqRe: /\b(?:add(?:ition|s|ing)?|sum|plus)\b/i,
+    testRe: /\b(?:add(?:ition|s|ing)?|sum|plus)\b|\+/i,
+    implRe: /\b(?:add(?:ition|s)?|sum|plus)\b[^;{]*\+|=>[^;\n]*\+|return\s+[^;\n]*\+/i
+  },
+  {
+    name: 'subtraction',
+    reqRe: /\b(?:subtract(?:ion|s|ing)?|minus|difference)\b/i,
+    testRe: /\b(?:sub(?:tract(?:ion|s|ing)?)?|minus|difference)\b|(?:\s-\s|\ba\s*-\s*b)/i,
+    implRe: /\b(?:sub(?:tract(?:ion)?)?|minus|difference)\b|=>[^;\n]*-|return\s+[^;\n]*-/i
+  },
+  {
+    name: 'multiplication',
+    reqRe: /\b(?:multipl(?:y|ication|ies|ying)|product|times)\b/i,
+    testRe: /\b(?:mul(?:tipl(?:y|ication|ies|ying))?|product|times)\b|\*/i,
+    implRe: /\b(?:mul(?:tiply)?|product)\b|=>[^;\n]*\*|return\s+[^;\n]*\*/i
+  },
+  {
+    name: 'division',
+    reqRe: /\b(?:divi(?:de|sion|ding)|quotient)\b/i,
+    testRe: /\b(?:div(?:i(?:de|sion|ding))?|quotient)\b/i,
+    implRe: /\b(?:div(?:ide|ision)?|quotient)\b[^;{]*\/|=>[^;\n]*\//i
+  },
+  {
+    name: 'clear_reset',
+    reqRe: /\b(?:clear button|reset button|\bclear\b.*\bdisplay\b)\b/i,
+    testRe: /\b(?:clear|reset)\b/i,
+    implRe: /\b(?:clear|reset)\b/i
+  },
+  {
+    name: 'search',
+    reqRe: /\b(?:search(?:ing)?)\b/i,
+    testRe: /\b(?:search|query)\b/i,
+    implRe: /\b(?:search|query|includes|toLowerCase)\b/i
+  },
+  {
+    name: 'filter',
+    reqRe: /\b(?:filter(?:ing)?)\b/i,
+    testRe: /\b(?:filter)\b/i,
+    implRe: /\b(?:\.filter\(|category|minPrice|maxPrice)\b/i
+  },
+  {
+    name: 'wishlist',
+    reqRe: /\b(?:wishlist)\b/i,
+    testRe: /\b(?:wishlist)\b/i,
+    implRe: /\b(?:wishlist)\b/i
+  },
+  {
+    name: 'comparison',
+    reqRe: /\b(?:compar(?:e|ison))\b/i,
+    testRe: /\b(?:compar(?:e|ison))\b/i,
+    implRe: /\b(?:compar(?:e|ison))\b/i
+  },
+  {
+    name: 'cart',
+    reqRe: /\b(?:shopping cart|\bcart\b)\b/i,
+    testRe: /\b(?:cart|cart_items|\/api\/cart)\b/i,
+    implRe: /\b(?:cart|cart_items|\/api\/cart)\b/i
+  },
+  {
+    name: 'checkout_orders',
+    reqRe: /\b(?:checkout|place orders?|order history|\border\b)\b/i,
+    testRe: /\b(?:checkout|orders?|\/api\/orders)\b/i,
+    implRe: /\b(?:checkout|orders?|\/api\/orders)\b/i
+  },
+  {
+    name: 'admin',
+    reqRe: /\b(?:admin)\b/i,
+    testRe: /\b(?:admin|rbac|role)\b/i,
+    implRe: /\b(?:admin|rbac|x-role)\b/i
+  }
+];
+
+const SIGNIFICANT_WORD_STOPWORDS = new Set([
+  'the', 'and', 'with', 'from', 'that', 'this', 'must', 'should', 'will', 'into', 'across',
+  'without', 'accurately', 'cleanly', 'properly', 'support', 'provide', 'implement', 'build',
+  'create', 'user', 'users', 'system', 'feature', 'features', 'requirement', 'requirements',
+  'module', 'using', 'local', 'only', 'real', 'demo', 'mode', 'make', 'sure', 'have', 'also',
+  'when', 'each', 'every', 'both', 'all', 'any', 'over', 'under', 'after', 'before'
+]);
+
+function extractDistinguishingTokens(text: string): string[] {
+  const words = text
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 4 && !SIGNIFICANT_WORD_STOPWORDS.has(w));
+  return Array.from(new Set(words)).slice(0, 6);
+}
+
+function readWorkspaceTextMap(workspacePath: string, relFiles: readonly string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const rel of relFiles) {
+    try {
+      const full = path.join(workspacePath, rel);
+      const st = fs.statSync(full);
+      if (st.isFile() && st.size <= 512_000) {
+        out.set(rel, fs.readFileSync(full, 'utf8'));
+      }
+    } catch {
+      // ignore unreadable/binary file
+    }
+  }
+  return out;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png'
+};
+
+async function startEphemeralWorkspaceStaticServer(
+  workspacePath: string,
+  entryHtmlRel: string
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const canonicalRoot = fs.realpathSync(workspacePath);
+  const normRoot = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot;
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  const server = http.createServer((req, res) => {
+    try {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      let reqRel = decodeURIComponent(u.pathname).replace(/^\/+/, '');
+      if (!reqRel) reqRel = entryHtmlRel;
+      const targetAbs = path.resolve(canonicalRoot, reqRel);
+      const normTarget = process.platform === 'win32' ? targetAbs.toLowerCase() : targetAbs;
+      if (normTarget !== normRoot && !normTarget.startsWith(`${normRoot}${sep}`)) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      if (!fs.existsSync(targetAbs) || fs.statSync(targetAbs).isDirectory()) {
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
+      const ext = path.extname(targetAbs).toLowerCase();
+      res.writeHead(200, { 'content-type': MIME_BY_EXT[ext] ?? 'application/octet-stream' });
+      res.end(fs.readFileSync(targetAbs));
+    } catch {
+      res.writeHead(500);
+      res.end('Server error');
+    }
+  });
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(0, '127.0.0.1', () => resolveListen());
+  });
+  const addr = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${addr.port}/${entryHtmlRel.replace(/^\/+/, '')}`,
+    close: () => new Promise<void>((resolveClose) => server.close(() => resolveClose()))
   };
 }
 
@@ -1087,6 +1736,8 @@ async function runRuntimeTaskVerification(params: {
   briefRevision: number;
   briefHash: string;
   commandsExecuted: string[];
+  remainingBudgetMs?: number | null;
+  abortSignal?: AbortSignal;
   workRes: {
     passedTests: number;
     failedTests: number;
@@ -1102,15 +1753,20 @@ async function runRuntimeTaskVerification(params: {
   runtimeCommands: string[];
   runtimeTestResults: string;
 }> {
-  const existingFiles = listWorkspaceFilesSummary(params.workspacePath);
-  const testFiles = existingFiles.filter((rel) => /(?:^|\/)[^/]+\.(?:test|spec)\.(?:js|mjs|cjs)$/i.test(rel));
+  const discovered = discoverAllAuthorizedWorkspaceFiles(params.workspacePath);
+  const testFiles = discovered.testFiles;
+  const sourceFiles = discovered.sourceFiles;
   const fullFingerprint = computeWorkspaceSourceFingerprint(params.workspacePath);
   const targetFiles = Array.isArray(params.task.target_files)
     ? (params.task.target_files as unknown[]).map(String).filter(Boolean)
     : [];
-  const taskFingerprint =
+  const taskClosure =
     targetFiles.length > 0
-      ? computeWorkspaceSourceFingerprint(params.workspacePath, targetFiles)
+      ? collectWorkspaceDependencyClosure(params.workspacePath, targetFiles)
+      : [];
+  const taskFingerprint =
+    taskClosure.length > 0
+      ? computeWorkspaceSourceFingerprint(params.workspacePath, taskClosure)
       : fullFingerprint;
   const reqIds = Array.isArray(params.task.requirement_ids)
     ? (params.task.requirement_ids as unknown[]).map(String).filter(Boolean)
@@ -1119,57 +1775,30 @@ async function runRuntimeTaskVerification(params: {
   const nowIso = new Date().toISOString();
   const verificationRunId = `vrun-${String(params.task.task_key ?? localTaskId)}-${params.attemptNumber}-${Date.now()}`;
 
-  const collectedCases: TestCaseIdentity[] = [];
-  const executedCommands: string[] = [];
-  const checkedOutputs: string[] = [];
-  let passedCount = 0;
-  let failedCount = 0;
-  let skippedCount = 0;
+  const overallBudgetMs =
+    params.remainingBudgetMs !== undefined && params.remainingBudgetMs !== null && params.remainingBudgetMs > 0
+      ? Math.min(180_000, params.remainingBudgetMs)
+      : 90_000;
 
-  for (const tf of testFiles.slice(0, 20)) {
-    const cmdArgs = ['--test', '--test-reporter=tap', tf];
-    executedCommands.push(`node ${cmdArgs.join(' ')}`);
-    const cleanTestEnv = { ...process.env };
-    delete cleanTestEnv.NODE_TEST_CONTEXT;
-    delete cleanTestEnv.NODE_CHANNEL_FD;
-    try {
-      const stdout = execFileSync(process.execPath, cmdArgs, {
-        cwd: params.workspacePath,
-        env: cleanTestEnv,
-        encoding: 'utf8',
-        timeout: 15_000,
-        stdio: ['ignore', 'pipe', 'pipe']
-      });
-      const parsed = parseNodeTestSummary(stdout);
-      if (parsed) {
-        passedCount += parsed.passed;
-        failedCount += parsed.failed;
-        skippedCount += parsed.skipped;
-        for (const tc of parsed.testCases) {
-          collectedCases.push({ ...tc, file: tf });
-        }
-        checkedOutputs.push(`${tf}: ${parsed.passed} passed, ${parsed.failed} failed, ${parsed.skipped} skipped`);
-      } else {
-        failedCount += 1;
-        checkedOutputs.push(`${tf}: no TAP test results parsed`);
-      }
-    } catch (err: unknown) {
-      const e = err as { stdout?: string; stderr?: string; message?: string };
-      const rawOut = `${String(e?.stdout ?? '')}\n${String(e?.stderr ?? '')}`;
-      const parsed = parseNodeTestSummary(rawOut);
-      if (parsed) {
-        passedCount += parsed.passed;
-        failedCount += Math.max(1, parsed.failed);
-        skippedCount += parsed.skipped;
-        for (const tc of parsed.testCases) {
-          collectedCases.push({ ...tc, file: tf });
-        }
-      } else {
-        failedCount += 1;
-      }
-      checkedOutputs.push(`${tf} failed: ${String(e?.message ?? err).slice(0, 180)}`);
-    }
-  }
+  const suiteRun = await runAllWorkspaceTestSuitesAsync({
+    resolvedRoot: params.workspacePath,
+    testFiles,
+    perSuiteTimeoutMs: 15_000,
+    overallBudgetMs,
+    concurrency: 4,
+    abortSignal: params.abortSignal
+  });
+
+  const collectedCases: TestCaseIdentity[] = [...suiteRun.testCases];
+  const executedCommands: string[] = [...suiteRun.commandsExecuted];
+  const checkedOutputs: string[] = [...suiteRun.checkedOutputs];
+  let passedCount = suiteRun.passedCount;
+  let failedCount = suiteRun.failedCount;
+  const skippedCount = suiteRun.skippedCount;
+
+  const testTexts = readWorkspaceTextMap(params.workspacePath, testFiles);
+  const sourceTexts = readWorkspaceTextMap(params.workspacePath, sourceFiles);
+  const combinedSourceText = Array.from(sourceTexts.values()).join('\n');
 
   let backendVerifiedResult: Awaited<ReturnType<typeof verifyRealBackendService>> | null = null;
   const verMethod = String(params.task.verification_method ?? '');
@@ -1214,66 +1843,273 @@ async function runRuntimeTaskVerification(params: {
     }
   }
 
+  // Real headless browser verification for applicable UI requirements (using isolated local HTTP server & temp profile)
+  const uiReqTexts = reqIds
+    .map((rid) => params.briefSpec?.requirements.find((r) => r.id === rid))
+    .filter((r): r is NonNullable<typeof r> => Boolean(r && r.category === 'ui'));
+  const taskNeedsRealBrowser =
+    verMethod === 'browser_dom_and_a11y' ||
+    uiReqTexts.some((r) =>
+      /\b(?:responsive|keyboard|reduced[- ]motion|prefers-reduced-motion|accessibility|a11y|wcag|aria|animation|browser)\b/i.test(
+        r.sourceText
+      )
+    );
+
+  let browserVerifiedResult: BrowserVerificationResult | null = null;
+  if (taskNeedsRealBrowser) {
+    const htmlEntry = ['index.html', 'public/index.html', 'src/index.html'].find((f) =>
+      fs.existsSync(path.join(params.workspacePath, f))
+    ) ?? discovered.allFiles.find((f) => /\.html?$/i.test(f));
+    if (!htmlEntry) {
+      browserVerifiedResult = {
+        passed: false,
+        executionMode: 'real-browser',
+        unsupportedEnvironment: false,
+        consoleErrors: [],
+        pageErrors: [],
+        reason: 'UI requirement requires real-browser verification, but no HTML entrypoint exists in workspace.'
+      };
+    } else {
+      const combinedUiText = uiReqTexts.map((r) => r.sourceText).join(' ');
+      const srv = await startEphemeralWorkspaceStaticServer(params.workspacePath, htmlEntry);
+      try {
+        browserVerifiedResult = await verifyInRealBrowser({
+          url: srv.url,
+          viewport: { width: 1280, height: 800 },
+          responsiveViewports: /\b(?:responsive|mobile|viewport)\b/i.test(combinedUiText)
+            ? [{ width: 1280, height: 800 }, { width: 375, height: 812 }]
+            : undefined,
+          reducedMotion: /\b(?:reduced[- ]motion|prefers-reduced-motion|animation|a11y|accessibility)\b/i.test(combinedUiText),
+          checkKeyboardAccessibility: /\b(?:keyboard|tab|focus|aria|a11y|wcag|accessibility)\b/i.test(combinedUiText),
+          timeoutMs: 15_000
+        });
+      } finally {
+        await srv.close();
+      }
+      executedCommands.push(`verifyInRealBrowser ${htmlEntry}`);
+      checkedOutputs.push(`browser(${htmlEntry}): ${browserVerifiedResult.reason}`);
+      collectedCases.push({
+        file: htmlEntry,
+        suite: 'real-browser',
+        test: browserVerifiedResult.unsupportedEnvironment ? 'browser_unavailable' : 'dom_responsive_keyboard_a11y',
+        status: browserVerifiedResult.unsupportedEnvironment
+          ? 'UNAVAILABLE'
+          : browserVerifiedResult.passed
+            ? 'PASS'
+            : 'FAIL',
+        executionMode: browserVerifiedResult.unsupportedEnvironment ? 'unknown' : 'real-browser'
+      });
+      if (!browserVerifiedResult.passed && !browserVerifiedResult.unsupportedEnvironment) {
+        failedCount += 1;
+      } else if (browserVerifiedResult.passed) {
+        passedCount += 1;
+      }
+    }
+  }
+
   const safetyFinding = scanDemoPaymentSafety(params.workspacePath, { requireDemoLabel: true });
-  const testsPass =
+  const incompleteCoverageReasons: string[] = [];
+  if (suiteRun.unrunTestFiles.length > 0) {
+    incompleteCoverageReasons.push(`Unrun test file(s): ${suiteRun.unrunTestFiles.join(', ')}`);
+  }
+  if (suiteRun.timedOutTestFiles.length > 0) {
+    incompleteCoverageReasons.push(`Timed out test file(s): ${suiteRun.timedOutTestFiles.join(', ')}`);
+  }
+  if (skippedCount > 0) {
+    incompleteCoverageReasons.push(`${skippedCount} skipped test(s)`);
+  }
+
+  const allSuitesRanAndPassed =
     failedCount === 0 &&
     passedCount > 0 &&
-    skippedCount === 0 &&
+    incompleteCoverageReasons.length === 0 &&
     (backendVerifiedResult === null || backendVerifiedResult.passed);
+
+  const passingCases = collectedCases.filter((tc) => tc.status === 'PASS');
+
+  const verifyFeatureRequirements = (
+    reqText: string
+  ): {
+    passed: boolean;
+    matchedTestIds: string[];
+    missingCapabilities: string[];
+    diagnostics: string;
+  } => {
+    if (!allSuitesRanAndPassed) {
+      return {
+        passed: false,
+        matchedTestIds: [],
+        missingCapabilities: ['incomplete_or_failing_suite'],
+        diagnostics: incompleteCoverageReasons[0] ?? 'Workspace test suites failed or had unrun/skipped tests.'
+      };
+    }
+
+    const matchedCaps = CAPABILITY_MATCHERS.filter((cap) => cap.reqRe.test(reqText));
+    const missingCapabilities: string[] = [];
+    const matchedTestIds = new Set<string>();
+
+    if (matchedCaps.length > 0) {
+      for (const cap of matchedCaps) {
+        const capPassingCases = passingCases.filter((tc) => {
+          const testBody = testTexts.get(tc.file) ?? '';
+          const caseText = `${tc.file} ${tc.suite} ${tc.test}`;
+          return cap.testRe.test(caseText) || cap.testRe.test(testBody);
+        });
+        const implFound = cap.implRe.test(combinedSourceText);
+        if (capPassingCases.length === 0 || !implFound) {
+          missingCapabilities.push(cap.name);
+        } else {
+          for (const c of capPassingCases) {
+            matchedTestIds.add(`${c.file}::${c.suite}::${c.test}`);
+          }
+        }
+      }
+      return {
+        passed: missingCapabilities.length === 0,
+        matchedTestIds: Array.from(matchedTestIds),
+        missingCapabilities,
+        diagnostics:
+          missingCapabilities.length === 0
+            ? `Verified capabilities (${matchedCaps.map((c) => c.name).join(', ')}) with matching passing assertions and source implementation.`
+            : `Requirement missing verified test & implementation coverage for: ${missingCapabilities.join(', ')}`
+      };
+    }
+
+    // General requirement fallback: require relevant test assertions touching distinguishing requirement terms
+    const keywords = extractDistinguishingTokens(reqText);
+    const matchingGeneralCases = passingCases.filter((tc) => {
+      if (keywords.length === 0) return true;
+      const testBody = (testTexts.get(tc.file) ?? '').toLowerCase();
+      const caseLabel = `${tc.file} ${tc.suite} ${tc.test}`.toLowerCase();
+      return keywords.some((kw) => caseLabel.includes(kw) || testBody.includes(kw));
+    });
+
+    if (matchingGeneralCases.length === 0) {
+      return {
+        passed: false,
+        matchedTestIds: [],
+        missingCapabilities: keywords.slice(0, 3),
+        diagnostics: `No executed passing test assertion matched requirement keywords (${keywords.slice(0, 4).join(', ')}).`
+      };
+    }
+
+    for (const c of matchingGeneralCases) {
+      matchedTestIds.add(`${c.file}::${c.suite}::${c.test}`);
+    }
+    return {
+      passed: true,
+      matchedTestIds: Array.from(matchedTestIds),
+      missingCapabilities: [],
+      diagnostics: `Verified via ${matchingGeneralCases.length} matching passing test case(s).`
+    };
+  };
 
   const requirementChecks: RequirementEvidenceRecord[] = reqIds.map((rid) => {
     const reqObj = params.briefSpec?.requirements.find((r) => r.id === rid);
+    const reqText = reqObj?.sourceText ?? String(params.task.title ?? '');
     const isPaymentReq =
       Boolean(reqObj?.isConstraint && /\b(?:card|cvv|cvc|payment|credential)\b/i.test(reqObj.sourceText)) ||
       verMethod === 'security_and_payment_safety';
     const isBackendReq = reqObj?.category === 'backend' || verMethod === 'http_api_and_db_restart';
+    const isUiReq = reqObj?.category === 'ui' || verMethod === 'browser_dom_and_a11y';
+    const needsBrowserForReq =
+      verMethod === 'browser_dom_and_a11y' ||
+      /\b(?:responsive|keyboard|reduced[- ]motion|prefers-reduced-motion|accessibility|a11y|wcag|aria|animation|browser)\b/i.test(
+        reqText
+      );
 
-    let reqPassed = testsPass;
+    let reqPassed = false;
     let execMode: RequirementEvidenceRecord['executionMode'] = 'node-test';
+    let verifierIdentity = 'devbridge-runtime-verifier/0.2.2';
     let diagnostics = checkedOutputs.join(' | ');
     let outputsForReq = [...checkedOutputs];
+    let matchedTestIds: string[] = [];
+    let missingCapabilities: string[] = [];
+    let cmdUsed = executedCommands[0] ?? 'node --test --test-reporter=tap';
 
     if (isPaymentReq) {
       execMode = 'static-check';
-      reqPassed = safetyFinding.passed && (testFiles.length === 0 ? true : testsPass);
+      verifierIdentity = 'devbridge-payment-safety-verifier/0.2.2';
+      reqPassed = safetyFinding.passed && (testFiles.length === 0 ? true : allSuitesRanAndPassed);
       outputsForReq = safetyFinding.passed
         ? ['scanDemoPaymentSafety: 0 real credential inputs; simulated checkout demo verified.', ...checkedOutputs]
         : safetyFinding.findings;
       diagnostics = safetyFinding.passed ? 'Demo payment safety scan passed.' : safetyFinding.findings.join('; ');
+    } else if (isUiReq && needsBrowserForReq) {
+      verifierIdentity = 'devbridge-browser-verifier/0.2.2';
+      cmdUsed = executedCommands.find((c) => c.startsWith('verifyInRealBrowser')) ?? 'verifyInRealBrowser';
+      if (!browserVerifiedResult || browserVerifiedResult.unsupportedEnvironment) {
+        execMode = 'unknown';
+        reqPassed = false;
+        missingCapabilities = ['real-browser-unavailable'];
+        diagnostics = browserVerifiedResult?.reason ?? 'Headless browser unavailable; real-browser verification required.';
+      } else {
+        execMode = 'real-browser';
+        const featCheck = testFiles.length > 0 ? verifyFeatureRequirements(reqText) : { passed: true, matchedTestIds: ['real-browser::dom'], missingCapabilities: [], diagnostics: '' };
+        reqPassed = browserVerifiedResult.passed && incompleteCoverageReasons.length === 0 && featCheck.passed;
+        matchedTestIds = ['real-browser::dom_responsive_keyboard_a11y', ...featCheck.matchedTestIds];
+        missingCapabilities = featCheck.missingCapabilities;
+        diagnostics = reqPassed
+          ? browserVerifiedResult.reason
+          : [browserVerifiedResult.passed ? '' : browserVerifiedResult.reason, featCheck.diagnostics].filter(Boolean).join(' | ');
+      }
     } else if (isBackendReq) {
+      verifierIdentity = 'devbridge-http-verifier/0.2.2';
       execMode = backendVerifiedResult ? 'http-integration' : 'node-test';
       if (backendVerifiedResult) {
-        reqPassed = backendVerifiedResult.passed && failedCount === 0;
-        diagnostics = backendVerifiedResult.passed
+        cmdUsed = backendVerifiedResult.command;
+        const featCheck = testFiles.length > 0 ? verifyFeatureRequirements(reqText) : { passed: true, matchedTestIds: ['http-integration'], missingCapabilities: [], diagnostics: '' };
+        reqPassed = backendVerifiedResult.passed && allSuitesRanAndPassed && featCheck.passed;
+        matchedTestIds = backendVerifiedResult.checks.filter((c) => c.passed).map((c) => `http-integration::${c.checkId}`);
+        missingCapabilities = [...backendVerifiedResult.failedChecks, ...featCheck.missingCapabilities];
+        diagnostics = reqPassed
           ? `Isolated HTTP + restart persistence passed (${backendVerifiedResult.checks.length} checks).`
-          : `Backend verification failed: ${backendVerifiedResult.failedChecks.join(', ')}`;
+          : `Backend verification incomplete/failed: ${missingCapabilities.join(', ')}`;
       } else {
         const metaCheck = validateBackendTargetAndTests(params.workspacePath, targetFiles, testFiles);
-        if (!metaCheck.ok) {
-          reqPassed = false;
-          diagnostics = metaCheck.reason;
-        }
+        reqPassed = false; // Without real HTTP integration runner, cannot certify backend HTTP+DB persistence
+        diagnostics = metaCheck.ok
+          ? 'Backend test suite ran as unit tests only; isolated HTTP + restart persistence proof required.'
+          : metaCheck.reason;
       }
     } else if (testFiles.length === 0) {
       reqPassed = false;
+      missingCapabilities = ['no-test-files'];
       diagnostics = 'No real workspace test files executed for this requirement.';
+    } else {
+      const featCheck = verifyFeatureRequirements(reqText);
+      reqPassed = featCheck.passed;
+      matchedTestIds = featCheck.matchedTestIds;
+      missingCapabilities = featCheck.missingCapabilities;
+      diagnostics = featCheck.diagnostics;
     }
+
+    const mappedCases =
+      matchedTestIds.length > 0
+        ? collectedCases.filter((tc) => matchedTestIds.includes(`${tc.file}::${tc.suite}::${tc.test}`))
+        : collectedCases;
 
     return {
       requirementId: rid,
+      projectId: params.projectId,
       taskId: localTaskId,
       attemptNumber: params.attemptNumber,
       briefRevision: params.briefRevision,
       briefHash: params.briefHash,
+      verifierIdentity,
+      testMapping: {
+        matchedTestIds,
+        ...(missingCapabilities.length > 0 ? { missingCapabilities } : {})
+      },
       executionMode: execMode,
       passed: reqPassed,
       sourceFingerprint: fullFingerprint,
       taskSourceFingerprint: taskFingerprint,
       timestamp: nowIso,
-      command: executedCommands[0] ?? 'node --test --test-reporter=tap',
+      command: cmdUsed,
       exitCode: reqPassed ? 0 : 1,
-      checkedOutputs: outputsForReq.slice(0, 12),
-      testCases: collectedCases,
+      checkedOutputs: outputsForReq.slice(0, 25),
+      testCases: mappedCases,
       diagnostics
     };
   });
@@ -1283,17 +2119,27 @@ async function runRuntimeTaskVerification(params: {
     briefRevision: params.briefRevision,
     briefHash: params.briefHash,
     verificationRunId,
-    executionMode: backendVerifiedResult ? 'http-integration' : 'node-test',
+    executionMode: backendVerifiedResult
+      ? 'http-integration'
+      : browserVerifiedResult && !browserVerifiedResult.unsupportedEnvironment
+        ? 'real-browser'
+        : 'node-test',
     timestamp: nowIso,
     sourceFingerprint: fullFingerprint,
     taskSourceFingerprint: taskFingerprint,
+    executedTestFiles: suiteRun.executedTestFiles,
+    unrunTestFiles: suiteRun.unrunTestFiles,
+    timedOutTestFiles: suiteRun.timedOutTestFiles,
     testCases: collectedCases,
-    checkedOutputs: checkedOutputs.slice(0, 20),
+    checkedOutputs: checkedOutputs.slice(0, 40),
     requirementChecks
   };
 
-  const finalPassed = testFiles.length > 0 || backendVerifiedResult ? passedCount : params.workRes.passedTests;
-  const finalFailed = testFiles.length > 0 || backendVerifiedResult ? failedCount : params.workRes.failedTests;
+  const finalPassed = testFiles.length > 0 || backendVerifiedResult || browserVerifiedResult ? passedCount : params.workRes.passedTests;
+  const finalFailed =
+    (testFiles.length > 0 || backendVerifiedResult || browserVerifiedResult ? failedCount : params.workRes.failedTests) +
+    (incompleteCoverageReasons.length > 0 ? incompleteCoverageReasons.length : 0);
+
   return {
     evidence,
     verificationRunId,
@@ -1302,8 +2148,8 @@ async function runRuntimeTaskVerification(params: {
     runtimeFailed: finalFailed,
     runtimeCommands: executedCommands.length > 0 ? executedCommands : params.commandsExecuted,
     runtimeTestResults:
-      executedCommands.length > 0
-        ? `${finalPassed} passed, ${finalFailed} failed${skippedCount > 0 ? `, ${skippedCount} skipped` : ''} (${testFiles.join(', ')})`
+      executedCommands.length > 0 || incompleteCoverageReasons.length > 0
+        ? `${finalPassed} passed, ${finalFailed} failed${skippedCount > 0 ? `, ${skippedCount} skipped` : ''}; ran ${suiteRun.executedTestFiles.length}/${testFiles.length} test file(s): ${suiteRun.executedTestFiles.join(', ')}${incompleteCoverageReasons.length ? ` (${incompleteCoverageReasons.join('; ')})` : ''}`
         : params.workRes.testResults
   };
 }
@@ -1535,7 +2381,8 @@ async function runAntigravityCliStep(params: {
 
   const afterSnapshot = snapshotWorkspaceState(params.workspacePath);
   const changedFiles = diffWorkspaceSnapshots(beforeSnapshot, afterSnapshot);
-  const afterFiles = listWorkspaceFilesSummary(params.workspacePath);
+  const afterDiscovered = discoverAllAuthorizedWorkspaceFiles(params.workspacePath);
+  const afterFiles = afterDiscovered.allFiles;
 
   let cliResult: ReturnType<typeof parseAntigravityCliJson> | null = null;
   let cliParseErr: unknown = null;
@@ -1642,7 +2489,7 @@ async function runAntigravityCliStep(params: {
         });
         return {
           summary: `${recovery.summary} Recovered directly after turn deadline (${Math.round(elapsedMs / 1000)}s).`,
-          modifiedFiles: changedFiles.length > 0 ? changedFiles : afterFiles.slice(0, 20),
+          modifiedFiles: (changedFiles.length > 0 ? changedFiles : afterFiles).slice(0, 500),
           commandsExecuted: recovery.commandsExecuted!,
           testResults: recovery.testResults!,
           passedTests: recovery.passedTests!,
@@ -1975,6 +2822,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           outerUnreg?.();
         };
       };
+      const abortController = new AbortController();
       let leaseOwnershipError: Error | null = null;
       let rejectOnLeaseLoss: ((err: Error) => void) | null = null;
 
@@ -2040,6 +2888,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                 err instanceof Error
                   ? new DevBridgeDomainError('LEASE_OWNERSHIP_LOST', `Task lease renewal failed: ${err.message}`)
                   : new DevBridgeDomainError('LEASE_OWNERSHIP_LOST', `Task lease renewal failed: ${String(err)}`);
+              abortController.abort();
               if (leaseTimer) {
                 clearInterval(leaseTimer);
                 leaseTimer = null;
@@ -2084,7 +2933,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                 attemptNumber
               });
             }
-            const existingFiles = listWorkspaceFilesSummary(canonicalWorkspace);
+            const existingFiles = discoverAllAuthorizedWorkspaceFiles(canonicalWorkspace).allFiles;
             const allowPrecheck = options.enableVerificationOnlyRecovery !== false;
             const precheck =
               allowPrecheck && existingFiles.length > 0 && attemptNumber > 1
@@ -2241,6 +3090,8 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           briefRevision: effectiveBriefRevision,
           briefHash: effectiveBriefHash,
           commandsExecuted: workRes.commandsExecuted,
+          remainingBudgetMs: effectiveWorkerTimeoutMs,
+          abortSignal: abortController.signal,
           workRes
         });
 
