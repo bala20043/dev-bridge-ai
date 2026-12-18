@@ -2334,7 +2334,8 @@ async function runRuntimeTaskVerification(params: {
           kind,
           keywords: extractDistinguishingTokens(txt),
           requireRemove: /\b(?:remove|unsave|delete|clear)\b/i.test(txt),
-          caseInsensitive: CASE_INSENSITIVE_REQ_RE.test(txt)
+          caseInsensitive: CASE_INSENSITIVE_REQ_RE.test(txt),
+          requirementText: txt
         };
       });
       const srv = await startEphemeralWorkspaceStaticServer(params.workspacePath, htmlEntry);

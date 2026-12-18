@@ -2555,3 +2555,161 @@ test('Storefront verifier enforces observable cart/search DOM transitions and mi
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('Cart outcome verifier enforces exact transitions, ignores status/prices, waits for delayed updates, and rejects ambiguous state', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cart-outcome-reg-'));
+
+  async function runCartCase(label, featureText, htmlBody, scriptBody) {
+    const subRoot = path.join(tmpRoot, label);
+    const ws = path.join(subRoot, 'app');
+    const store = path.join(subRoot, 'store');
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(store, { recursive: true });
+    const brief = parseProjectBrief({
+      name: `Cart-${label}`,
+      description: 'Client-only cart demo',
+      rawFeatures: `- ${featureText}`,
+      targetDurationMinutes: 60
+    });
+    const html = [
+      '<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width,initial-scale=1">',
+      '<style>@media(prefers-reduced-motion:reduce){*{transition:none!important}}</style>',
+      '<title>Cart Outcome</title></head><body>',
+      htmlBody,
+      '<script src="main.js"></script></body></html>'
+    ].join('');
+    const task = {
+      id: `t-${label}`,
+      task_key: `TCO_${label.toUpperCase()}`,
+      title: `Cart ${label}`,
+      instructions: featureText,
+      acceptance_criteria: [featureText],
+      requirement_ids: brief.mandatoryIds,
+      verification_method: 'browser_dom_and_a11y',
+      target_files: ['index.html', 'main.js'],
+      brief_revision: brief.revision,
+      attempt_number: 1,
+      requires_review: true
+    };
+    const adapters = createRealEngineAdapters({
+      storeDir: store,
+      workspaceGuard: { allowedRoots: [subRoot] },
+      antigravityExecutable: path.join(subRoot, 'missing.exe'),
+      executeWorkspaceStep: async () => {
+        fs.writeFileSync(path.join(ws, 'index.html'), html, 'utf8');
+        fs.writeFileSync(path.join(ws, 'main.js'), scriptBody, 'utf8');
+        return {
+          summary: 'Cart outcome fixture',
+          modifiedFiles: task.target_files,
+          commandsExecuted: ['node --check main.js'],
+          testResults: 'ok',
+          passedTests: 1,
+          failedTests: 0
+        };
+      }
+    });
+    const out = await adapters.runWorker({
+      userId: 'qa-co',
+      projectId: `p-${label}`,
+      workspacePath: ws,
+      workspaceApproved: true,
+      briefSpec: brief,
+      attemptNumber: 1,
+      task
+    });
+    const rep = {
+      id: `rep-${label}`,
+      project_id: `p-${label}`,
+      task_id: task.id,
+      attempt_number: 1,
+      passed_tests: out.passedTests,
+      failed_tests: out.failedTests,
+      source_fingerprint: out.sourceFingerprint,
+      evidence: out.evidence,
+      completion_status: 'READY_FOR_REVIEW'
+    };
+    return {
+      out,
+      evalRes: evaluateProjectVerification({
+        brief,
+        tasks: [{ ...task, status: 'COMPLETED' }],
+        reports: [rep],
+        reviews: [{ id: `rv-${label}`, task_id: task.id, report_id: rep.id, review_decision: 'ACCEPTED' }],
+        workspaceDir: ws,
+        deliveryReportId: `deliv-${label}`
+      })
+    };
+  }
+
+  try {
+    const baseReq = 'Provide a responsive client-only shopping cart demo page where pressing Add Widget to cart increases the cart quantity from 0 to 1';
+    const baseHtml = '<button id="add">Add Widget to cart</button><div id="cart"><p id="qty">Cart quantity: 0</p><p id="status" role="status"></p></div>';
+
+    // 1. Double addition (0 -> 2) rejected when requirement expects 0 -> 1
+    const doubleAdd = await runCartCase(
+      'double-add',
+      baseReq,
+      baseHtml,
+      'document.querySelector("#add").onclick=()=>{document.querySelector("#qty").textContent="Cart quantity: 2";};'
+    );
+    assert.equal(doubleAdd.evalRes.canMarkCompleted, false, '0 -> 2 must be rejected for explicit 0 -> 1 requirement');
+
+    // 2. Failed addition (0 -> 0) with retry/timer status message rejected
+    const failedAdd = await runCartCase(
+      'failed-retry',
+      baseReq,
+      baseHtml,
+      'document.querySelector("#add").onclick=()=>{document.querySelector("#qty").textContent="Cart quantity: 0";document.querySelector("#status").textContent="Request failed. Retry in 5 seconds.";};'
+    );
+    assert.equal(failedAdd.evalRes.canMarkCompleted, false, 'Retry timer digit in status must not count as cart quantity increase');
+
+    // 3. Unrelated price change ($19.99 -> $39.99) with quantity unchanged (0 -> 0) rejected
+    const priceOnly = await runCartCase(
+      'price-only',
+      baseReq,
+      '<button id="add">Add Widget to cart</button><div id="cart"><p id="qty">Cart quantity: 0</p><p id="price">Total: $19.99</p></div>',
+      'document.querySelector("#add").onclick=()=>{document.querySelector("#price").textContent="Total: $39.99";};'
+    );
+    assert.equal(priceOnly.evalRes.canMarkCompleted, false, 'Unrelated price/total change must not pass cart quantity check');
+
+    // 4. Delayed async update (250ms while button disabled/pending) succeeds with single activation
+    const delayedAdd = await runCartCase(
+      'delayed-add',
+      baseReq,
+      baseHtml,
+      'let clicks=0;const b=document.querySelector("#add");b.onclick=()=>{clicks+=1;b.disabled=true;document.querySelector("#status").textContent="Adding...";setTimeout(()=>{document.querySelector("#qty").textContent="Cart quantity: "+clicks;document.querySelector("#status").textContent="";b.disabled=false;},250);};'
+    );
+    assert.equal(delayedAdd.evalRes.canMarkCompleted, true, `Delayed single-click async add should pass: ${delayedAdd.evalRes.userMessage}`);
+
+    // 5. Nonzero starting count (2 -> 3) passes cleanly
+    const nonzeroAdd = await runCartCase(
+      'nonzero-start',
+      'Provide a responsive client-only shopping cart demo page where pressing Add Widget to cart increases the cart quantity from 2 to 3',
+      '<button id="add">Add Widget to cart</button><div id="cart"><p id="qty">Cart quantity: 2</p></div>',
+      'document.querySelector("#add").onclick=()=>{document.querySelector("#qty").textContent="Cart quantity: 3";};'
+    );
+    assert.equal(nonzeroAdd.evalRes.canMarkCompleted, true, `Nonzero starting count 2 -> 3 should pass: ${nonzeroAdd.evalRes.userMessage}`);
+
+    // 6. Item-based cart (structured rows inside #cart, no qty badge) passes cleanly
+    const itemBased = await runCartCase(
+      'item-based',
+      baseReq,
+      '<button id="add">Add Widget to cart</button><div id="cart"><ul id="items"></ul></div>',
+      'document.querySelector("#add").onclick=()=>{const li=document.createElement("li");li.textContent="Widget";document.querySelector("#items").appendChild(li);};'
+    );
+    assert.equal(itemBased.evalRes.canMarkCompleted, true, `Item-based cart row add should pass: ${itemBased.evalRes.userMessage}`);
+
+    // 7. Ambiguous conflicting quantity elements return UNVERIFIED and block completion
+    const ambiguousCart = await runCartCase(
+      'ambiguous-qty',
+      baseReq,
+      '<button id="add">Add Widget to cart</button><div id="cart"><span class="cart-badge">0</span><p id="qty">Cart quantity: 1</p></div>',
+      'document.querySelector("#add").onclick=()=>{document.querySelector("#qty").textContent="Cart quantity: 1";};'
+    );
+    assert.equal(ambiguousCart.evalRes.canMarkCompleted, false, 'Conflicting cart quantity elements must be rejected as UNVERIFIED');
+    const ambDiag = ambiguousCart.out.evidence?.requirementChecks?.[0]?.diagnostics ?? '';
+    assert.match(ambDiag, /UNVERIFIED/i, `Expected UNVERIFIED diagnostic for ambiguous cart elements, got: ${ambDiag}`);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

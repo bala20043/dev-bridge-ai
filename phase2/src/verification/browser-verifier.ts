@@ -10,6 +10,7 @@ export interface BrowserInteractionFlow {
   keywords?: string[];
   requireRemove?: boolean;
   caseInsensitive?: boolean;
+  requirementText?: string;
 }
 
 export interface BrowserBehavioralCase {
@@ -753,8 +754,30 @@ export async function verifyInRealBrowser(
             }
           }
         } else if (flow.kind === 'cart') {
+          const reqTxt = String(flow.requirementText ?? (flow.keywords ?? []).join(' '));
+          const fromToMatch = /\bfrom\s+(\d+)\s+to\s+(\d+)\b/i.exec(reqTxt);
+          const toOnlyMatch = !fromToMatch
+            ? /\b(?:increase[sd]?|increment[sd]?|change[sd]?|update[sd]?|set[s]?)\b[^.;]{0,40}\bto\s+(\d+)\b/i.exec(reqTxt)
+            : null;
+          const byDeltaMatch = !fromToMatch && !toOnlyMatch
+            ? /\b(?:increase[sd]?|increment[sd]?|add)\b[^.;]{0,30}\bby\s+(\d+)\b/i.exec(reqTxt)
+            : null;
+          const expectedFrom = fromToMatch ? Number(fromToMatch[1]) : null;
+          const expectedTo = fromToMatch ? Number(fromToMatch[2]) : toOnlyMatch ? Number(toOnlyMatch[1]) : null;
+          const expectedDelta = fromToMatch
+            ? Number(fromToMatch[2]) - Number(fromToMatch[1])
+            : byDeltaMatch
+              ? Number(byDeltaMatch[1])
+              : null;
+          const itemPhraseMatch = /\badd\s+([A-Za-z0-9][A-Za-z0-9 _-]{0,32}?)\s+to\s+(?:the\s+)?(?:cart|bag|basket)\b/i.exec(reqTxt);
+          const rawTargetItem = itemPhraseMatch ? itemPhraseMatch[1].trim() : '';
+          const genericItemStop = new Set(['a', 'an', 'the', 'one', 'it', 'item', 'items', 'product', 'products', 'this', 'that']);
+          const targetItemLabel =
+            rawTargetItem && !genericItemStop.has(rawTargetItem.toLowerCase()) ? rawTargetItem : '';
+
           const cartBeforeRes = await client.send('Runtime.evaluate', {
             expression: `(() => {
+              const targetItemLabel = ${JSON.stringify(targetItemLabel)};
               const isVisible = (el) => {
                 if (!el || !el.isConnected) return false;
                 if (el.hidden) return false;
@@ -763,107 +786,351 @@ export async function verifyInRealBrowser(
                 return el.getClientRects().length > 0;
               };
               const normalize = (t) => String(t || '').replace(/\\s+/g, ' ').trim();
+              const IGNORED_SELECTOR = '[role="alert"], [role="status"], [aria-live], .error, .alert, .status, .notice, .warning, .toast, .message, [data-error], [data-status], [id*="status" i], [id*="error" i], [id*="alert" i], [id*="toast" i], [id*="timer" i], [id*="countdown" i], [class*="error" i], [class*="alert" i], [class*="status" i], [class*="timer" i], [class*="countdown" i], [class*="retry" i], [id*="price" i], [class*="price" i], [id*="total" i], [class*="total" i], [id*="subtotal" i], [class*="subtotal" i], [id*="shipping" i], [class*="shipping" i], [id*="tax" i], [class*="tax" i], [id*="discount" i], [class*="discount" i]';
+              const isIgnoredEl = (el) => {
+                if (!el || el.nodeType !== 1) return true;
+                const tag = el.tagName.toLowerCase();
+                if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template') return true;
+                if (el.matches(IGNORED_SELECTOR) || el.closest(IGNORED_SELECTOR)) return true;
+                return false;
+              };
+              const hasNonQtyText = (text) => {
+                if (!text) return false;
+                if (/[\\$£€₹]|\\b\\d+\\.\\d{2}\\b/.test(text)) return true;
+                if (/\\b(?:price|cost|total|subtotal|tax|shipping|discount|fee|savings|amount|usd|inr|eur)\\b/i.test(text)) return true;
+                if (/\\b\\d+\\s*(?:ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\\b/i.test(text)) return true;
+                if (/\\b(?:cannot|failed|error|unable|try\\s+again|retry|wait|invalid|out\\s+of\\s+stock|sold\\s+out)\\b/i.test(text)) return true;
+                return false;
+              };
+              const parseExplicitQtyFromText = (rawText) => {
+                const t = normalize(rawText);
+                if (!t || hasNonQtyText(t)) return null;
+                let m = /^(\\d{1,5})$/.exec(t);
+                if (m) return Number(m[1]);
+                m = /^(?:cart\\s*)?(?:quantity|qty|count|items?(?:\\s+in\\s+cart)?)\\s*[:=#-]?\\s*(\\d{1,5})$/i.exec(t);
+                if (m) return Number(m[1]);
+                m = /^(\\d{1,5})\\s+items?(?:\\s+in\\s+(?:cart|bag|basket))?$/i.exec(t);
+                if (m) return Number(m[1]);
+                return null;
+              };
+              const parsePerItemQty = (rawText, rowEl) => {
+                const numInput = rowEl.querySelector('input[type="number"]');
+                if (numInput && /^\\d+$/.test(String(numInput.value || ''))) {
+                  return Number(numInput.value);
+                }
+                const t = normalize(rawText);
+                const qtyLabel = /\\b(?:qty|quantity)\\s*[:=#-]?\\s*(\\d{1,5})\\b/i.exec(t);
+                if (qtyLabel) return Number(qtyLabel[1]);
+                const xMult = /(?:\\bx\\s*(\\d{1,5})\\b|\\b(\\d{1,5})\\s*[×x]\\s*(?=[A-Za-z]))/i.exec(t);
+                if (xMult) return Number(xMult[1] || xMult[2]);
+                return 1;
+              };
+
               const addButtons = Array.from(document.querySelectorAll('button, [role="button"], a[href]')).filter((el) => {
                 if (!isVisible(el) || el.disabled) return false;
                 const label = normalize((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || ''));
                 if (/view\\s+cart|go\\s+to\\s+cart|checkout|remove|delete|clear/i.test(label)) return false;
                 return /\\b(?:add(?:\\s+to\\s+(?:cart|bag|basket))?|buy\\s+now)\\b|\\+\\s*cart|^add$/i.test(label);
               });
-              if (addButtons.length === 0) return { ok: false, reason: 'Rendered UI lacks an accessible Add-to-cart button.' };
-              const targetBtn = addButtons[0];
+              if (addButtons.length === 0) {
+                return { ok: false, unverified: false, reason: 'Rendered UI lacks an accessible Add-to-cart button.' };
+              }
+              let targetBtn = addButtons[0];
+              if (targetItemLabel) {
+                const lowTarget = targetItemLabel.toLowerCase();
+                const matchingBtns = addButtons.filter((btn) => {
+                  const lbl = normalize((btn.textContent || '') + ' ' + (btn.getAttribute('aria-label') || '')).toLowerCase();
+                  const card = btn.closest('li, tr, article, [class*="product" i], [class*="card" i], [class*="item" i]');
+                  const cardTxt = card ? normalize(card.textContent || '').toLowerCase() : '';
+                  return lbl.includes(lowTarget) || cardTxt.includes(lowTarget);
+                });
+                if (matchingBtns.length === 1) {
+                  targetBtn = matchingBtns[0];
+                } else if (matchingBtns.length > 1) {
+                  return { ok: false, unverified: true, reason: 'UNVERIFIED: Multiple Add controls matched target item "' + targetItemLabel + '".' };
+                } else if (addButtons.length > 1) {
+                  return { ok: false, unverified: true, reason: 'UNVERIFIED: Could not uniquely identify Add control for "' + targetItemLabel + '".' };
+                }
+              } else if (addButtons.length > 1) {
+                targetBtn = addButtons[0];
+              }
               targetBtn.setAttribute('data-db-cart-add', '1');
 
-              const readCartMetrics = () => {
-                const bodyText = normalize(document.body?.innerText || '');
-                const cartNodes = Array.from(
+              const readCartSnapshot = () => {
+                const statusNodes = Array.from(document.querySelectorAll('[role="alert"], [role="status"], [aria-live]')).filter(isVisible);
+                const statusText = normalize(statusNodes.map((n) => n.innerText || n.textContent || '').join(' | '));
+                const btnDisabled = Boolean(targetBtn.disabled || targetBtn.getAttribute('aria-busy') === 'true' || targetBtn.getAttribute('aria-disabled') === 'true');
+                const pendingStatus = /\\b(?:adding|loading|pending|saving|updating|processing)\\b/i.test(statusText);
+
+                // Tier 1: Explicit single cart quantity/count/badge leaf elements (no parent+child double count).
+                const qtyCandidates = Array.from(
                   document.querySelectorAll(
-                    '[id*="cart" i], [class*="cart" i], [id*="qty" i], [class*="qty" i], [id*="quantity" i], [class*="quantity" i], [id*="bag" i], [class*="bag" i], [data-testid*="cart" i], [data-testid*="qty" i], [aria-label*="cart" i]'
+                    '[id="qty"], [id="cart-qty"], [id="cart-count"], [id="cartCount"], [id="quantity"], [data-testid*="cart-count" i], [data-testid*="cart-qty" i], [data-testid*="qty" i], [data-cart-count], [data-cart-qty], [aria-label*="cart quantity" i], [aria-label*="cart count" i], [aria-label*="items in cart" i], [id*="qty" i], [class*="qty" i], [id*="quantity" i], [class*="quantity" i], [id*="cart-count" i], [class*="cart-count" i], [id*="cart-badge" i], [class*="cart-badge" i], [class*="badge" i]'
                   )
-                ).filter((el) => el !== targetBtn && !el.contains(targetBtn));
-                const nums = [];
-                for (const el of cartNodes) {
-                  const t = normalize(el.innerText || el.textContent || '');
-                  const matches = t.match(/\\b\\d+\\b/g);
-                  if (matches) nums.push(...matches.map((n) => Number(n)));
+                ).filter((el) => isVisible(el) && el !== targetBtn && !el.contains(targetBtn) && !isIgnoredEl(el));
+                const leafQtyCandidates = qtyCandidates.filter((el) => !qtyCandidates.some((other) => other !== el && el.contains(other)));
+
+                const explicitValues = [];
+                for (const el of leafQtyCandidates) {
+                  const isBadge = /badge|count/i.test((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : ''));
+                  const inCartContext = isBadge || Boolean(el.closest('[id*="cart" i], [class*="cart" i], [id*="bag" i], [class*="bag" i], [id*="basket" i], [class*="basket" i], [data-testid*="cart" i], [aria-label*="cart" i]')) || /(?:cart|qty|quantity|count)/i.test((el.id || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.textContent || ''));
+                  if (!inCartContext) continue;
+                  const ariaVal = parseExplicitQtyFromText(el.getAttribute('aria-label') || '');
+                  const textVal = parseExplicitQtyFromText(el.innerText || el.textContent || '');
+                  const val = textVal !== null ? textVal : ariaVal;
+                  if (val !== null) explicitValues.push({ val, text: normalize(el.innerText || el.textContent || ''), isCartScoped: Boolean(el.closest('[id*="cart" i], [class*="cart" i]')) });
                 }
-                const phraseRe = /(?:cart\\s*(?:quantity|qty|count|items?)?|quantity|qty|items?\\s+in\\s+cart)\\s*[:(\\s]+(\\d+)/gi;
-                let m;
-                while ((m = phraseRe.exec(bodyText)) !== null) {
-                  nums.push(Number(m[1]));
+
+                // Tier 2: Structured cart line items strictly inside the outermost cart container.
+                const allCartContainers = Array.from(
+                  document.querySelectorAll('[id*="cart" i], [class*="cart" i], [data-testid*="cart" i], [aria-label*="cart" i], [id*="bag" i], [id*="basket" i]')
+                ).filter((el) => isVisible(el) && el !== targetBtn && !el.contains(targetBtn) && !isIgnoredEl(el));
+                const outerCartContainers = allCartContainers.filter((el) => !allCartContainers.some((other) => other !== el && other.contains(el)));
+
+                const structuredItems = [];
+                for (const container of outerCartContainers) {
+                  const rows = Array.from(container.querySelectorAll('li, tbody tr, [data-cart-item], [data-testid*="cart-item" i], [class*="cart-item" i]'))
+                    .filter((el) => isVisible(el) && !isIgnoredEl(el));
+                  const leafRows = rows.filter((el) => !rows.some((other) => other !== el && el.contains(other)));
+                  for (const row of leafRows) {
+                    const rt = normalize(row.innerText || row.textContent || '');
+                    if (!rt || /^(?:subtotal|total|tax|shipping|discount|empty|no items)\\b/i.test(rt)) continue;
+                    structuredItems.push({ text: rt, qty: parsePerItemQty(rt, row) });
+                  }
                 }
-                const listItemsCount = cartNodes.reduce((acc, el) => acc + el.querySelectorAll('li, tr, [data-cart-item]').length, 0);
-                const cartText = cartNodes.map((el) => normalize(el.innerText || el.textContent || '')).join(' | ');
-                return { nums, maxNum: nums.length ? Math.max(...nums) : null, sumNum: nums.reduce((a, b) => a + b, 0), listItemsCount, cartText };
+
+                // Target-item quantity from structured cart rows when a specific item is named.
+                if (targetItemLabel && structuredItems.length > 0) {
+                  const lowTarget = targetItemLabel.toLowerCase();
+                  const matchingItems = structuredItems.filter((it) => it.text.toLowerCase().includes(lowTarget));
+                  const targetQty = matchingItems.reduce((sum, it) => sum + it.qty, 0);
+                  return {
+                    metricKind: 'item_qty',
+                    value: targetQty,
+                    uniqueItemCount: structuredItems.length,
+                    totalItemQty: structuredItems.reduce((sum, it) => sum + it.qty, 0),
+                    source: 'cart_item_row',
+                    ambiguous: false,
+                    statusText,
+                    pending: btnDisabled || pendingStatus
+                  };
+                }
+
+                if (explicitValues.length > 0) {
+                  const distinct = Array.from(new Set(explicitValues.map((e) => e.val)));
+                  if (distinct.length === 1) {
+                    return {
+                      metricKind: 'count',
+                      value: distinct[0],
+                      uniqueItemCount: structuredItems.length,
+                      totalItemQty: structuredItems.reduce((sum, it) => sum + it.qty, 0),
+                      source: 'explicit_qty_element',
+                      ambiguous: false,
+                      statusText,
+                      pending: btnDisabled || pendingStatus
+                    };
+                  }
+                  return {
+                    metricKind: 'ambiguous',
+                    value: null,
+                    uniqueItemCount: structuredItems.length,
+                    totalItemQty: structuredItems.reduce((sum, it) => sum + it.qty, 0),
+                    source: 'explicit_qty_element',
+                    ambiguous: true,
+                    reason: 'Multiple conflicting cart quantity elements found: ' + distinct.join(', '),
+                    statusText,
+                    pending: btnDisabled || pendingStatus
+                  };
+                }
+
+                if (structuredItems.length > 0) {
+                  const totalQty = structuredItems.reduce((sum, it) => sum + it.qty, 0);
+                  return {
+                    metricKind: 'item_qty',
+                    value: totalQty,
+                    uniqueItemCount: structuredItems.length,
+                    totalItemQty: totalQty,
+                    source: 'cart_items',
+                    ambiguous: false,
+                    statusText,
+                    pending: btnDisabled || pendingStatus
+                  };
+                }
+
+                // Tier 3: Leaf visible phrase explicitly naming cart quantity/count (excluding status/error/price/timer).
+                const phraseValues = [];
+                const textLeaves = Array.from(document.querySelectorAll('p, span, div, strong, b, output, small, h2, h3, h4'))
+                  .filter((el) => isVisible(el) && el !== targetBtn && !el.contains(targetBtn) && !isIgnoredEl(el) && el.children.length === 0);
+                for (const el of textLeaves) {
+                  const txt = normalize(el.innerText || el.textContent || '');
+                  if (!txt || hasNonQtyText(txt)) continue;
+                  const pm = /^(?:cart\\s*(?:quantity|qty|count|items?)|items?\\s+in\\s+(?:cart|bag|basket))\\s*[:=#-]?\\s*(\\d{1,5})$/i.exec(txt);
+                  if (pm) phraseValues.push(Number(pm[1]));
+                }
+                const distinctPhrases = Array.from(new Set(phraseValues));
+                if (distinctPhrases.length === 1) {
+                  return {
+                    metricKind: 'count',
+                    value: distinctPhrases[0],
+                    uniqueItemCount: 0,
+                    totalItemQty: 0,
+                    source: 'explicit_qty_phrase',
+                    ambiguous: false,
+                    statusText,
+                    pending: btnDisabled || pendingStatus
+                  };
+                }
+                if (distinctPhrases.length > 1) {
+                  return {
+                    metricKind: 'ambiguous',
+                    value: null,
+                    uniqueItemCount: 0,
+                    totalItemQty: 0,
+                    source: 'explicit_qty_phrase',
+                    ambiguous: true,
+                    reason: 'Multiple conflicting cart quantity phrases found: ' + distinctPhrases.join(', '),
+                    statusText,
+                    pending: btnDisabled || pendingStatus
+                  };
+                }
+
+                return {
+                  metricKind: 'none',
+                  value: null,
+                  uniqueItemCount: 0,
+                  totalItemQty: 0,
+                  source: 'none',
+                  ambiguous: false,
+                  reason: 'No unambiguous cart quantity badge, label, or cart item row found.',
+                  statusText,
+                  pending: btnDisabled || pendingStatus
+                };
               };
 
-              const card = targetBtn.closest('li, tr, article, [class*="product" i], [class*="card" i], [class*="item" i], div');
-              const itemText = card ? normalize(card.innerText || card.textContent || '') : '';
-              const before = readCartMetrics();
-              window.__dbReadCartMetrics = readCartMetrics;
+              const before = readCartSnapshot();
+              window.__dbReadCartSnapshot = readCartSnapshot;
               targetBtn.focus();
-              return { ok: true, itemText, before };
+              return { ok: true, before };
             })()`,
             returnByValue: true
           });
 
+          type CartSnapshot = {
+            metricKind: 'count' | 'item_qty' | 'ambiguous' | 'none';
+            value: number | null;
+            uniqueItemCount: number;
+            totalItemQty: number;
+            source: string;
+            ambiguous: boolean;
+            reason?: string;
+            statusText: string;
+            pending: boolean;
+          };
+
           const beforeState = cartBeforeRes?.result?.value as {
             ok: boolean;
+            unverified?: boolean;
             reason?: string;
-            itemText?: string;
-            before?: { maxNum: number | null; sumNum: number; listItemsCount: number; cartText: string };
+            before?: CartSnapshot;
           };
           if (!beforeState?.ok || !beforeState.before) {
             const detail = beforeState?.reason || 'Rendered UI lacks an interactive Add-to-cart control.';
             builtInGaps.push(detail);
             behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
           } else {
+            const before = beforeState.before;
+            // Activate the intended Add control ONCE (never send a second click while async updates may be pending).
             await dispatchKey('Enter');
-            await new Promise((r) => setTimeout(r, 80));
-            let afterRes = await client.send('Runtime.evaluate', {
-              expression: `window.__dbReadCartMetrics ? window.__dbReadCartMetrics() : null`,
-              returnByValue: true
-            });
-            let after = afterRes?.result?.value as {
-              maxNum: number | null;
-              sumNum: number;
-              listItemsCount: number;
-              cartText: string;
-            } | null;
 
-            const changedWithEnter = Boolean(
-              after &&
-                (after.sumNum > beforeState.before.sumNum ||
-                  after.listItemsCount > beforeState.before.listItemsCount)
-            );
-            if (!changedWithEnter) {
-              await dispatchKey('Space');
-              await new Promise((r) => setTimeout(r, 80));
-              afterRes = await client.send('Runtime.evaluate', {
-                expression: `window.__dbReadCartMetrics ? window.__dbReadCartMetrics() : null`,
+            const readSnapshot = async (): Promise<CartSnapshot | null> => {
+              const res = await client!.send('Runtime.evaluate', {
+                expression: `window.__dbReadCartSnapshot ? window.__dbReadCartSnapshot() : null`,
                 returnByValue: true
               });
-              after = afterRes?.result?.value as typeof after;
+              return (res?.result?.value ?? null) as CartSnapshot | null;
+            };
+
+            const maxWaitMs = Math.min(2500, Math.max(800, Math.floor((options.timeoutMs ?? 6000) / 4)));
+            const pollIntervalMs = 60;
+            const deadline = Date.now() + maxWaitMs;
+            let after: CartSnapshot | null = null;
+            let settledChanged = false;
+            const errorStatusRe = /\b(?:cannot|failed|error|unable|try\s+again|retry|invalid|out\s+of\s+stock|sold\s+out)\b/i;
+
+            while (Date.now() <= deadline) {
+              await new Promise((r) => setTimeout(r, pollIntervalMs));
+              after = await readSnapshot();
+              if (!after) break;
+              const valueChanged =
+                after.value !== null &&
+                (before.value === null ? after.value > 0 : after.value !== before.value);
+              const rowsChanged = after.uniqueItemCount !== before.uniqueItemCount;
+              const hasNewError =
+                Boolean(after.statusText && after.statusText !== before.statusText && errorStatusRe.test(after.statusText));
+
+              if ((valueChanged || rowsChanged) && !after.pending) {
+                // Allow one brief settle tick for any secondary synchronous/microtask update (e.g., double add).
+                await new Promise((r) => setTimeout(r, 80));
+                const settled = await readSnapshot();
+                if (settled) after = settled;
+                settledChanged = true;
+                break;
+              }
+              if (hasNewError && !after.pending) {
+                break;
+              }
+              if (!after.pending && Date.now() >= deadline - pollIntervalMs) {
+                break;
+              }
             }
 
-            const qtyIncreased = Boolean(after && after.sumNum > beforeState.before.sumNum);
-            const itemAddedToCart = Boolean(
-              after &&
-                (after.listItemsCount > beforeState.before.listItemsCount ||
-                  (after.cartText !== beforeState.before.cartText &&
-                    after.cartText.length > beforeState.before.cartText.length &&
-                    /\d+/.test(after.cartText)))
-            );
-            if (!qtyIncreased && !itemAddedToCart) {
-              const detail = `Activating Add control did not update cart item or quantity (before=${beforeState.before.sumNum}, after=${after?.sumNum ?? beforeState.before.sumNum}).`;
+            if (!after || before.ambiguous || after.ambiguous) {
+              const detail = `UNVERIFIED: ${after?.reason || before.reason || 'Could not read unambiguous cart state after activating Add control.'}`;
+              builtInGaps.push(detail);
+              behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
+            } else if (after.metricKind === 'none' && !(before.metricKind === 'none' && after.uniqueItemCount > 0)) {
+              const detail = `UNVERIFIED: ${after.reason || 'Could not determine an unambiguous cart quantity or item count.'}`;
               builtInGaps.push(detail);
               behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
             } else {
-              behavioralCases.push({
-                requirementId: flow.requirementId,
-                id: 'browser_cart_add',
-                passed: true,
-                detail: `Verified Add control updated cart state (qtySum ${beforeState.before.sumNum} -> ${after?.sumNum ?? beforeState.before.sumNum}, cartItems ${beforeState.before.listItemsCount} -> ${after?.listItemsCount ?? beforeState.before.listItemsCount}).`
-              });
+              const beforeVal = before.value ?? (before.metricKind === 'none' && after.metricKind === 'item_qty' ? 0 : null);
+              const afterVal = after.value;
+              const statusNote = after.statusText ? ` (status: "${after.statusText}")` : '';
+
+              if (beforeVal === null || afterVal === null) {
+                // Wait: transition from empty non-structured cart to single structured row with no prior qty element is handled above;
+                // otherwise outcome cannot be determined reliably.
+                const detail = `UNVERIFIED: Cart state lacked a comparable before/after quantity (before=${before.metricKind}:${String(before.value)}, after=${after.metricKind}:${String(after.value)})${statusNote}.`;
+                builtInGaps.push(detail);
+                behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
+              } else if (after.pending && !settledChanged) {
+                const detail = `UNVERIFIED: Cart update remained pending after ${maxWaitMs}ms (before=${beforeVal}, after=${afterVal})${statusNote}.`;
+                builtInGaps.push(detail);
+                behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
+              } else if (expectedFrom !== null && beforeVal !== expectedFrom) {
+                const detail = `Cart starting quantity mismatch: expected ${expectedFrom}, observed ${beforeVal} -> ${afterVal}${statusNote}.`;
+                builtInGaps.push(detail);
+                behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
+              } else if (expectedTo !== null && afterVal !== expectedTo) {
+                const detail = `Cart quantity mismatch after single Add activation: expected ${expectedFrom ?? beforeVal} -> ${expectedTo}, observed ${beforeVal} -> ${afterVal}${statusNote}.`;
+                builtInGaps.push(detail);
+                behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
+              } else if (expectedDelta !== null && afterVal !== beforeVal + expectedDelta) {
+                const detail = `Cart quantity delta mismatch after single Add activation: expected +${expectedDelta} (${beforeVal} -> ${beforeVal + expectedDelta}), observed ${beforeVal} -> ${afterVal}${statusNote}.`;
+                builtInGaps.push(detail);
+                behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
+              } else if (afterVal <= beforeVal) {
+                const detail = `Activating Add control did not increase cart quantity (${beforeVal} -> ${afterVal})${statusNote}.`;
+                builtInGaps.push(detail);
+                behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
+              } else {
+                behavioralCases.push({
+                  requirementId: flow.requirementId,
+                  id: 'browser_cart_add',
+                  passed: true,
+                  detail: `Verified Add control updated cart state (${after.source}: ${beforeVal} -> ${afterVal}${targetItemLabel ? ` for "${targetItemLabel}"` : ''}, cartItems ${before.uniqueItemCount} -> ${after.uniqueItemCount}).`
+                });
+              }
             }
           }
         } else {
