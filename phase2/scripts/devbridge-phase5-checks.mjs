@@ -1996,3 +1996,256 @@ test('E2E Positive Control: 1-task calculator runs real worker & tests without f
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// Behavior Verification & Missing Brief Guard Regression Tests
+// ============================================================================
+test('Behavioral verification rejects unused imports, unrelated UI buttons, and keyword collisions while passing true working apps', async () => {
+  const { createTask } = await import('../dist/src/communication/task-service.js');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-behavior-reg-'));
+  const env = (storeDir) => ({ ...process.env, DEVBRIDGE_STORE_DIR: storeDir });
+
+  async function runCase(label, features, files, verMethod, useUi = false) {
+    const subRoot = path.join(tmpRoot, label);
+    const ws = path.join(subRoot, 'app');
+    const store = path.join(subRoot, 'store');
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(store, { recursive: true });
+    const brief = parseProjectBrief({
+      name: `Behavior-${label}`,
+      description: 'Behavior regression check',
+      rawFeatures: features.map((f) => `- ${f}`).join('\n'),
+      targetDurationMinutes: 300
+    });
+    const task = {
+      id: `t-${label}`,
+      task_key: `T_${label.toUpperCase()}`,
+      title: 'Implement requested features',
+      instructions: features.join('. '),
+      acceptance_criteria: features,
+      requirement_ids: brief.mandatoryIds,
+      verification_method: verMethod,
+      target_files: Object.keys(files),
+      brief_revision: brief.revision,
+      attempt_number: 1,
+      requires_review: true
+    };
+    const adapters = createRealEngineAdapters({
+      storeDir: store,
+      workspaceGuard: { allowedRoots: [subRoot] },
+      antigravityExecutable: path.join(subRoot, 'missing.exe'),
+      executeWorkspaceStep: async () => {
+        for (const [f, body] of Object.entries(files)) {
+          fs.writeFileSync(path.join(ws, f), body, 'utf8');
+        }
+        return {
+          summary: 'Step done',
+          modifiedFiles: task.target_files,
+          commandsExecuted: [useUi ? 'node --check main.js' : 'node --test'],
+          testResults: 'ok',
+          passedTests: 1,
+          failedTests: 0
+        };
+      }
+    });
+    const out = await adapters.runWorker({
+      userId: 'qa-u',
+      projectId: `p-${label}`,
+      workspacePath: ws,
+      workspaceApproved: true,
+      briefSpec: brief,
+      attemptNumber: 1,
+      task
+    });
+    const rep = {
+      id: `rep-${label}`,
+      project_id: `p-${label}`,
+      task_id: task.id,
+      attempt_number: 1,
+      passed_tests: out.passedTests,
+      failed_tests: out.failedTests,
+      source_fingerprint: out.sourceFingerprint,
+      evidence: out.evidence,
+      completion_status: 'READY_FOR_REVIEW'
+    };
+    return evaluateProjectVerification({
+      brief,
+      tasks: [{ ...task, status: 'COMPLETED' }],
+      reports: [rep],
+      reviews: [{ id: `rv-${label}`, task_id: task.id, report_id: rep.id, review_decision: 'ACCEPTED' }],
+      workspaceDir: ws,
+      deliveryReportId: `deliv-${label}`
+    });
+  }
+
+  try {
+    const imports = "import test from 'node:test';\nimport assert from 'node:assert/strict';\n";
+
+    // 1. Unused import + stub sub=(a,b)=>0 CANNOT certify subtraction
+    const stubSub = await runCase('unused-sub', ['Add two numbers', 'Subtract two numbers'], {
+      'calc.mjs': 'export const add=(a,b)=>a+b;export const sub=(a,b)=>0;',
+      'calc.test.mjs': `${imports}import {add,sub} from './calc.mjs';\ntest('addition',()=>assert.equal(add(2,3),5));`
+    }, 'automated_test_suite');
+    assert.equal(stubSub.canMarkCompleted, false, 'Unused sub import and zero-stub must fail subtraction');
+
+    // 2. Real working add + sub PASSES cleanly
+    const workingArith = await runCase('working-arith', ['Add two numbers', 'Subtract two numbers'], {
+      'calc.mjs': 'export const add=(a,b)=>a+b;export const sub=(a,b)=>a-b;',
+      'calc.test.mjs': `${imports}import {add,sub} from './calc.mjs';\ntest('addition',()=>assert.equal(add(2,3),5));\ntest('subtraction',()=>assert.equal(sub(8,2),6));`
+    }, 'automated_test_suite');
+    assert.equal(workingArith.canMarkCompleted, true, 'Working addition + subtraction passes');
+
+    // 3. Unrelated <button>Help</button> page FAILS keyboard wishlist check
+    const helpUi = await runCase(
+      'help-ui',
+      ['Provide a responsive wishlist page where keyboard users can save favorites and remove them'],
+      {
+        'index.html': '<!doctype html><html><title>Welcome</title><body><button>Help</button><script src="main.js"></script></body></html>',
+        'main.js': 'document.title="Welcome";'
+      },
+      'browser_dom_and_a11y',
+      true
+    );
+    assert.equal(helpUi.canMarkCompleted, false, 'Unrelated Help button cannot pass keyboard wishlist');
+
+    // 4. Genuine responsive keyboard wishlist page (save favorite + displayed favorite + remove via Enter/Space) PASSES in real browser
+    const workingWishlist = await runCase(
+      'working-wishlist',
+      ['Provide a responsive wishlist page where keyboard users can save favorites and remove them'],
+      {
+        'index.html': [
+          '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">',
+          '<style>@media(prefers-reduced-motion:reduce){*{transition:none!important}}</style>',
+          '<title>Wishlist</title></head><body>',
+          '<button id="saveBtn" aria-pressed="false">Save Favorite</button>',
+          '<ul id="wishlist" data-wishlist aria-label="Wishlist items"></ul>',
+          '<script>',
+          'const list=document.getElementById("wishlist");',
+          'document.getElementById("saveBtn").addEventListener("click",()=>{',
+          '  document.getElementById("saveBtn").setAttribute("aria-pressed","true");',
+          '  list.innerHTML="<li>Favorite Item <button id=\\"remBtn\\">Remove Favorite</button></li>";',
+          '  document.getElementById("remBtn").addEventListener("click",()=>{ list.innerHTML=""; });',
+          '});',
+          '</script></body></html>'
+        ].join('')
+      },
+      'browser_dom_and_a11y',
+      true
+    );
+    assert.equal(workingWishlist.canMarkCompleted, true, `Working keyboard wishlist should pass real-browser check: ${workingWishlist.userMessage}`);
+
+    // 5. Catalog search ("product" keyword) does NOT demand multiplication and verifies genuine search
+    const workingSearch = await runCase('catalog-search', ['Search the product catalog by name'], {
+      'calc.mjs': 'export const search=(catalog,term)=>catalog.filter(item=>item.name.includes(term));',
+      'calc.test.mjs': `${imports}import {search} from './calc.mjs';\ntest('product search by name',()=>assert.deepEqual(search([{name:'Watch'},{name:'Phone'}],'Wat'),[{name:'Watch'}]));`
+    }, 'automated_test_suite');
+    assert.equal(workingSearch.canMarkCompleted, true, `Product search must pass without multiplication: ${workingSearch.userMessage}`);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Canonical brief guard blocks briefless requirement tasks pre-billing and resolves persisted registration briefs cleanly', async () => {
+  const { ensureLocalProjectRegistration } = await import('../dist/src/bridge/real-engine-adapters.js');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-brief-guard-'));
+  try {
+    const brief = parseProjectBrief({
+      name: 'Persisted Calc',
+      description: 'Calculator',
+      rawFeatures: '- Add two integers',
+      targetDurationMinutes: 300
+    });
+
+    // Path A: Missing caller briefSpec AND no persisted brief_spec -> fail closed BEFORE claim/execution/billing
+    const wsA = path.join(tmpRoot, 'ws-a');
+    const storeA = path.join(tmpRoot, 'store-a');
+    fs.mkdirSync(wsA, { recursive: true });
+    fs.mkdirSync(storeA, { recursive: true });
+    let workerRuns = 0;
+    const guardAdapter = createRealEngineAdapters({
+      storeDir: storeA,
+      workspaceGuard: { allowedRoots: [tmpRoot] },
+      executeWorkspaceStep: async () => {
+        workerRuns += 1;
+        return { summary: 'x', modifiedFiles: [], commandsExecuted: [], testResults: '0', passedTests: 0, failedTests: 0 };
+      }
+    });
+    await assert.rejects(
+      () => guardAdapter.runWorker({
+        userId: 'u1',
+        projectId: 'proj-no-brief',
+        workspacePath: wsA,
+        workspaceApproved: true,
+        attemptNumber: 1,
+        task: {
+          id: 't-nb-1',
+          task_key: 'TNB1',
+          title: 'Add integers',
+          instructions: 'Add integers',
+          requirement_ids: brief.mandatoryIds,
+          target_files: ['calc.mjs']
+        }
+      }),
+      { code: 'MISSING_CANONICAL_BRIEF' }
+    );
+    assert.equal(workerRuns, 0, 'Must abort with MISSING_CANONICAL_BRIEF before running worker or debiting');
+
+    // Path B: Persisted canonical brief via ensureLocalProjectRegistration allows runWorker without caller briefSpec
+    const wsB = path.join(tmpRoot, 'ws-b');
+    const storeB = path.join(tmpRoot, 'store-b');
+    fs.mkdirSync(wsB, { recursive: true });
+    fs.mkdirSync(storeB, { recursive: true });
+    await ensureLocalProjectRegistration({
+      storeDir: storeB,
+      userId: 'u1',
+      projectId: 'proj-saved-brief',
+      canonicalWorkspace: wsB,
+      projectName: brief.name,
+      projectDescription: brief.description,
+      requirements: brief.requirements.map((r) => r.sourceText),
+      briefSpec: brief,
+      briefRevision: brief.revision,
+      briefHash: brief.hash,
+      env: { ...process.env, DEVBRIDGE_STORE_DIR: storeB }
+    });
+    const persistedAdapter = createRealEngineAdapters({
+      storeDir: storeB,
+      workspaceGuard: { allowedRoots: [tmpRoot] },
+      executeWorkspaceStep: async () => {
+        fs.writeFileSync(path.join(wsB, 'calc.mjs'), 'export const add=(a,b)=>a+b;\n', 'utf8');
+        fs.writeFileSync(
+          path.join(wsB, 'calc.test.mjs'),
+          "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './calc.mjs';\ntest('add integers', () => assert.equal(add(3, 4), 7));\n",
+          'utf8'
+        );
+        return {
+          summary: 'Implemented add',
+          modifiedFiles: ['calc.mjs', 'calc.test.mjs'],
+          commandsExecuted: ['node --test calc.test.mjs'],
+          testResults: '1 passed',
+          passedTests: 1,
+          failedTests: 0
+        };
+      }
+    });
+    const workOut = await persistedAdapter.runWorker({
+      userId: 'u1',
+      projectId: 'proj-saved-brief',
+      workspacePath: wsB,
+      workspaceApproved: true,
+      attemptNumber: 1,
+      task: {
+        id: 't-pb-1',
+        task_key: 'TPB1',
+        title: 'Add integers',
+        instructions: 'Add integers',
+        requirement_ids: brief.mandatoryIds,
+        target_files: ['calc.mjs', 'calc.test.mjs']
+      }
+    });
+    assert.equal(workOut.evidence?.requirementChecks?.[0]?.briefHash, brief.hash);
+    assert.equal(workOut.evidence?.requirementChecks?.[0]?.passed, true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

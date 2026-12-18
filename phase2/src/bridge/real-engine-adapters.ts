@@ -24,6 +24,8 @@ import {
   verifyInRealBrowser,
   verifyManifestCompleteness,
   verifyRealBackendService,
+  type BrowserBehavioralCase,
+  type BrowserInteractionFlow,
   type BrowserVerificationResult,
   type ProjectBriefSpec,
   type RequirementEvidenceRecord,
@@ -278,7 +280,8 @@ async function ensureLocalTaskReadyForWorker(
   canonicalWorkspace: string,
   task: Record<string, unknown>,
   localTaskId: string,
-  env: Record<string, string | undefined>
+  env: Record<string, string | undefined>,
+  briefSpec?: ProjectBriefSpec
 ): Promise<void> {
   return withProjectLock(`${storeDir}:${projectId}`, async () => {
     await ensureLocalProjectRegistration({
@@ -286,9 +289,24 @@ async function ensureLocalTaskReadyForWorker(
       userId,
       projectId,
       canonicalWorkspace,
-      projectName: `Project ${projectId}`,
-      projectDescription: String(task.title ?? 'DevBridge Project'),
-      requirements: [String(task.instructions ?? 'Implement and test task')],
+      projectName: briefSpec?.name || `Project ${projectId}`,
+      projectDescription: briefSpec?.description || String(task.title ?? 'DevBridge Project'),
+      requirements:
+        briefSpec && briefSpec.requirements.length > 0
+          ? briefSpec.requirements.map((r) => r.sourceText)
+          : [String(task.instructions ?? 'Implement and test task')],
+      ...(briefSpec
+        ? {
+            rawFeatures: briefSpec.rawFeatures,
+            instructions: briefSpec.instructions,
+            languages: briefSpec.languages,
+            projectTypes: briefSpec.projectTypes,
+            targetDurationMinutes: briefSpec.targetDurationMinutes,
+            briefRevision: briefSpec.revision,
+            briefHash: briefSpec.hash,
+            briefSpec: briefSpec as unknown as Record<string, unknown>
+          }
+        : {}),
       env
     });
 
@@ -1512,35 +1530,210 @@ export function runDeterministicWorkspaceVerification(
   };
 }
 
-const CAPABILITY_MATCHERS: Array<{
+interface DomainCapabilityMatcher {
   name: string;
   reqRe: RegExp;
   testRe: RegExp;
   implRe: RegExp;
-}> = [
+  verifyBehavior?: (ctx: {
+    executedBlock: string;
+    testTitle: string;
+    sourceText: string;
+  }) => { ok: boolean; reason?: string };
+}
+
+function stripImportsAndComments(code: string): string {
+  return code
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/^\s*\/\/.*$/gm, ' ')
+    .replace(/^\s*import\s+[\s\S]*?\bfrom\s+['"][^'"]+['"]\s*;?/gm, ' ')
+    .replace(/^\s*import\s+['"][^'"]+['"]\s*;?/gm, ' ')
+    .replace(/\bimport\s*\(\s*['"][^'"]+['"]\s*\)/g, ' ');
+}
+
+function extractExecutedTestBlock(rawTestFile: string, testTitle: string): string {
+  const cleanTitle = testTitle.trim();
+  if (!rawTestFile) return '';
+  if (cleanTitle) {
+    const escaped = cleanTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const startRe = new RegExp(`\\b(?:test|it)(?:\\.(?:only|todo))?\\s*\\(\\s*(['"\`])${escaped}\\1`, 'm');
+    const m = startRe.exec(rawTestFile);
+    if (m) {
+      let idx = m.index;
+      let parenDepth = 0;
+      let inStr: string | null = null;
+      let escapedChar = false;
+      for (; idx < rawTestFile.length; idx++) {
+        const ch = rawTestFile[idx];
+        if (inStr) {
+          if (escapedChar) {
+            escapedChar = false;
+          } else if (ch === '\\') {
+            escapedChar = true;
+          } else if (ch === inStr) {
+            inStr = null;
+          }
+          continue;
+        }
+        if (ch === "'" || ch === '"' || ch === '`') {
+          inStr = ch;
+          continue;
+        }
+        if (ch === '(') parenDepth += 1;
+        else if (ch === ')') {
+          parenDepth -= 1;
+          if (parenDepth === 0) {
+            return stripImportsAndComments(rawTestFile.slice(m.index, idx + 1));
+          }
+        }
+      }
+      return stripImportsAndComments(rawTestFile.slice(m.index));
+    }
+  }
+  return stripImportsAndComments(rawTestFile);
+}
+
+const BUILTIN_ASSERTION_CALLEES = new Set([
+  'test', 'it', 'describe', 'before', 'after', 'beforeEach', 'afterEach',
+  'assert', 'equal', 'strictEqual', 'deepEqual', 'deepStrictEqual', 'notEqual',
+  'ok', 'fail', 'match', 'rejects', 'throws', 'expect', 'toBe', 'toEqual',
+  'Console', 'log', 'error', 'Number', 'String', 'Boolean', 'Array', 'Object'
+]);
+
+function extractInvokedCallees(code: string): string[] {
+  const callees = new Set<string>();
+  const re = /(?:^|[^.\w$])([a-zA-Z_$][\w$]*)\s*\(/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(code)) !== null) {
+    const fn = m[1];
+    if (!BUILTIN_ASSERTION_CALLEES.has(fn)) {
+      callees.add(fn);
+    }
+  }
+  return Array.from(callees);
+}
+
+function extractFunctionDefinitionBody(sourceText: string, fnName: string): string | null {
+  const cleanSrc = stripImportsAndComments(sourceText);
+  const esc = fnName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const blockFnRe = new RegExp(`(?:function\\s+${esc}|const\\s+${esc}\\s*=|let\\s+${esc}\\s*=)[^;{=]*?(?:=>|\\))\\s*\\{`, 'm');
+  const blockMatch = blockFnRe.exec(cleanSrc);
+  if (blockMatch) {
+    let i = blockMatch.index + blockMatch[0].length - 1;
+    let depth = 0;
+    for (; i < cleanSrc.length; i++) {
+      if (cleanSrc[i] === '{') depth += 1;
+      else if (cleanSrc[i] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          return cleanSrc.slice(blockMatch.index, i + 1);
+        }
+      }
+    }
+  }
+  const exprFnRe = new RegExp(`(?:const|let|var)\\s+${esc}\\s*=\\s*(?:\\([^)]*\\)|[a-zA-Z_$][\\w$]*)\\s*=>\\s*([^;\\n}]+)`, 'm');
+  const exprMatch = exprFnRe.exec(cleanSrc);
+  if (exprMatch) {
+    return exprMatch[0];
+  }
+  return null;
+}
+
+function hasExecutableAssertion(executedBlock: string): boolean {
+  return /\b(?:assert(?:\.[a-zA-Z_$][\w$]*)?|expect|should|strictEqual|deepEqual|deepStrictEqual|notEqual|toEqual|toBe|toContain|toMatch)\b/i.test(
+    executedBlock
+  );
+}
+
+const CAPABILITY_MATCHERS: DomainCapabilityMatcher[] = [
   {
     name: 'addition',
-    reqRe: /\b(?:add(?:ition|s|ing)?|sum|plus)\b/i,
+    // Require arithmetic context and exclude e-commerce cart/wishlist/product item additions
+    reqRe: /^(?!.*\b(?:cart|wishlist|favorite|comparison|compare)\b).*\b(?:add(?:ition|s|ing)?\s+(?:two|numbers?|integers?|values?)|(?:addition|arithmetic\s+sum|sum\s+of)\b|\badd\b(?![^.\n]*(?:cart|wishlist|favorite|product|item|address|additional)))/i,
     testRe: /\b(?:add(?:ition|s|ing)?|sum|plus)\b|\+/i,
-    implRe: /\b(?:add(?:ition|s)?|sum|plus)\b[^;{]*\+|=>[^;\n]*\+|return\s+[^;\n]*\+/i
+    implRe: /\b(?:add(?:ition|s)?|sum|plus)\b[^;{]*\+|=>[^;\n]*\+|return\s+[^;\n]*\+/i,
+    verifyBehavior: ({ executedBlock, sourceText }) => {
+      if (!hasExecutableAssertion(executedBlock)) {
+        return { ok: false, reason: 'Addition test block contains no executable assertion.' };
+      }
+      const callees = extractInvokedCallees(executedBlock);
+      const inlinePlus = /\+\s*[a-zA-Z0-9_(]/.test(executedBlock);
+      const calledAddBody = callees
+        .map((fn) => extractFunctionDefinitionBody(sourceText, fn))
+        .find((body) => body && /\+/.test(body) && !/=>\s*0\s*$/.test(body));
+      if (!calledAddBody && !inlinePlus) {
+        return { ok: false, reason: 'Passing addition test never invokes a non-stub addition implementation.' };
+      }
+      return { ok: true };
+    }
   },
   {
     name: 'subtraction',
-    reqRe: /\b(?:subtract(?:ion|s|ing)?|minus|difference)\b/i,
-    testRe: /\b(?:sub(?:tract(?:ion|s|ing)?)?|minus|difference)\b|(?:\s-\s|\ba\s*-\s*b)/i,
-    implRe: /\b(?:sub(?:tract(?:ion)?)?|minus|difference)\b|=>[^;\n]*-|return\s+[^;\n]*-/i
+    reqRe: /\b(?:subtract(?:ion|s|ing)?|minus|arithmetic\s+difference)\b/i,
+    testRe: /\b(?:sub(?:tract(?:ion|s|ing)?)?|minus|difference)\b|(?:\s-\s|[a-zA-Z0-9_)]\s*-\s*[a-zA-Z0-9_(])/i,
+    implRe: /\b(?:sub(?:tract(?:ion)?)?|minus|difference)\b|=>[^;\n]*-|return\s+[^;\n]*-/i,
+    verifyBehavior: ({ executedBlock, sourceText }) => {
+      if (!hasExecutableAssertion(executedBlock)) {
+        return { ok: false, reason: 'Subtraction test block contains no executable assertion.' };
+      }
+      const callees = extractInvokedCallees(executedBlock);
+      const calledBodies = callees
+        .map((fn) => ({ fn, body: extractFunctionDefinitionBody(sourceText, fn) }))
+        .filter((x): x is { fn: string; body: string } => Boolean(x.body));
+      const genuineSubImpl = calledBodies.some(
+        ({ body }) => /-\s*[a-zA-Z0-9_(]/.test(body) && !/=>\s*0\s*$/.test(body) && !/return\s+0\s*;/.test(body)
+      );
+      const inlineSubExpr = /(?:assert|expect)[^;\n]*[a-zA-Z0-9_)]\s*-\s*[a-zA-Z0-9_(]/i.test(executedBlock);
+      if (!genuineSubImpl && !inlineSubExpr) {
+        return { ok: false, reason: 'Passing test never executes a real subtraction implementation (unused import or constant zero stub detected).' };
+      }
+      const assertsZeroOnly =
+        /assert\.(?:equal|strictEqual)\s*\([^,]+,\s*0\s*\)/i.test(executedBlock) &&
+        !/assert\.(?:equal|strictEqual)\s*\([^,]+,\s*-?[1-9][0-9]*\s*\)/i.test(executedBlock);
+      if (assertsZeroOnly) {
+        return { ok: false, reason: 'Subtraction assertion only checked zero output; verify a non-zero difference.' };
+      }
+      return { ok: true };
+    }
   },
   {
     name: 'multiplication',
-    reqRe: /\b(?:multipl(?:y|ication|ies|ying)|product|times)\b/i,
-    testRe: /\b(?:mul(?:tipl(?:y|ication|ies|ying))?|product|times)\b|\*/i,
-    implRe: /\b(?:mul(?:tiply)?|product)\b|=>[^;\n]*\*|return\s+[^;\n]*\*/i
+    // Avoid matching e-commerce "product catalog" / "product search" / "shipping times" / "real-time"
+    reqRe: /\b(?:multipl(?:y|ication|ies|ying)|arithmetic\s+product|product\s+of\s+(?:two|numbers?|integers?|values?)|times\s+table)\b/i,
+    testRe: /\b(?:mul(?:tipl(?:y|ication|ies|ying))?|arithmetic\s+product)\b|\*/i,
+    implRe: /\b(?:mul(?:tiply)?)\b[^;{]*\*|=>[^;\n]*\*|return\s+[^;\n]*\*/i,
+    verifyBehavior: ({ executedBlock, sourceText }) => {
+      if (!hasExecutableAssertion(executedBlock)) {
+        return { ok: false, reason: 'Multiplication test block contains no executable assertion.' };
+      }
+      const callees = extractInvokedCallees(executedBlock);
+      const genuineMul = callees
+        .map((fn) => extractFunctionDefinitionBody(sourceText, fn))
+        .some((body) => Boolean(body && /\*/.test(body) && !/=>\s*0\s*$/.test(body)));
+      if (!genuineMul && !/(?:assert|expect)[^;\n]*\*/i.test(executedBlock)) {
+        return { ok: false, reason: 'Passing test never invokes a real multiplication implementation.' };
+      }
+      return { ok: true };
+    }
   },
   {
     name: 'division',
     reqRe: /\b(?:divi(?:de|sion|ding)|quotient)\b/i,
-    testRe: /\b(?:div(?:i(?:de|sion|ding))?|quotient)\b/i,
-    implRe: /\b(?:div(?:ide|ision)?|quotient)\b[^;{]*\/|=>[^;\n]*\//i
+    testRe: /\b(?:div(?:i(?:de|sion|ding))?|quotient)\b|(?:\s\/\s|[a-zA-Z0-9_)]\s*\/\s*[1-9a-zA-Z_(])/i,
+    implRe: /\b(?:div(?:ide|ision)?|quotient)\b[^;{]*\/|=>[^;\n]*\//i,
+    verifyBehavior: ({ executedBlock, sourceText }) => {
+      if (!hasExecutableAssertion(executedBlock)) {
+        return { ok: false, reason: 'Division test block contains no executable assertion.' };
+      }
+      const callees = extractInvokedCallees(executedBlock);
+      const genuineDiv = callees
+        .map((fn) => extractFunctionDefinitionBody(sourceText, fn))
+        .some((body) => Boolean(body && /\/(?![/*])/.test(body)));
+      if (!genuineDiv && !/(?:assert|expect)[^;\n]*\/(?![/*])/i.test(executedBlock)) {
+        return { ok: false, reason: 'Passing test never invokes a real division implementation.' };
+      }
+      return { ok: true };
+    }
   },
   {
     name: 'clear_reset',
@@ -1550,9 +1743,27 @@ const CAPABILITY_MATCHERS: Array<{
   },
   {
     name: 'search',
-    reqRe: /\b(?:search(?:ing)?)\b/i,
-    testRe: /\b(?:search|query)\b/i,
-    implRe: /\b(?:search|query|includes|toLowerCase)\b/i
+    reqRe: /\b(?:search(?:ing)?|query|lookup)\b/i,
+    testRe: /\b(?:search|query|find|lookup)\b/i,
+    implRe: /\b(?:search|query|filter|includes|indexOf|match|toLowerCase)\b/i,
+    verifyBehavior: ({ executedBlock, sourceText }) => {
+      if (!hasExecutableAssertion(executedBlock)) {
+        return { ok: false, reason: 'Search test block contains no executable assertion.' };
+      }
+      const callees = extractInvokedCallees(executedBlock);
+      const invokedImpl = callees
+        .map((fn) => extractFunctionDefinitionBody(sourceText, fn))
+        .some((body) => Boolean(body && /(?:\.filter\s*\(|includes\s*\(|indexOf\s*\(|match\s*\(|WHERE\s+)/i.test(body)));
+      if (!invokedImpl && !/(?:\.filter\s*\(|includes\s*\()/i.test(sourceText)) {
+        return { ok: false, reason: 'Search requirement lacks invoked filtering/query implementation.' };
+      }
+      // Require test assertion verifies filtering (either multiple candidate items or explicit match/exclude assertion)
+      const assertsCollection = /(?:deepEqual|deepStrictEqual|toEqual|length|includes|not\.|!)/i.test(executedBlock);
+      if (!assertsCollection) {
+        return { ok: false, reason: 'Search assertion must verify matching item(s) and exclusion of non-matches.' };
+      }
+      return { ok: true };
+    }
   },
   {
     name: 'filter',
@@ -1562,9 +1773,9 @@ const CAPABILITY_MATCHERS: Array<{
   },
   {
     name: 'wishlist',
-    reqRe: /\b(?:wishlist)\b/i,
-    testRe: /\b(?:wishlist)\b/i,
-    implRe: /\b(?:wishlist)\b/i
+    reqRe: /\b(?:wishlist|favorites?|saved\s+items?)\b/i,
+    testRe: /\b(?:wishlist|favorite|saved)\b/i,
+    implRe: /\b(?:wishlist|favorite|saved)\b/i
   },
   {
     name: 'comparison',
@@ -1574,7 +1785,7 @@ const CAPABILITY_MATCHERS: Array<{
   },
   {
     name: 'cart',
-    reqRe: /\b(?:shopping cart|\bcart\b)\b/i,
+    reqRe: /\b(?:shopping cart|add\s+to\s+cart|\bcart\b)\b/i,
     testRe: /\b(?:cart|cart_items|\/api\/cart)\b/i,
     implRe: /\b(?:cart|cart_items|\/api\/cart)\b/i
   },
@@ -1846,11 +2057,11 @@ async function runRuntimeTaskVerification(params: {
   // Real headless browser verification for applicable UI requirements (using isolated local HTTP server & temp profile)
   const uiReqTexts = reqIds
     .map((rid) => params.briefSpec?.requirements.find((r) => r.id === rid))
-    .filter((r): r is NonNullable<typeof r> => Boolean(r && r.category === 'ui'));
+    .filter((r): r is NonNullable<typeof r> => Boolean(r && (r.category === 'ui' || verMethod === 'browser_dom_and_a11y')));
   const taskNeedsRealBrowser =
     verMethod === 'browser_dom_and_a11y' ||
     uiReqTexts.some((r) =>
-      /\b(?:responsive|keyboard|reduced[- ]motion|prefers-reduced-motion|accessibility|a11y|wcag|aria|animation|browser)\b/i.test(
+      /\b(?:responsive|keyboard|reduced[- ]motion|prefers-reduced-motion|accessibility|a11y|wcag|aria|animation|browser|wishlist|favorites?)\b/i.test(
         r.sourceText
       )
     );
@@ -1871,6 +2082,22 @@ async function runRuntimeTaskVerification(params: {
       };
     } else {
       const combinedUiText = uiReqTexts.map((r) => r.sourceText).join(' ');
+      const interactionFlows: BrowserInteractionFlow[] = uiReqTexts.map((r) => {
+        const txt = r.sourceText;
+        const kind: BrowserInteractionFlow['kind'] = /\b(?:wishlist|favorites?|saved\s+items?)\b/i.test(txt)
+          ? 'wishlist'
+          : /\b(?:shopping\s+cart|add\s+to\s+cart|\bcart\b)\b/i.test(txt)
+            ? 'cart'
+            : /\b(?:search|query)\b/i.test(txt)
+              ? 'search'
+              : 'general';
+        return {
+          requirementId: r.id,
+          kind,
+          keywords: extractDistinguishingTokens(txt),
+          requireRemove: /\b(?:remove|unsave|delete|clear)\b/i.test(txt)
+        };
+      });
       const srv = await startEphemeralWorkspaceStaticServer(params.workspacePath, htmlEntry);
       try {
         browserVerifiedResult = await verifyInRealBrowser({
@@ -1881,6 +2108,7 @@ async function runRuntimeTaskVerification(params: {
             : undefined,
           reducedMotion: /\b(?:reduced[- ]motion|prefers-reduced-motion|animation|a11y|accessibility)\b/i.test(combinedUiText),
           checkKeyboardAccessibility: /\b(?:keyboard|tab|focus|aria|a11y|wcag|accessibility)\b/i.test(combinedUiText),
+          interactionFlows,
           timeoutMs: 15_000
         });
       } finally {
@@ -1888,21 +2116,34 @@ async function runRuntimeTaskVerification(params: {
       }
       executedCommands.push(`verifyInRealBrowser ${htmlEntry}`);
       checkedOutputs.push(`browser(${htmlEntry}): ${browserVerifiedResult.reason}`);
-      collectedCases.push({
-        file: htmlEntry,
-        suite: 'real-browser',
-        test: browserVerifiedResult.unsupportedEnvironment ? 'browser_unavailable' : 'dom_responsive_keyboard_a11y',
-        status: browserVerifiedResult.unsupportedEnvironment
-          ? 'UNAVAILABLE'
-          : browserVerifiedResult.passed
-            ? 'PASS'
-            : 'FAIL',
-        executionMode: browserVerifiedResult.unsupportedEnvironment ? 'unknown' : 'real-browser'
-      });
+      const behavioralCases: BrowserBehavioralCase[] = browserVerifiedResult.behavioralCases ?? [];
+      for (const bc of behavioralCases) {
+        collectedCases.push({
+          file: htmlEntry,
+          suite: 'real-browser',
+          test: bc.id,
+          status: bc.passed ? 'PASS' : 'FAIL',
+          executionMode: 'real-browser'
+        });
+        checkedOutputs.push(bc.observedOutput ? `${bc.id}: ${bc.observedOutput}` : bc.detail);
+      }
+      if (behavioralCases.length === 0) {
+        collectedCases.push({
+          file: htmlEntry,
+          suite: 'real-browser',
+          test: browserVerifiedResult.unsupportedEnvironment ? 'browser_unavailable' : 'dom_responsive_keyboard_a11y',
+          status: browserVerifiedResult.unsupportedEnvironment
+            ? 'UNAVAILABLE'
+            : browserVerifiedResult.passed
+              ? 'PASS'
+              : 'FAIL',
+          executionMode: browserVerifiedResult.unsupportedEnvironment ? 'unknown' : 'real-browser'
+        });
+      }
       if (!browserVerifiedResult.passed && !browserVerifiedResult.unsupportedEnvironment) {
-        failedCount += 1;
+        failedCount += Math.max(1, behavioralCases.filter((b) => !b.passed).length);
       } else if (browserVerifiedResult.passed) {
-        passedCount += 1;
+        passedCount += Math.max(1, behavioralCases.filter((b) => b.passed).length);
       }
     }
   }
@@ -1949,11 +2190,25 @@ async function runRuntimeTaskVerification(params: {
     const matchedTestIds = new Set<string>();
 
     if (matchedCaps.length > 0) {
+      const behaviorFailureDetails: string[] = [];
       for (const cap of matchedCaps) {
         const capPassingCases = passingCases.filter((tc) => {
-          const testBody = testTexts.get(tc.file) ?? '';
-          const caseText = `${tc.file} ${tc.suite} ${tc.test}`;
-          return cap.testRe.test(caseText) || cap.testRe.test(testBody);
+          const rawFile = testTexts.get(tc.file) ?? '';
+          const executedBlock = extractExecutedTestBlock(rawFile, tc.test);
+          const caseMatched = cap.testRe.test(tc.test) || cap.testRe.test(executedBlock);
+          if (!caseMatched) return false;
+          if (cap.verifyBehavior && tc.suite !== 'real-browser' && tc.suite !== 'http-integration') {
+            const beh = cap.verifyBehavior({
+              executedBlock,
+              testTitle: tc.test,
+              sourceText: combinedSourceText
+            });
+            if (!beh.ok) {
+              if (beh.reason) behaviorFailureDetails.push(beh.reason);
+              return false;
+            }
+          }
+          return true;
         });
         const implFound = cap.implRe.test(combinedSourceText);
         if (capPassingCases.length === 0 || !implFound) {
@@ -1971,17 +2226,22 @@ async function runRuntimeTaskVerification(params: {
         diagnostics:
           missingCapabilities.length === 0
             ? `Verified capabilities (${matchedCaps.map((c) => c.name).join(', ')}) with matching passing assertions and source implementation.`
-            : `Requirement missing verified test & implementation coverage for: ${missingCapabilities.join(', ')}`
+            : behaviorFailureDetails[0] ??
+              `Requirement missing verified test & implementation coverage for: ${missingCapabilities.join(', ')}`
       };
     }
 
-    // General requirement fallback: require relevant test assertions touching distinguishing requirement terms
+    // General requirement fallback: require relevant executed test block assertions touching distinguishing requirement terms
     const keywords = extractDistinguishingTokens(reqText);
     const matchingGeneralCases = passingCases.filter((tc) => {
       if (keywords.length === 0) return true;
-      const testBody = (testTexts.get(tc.file) ?? '').toLowerCase();
+      const rawFile = testTexts.get(tc.file) ?? '';
+      const executedBlock = extractExecutedTestBlock(rawFile, tc.test).toLowerCase();
+      if (!hasExecutableAssertion(executedBlock) && tc.suite !== 'http-integration' && tc.suite !== 'real-browser') {
+        return false;
+      }
       const caseLabel = `${tc.file} ${tc.suite} ${tc.test}`.toLowerCase();
-      return keywords.some((kw) => caseLabel.includes(kw) || testBody.includes(kw));
+      return keywords.some((kw) => caseLabel.includes(kw) || executedBlock.includes(kw));
     });
 
     if (matchingGeneralCases.length === 0) {
@@ -2045,13 +2305,38 @@ async function runRuntimeTaskVerification(params: {
         diagnostics = browserVerifiedResult?.reason ?? 'Headless browser unavailable; real-browser verification required.';
       } else {
         execMode = 'real-browser';
-        const featCheck = testFiles.length > 0 ? verifyFeatureRequirements(reqText) : { passed: true, matchedTestIds: ['real-browser::dom'], missingCapabilities: [], diagnostics: '' };
-        reqPassed = browserVerifiedResult.passed && incompleteCoverageReasons.length === 0 && featCheck.passed;
-        matchedTestIds = ['real-browser::dom_responsive_keyboard_a11y', ...featCheck.matchedTestIds];
-        missingCapabilities = featCheck.missingCapabilities;
+        const reqBehaviorCases = (browserVerifiedResult.behavioralCases ?? []).filter((bc) => bc.requirementId === rid);
+        const browserFlowsOk =
+          testFiles.length > 0
+            ? reqBehaviorCases.every((bc) => bc.passed)
+            : reqBehaviorCases.length > 0 && reqBehaviorCases.every((bc) => bc.passed);
+        const featCheck = testFiles.length > 0 ? verifyFeatureRequirements(reqText) : null;
+        reqPassed =
+          browserVerifiedResult.passed &&
+          incompleteCoverageReasons.length === 0 &&
+          browserFlowsOk &&
+          (featCheck ? featCheck.passed : true);
+        const browserCaseIds = reqBehaviorCases
+          .filter((bc) => bc.passed)
+          .map((bc) => {
+            const matching = collectedCases.find((tc) => tc.suite === 'real-browser' && tc.test === bc.id);
+            return matching ? `${matching.file}::real-browser::${bc.id}` : `real-browser::${bc.id}`;
+          });
+        matchedTestIds = [...browserCaseIds, ...(featCheck?.matchedTestIds ?? [])];
+        missingCapabilities = [
+          ...reqBehaviorCases.filter((bc) => !bc.passed).map((bc) => bc.id),
+          ...(featCheck?.missingCapabilities ?? []),
+          ...(!browserFlowsOk && reqBehaviorCases.length === 0 ? ['missing-browser-interaction-proof'] : [])
+        ];
         diagnostics = reqPassed
-          ? browserVerifiedResult.reason
-          : [browserVerifiedResult.passed ? '' : browserVerifiedResult.reason, featCheck.diagnostics].filter(Boolean).join(' | ');
+          ? reqBehaviorCases.map((b) => b.detail).join(' | ') || browserVerifiedResult.reason
+          : [
+              browserVerifiedResult.passed ? '' : browserVerifiedResult.reason,
+              ...reqBehaviorCases.filter((b) => !b.passed).map((b) => b.detail),
+              featCheck?.diagnostics ?? ''
+            ]
+              .filter(Boolean)
+              .join(' | ');
       }
     } else if (isBackendReq) {
       verifierIdentity = 'devbridge-http-verifier/0.2.2';
@@ -2783,6 +3068,52 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       }
       const canonicalWorkspace = validateAndAuthorizeWorkspacePath(workspacePath, options.workspaceGuard);
       const localTaskId = String(task.task_key ?? task.id);
+
+      const isValidBriefSpec = (candidate: unknown): candidate is ProjectBriefSpec => {
+        if (!candidate || typeof candidate !== 'object') return false;
+        const b = candidate as Record<string, unknown>;
+        return (
+          b.sourceComplete === true &&
+          typeof b.hash === 'string' &&
+          b.hash.trim().length >= 16 &&
+          Array.isArray(b.mandatoryIds)
+        );
+      };
+
+      let resolvedBrief: ProjectBriefSpec | undefined = isValidBriefSpec(passedBriefSpec)
+        ? passedBriefSpec
+        : isValidBriefSpec((task as Record<string, unknown>).brief_spec)
+          ? ((task as Record<string, unknown>).brief_spec as ProjectBriefSpec)
+          : undefined;
+
+      if (!resolvedBrief) {
+        for (const role of ['chatgpt', 'antigravity'] as const) {
+          const { snapshot } = await readCommStoreSnapshot(role, env);
+          const proj = snapshot.projects.find((p) => p.project_id === projectId);
+          if (proj && isValidBriefSpec(proj.brief_spec)) {
+            const hash = String(proj.brief_hash ?? proj.brief_spec.hash ?? '');
+            if (hash.trim().length >= 16) {
+              resolvedBrief = {
+                ...proj.brief_spec,
+                hash: hash.trim(),
+                revision: Number(proj.brief_revision ?? proj.brief_spec.revision ?? 1)
+              };
+              break;
+            }
+          }
+        }
+      }
+
+      const taskReqIds = Array.isArray(task.requirement_ids)
+        ? (task.requirement_ids as unknown[]).map(String).filter(Boolean)
+        : [];
+      if (taskReqIds.length > 0 && !resolvedBrief) {
+        throw new DevBridgeDomainError(
+          'MISSING_CANONICAL_BRIEF',
+          `Canonical project brief with SHA-256 hash is required before executing requirement-linked task "${localTaskId}". Pass briefSpec or register the project brief first.`
+        );
+      }
+
       await ensureLocalTaskReadyForWorker(
         options.storeDir,
         userId,
@@ -2790,7 +3121,8 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         canonicalWorkspace,
         task,
         localTaskId,
-        env
+        env,
+        resolvedBrief
       );
 
       const transport = new StdioClientTransport({
@@ -3074,12 +3406,13 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         const { snapshot: preRepSnap } = await readCommStoreSnapshot('antigravity', env);
         const localProj = preRepSnap.projects.find((p) => p.project_id === projectId);
         const storedBriefSpec =
+          resolvedBrief ??
           passedBriefSpec ??
           (localProj?.brief_spec && typeof localProj.brief_spec === 'object'
             ? (localProj.brief_spec as unknown as ProjectBriefSpec)
             : undefined);
-        const effectiveBriefRevision = Number(task.brief_revision ?? localProj?.brief_revision ?? 1);
-        const effectiveBriefHash = String(localProj?.brief_hash ?? storedBriefSpec?.hash ?? '');
+        const effectiveBriefRevision = Number(task.brief_revision ?? storedBriefSpec?.revision ?? localProj?.brief_revision ?? 1);
+        const effectiveBriefHash = String(storedBriefSpec?.hash ?? localProj?.brief_hash ?? '');
 
         const runtimeVer = await runRuntimeTaskVerification({
           workspacePath: canonicalWorkspace,

@@ -4,6 +4,21 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+export interface BrowserInteractionFlow {
+  requirementId: string;
+  kind: 'wishlist' | 'cart' | 'search' | 'general';
+  keywords?: string[];
+  requireRemove?: boolean;
+}
+
+export interface BrowserBehavioralCase {
+  requirementId: string;
+  id: string;
+  passed: boolean;
+  detail: string;
+  observedOutput?: string;
+}
+
 export interface BrowserVerificationOptions {
   url: string;
   viewport?: { width: number; height: number };
@@ -11,6 +26,7 @@ export interface BrowserVerificationOptions {
   reducedMotion?: boolean;
   checkKeyboardAccessibility?: boolean;
   requiredTextPatterns?: string[];
+  interactionFlows?: BrowserInteractionFlow[];
   evaluateExpression?: string;
   timeoutMs?: number;
 }
@@ -24,6 +40,7 @@ export interface BrowserVerificationResult {
   consoleErrors: string[];
   pageErrors: string[];
   evaluatedResult?: unknown;
+  behavioralCases?: BrowserBehavioralCase[];
   reason: string;
 }
 
@@ -344,6 +361,219 @@ export async function verifyInRealBrowser(
       }
     }
 
+    const dispatchKey = async (keyName: 'Enter' | 'Space' | 'Tab') => {
+      const codeMap = {
+        Enter: { code: 'Enter', key: 'Enter', keyCode: 13, text: '\r' },
+        Space: { code: 'Space', key: ' ', keyCode: 32, text: ' ' },
+        Tab: { code: 'Tab', key: 'Tab', keyCode: 9, text: '' }
+      } as const;
+      const spec = codeMap[keyName];
+      await client!.send('Input.dispatchKeyEvent', {
+        type: 'keyDown',
+        key: spec.key,
+        code: spec.code,
+        windowsVirtualKeyCode: spec.keyCode,
+        nativeVirtualKeyCode: spec.keyCode,
+        ...(spec.text ? { text: spec.text, unmodifiedText: spec.text } : {})
+      });
+      await client!.send('Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key: spec.key,
+        code: spec.code,
+        windowsVirtualKeyCode: spec.keyCode,
+        nativeVirtualKeyCode: spec.keyCode
+      });
+      await new Promise((r) => setTimeout(r, 90));
+    };
+
+    const behavioralCases: BrowserBehavioralCase[] = [];
+    if (options.interactionFlows && options.interactionFlows.length > 0) {
+      for (const flow of options.interactionFlows) {
+        if (flow.kind === 'wishlist') {
+          const locateRes = await client.send('Runtime.evaluate', {
+            expression: `(() => {
+              const interactive = Array.from(document.querySelectorAll('button,[role="button"],a[href],input[type="button"],input[type="submit"]'))
+                .filter(el => !el.disabled && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden');
+              const labels = interactive.map(el => ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim());
+              const saveIdx = interactive.findIndex(el => {
+                const hay = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-action') || '') + ' ' + (el.id || '') + ' ' + (el.className || '')).toLowerCase();
+                return /(wishlist|favorite|fav|save)/i.test(hay) && !/(remove|delete|clear)/i.test(hay);
+              });
+              if (saveIdx === -1) {
+                return { ok: false, labels };
+              }
+              const target = interactive[saveIdx];
+              target.setAttribute('data-devbridge-target', 'wishlist-save');
+              target.focus();
+              const focused = document.activeElement === target;
+              const container = document.querySelector('[data-wishlist],#wishlist,.wishlist,[aria-label*="wishlist" i],[aria-label*="favorite" i],[data-favorites],#favorites,.favorites');
+              const beforeDom = document.body ? document.body.innerText.trim() : '';
+              const beforeList = container ? container.innerText.trim() : '';
+              const beforeStore = JSON.stringify(localStorage);
+              return { ok: true, focused, label: labels[saveIdx] || '', beforeDom, beforeList, beforeStore, hasContainer: Boolean(container) };
+            })()`,
+            returnByValue: true
+          });
+          const locVal = locateRes?.result?.value as any;
+          if (!locVal || !locVal.ok) {
+            const detail = `No wishlist/favorite save control found on page (visible controls: ${(locVal?.labels || []).join(', ') || 'none'}).`;
+            builtInGaps.push(detail);
+            behavioralCases.push({ requirementId: flow.requirementId, id: 'keyboard_wishlist_save', passed: false, detail });
+            continue;
+          }
+          if (!locVal.focused) {
+            const detail = 'Wishlist save control is not keyboard-focusable.';
+            builtInGaps.push(detail);
+            behavioralCases.push({ requirementId: flow.requirementId, id: 'keyboard_wishlist_save', passed: false, detail });
+            continue;
+          }
+
+          await dispatchKey('Enter');
+          let afterSaveEval = await client.send('Runtime.evaluate', {
+            expression: `(() => {
+              const container = document.querySelector('[data-wishlist],#wishlist,.wishlist,[aria-label*="wishlist" i],[aria-label*="favorite" i],[data-favorites],#favorites,.favorites');
+              const target = document.querySelector('[data-devbridge-target="wishlist-save"]');
+              const afterDom = document.body ? document.body.innerText.trim() : '';
+              const afterList = container ? container.innerText.trim() : '';
+              const afterPressed = target ? target.getAttribute('aria-pressed') : null;
+              const afterLabel = target ? ((target.textContent || '') + ' ' + (target.getAttribute('aria-label') || '')).trim() : '';
+              const afterStore = JSON.stringify(localStorage);
+              return { afterDom, afterList, afterPressed, afterLabel, afterStore, childCount: container ? container.children.length : 0 };
+            })()`,
+            returnByValue: true
+          });
+          let savedState = afterSaveEval?.result?.value as any;
+          let changedOnSave =
+            savedState &&
+            (savedState.afterDom !== locVal.beforeDom ||
+              savedState.afterList !== locVal.beforeList ||
+              savedState.afterPressed === 'true' ||
+              savedState.afterLabel !== locVal.label ||
+              savedState.afterStore !== locVal.beforeStore);
+          if (!changedOnSave) {
+            await dispatchKey('Space');
+            afterSaveEval = await client.send('Runtime.evaluate', {
+              expression: `(() => {
+                const container = document.querySelector('[data-wishlist],#wishlist,.wishlist,[aria-label*="wishlist" i],[aria-label*="favorite" i],[data-favorites],#favorites,.favorites');
+                const target = document.querySelector('[data-devbridge-target="wishlist-save"]');
+                const afterDom = document.body ? document.body.innerText.trim() : '';
+                const afterList = container ? container.innerText.trim() : '';
+                const afterPressed = target ? target.getAttribute('aria-pressed') : null;
+                const afterLabel = target ? ((target.textContent || '') + ' ' + (target.getAttribute('aria-label') || '')).trim() : '';
+                const afterStore = JSON.stringify(localStorage);
+                return { afterDom, afterList, afterPressed, afterLabel, afterStore, childCount: container ? container.children.length : 0 };
+              })()`,
+              returnByValue: true
+            });
+            savedState = afterSaveEval?.result?.value as any;
+            changedOnSave =
+              savedState &&
+              (savedState.afterDom !== locVal.beforeDom ||
+                savedState.afterList !== locVal.beforeList ||
+                savedState.afterPressed === 'true' ||
+                savedState.afterLabel !== locVal.label ||
+                savedState.afterStore !== locVal.beforeStore);
+          }
+
+          if (!changedOnSave) {
+            const detail = 'Activating wishlist control with keyboard produced no visible favorite/state change.';
+            builtInGaps.push(detail);
+            behavioralCases.push({ requirementId: flow.requirementId, id: 'keyboard_wishlist_save', passed: false, detail });
+            continue;
+          }
+          behavioralCases.push({
+            requirementId: flow.requirementId,
+            id: 'keyboard_wishlist_save',
+            passed: true,
+            detail: `Keyboard activation on "${locVal.label}" saved favorite and updated visible UI.`,
+            observedOutput: savedState.afterList || savedState.afterDom.slice(0, 120)
+          });
+
+          if (flow.requireRemove) {
+            const removeLocate = await client.send('Runtime.evaluate', {
+              expression: `(() => {
+                const interactive = Array.from(document.querySelectorAll('button,[role="button"],a[href]'))
+                  .filter(el => !el.disabled && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden');
+                const remBtn = interactive.find(el => {
+                  const hay = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-action') || '')).toLowerCase();
+                  return /(remove|unsave|delete|unfavorite)/i.test(hay);
+                }) || document.querySelector('[data-devbridge-target="wishlist-save"]');
+                if (!remBtn) return { ok: false };
+                remBtn.focus();
+                return { ok: document.activeElement === remBtn, label: (remBtn.textContent || remBtn.getAttribute('aria-label') || '').trim() };
+              })()`,
+              returnByValue: true
+            });
+            const remLocVal = removeLocate?.result?.value as any;
+            if (!remLocVal || !remLocVal.ok) {
+              const detail = 'No keyboard-focusable control found to remove saved wishlist favorite.';
+              builtInGaps.push(detail);
+              behavioralCases.push({ requirementId: flow.requirementId, id: 'keyboard_wishlist_remove', passed: false, detail });
+              continue;
+            }
+            await dispatchKey('Enter');
+            const afterRemEval = await client.send('Runtime.evaluate', {
+              expression: `(() => {
+                const container = document.querySelector('[data-wishlist],#wishlist,.wishlist,[aria-label*="wishlist" i],[aria-label*="favorite" i],[data-favorites],#favorites,.favorites');
+                const target = document.querySelector('[data-devbridge-target="wishlist-save"]');
+                return {
+                  afterDom: document.body ? document.body.innerText.trim() : '',
+                  afterList: container ? container.innerText.trim() : '',
+                  afterPressed: target ? target.getAttribute('aria-pressed') : null,
+                  afterStore: JSON.stringify(localStorage)
+                };
+              })()`,
+              returnByValue: true
+            });
+            const remState = afterRemEval?.result?.value as any;
+            const changedOnRemove =
+              remState &&
+              (remState.afterDom !== savedState.afterDom ||
+                remState.afterList !== savedState.afterList ||
+                (savedState.afterPressed === 'true' && remState.afterPressed !== 'true') ||
+                remState.afterStore !== savedState.afterStore);
+            if (!changedOnRemove) {
+              const detail = 'Keyboard removal of saved favorite produced no visible DOM removal.';
+              builtInGaps.push(detail);
+              behavioralCases.push({ requirementId: flow.requirementId, id: 'keyboard_wishlist_remove', passed: false, detail });
+              continue;
+            }
+            behavioralCases.push({
+              requirementId: flow.requirementId,
+              id: 'keyboard_wishlist_remove',
+              passed: true,
+              detail: `Keyboard removal on "${remLocVal.label}" removed saved favorite from UI.`,
+              observedOutput: remState.afterList || remState.afterDom.slice(0, 120)
+            });
+          }
+        } else {
+          // Search, Cart, or General UI flow: require page DOM/controls relevant to requested flow keywords
+          const kws = (flow.keywords ?? []).map((k) => k.toLowerCase());
+          const domMatchRes = await client.send('Runtime.evaluate', {
+            expression: `(() => {
+              const text = ((document.body?.innerText || '') + ' ' + Array.from(document.querySelectorAll('button,a,input,label,[aria-label]')).map(e => (e.textContent||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('placeholder')||'')).join(' ')).toLowerCase();
+              return { text };
+            })()`,
+            returnByValue: true
+          });
+          const hay = String(domMatchRes?.result?.value?.text ?? '');
+          const matchedKws = kws.filter((k) => hay.includes(k));
+          if (kws.length > 0 && matchedKws.length === 0) {
+            const detail = `Rendered UI lacks controls or visible content matching requested behavior (${kws.slice(0, 4).join(', ')}).`;
+            builtInGaps.push(detail);
+            behavioralCases.push({ requirementId: flow.requirementId, id: `ui_${flow.kind}_check`, passed: false, detail });
+          } else {
+            behavioralCases.push({
+              requirementId: flow.requirementId,
+              id: `ui_${flow.kind}_check`,
+              passed: true,
+              detail: `Verified rendered UI controls for ${flow.kind} (${matchedKws.join(', ') || 'interactive controls'}).`
+            });
+          }
+        }
+      }
+    }
+
     const hasErrors = client.pageErrors.length > 0 || client.consoleErrors.length > 0;
     const evalFailed =
       evaluatedResult &&
@@ -365,6 +595,7 @@ export async function verifyInRealBrowser(
       consoleErrors: client.consoleErrors,
       pageErrors: client.pageErrors,
       evaluatedResult,
+      behavioralCases,
       reason:
         allFailedReasons.length === 0
           ? `Real headless browser check passed (${title || options.url}).`

@@ -472,6 +472,152 @@ assert.equal(deliveryEvents[0].metadata.passedTests, 7, 'Server derives passedTe
 assert.equal(deliveryEvents[0].metadata.uniqueFinalTests, 7, 'Server derives uniqueFinalTests=7 from validated testCases');
 assert.equal(deliveryEvents[0].metadata.testIdentitiesKnown, true);
 assert.equal(Number(tx1.rows[0].target_duration_minutes), 300, 'Selected 300m duration preserved');
+// Contradictory report-level FAIL (with report.failed_tests=0 & green per-requirement checks) MUST reject completion
+// while superseded attempt=1 FAIL does NOT block a verified attempt=2 PASS
+const pContrId = (
+  await pg.query(`SELECT id FROM public.create_project_safe('p5-contr-key', 'Contradiction Gate', 'Reject report-level FAIL', '["Feature 1"]'::jsonb, 'C:/Work/ContrGate')`)
+).rows[0].id;
+await pg.query(
+  `UPDATE public.projects SET status = 'RUNNING', brief_spec = '{"version":2,"sourceComplete":true,"mandatoryIds":["REQ-C1"]}'::jsonb, brief_hash = 'hash-contr-1' WHERE id = $1`,
+  [pContrId]
+);
+const tcId = (
+  await pg.query(
+    `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, requirement_ids)
+     VALUES ('TC1', $1, $2, 'Contradictory task', 'do it', '["ok"]'::jsonb, 'READY', 'tc1-k', '["REQ-C1"]'::jsonb) RETURNING id`,
+    [pContrId, USER_A]
+  )
+).rows[0].id;
+// Superseded failed attempt 1
+await pg.query(`UPDATE public.tasks SET status = 'CLAIMED', claim_owner = 'antigravity', claim_session_id = 's-c1', claim_expiry = now() + interval '300 seconds', attempt_number = 1 WHERE id = $1`, [tcId]);
+await pg.query(`UPDATE public.tasks SET status = 'IN_PROGRESS' WHERE id = $1`, [tcId]);
+await pg.query(`UPDATE public.tasks SET status = 'TESTING' WHERE id = $1`, [tcId]);
+await pg.query(
+  `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, idempotency_key, implementation_summary, passed_tests, failed_tests, completion_status, source_fingerprint, evidence)
+   VALUES ('RC1', $1, $2, $3, 1, 'rc1-k', 'attempt 1 failed', 0, 1, 'FAILED', 'sha256:0123456789abcdef0123456789abcdef', '{"testCases":[{"file":"a.test.mjs","suite":"s","test":"superseded","status":"FAIL"}]}'::jsonb)`,
+  [pContrId, USER_A, tcId]
+);
+// Attempt 1 fails -> TESTING -> FAILED -> READY; Attempt 2 has failed_tests=0 & REQ-C1 PASS, but report-level evidence.testCases includes 1 FAIL
+await pg.query(`UPDATE public.tasks SET status = 'FAILED' WHERE id = $1`, [tcId]);
+await pg.query(`UPDATE public.tasks SET status = 'READY' WHERE id = $1`, [tcId]);
+await pg.query(`UPDATE public.tasks SET status = 'CLAIMED', claim_owner = 'antigravity', claim_session_id = 's-c2', claim_expiry = now() + interval '300 seconds', attempt_number = 2 WHERE id = $1`, [tcId]);
+await pg.query(`UPDATE public.tasks SET status = 'IN_PROGRESS' WHERE id = $1`, [tcId]);
+await pg.query(`UPDATE public.tasks SET status = 'TESTING' WHERE id = $1`, [tcId]);
+const rc2Id = (
+  await pg.query(
+    `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, idempotency_key, implementation_summary, passed_tests, failed_tests, completion_status, source_fingerprint, evidence)
+     VALUES ('RC2', $1, $2, $3, 2, 'rc2-k', 'contradictory attempt 2', 2, 0, 'READY_FOR_REVIEW', 'sha256:0123456789abcdef0123456789abcdef', $4::jsonb) RETURNING id`,
+    [
+      pContrId,
+      USER_A,
+      tcId,
+      JSON.stringify({
+        testCases: [
+          { file: 'a.test.mjs', suite: 's', test: 'case 1', status: 'PASS' },
+          { file: 'a.test.mjs', suite: 's', test: 'order restart', status: 'FAIL' }
+        ],
+        requirementChecks: [
+          {
+            requirementId: 'REQ-C1',
+            taskId: tcId,
+            attemptNumber: 2,
+            briefRevision: 1,
+            briefHash: 'hash-contr-1',
+            sourceFingerprint: 'sha256:0123456789abcdef0123456789abcdef',
+            executionMode: 'node-test',
+            exitCode: 0,
+            passed: true,
+            testCases: [{ file: 'a.test.mjs', suite: 's', test: 'case 1', status: 'PASS' }]
+          }
+        ]
+      })
+    ]
+  )
+).rows[0].id;
+await pg.query(`UPDATE public.tasks SET status = 'WAITING_FOR_REVIEW' WHERE id = $1`, [tcId]);
+await pg.query(`INSERT INTO public.reviews (review_key, project_id, owner_id, task_id, report_id, idempotency_key, review_summary, review_decision) VALUES ('RVC2', $1, $2, $3, $4, 'rvc2-k', 'ok', 'ACCEPTED')`, [pContrId, USER_A, tcId, rc2Id]);
+await pg.query(`UPDATE public.tasks SET status = 'COMPLETED' WHERE id = $1`, [tcId]);
+await pg.exec('BEGIN; SET LOCAL ROLE authenticated;');
+await expectSqlError(
+  () => pg.query(`SELECT public.finalize_project_verified_tx($1, '{}'::jsonb)`, [pContrId]),
+  /VERIFICATION_INCOMPLETE_FOR_COMPLETION/,
+  'contradictory report-level FAIL rejection under authenticated role'
+);
+await pg.exec('ROLLBACK;');
+assert.equal(
+  (await pg.query(`SELECT COUNT(*)::int AS c FROM public.communication_events WHERE project_id = $1 AND event_type = 'FINAL_DELIVERY_REPORT'`, [pContrId])).rows[0].c,
+  0,
+  'Failed contradictory transaction leaves 0 delivery events'
+);
+
+// Separate project verifying superseded attempt 1 FAIL does NOT block verified attempt 2 PASS
+const pSupId = (
+  await pg.query(`SELECT id FROM public.create_project_safe('p5-sup-key', 'Superseded Failure Gate', 'Supersede attempt 1 failure', '["Feature 1"]'::jsonb, 'C:/Work/SupersededGate')`)
+).rows[0].id;
+await pg.query(
+  `UPDATE public.projects SET status = 'RUNNING', brief_spec = '{"version":2,"sourceComplete":true,"mandatoryIds":["REQ-SUP1"]}'::jsonb, brief_hash = 'hash-sup-1' WHERE id = $1`,
+  [pSupId]
+);
+const tsupId = (
+  await pg.query(
+    `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, requirement_ids)
+     VALUES ('TSUP1', $1, $2, 'Superseded task', 'do it', '["ok"]'::jsonb, 'READY', 'tsup1-k', '["REQ-SUP1"]'::jsonb) RETURNING id`,
+    [pSupId, USER_A]
+  )
+).rows[0].id;
+await pg.query(`UPDATE public.tasks SET status = 'CLAIMED', claim_owner = 'antigravity', claim_session_id = 's-sup1', claim_expiry = now() + interval '300 seconds', attempt_number = 1 WHERE id = $1`, [tsupId]);
+await pg.query(`UPDATE public.tasks SET status = 'IN_PROGRESS' WHERE id = $1`, [tsupId]);
+await pg.query(`UPDATE public.tasks SET status = 'TESTING' WHERE id = $1`, [tsupId]);
+await pg.query(
+  `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, idempotency_key, implementation_summary, passed_tests, failed_tests, completion_status, source_fingerprint, evidence)
+   VALUES ('RSUP1', $1, $2, $3, 1, 'rsup1-k', 'attempt 1 failed', 0, 1, 'FAILED', 'sha256:0123456789abcdef0123456789abcdef', '{"testCases":[{"file":"a.test.mjs","suite":"s","test":"case 1","status":"FAIL"}]}'::jsonb)`,
+  [pSupId, USER_A, tsupId]
+);
+await pg.query(`UPDATE public.tasks SET status = 'FAILED' WHERE id = $1`, [tsupId]);
+await pg.query(`UPDATE public.tasks SET status = 'READY' WHERE id = $1`, [tsupId]);
+await pg.query(`UPDATE public.tasks SET status = 'CLAIMED', claim_owner = 'antigravity', claim_session_id = 's-sup2', claim_expiry = now() + interval '300 seconds', attempt_number = 2 WHERE id = $1`, [tsupId]);
+await pg.query(`UPDATE public.tasks SET status = 'IN_PROGRESS' WHERE id = $1`, [tsupId]);
+await pg.query(`UPDATE public.tasks SET status = 'TESTING' WHERE id = $1`, [tsupId]);
+const rsup2Id = (
+  await pg.query(
+    `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, idempotency_key, implementation_summary, passed_tests, failed_tests, completion_status, source_fingerprint, evidence)
+     VALUES ('RSUP2', $1, $2, $3, 2, 'rsup2-k', 'clean attempt 2', 2, 0, 'READY_FOR_REVIEW', 'sha256:0123456789abcdef0123456789abcdef', $4::jsonb) RETURNING id`,
+    [
+      pSupId,
+      USER_A,
+      tsupId,
+      JSON.stringify({
+        testCases: [
+          { file: 'a.test.mjs', suite: 's', test: 'case 1', status: 'PASS' },
+          { file: 'a.test.mjs', suite: 's', test: 'order restart', status: 'PASS' }
+        ],
+        requirementChecks: [
+          {
+            requirementId: 'REQ-SUP1',
+            taskId: tsupId,
+            attemptNumber: 2,
+            briefRevision: 1,
+            briefHash: 'hash-sup-1',
+            sourceFingerprint: 'sha256:0123456789abcdef0123456789abcdef',
+            executionMode: 'node-test',
+            exitCode: 0,
+            passed: true,
+            testCases: [
+              { file: 'a.test.mjs', suite: 's', test: 'case 1', status: 'PASS' },
+              { file: 'a.test.mjs', suite: 's', test: 'order restart', status: 'PASS' }
+            ]
+          }
+        ]
+      })
+    ]
+  )
+).rows[0].id;
+await pg.query(`UPDATE public.tasks SET status = 'WAITING_FOR_REVIEW' WHERE id = $1`, [tsupId]);
+await pg.query(`INSERT INTO public.reviews (review_key, project_id, owner_id, task_id, report_id, idempotency_key, review_summary, review_decision) VALUES ('RVSUP2', $1, $2, $3, $4, 'rvsup2-k', 'ok', 'ACCEPTED')`, [pSupId, USER_A, tsupId, rsup2Id]);
+await pg.query(`UPDATE public.tasks SET status = 'COMPLETED' WHERE id = $1`, [tsupId]);
+const txSupersededPass = await pg.query(`SELECT * FROM public.finalize_project_verified_tx($1, '{}'::jsonb)`, [pSupId]);
+assert.equal(txSupersededPass.rows[0].status, 'COMPLETED', 'Clean attempt 2 supersedes earlier attempt 1 failure cleanly');
+
 console.log('PASS STEP 3: Relational evidence verification, stale revision rejection, nonexistent delivery event rejection, and atomic idempotent transaction verified.');
 
 // ============================================================================
@@ -643,7 +789,7 @@ await pg.exec(`
 const walletAfterRollback = (await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [USER_A])).rows[0];
 assert.equal(Number(walletAfterRollback.balance), 97200, 'Wallet balance 97,200 untouched after migration + rollback');
 const completedCount = (await pg.query(`SELECT COUNT(*)::int AS c FROM public.projects WHERE owner_id = $1 AND status = 'COMPLETED'`, [USER_A])).rows[0].c;
-assert.equal(completedCount, 2, 'Completed project rows preserved across rollback');
+assert.equal(completedCount, 3, 'Completed project rows preserved across rollback');
 const fnGone = (await pg.query(`SELECT COUNT(*)::int AS c FROM pg_proc WHERE proname = 'reconcile_project_clock'`)).rows[0].c;
 assert.equal(fnGone, 0, 'Phase 5 clock function cleanly dropped during rollback');
 await pg.query(`SELECT * FROM public.create_project_safe('post-rb-key', 'Post Rollback App', 'Works cleanly', '["Feat 1"]'::jsonb, 'C:/Work/PostRollback')`);

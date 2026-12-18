@@ -299,8 +299,27 @@ BEGIN
             v_open_tasks, v_total_tasks;
         END IF;
 
+        IF COALESCE(NEW.verification_summary->>'releaseStatus', '') <> 'VERIFIED_COMPLETE' THEN
+          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: RELEASE_STATUS_NOT_VERIFIED';
+        END IF;
+
+        v_delivery_id := trim(COALESCE(NEW.verification_summary->>'deliveryReportId', ''));
+        IF length(v_delivery_id) = 0 THEN
+          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: DELIVERY_REPORT_MISSING';
+        END IF;
+
+        IF NOT EXISTS (
+          SELECT 1
+          FROM public.communication_events ce
+          WHERE ce.project_id = NEW.id
+            AND ce.event_type = 'FINAL_DELIVERY_REPORT'
+            AND COALESCE(ce.metadata->>'deliveryReportId', '') = v_delivery_id
+        ) THEN
+          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: FINAL_DELIVERY_EVENT_NOT_PERSISTED (%)', v_delivery_id;
+        END IF;
+
         -- Verify every mandatory requirement directly against completed tasks, current-attempt/revision reports,
-        -- passing requirementChecks evidence, and accepted review on latest report.
+        -- passing requirementChecks evidence (with zero FAIL/SKIP/UNRUN testCases), and accepted review on latest report.
         SELECT req_id
         INTO v_missing_req
         FROM jsonb_array_elements_text(NEW.brief_spec->'mandatoryIds') AS req_id
@@ -348,7 +367,18 @@ BEGIN
                   FROM jsonb_array_elements(
                     CASE WHEN jsonb_typeof(chk->'testCases') = 'array' THEN chk->'testCases' ELSE '[]'::jsonb END
                   ) AS tc
-                  WHERE upper(COALESCE(tc->>'status', '')) IN ('FAIL', 'FAILED', 'ERROR', 'SKIP', 'SKIPPED', 'TIMED_OUT', 'UNRUN')
+                  WHERE jsonb_typeof(tc) IS DISTINCT FROM 'object'
+                     OR length(trim(COALESCE(tc->>'test', ''))) = 0
+                     OR upper(COALESCE(tc->>'status', '')) NOT IN ('PASS')
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(r.evidence->'testCases') = 'array' THEN r.evidence->'testCases' ELSE '[]'::jsonb END
+                  ) AS tc_rep
+                  WHERE jsonb_typeof(tc_rep) IS DISTINCT FROM 'object'
+                     OR length(trim(COALESCE(tc_rep->>'test', ''))) = 0
+                     OR upper(COALESCE(tc_rep->>'status', '')) NOT IN ('PASS')
                 )
             )
             AND (
@@ -367,25 +397,6 @@ BEGIN
 
         IF v_missing_req IS NOT NULL THEN
           RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: REQUIREMENT_UNVERIFIED_IN_DB (%)', v_missing_req;
-        END IF;
-
-        IF COALESCE(NEW.verification_summary->>'releaseStatus', '') <> 'VERIFIED_COMPLETE' THEN
-          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: RELEASE_STATUS_NOT_VERIFIED';
-        END IF;
-
-        v_delivery_id := trim(COALESCE(NEW.verification_summary->>'deliveryReportId', ''));
-        IF length(v_delivery_id) = 0 THEN
-          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: DELIVERY_REPORT_MISSING';
-        END IF;
-
-        IF NOT EXISTS (
-          SELECT 1
-          FROM public.communication_events ce
-          WHERE ce.project_id = NEW.id
-            AND ce.event_type = 'FINAL_DELIVERY_REPORT'
-            AND COALESCE(ce.metadata->>'deliveryReportId', '') = v_delivery_id
-        ) THEN
-          RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: FINAL_DELIVERY_EVENT_NOT_PERSISTED (%)', v_delivery_id;
         END IF;
       END IF;
     END IF;
@@ -780,7 +791,18 @@ BEGIN
               FROM jsonb_array_elements(
                 CASE WHEN jsonb_typeof(chk->'testCases') = 'array' THEN chk->'testCases' ELSE '[]'::jsonb END
               ) AS tc
-              WHERE upper(COALESCE(tc->>'status', '')) IN ('FAIL', 'FAILED', 'ERROR', 'SKIP', 'SKIPPED', 'TIMED_OUT', 'UNRUN')
+              WHERE jsonb_typeof(tc) IS DISTINCT FROM 'object'
+                 OR length(trim(COALESCE(tc->>'test', ''))) = 0
+                 OR upper(COALESCE(tc->>'status', '')) NOT IN ('PASS')
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(
+                CASE WHEN jsonb_typeof(r.evidence->'testCases') = 'array' THEN r.evidence->'testCases' ELSE '[]'::jsonb END
+              ) AS tc_rep
+              WHERE jsonb_typeof(tc_rep) IS DISTINCT FROM 'object'
+                 OR length(trim(COALESCE(tc_rep->>'test', ''))) = 0
+                 OR upper(COALESCE(tc_rep->>'status', '')) NOT IN ('PASS')
             )
         )
         AND (
@@ -844,7 +866,18 @@ BEGIN
                 FROM jsonb_array_elements(
                   CASE WHEN jsonb_typeof(chk->'testCases') = 'array' THEN chk->'testCases' ELSE '[]'::jsonb END
                 ) AS tc
-                WHERE upper(COALESCE(tc->>'status', '')) IN ('FAIL', 'FAILED', 'ERROR', 'SKIP', 'SKIPPED', 'TIMED_OUT', 'UNRUN')
+                WHERE jsonb_typeof(tc) IS DISTINCT FROM 'object'
+                   OR length(trim(COALESCE(tc->>'test', ''))) = 0
+                   OR upper(COALESCE(tc->>'status', '')) NOT IN ('PASS')
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(
+                  CASE WHEN jsonb_typeof(r.evidence->'testCases') = 'array' THEN r.evidence->'testCases' ELSE '[]'::jsonb END
+                ) AS tc_rep
+                WHERE jsonb_typeof(tc_rep) IS DISTINCT FROM 'object'
+                   OR length(trim(COALESCE(tc_rep->>'test', ''))) = 0
+                   OR upper(COALESCE(tc_rep->>'status', '')) NOT IN ('PASS')
               )
           )
           AND (
@@ -969,6 +1002,40 @@ BEGIN
          THEN (SELECT COUNT(*) FILTER (WHERE final_status IN ('FAIL', 'SKIP'))::integer FROM dedup_identities)
          ELSE (SELECT COALESCE(SUM(GREATEST(0, COALESCE(failed_tests, 0))), 0)::integer FROM current_reports) END
   INTO v_test_identities_known, v_unique_final_tests, v_passed_tests, v_failed_tests;
+
+  IF v_brief_version >= 2 AND COALESCE(v_failed_tests, 0) > 0 THEN
+    RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: CONTRADICTORY_REPORT_TEST_FAILURE (% failed/skipped test case(s) in current reports)',
+      v_failed_tests;
+  END IF;
+
+  IF v_brief_version >= 2 AND EXISTS (
+    SELECT 1
+    FROM public.tasks t
+    JOIN public.reports r
+      ON r.project_id = t.project_id
+     AND r.task_id = t.id
+     AND r.attempt_number = t.attempt_number
+    WHERE t.project_id = v_proj.id
+      AND t.status = 'COMPLETED'
+      AND (
+        r.failed_tests > 0
+        OR r.completion_status IS DISTINCT FROM 'READY_FOR_REVIEW'
+      )
+      AND (
+        EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(r.evidence->'requirementChecks') = 'array' THEN r.evidence->'requirementChecks' ELSE '[]'::jsonb END
+          ) AS chk_cur
+          WHERE jsonb_typeof(chk_cur->'briefRevision') = 'number'
+            AND (chk_cur->>'briefRevision')::integer = COALESCE(v_proj.brief_revision, 1)
+        )
+        OR jsonb_typeof(r.evidence->'requirementChecks') IS DISTINCT FROM 'array'
+        OR jsonb_array_length(r.evidence->'requirementChecks') = 0
+      )
+  ) THEN
+    RAISE EXCEPTION 'VERIFICATION_INCOMPLETE_FOR_COMPLETION: REPORT_FAILED_OR_NOT_READY';
+  END IF;
 
   v_summary := jsonb_build_object(
     'briefRevision', COALESCE(v_proj.brief_revision, 1),
