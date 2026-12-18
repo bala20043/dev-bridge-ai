@@ -14,6 +14,7 @@ import { CodexReviewRunner } from '../watcher/codex-review-runner.js';
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
 import { computeElapsedSecondsGraceBuffer } from './elapsed-time.js';
 import { normalizeProviderTokenTelemetry, type RawProviderUsage } from './token-telemetry.js';
+import { computeWorkspaceSourceFingerprint, parseProjectBrief } from '../verification/index.js';
 import {
   WorkerPartialTimeoutError,
   type CreditDebitInput,
@@ -137,6 +138,14 @@ export async function ensureLocalProjectRegistration(params: {
   projectName: string;
   projectDescription: string;
   requirements: string[];
+  rawFeatures?: string;
+  instructions?: string;
+  languages?: string;
+  projectTypes?: string[];
+  targetDurationMinutes?: number;
+  briefRevision?: number;
+  briefHash?: string;
+  briefSpec?: Record<string, unknown>;
   env: Record<string, string | undefined>;
 }): Promise<{ reused: boolean }> {
   const targetRef = `phase2/test-workspace/${params.projectId.replace(/[^a-zA-Z0-9_-]/g, '_')}/`;
@@ -190,6 +199,33 @@ export async function ensureLocalProjectRegistration(params: {
         canonicalWorkspace: params.canonicalWorkspace
       });
     }
+    const existingRev = Number(existing.brief_revision ?? 1);
+    const nextRev = Number(params.briefRevision ?? 1);
+    const needsBriefHydration =
+      (params.briefHash && existing.brief_hash !== params.briefHash && nextRev >= existingRev) ||
+      (!existing.raw_features && Boolean(params.rawFeatures)) ||
+      (params.requirements.length > existing.requirements.length);
+    if (needsBriefHydration) {
+      mutateCommStore('chatgpt', params.env, (mutSnap, markDirty) => {
+        const target = mutSnap.projects.find((p) => p.project_id === params.projectId);
+        if (!target) return;
+        target.project_name = params.projectName || target.project_name;
+        target.project_description = params.projectDescription || target.project_description;
+        target.requirements = params.requirements.length > 0 ? params.requirements : target.requirements;
+        if (params.rawFeatures !== undefined) target.raw_features = params.rawFeatures;
+        if (params.instructions !== undefined) target.instructions = params.instructions;
+        if (params.languages !== undefined) target.languages = params.languages;
+        if (params.projectTypes !== undefined) target.project_types = params.projectTypes;
+        if (params.targetDurationMinutes !== undefined) {
+          target.target_duration_minutes = params.targetDurationMinutes;
+        }
+        if (params.briefRevision !== undefined) target.brief_revision = params.briefRevision;
+        if (params.briefHash !== undefined) target.brief_hash = params.briefHash;
+        if (params.briefSpec !== undefined) target.brief_spec = params.briefSpec;
+        target.updated_at = new Date().toISOString();
+        markDirty('projects');
+      });
+    }
     return { reused: true };
   }
 
@@ -199,7 +235,17 @@ export async function ensureLocalProjectRegistration(params: {
       project_name: params.projectName,
       project_description: params.projectDescription,
       requirements: params.requirements,
-      approved_workspace_ref: targetRef
+      approved_workspace_ref: targetRef,
+      ...(params.rawFeatures !== undefined ? { raw_features: params.rawFeatures } : {}),
+      ...(params.instructions !== undefined ? { instructions: params.instructions } : {}),
+      ...(params.languages !== undefined ? { languages: params.languages } : {}),
+      ...(params.projectTypes !== undefined ? { project_types: params.projectTypes } : {}),
+      ...(params.targetDurationMinutes !== undefined
+        ? { target_duration_minutes: params.targetDurationMinutes }
+        : {}),
+      ...(params.briefRevision !== undefined ? { brief_revision: params.briefRevision } : {}),
+      ...(params.briefHash !== undefined ? { brief_hash: params.briefHash } : {}),
+      ...(params.briefSpec !== undefined ? { brief_spec: params.briefSpec } : {})
     },
     params.env
   );
@@ -709,7 +755,13 @@ function parseNodeTestSummary(output: string): { passed: number; failed: number 
 export function runDeterministicWorkspaceVerification(
   workspacePath: string,
   existingFiles: readonly string[],
-  timeoutMs = 15_000
+  timeoutMs = 15_000,
+  taskMeta?: {
+    targetFiles?: readonly string[];
+    verificationMethod?: string;
+    acceptanceCriteria?: readonly string[];
+    instructions?: string;
+  }
 ): {
   verified: boolean;
   summary?: string;
@@ -719,6 +771,33 @@ export function runDeterministicWorkspaceVerification(
   failedTests?: number;
   failureHint?: string;
 } {
+  const existingSet = new Set(existingFiles.map((f) => f.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()));
+  const requiredTargets = Array.isArray(taskMeta?.targetFiles)
+    ? taskMeta.targetFiles.map((f) => String(f ?? '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()).filter(Boolean)
+    : [];
+  const missingTarget = requiredTargets.find((target) => !existingSet.has(target));
+  if (missingTarget) {
+    return {
+      verified: false,
+      failureHint: `Required target file "${missingTarget}" does not exist yet in workspace.`
+    };
+  }
+
+  const combinedTaskContext = [
+    taskMeta?.verificationMethod ?? '',
+    taskMeta?.instructions ?? '',
+    ...(Array.isArray(taskMeta?.acceptanceCriteria) ? taskMeta.acceptanceCriteria : [])
+  ].join(' ');
+  const requiresBackendVerification =
+    taskMeta?.verificationMethod === 'http_api_and_db_restart' ||
+    /\b(?:rest|sqlite|database|api|server|orders?|stock|persist)\b/i.test(combinedTaskContext);
+  if (requiresBackendVerification && requiredTargets.length === 0) {
+    return {
+      verified: false,
+      failureHint: 'Backend/persistence task requires target_files and full API verification rather than generic existing-test skip.'
+    };
+  }
+
   const testFiles = existingFiles.filter(
     (rel) => /(?:^|\/)[^/]+\.(?:test|spec)\.(?:js|mjs|cjs)$/i.test(rel)
   );
@@ -1244,18 +1323,51 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       userId,
       projectId,
       goalSummary,
+      project,
+      briefSpec,
       workspacePath,
       stepTimeoutMs
     }): Promise<PlannerOutput> {
       const canonicalWorkspace = validateAndAuthorizeWorkspacePath(workspacePath, options.workspaceGuard);
+      const effectiveBrief =
+        briefSpec ??
+        parseProjectBrief({
+          projectId,
+          name: String(project?.name ?? `Project ${projectId}`),
+          description: String(project?.description ?? goalSummary),
+          rawFeatures: String(project?.raw_features ?? ''),
+          featuresList: Array.isArray(project?.requirements)
+            ? (project?.requirements as unknown[]).map(String)
+            : [],
+          projectTypes: Array.isArray(project?.project_types)
+            ? (project?.project_types as unknown[]).map(String)
+            : undefined,
+          languages: String(project?.preferred_languages ?? ''),
+          instructions: String(project?.additional_instructions ?? ''),
+          targetDurationMinutes: Number(project?.target_duration_minutes ?? 0),
+          revision: Number(project?.brief_revision ?? 1)
+        });
+      const fullRequirements =
+        effectiveBrief.requirements.length > 0
+          ? effectiveBrief.requirements.map((r) => r.sourceText)
+          : [goalSummary];
+
       await ensureLocalProjectRegistration({
         storeDir: options.storeDir,
         userId,
         projectId,
         canonicalWorkspace,
-        projectName: `Project ${projectId}`,
-        projectDescription: goalSummary,
-        requirements: [goalSummary],
+        projectName: effectiveBrief.name || `Project ${projectId}`,
+        projectDescription: effectiveBrief.description || goalSummary,
+        requirements: fullRequirements,
+        rawFeatures: effectiveBrief.rawFeatures,
+        instructions: effectiveBrief.instructions,
+        languages: effectiveBrief.languages,
+        projectTypes: effectiveBrief.projectTypes,
+        targetDurationMinutes: effectiveBrief.targetDurationMinutes,
+        briefRevision: effectiveBrief.revision,
+        briefHash: effectiveBrief.hash,
+        briefSpec: effectiveBrief as unknown as Record<string, unknown>,
         env
       });
 
@@ -1266,7 +1378,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       const res = await getPlanner().handlePlanningEvent({
         request_id: `req_${Date.now()}`,
         project_id: projectId,
-        goal_summary: goalSummary,
+        goal_summary: effectiveBrief.description || goalSummary,
         timeoutMs: effectiveTimeoutMs
       });
 
@@ -1292,10 +1404,17 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         planKey: plan.plan_id,
         title: plan.title,
         summary: plan.summary,
+        briefSpec: effectiveBrief,
         tasks: tasks.map((t) => ({
           taskKey: t.task_id,
           title: t.title,
           instructions: t.instructions,
+          acceptanceCriteria: t.acceptance_criteria,
+          requirementIds: t.requirement_ids,
+          verificationMethod: t.verification_method,
+          artifacts: t.artifacts,
+          targetFiles: t.target_files,
+          dependsOn: t.depends_on,
           priority: t.priority,
           requiresReview: t.requires_review
         })),
@@ -1355,9 +1474,11 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         stepTimeoutMs,
         defaultWorkerTimeoutMs
       );
+      // MCP limits each claim and renewal to one hour. The renewal timer below
+      // keeps longer workers covered without shortening the execution budget.
       const leaseSec =
         effectiveWorkerTimeoutMs !== null
-          ? Math.max(120, Math.ceil(effectiveWorkerTimeoutMs / 1000) + 60)
+          ? Math.min(3600, Math.max(120, Math.ceil(effectiveWorkerTimeoutMs / 1000) + 60))
           : 600;
 
       let leaseTimer: ReturnType<typeof setInterval> | null = null;
@@ -1433,7 +1554,17 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
             const allowPrecheck = options.enableVerificationOnlyRecovery !== false;
             const precheck =
               allowPrecheck && existingFiles.length > 0 && attemptNumber > 1
-                ? runDeterministicWorkspaceVerification(canonicalWorkspace, existingFiles)
+                ? runDeterministicWorkspaceVerification(canonicalWorkspace, existingFiles, 15_000, {
+                    targetFiles: Array.isArray(task.target_files)
+                      ? (task.target_files as unknown[]).map(String)
+                      : undefined,
+                    verificationMethod:
+                      typeof task.verification_method === 'string' ? task.verification_method : undefined,
+                    acceptanceCriteria: Array.isArray(task.acceptance_criteria)
+                      ? (task.acceptance_criteria as unknown[]).map(String)
+                      : undefined,
+                    instructions: String(task.instructions ?? '')
+                  })
                 : { verified: false };
 
             if (precheck.verified) {
@@ -1558,6 +1689,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           })
         );
 
+        const postWorkspaceFingerprint = computeWorkspaceSourceFingerprint(canonicalWorkspace);
         const rawRepRes = await client.callTool({
           name: 'submit_report',
           arguments: {
@@ -1570,6 +1702,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
             test_results: workRes.testResults,
             passed_tests: workRes.passedTests,
             failed_tests: workRes.failedTests,
+            source_fingerprint: postWorkspaceFingerprint,
             completion_status: 'READY_FOR_REVIEW'
           }
         });
@@ -1600,6 +1733,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           passedTests: workRes.passedTests,
           failedTests: workRes.failedTests,
           completionStatus: 'READY_FOR_REVIEW',
+          sourceFingerprint: postWorkspaceFingerprint,
           creditsUsed: computedCredits,
           providerInputTokens: inTok,
           providerCachedTokens: cachedTok,

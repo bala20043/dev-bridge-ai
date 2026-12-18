@@ -342,6 +342,70 @@
 
   DevBridge.Pages.openEditProjectModal = openEditProjectModal;
 
+  async function openLegacyAuditModal(prj) {
+    const { el, banner, statusBadge, closeModal, toast } = DevBridge.UI;
+    const res = await DevBridge.ProjectService.checkOriginalRequirements(prj.id);
+    if (!res || !res.ok || !res.audit) {
+      toast((res && res.message) || 'Could not inspect original requirements.', 'error');
+      return;
+    }
+    const audit = res.audit;
+    const gaps = Array.isArray(audit.gaps) ? audit.gaps : [];
+    const proposed = Array.isArray(audit.proposedGapPlan) ? audit.proposedGapPlan : [];
+    const unknownText =
+      audit.coverageStatus === 'UNKNOWN_COVERAGE'
+        ? 'Coverage Unknown: This legacy completed build does not have requirement-bound verification evidence stored. Existing records, reports, and DevBridge credits remain untouched.'
+        : gaps.length > 0
+          ? `${gaps.length} requirement gap(s) identified against the original brief.`
+          : 'All original requirements appear covered.';
+
+    DevBridge.UI.openModal({
+      title: `Original Requirements Audit (Read-Only) — ${prj.name}`,
+      body: [
+        banner(
+          audit.coverageStatus === 'VERIFIED_COMPLETE' ? 'success' : 'info',
+          `Read-Only Coverage Check: ${audit.coverageStatus === 'UNKNOWN_COVERAGE' ? 'Unknown Coverage' : audit.coverageStatus}`,
+          unknownText
+        ),
+        el('div', { className: 'meta-item' }, [
+          el('div', { className: 'meta-label', text: 'Original Description' }),
+          el('div', { className: 'meta-value', text: prj.description || 'None recorded' })
+        ]),
+        gaps.length
+          ? el('div', { className: 'stack-sm mt-2' }, [
+              el('h3', { className: 'card-title', text: `Unverified / Gap Items (${gaps.length})` }),
+              ...gaps.slice(0, 12).map((g) =>
+                el('div', { className: 'meta-item stack-sm' }, [
+                  el('div', { className: 'row-between' }, [
+                    el('strong', { text: `${g.id}: ${g.title}` }),
+                    statusBadge(g.status || 'UNKNOWN')
+                  ]),
+                  el('div', { className: 'text-small text-muted', text: g.reason || '' })
+                ])
+              )
+            ])
+          : null,
+        proposed.length
+          ? el('div', { className: 'meta-item mt-2' }, [
+              el('div', { className: 'meta-label', text: `Proposed Separate Continuation Plan (${proposed.length} step(s) — NOT started or charged)` }),
+              el(
+                'ul',
+                {},
+                proposed.slice(0, 8).map((p) =>
+                  el('li', { className: 'text-small', text: `${p.taskKey}: ${p.title} (${p.verificationMethod})` })
+                )
+              )
+            ])
+          : null
+      ],
+      footerButtons: [
+        el('button', { type: 'button', className: 'btn btn-primary', onClick: closeModal }, 'Close (No Changes)')
+      ]
+    });
+  }
+
+  DevBridge.Pages.openLegacyAuditModal = openLegacyAuditModal;
+
   DevBridge.Pages.Projects = function renderProjects(navigate) {
     const { el, statusBadge, progressBar, formatDate, formatNumber, emptyState, confirmDialog, toast, banner, staleBanner } =
       DevBridge.UI;
@@ -498,10 +562,14 @@
                   : null,
                 el('div', { className: 'usage-bar-row' }, [
                   el('div', { className: 'row-between text-small' }, [
-                    el('span', { text: `Tasks: ${prj.completedTasks}/${prj.totalTasks} completed` }),
-                    el('strong', { text: `${prj.progress}%` })
+                    el('span', { text: `Tasks: ${prj.completedTasks}/${prj.totalTasks} · Mand. Reqs: ${Number(prj.verifiedMandatory || 0)}/${Number(prj.totalMandatory || 0)}${Number(prj.optionalTotal || 0) > 0 ? ` (Opt: ${Number(prj.optionalVerified || 0)}/${Number(prj.optionalTotal || 0)})` : ''}` }),
+                    el('strong', { text: `${prj.totalMandatory > 0 ? Number(prj.verificationProgress || 0) : prj.progress}%` })
                   ]),
-                  progressBar(prj.progress)
+                  progressBar(prj.totalMandatory > 0 ? Number(prj.verificationProgress || 0) : prj.progress),
+                  el('div', {
+                    className: 'text-small text-muted',
+                    text: `Release Status: ${prj.releaseStatus || (prj.status === 'Completed' ? 'LEGACY_COMPLETE' : 'PARTIAL')}`
+                  })
                 ]),
                 el('div', { className: 'meta-list' }, [
                   el('div', { className: 'meta-item' }, [
@@ -556,6 +624,18 @@
                     },
                     'Edit Project'
                   ),
+                  prj.status === 'Completed'
+                    ? el(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'btn btn-outline btn-sm',
+                          dataset: { auditProjectId: prj.id },
+                          onClick: () => openLegacyAuditModal(prj)
+                        },
+                        'Check original requirements'
+                      )
+                    : null,
                   el(
                     'button',
                     {

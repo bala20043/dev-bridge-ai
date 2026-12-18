@@ -107,23 +107,34 @@ export class CodexPlannerRunner {
     try {
       const planKey = `plan_${event.request_id}`;
       const taskKey = `task_${event.request_id}`;
+      const briefSummaryBlock = [
+        projectInfo.project.project_description
+          ? `Full Description: ${projectInfo.project.project_description}`
+          : '',
+        Array.isArray(projectInfo.project.requirements) && projectInfo.project.requirements.length > 0
+          ? `Mandatory/Optional Requirements (${projectInfo.project.requirements.length}): ${projectInfo.project.requirements.join(' | ')}`
+          : '',
+        projectInfo.project.instructions ? `Constraints & Instructions: ${projectInfo.project.instructions}` : ''
+      ]
+        .filter(Boolean)
+        .join(' ');
       const prompt = isPartialPlanRecovery
         ? [
             `Recover partial plan for project_id="${event.project_id}" (plan_id="${existingPlanId}", 0 tasks).`,
-            event.goal_summary ? `Goal: ${event.goal_summary}` : '',
-            `Call get_project(project_id="${event.project_id}") then create_task(project_id="${event.project_id}", plan_id="${existingPlanId}", title, instructions, acceptance_criteria, priority="HIGH", initial_status="READY", idempotency_key="${taskKey}").`,
-            'Do NOT call submit_plan or shell tools. Reply with 1-line JSON.'
+            briefSummaryBlock || (event.goal_summary ? `Goal: ${event.goal_summary}` : ''),
+            `Call get_project(project_id="${event.project_id}") then create_task(project_id="${event.project_id}", plan_id="${existingPlanId}", title, instructions, acceptance_criteria, requirement_ids, verification_method, artifacts, target_files, priority="HIGH", initial_status="READY", idempotency_key="${taskKey}").`,
+            'Cover every mandatory requirement and do NOT leave acceptance_criteria empty or generic. Do NOT call submit_plan or shell tools. Reply with 1-line JSON.'
           ]
             .filter(Boolean)
             .join(' ')
         : [
-            `Plan project_id="${event.project_id}" with minimal concise tasks.`,
-            event.goal_summary ? `Goal: ${event.goal_summary}` : '',
+            `Plan project_id="${event.project_id}" covering ALL mandatory requirements and constraints.`,
+            briefSummaryBlock || (event.goal_summary ? `Goal: ${event.goal_summary}` : ''),
             `Call ${this.mcpServerName} tools in order:`,
             `1) get_project(project_id="${event.project_id}")`,
-            `2) submit_plan(project_id="${event.project_id}", title, summary, steps, acceptance_criteria, idempotency_key="${planKey}")`,
-            `3) create_task(project_id="${event.project_id}", plan_id=<returned>, title, instructions, acceptance_criteria, priority="HIGH", initial_status="READY", idempotency_key="${taskKey}" plus concise independent subtasks when modules are disjoint).`,
-            'Specify exact test commands in acceptance_criteria. No shell tools. Reply ONLY with 1-line JSON.'
+            `2) submit_plan(project_id="${event.project_id}", title, summary, steps, acceptance_criteria, requirement_ids, idempotency_key="${planKey}")`,
+            `3) create_task(project_id="${event.project_id}", plan_id=<returned>, title, instructions, acceptance_criteria, requirement_ids, verification_method, artifacts, target_files, depends_on, priority="HIGH", initial_status="READY", idempotency_key="${taskKey}" plus concise independent subtasks when modules are disjoint).`,
+            'Every task MUST specify requirement_ids, concrete acceptance_criteria, verification_method, artifacts/target_files, and exact test commands. Preserve constraints (e.g. demo payment safety). No shell tools. Reply ONLY with 1-line JSON.'
           ]
             .filter(Boolean)
             .join(' ');

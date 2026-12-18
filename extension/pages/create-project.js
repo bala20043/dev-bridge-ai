@@ -475,7 +475,30 @@
             el('div', { className: 'meta-item' }, [
               el('div', { className: 'meta-label', text: 'Additional Instructions' }),
               el('div', { className: 'meta-value', text: data.instructions.trim() || 'None provided' })
-            ])
+            ]),
+            (() => {
+              if (!DevBridge.BriefParser || typeof DevBridge.BriefParser.parseProjectBrief !== 'function') {
+                return null;
+              }
+              const previewBrief = DevBridge.BriefParser.parseProjectBrief({
+                name: data.name,
+                description: data.description,
+                rawFeatures: data.features,
+                projectType: data.projectType,
+                languages: data.languages,
+                instructions: data.instructions
+              });
+              const backendCount = previewBrief.requirements.filter((r) => r.category === 'backend').length;
+              const uiCount = previewBrief.requirements.filter((r) => r.category === 'ui').length;
+              const secCount = previewBrief.requirements.filter((r) => r.isConstraint || r.category === 'security').length;
+              return el('div', { className: 'meta-item' }, [
+                el('div', { className: 'meta-label', text: 'Planned Coverage & Verification Expectations' }),
+                el('div', {
+                  className: 'meta-value',
+                  text: `${previewBrief.mandatoryIds.length} mandatory · ${previewBrief.optionalIds.length} optional (${backendCount} backend/API, ${uiCount} UI/browser, ${secCount} constraint/security check(s))`
+                })
+              ]);
+            })()
           ]),
           el('div', { className: 'row-between' }, [
             el(

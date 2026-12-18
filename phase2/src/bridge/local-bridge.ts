@@ -23,6 +23,7 @@ import {
 import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
 import { computeAuthoritativeElapsedSeconds, isProjectBudgetExceeded } from './elapsed-time.js';
 import { resolveAntigravityExecutable } from './real-engine-adapters.js';
+import { analyzeLegacyProjectRequirements } from '../verification/index.js';
 import {
   EngineOrchestrator,
   type ConnectionCheckOutcome,
@@ -2100,10 +2101,57 @@ export class LocalBridgeServer {
             schedulerState: orchestratorActive ? 'running' : job?.state ?? 'idle',
             nextScheduledAt: job?.nextScheduledAt ?? null,
             activeTaskIds,
-            deliveryReport: job?.lastDeliveryReport ?? null
+            deliveryReport: job?.lastDeliveryReport ?? null,
+            verificationSummary: job?.lastResult?.verificationSummary ?? null,
+            planValidation: job?.lastResult?.planValidation ?? null
           },
           origin
         );
+        return;
+      }
+
+      if (req.method === 'GET' && urlPath === '/v1/project/legacy-audit') {
+        const u = new URL(req.url ?? '/', `http://${DEFAULT_BRIDGE_HOST}:${this.boundPort}`);
+        const projectId = String(u.searchParams.get('projectId') ?? '').trim();
+        if (!projectId) {
+          throw new DevBridgeDomainError('PROJECT_ID_REQUIRED', 'projectId is required.');
+        }
+        const bearer = String(req.headers.authorization ?? '');
+        const headers = { apikey: this.publishableKey, Authorization: bearer };
+        const [pRes, tRes, rRes, vRes] = await Promise.all([
+          this.fetchFn(
+            `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(verified.userId)}`,
+            { method: 'GET', headers }
+          ),
+          this.fetchFn(
+            `${this.supabaseUrl}/rest/v1/tasks?project_id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(verified.userId)}&order=created_at.asc`,
+            { method: 'GET', headers }
+          ),
+          this.fetchFn(
+            `${this.supabaseUrl}/rest/v1/reports?project_id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(verified.userId)}&order=submitted_at.desc`,
+            { method: 'GET', headers }
+          ),
+          this.fetchFn(
+            `${this.supabaseUrl}/rest/v1/reviews?project_id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(verified.userId)}&order=review_timestamp.desc`,
+            { method: 'GET', headers }
+          )
+        ]);
+        const pRows = pRes.ok ? ((await pRes.json().catch(() => [])) as Record<string, unknown>[]) : [];
+        if (!pRes.ok || !Array.isArray(pRows) || pRows.length === 0) {
+          throw new DevBridgeDomainError('PROJECT_NOT_FOUND', 'Project not found for this account.');
+        }
+        const tasks = tRes.ok ? ((await tRes.json().catch(() => [])) as Record<string, unknown>[]) : [];
+        const reports = rRes.ok ? ((await rRes.json().catch(() => [])) as Record<string, unknown>[]) : [];
+        const reviews = vRes.ok ? ((await vRes.json().catch(() => [])) as Record<string, unknown>[]) : [];
+        const authorizedEntry = this.readUserWorkspaces(verified.userId)[projectId];
+        const audit = analyzeLegacyProjectRequirements({
+          project: pRows[0],
+          tasks,
+          reports,
+          reviews,
+          workspaceDir: authorizedEntry?.workspacePath
+        });
+        this.writeJson(res, 200, { ok: true, readOnly: true, audit }, origin);
         return;
       }
 

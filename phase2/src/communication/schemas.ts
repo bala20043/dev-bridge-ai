@@ -5,8 +5,8 @@ export const DEFAULT_PROJECT_ID = 'proj_devbridge_comm_test';
 export const DEFAULT_PROJECT_NAME = 'DevBridge Communication Test';
 export const DEFAULT_APPROVED_WORKSPACE_REF = 'devbridge-ai/phase2/test-workspace';
 
-export const MAX_TEXT_LEN = 8000;
-export const MAX_SUMMARY_LEN = 4000;
+export const MAX_TEXT_LEN = 32000;
+export const MAX_SUMMARY_LEN = 8000;
 export const MAX_EVENTS = 500;
 export const MAX_TASKS = 200;
 export const MAX_RECORDS = 200;
@@ -57,10 +57,18 @@ export const projectRecordSchema = z
   .object({
     project_id: safeIdSchema,
     project_name: z.string().trim().min(1).max(160),
-    project_description: z.string().trim().min(1).max(2000),
-    requirements: z.array(z.string().trim().min(1).max(1000)).min(1).max(30),
+    project_description: z.string().trim().min(1).max(32000),
+    requirements: z.array(z.string().trim().min(1).max(2000)).min(1).max(120),
     approved_workspace_ref: z.string().trim().min(1).max(260),
     project_status: z.enum(['ACTIVE', 'ARCHIVED']),
+    raw_features: z.string().max(MAX_TEXT_LEN).optional(),
+    instructions: z.string().max(MAX_TEXT_LEN).optional(),
+    languages: z.string().max(500).optional(),
+    project_types: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
+    target_duration_minutes: z.number().int().min(0).optional(),
+    brief_revision: z.number().int().positive().optional(),
+    brief_hash: z.string().trim().max(128).optional(),
+    brief_spec: z.record(z.string(), z.unknown()).optional(),
     created_at: z.string(),
     updated_at: z.string()
   })
@@ -74,8 +82,10 @@ export const planRecordSchema = z
     version: z.number().int().positive(),
     title: z.string().trim().min(1).max(160),
     summary: z.string().trim().min(1).max(MAX_SUMMARY_LEN),
-    steps: z.array(z.string().trim().min(1).max(1000)).min(1).max(30),
-    acceptance_criteria: z.array(z.string().trim().min(1).max(1000)).min(1).max(20),
+    steps: z.array(z.string().trim().min(1).max(2000)).min(1).max(80),
+    acceptance_criteria: z.array(z.string().trim().min(1).max(2000)).min(1).max(60),
+    requirement_ids: z.array(safeIdSchema).max(200).optional(),
+    validation_summary: z.record(z.string(), z.unknown()).optional(),
     created_by_role: z.literal('chatgpt'),
     idempotency_key: safeIdSchema,
     created_at: z.string()
@@ -100,7 +110,13 @@ export const taskRecordSchema = z
     plan_id: safeIdSchema.nullable(),
     title: z.string().trim().min(1).max(160),
     instructions: z.string().trim().min(1).max(MAX_TEXT_LEN),
-    acceptance_criteria: z.array(z.string().trim().min(1).max(1000)).min(1).max(20),
+    acceptance_criteria: z.array(z.string().trim().min(1).max(2000)).min(1).max(60),
+    requirement_ids: z.array(safeIdSchema).max(120).optional(),
+    verification_method: z.string().trim().min(1).max(120).optional(),
+    artifacts: z.array(z.string().trim().min(1).max(260)).max(50).optional(),
+    target_files: z.array(safeRelativeFilePathSchema).max(50).optional(),
+    depends_on: z.array(safeIdSchema).max(50).optional(),
+    brief_revision: z.number().int().positive().optional(),
     assigned_role: z.literal('antigravity'),
     created_by_role: z.literal('chatgpt'),
     status: z.enum(TASK_STATUSES),
@@ -136,6 +152,9 @@ export const reportRecordSchema = z
     failed_tests: z.number().int().min(0),
     known_issues: z.array(z.string().trim().min(1).max(500)).max(20),
     completion_status: z.enum(['READY_FOR_REVIEW', 'BLOCKED', 'FAILED']),
+    evidence: z.record(z.string(), z.unknown()).optional(),
+    verification_run_id: safeIdSchema.optional(),
+    source_fingerprint: z.string().trim().max(128).optional(),
     submitted_at: z.string()
   })
   .strict();

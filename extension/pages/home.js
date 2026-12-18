@@ -58,7 +58,12 @@
       el('div', { className: 'stat-card' }, [
         el('div', { className: 'stat-label', text: 'Completed Projects' }),
         el('div', { className: 'stat-value', text: String(completedProjects.length) }),
-        el('div', { className: 'stat-note', text: 'Finished & verified builds' })
+        el('div', {
+          className: 'stat-note',
+          text: activeProjects[0] && activeProjects[0].totalMandatory > 0
+            ? `Active reqs verified: ${Number(activeProjects[0].verifiedMandatory || 0)}/${Number(activeProjects[0].totalMandatory || 0)}`
+            : 'Finished & verified builds'
+        })
       ]),
       el('div', { className: 'stat-card' }, [
         el('div', { className: 'stat-label', text: 'Pending Tasks' }),

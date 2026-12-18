@@ -100,16 +100,16 @@ export class CodexReviewRunner {
       try {
         const prompt = [
           `Review report_id="${notification.related_report_id}" (project_id="${notification.project_id}", task_id="${notification.task_id}").`,
-          `Call ONLY ${this.mcpServerName}: 1) get_report(project_id="${notification.project_id}", report_id="${notification.related_report_id}", compact=true, include_history=false),`,
-          `2) submit_review(project_id="${notification.project_id}", task_id="${notification.task_id}", report_id="${notification.related_report_id}", review_decision="ACCEPTED" if passed_tests>0 and failed_tests===0 else "CHANGES_REQUIRED", review_summary, requested_corrections).`,
-          'Be concise. No shell tools. Reply ONLY with 1-line JSON.'
+          `Call ONLY ${this.mcpServerName}: 1) get_project(project_id="${notification.project_id}"), 2) get_task(project_id="${notification.project_id}", task_id="${notification.task_id}"), 3) get_report(project_id="${notification.project_id}", report_id="${notification.related_report_id}", compact=false, include_history=false),`,
+          `4) submit_review(project_id="${notification.project_id}", task_id="${notification.task_id}", report_id="${notification.related_report_id}", review_decision="ACCEPTED" only if EVERY assigned requirement_id and acceptance criterion has matching verified evidence without mocked/HTML/404 fallbacks and failed_tests===0, otherwise "CHANGES_REQUIRED", review_summary, identified_problems, requested_corrections).`,
+          'Never accept an API/DB task that only changed a frontend adapter or lacks verified persistence evidence. Be concise. No shell tools. Reply ONLY with 1-line JSON.'
         ].join(' ');
 
         const execRes = await runCodexMcpExec({
           codexExe: this.codexExe,
           codexArgsPrefix: this.codexArgsPrefix,
           mcpServerName: this.mcpServerName,
-          enabledTools: ['get_report', 'submit_review'],
+          enabledTools: ['get_project', 'get_task', 'get_report', 'submit_review'],
           isolatedCwd: this.isolatedCwd,
           prompt,
           storeDirOverride: this.storeDirOverride,

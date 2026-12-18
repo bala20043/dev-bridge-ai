@@ -278,6 +278,9 @@
             )
           : null,
         el('button', { type: 'button', className: 'btn btn-outline btn-sm', onClick: () => DevBridge.Pages.openEditProjectModal(project) }, 'Edit Project'),
+        project.status === 'Completed' && DevBridge.Pages.openLegacyAuditModal
+          ? el('button', { type: 'button', id: 'btn-check-original-reqs', className: 'btn btn-outline btn-sm', onClick: () => DevBridge.Pages.openLegacyAuditModal(project) }, 'Check original requirements')
+          : null,
         el('button', { type: 'button', className: 'btn btn-outline btn-sm', onClick: () => navigate('tasks') }, 'View Tasks'),
         el('button', { type: 'button', className: 'btn btn-outline btn-sm', onClick: () => navigate('activity-reports') }, 'View Reports'),
         el('button', { type: 'button', className: 'btn btn-outline btn-sm', onClick: () => navigate('project-memory') }, 'View Project Memory'),
@@ -404,24 +407,42 @@
                   'Sign in with Google or Email to pair your local bridge and run Codex + Antigravity orchestration.'
                 );
 
+    const reqMandatoryTotal = Number(project.totalMandatory || 0);
+    const reqMandatoryVerified = Number(project.verifiedMandatory || 0);
+    const reqVerifiedPct =
+      reqMandatoryTotal > 0 ? Number(project.verificationProgress || 0) : project.progress;
+    const reqOptTotal = Number(project.optionalTotal || 0);
+    const reqOptVerified = Number(project.optionalVerified || 0);
+    const syncNote =
+      s.syncStatus && s.syncStatus.lastSuccessAt
+        ? `Last synced: ${formatDate(s.syncStatus.lastSuccessAt)}`
+        : 'Not synced yet';
+
     const kpis = el('section', { className: 'grid grid-4' }, [
       el('div', { className: 'stat-card' }, [
-        el('div', { className: 'stat-label', text: 'Overall Progress' }),
-        el('div', { className: 'stat-value', text: `${project.progress}%` }),
-        el('div', { className: 'mt-4' }, progressBar(project.progress))
+        el('div', { className: 'stat-label', text: 'Verified Mandatory Reqs' }),
+        el('div', {
+          className: 'stat-value',
+          text: reqMandatoryTotal > 0 ? `${reqMandatoryVerified} / ${reqMandatoryTotal} (${reqVerifiedPct}%)` : `${project.progress}%`
+        }),
+        el('div', { className: 'mt-4' }, progressBar(reqVerifiedPct)),
+        el('div', {
+          className: 'stat-note',
+          text: `Release: ${project.releaseStatus || 'UNVERIFIED'}${reqOptTotal > 0 ? ` · Opt: ${reqOptVerified}/${reqOptTotal}` : ''}`
+        })
       ]),
       el('div', { className: 'stat-card' }, [
         el('div', { className: 'stat-label', text: 'Tasks Status' }),
         el('div', { className: 'stat-value', text: `${completedCount} / ${totalCount}` }),
         el('div', {
           className: 'stat-note',
-          text: activeWorkers > 0 ? `${activeWorkers} worker active · ${remainingCount} remaining` : `${remainingCount} remaining`
+          text: `${activeWorkers > 0 ? `${activeWorkers} worker active · ` : ''}${remainingCount} remaining · Task progress ${project.progress}%`
         })
       ]),
       el('div', { className: 'stat-card' }, [
         el('div', { className: 'stat-label', text: 'Time vs Target' }),
         el('div', { className: 'stat-value', text: `${project.elapsedMinutes} min` }),
-        el('div', { className: 'stat-note', text: `Target: ${project.targetDuration}` })
+        el('div', { className: 'stat-note', text: `Target: ${project.targetDuration} · ${syncNote}` })
       ]),
       el('div', { className: 'stat-card' }, [
         el('div', { className: 'stat-label', text: 'Tokens Consumed' }),

@@ -17,8 +17,10 @@ export const submitPlanInputSchema = z
     project_id: safeIdSchema.optional().describe('Target authorized project ID'),
     title: z.string().trim().min(1).max(160),
     summary: z.string().trim().min(1).max(MAX_SUMMARY_LEN),
-    steps: z.array(z.string().trim().min(1).max(1000)).min(1).max(30),
-    acceptance_criteria: z.array(z.string().trim().min(1).max(1000)).min(1).max(20).optional(),
+    steps: z.array(z.string().trim().min(1).max(2000)).min(1).max(80),
+    acceptance_criteria: z.array(z.string().trim().min(1).max(2000)).min(1).max(60).optional(),
+    requirement_ids: z.array(safeIdSchema).max(200).optional(),
+    validation_summary: z.record(z.string(), z.unknown()).optional(),
     idempotency_key: safeIdSchema.optional()
   })
   .strict();
@@ -71,6 +73,8 @@ export function submitPlan(
       summary: parsed.summary,
       steps: parsed.steps,
       acceptance_criteria: parsed.acceptance_criteria ?? ['Plan reviewed and converted into tasks.'],
+      ...(parsed.requirement_ids !== undefined ? { requirement_ids: parsed.requirement_ids } : {}),
+      ...(parsed.validation_summary !== undefined ? { validation_summary: parsed.validation_summary } : {}),
       created_by_role: 'chatgpt',
       idempotency_key: idempKey,
       created_at: now

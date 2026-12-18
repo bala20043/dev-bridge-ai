@@ -154,7 +154,7 @@
                 ]),
                 banner(
                   rpt.failedTests > 0 ? 'warning' : 'info',
-                  `Test Summary: ${rpt.passedTests} passed · ${rpt.failedTests} failed${signedIn ? '' : ' (Sample Demo Fixture)'}`,
+                  `Test Summary: ${rpt.passedTests} passed · ${rpt.failedTests} failed${rpt.evidence && Array.isArray(rpt.evidence.testCases) ? ` · ${rpt.evidence.testCases.length} identified case(s)` : ' · (Distinct identities missing)'}${signedIn ? '' : ' (Sample Demo Fixture)'}`,
                   rpt.testEvidence || rpt.testResults || 'Not reported yet'
                 ),
                 el('div', {}, [

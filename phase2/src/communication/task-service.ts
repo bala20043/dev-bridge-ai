@@ -12,7 +12,8 @@ import {
   TASK_STATUSES,
   TaskPriority,
   TaskRecord,
-  safeIdSchema
+  safeIdSchema,
+  safeRelativeFilePathSchema
 } from './schemas.js';
 import {
   assertAuthorizedTransition,
@@ -69,7 +70,13 @@ export const createTaskInputSchema = z
     plan_id: safeIdSchema.optional().describe('Optional associated plan ID within the same project'),
     title: z.string().trim().min(1).max(160),
     instructions: z.string().trim().min(1).max(MAX_TEXT_LEN),
-    acceptance_criteria: z.array(z.string().trim().min(1).max(1000)).min(1).max(20),
+    acceptance_criteria: z.array(z.string().trim().min(1).max(2000)).min(1).max(60),
+    requirement_ids: z.array(safeIdSchema).max(120).optional(),
+    verification_method: z.string().trim().min(1).max(120).optional(),
+    artifacts: z.array(z.string().trim().min(1).max(260)).max(50).optional(),
+    target_files: z.array(safeRelativeFilePathSchema).max(50).optional(),
+    depends_on: z.array(safeIdSchema).max(50).optional(),
+    brief_revision: z.number().int().positive().optional(),
     priority: z.enum(TASK_PRIORITIES).optional(),
     initial_status: z.enum(['CREATED', 'READY']).optional(),
     requires_review: z.boolean().optional(),
@@ -219,6 +226,12 @@ export function createTask(
       title: parsed.title,
       instructions: parsed.instructions,
       acceptance_criteria: parsed.acceptance_criteria,
+      ...(parsed.requirement_ids !== undefined ? { requirement_ids: parsed.requirement_ids } : {}),
+      ...(parsed.verification_method !== undefined ? { verification_method: parsed.verification_method } : {}),
+      ...(parsed.artifacts !== undefined ? { artifacts: parsed.artifacts } : {}),
+      ...(parsed.target_files !== undefined ? { target_files: parsed.target_files } : {}),
+      ...(parsed.depends_on !== undefined ? { depends_on: parsed.depends_on } : {}),
+      ...(parsed.brief_revision !== undefined ? { brief_revision: parsed.brief_revision } : {}),
       assigned_role: 'antigravity',
       created_by_role: 'chatgpt',
       status: 'CREATED',

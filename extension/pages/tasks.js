@@ -257,7 +257,10 @@
                     el('td', { className: 'mono text-small', text: t.id }),
                     el('td', {}, [
                       el('strong', { text: t.title }),
-                      el('div', { className: 'text-small text-muted', text: t.description })
+                      el('div', { className: 'text-small text-muted', text: t.description }),
+                      Array.isArray(t.requirementIds) && t.requirementIds.length
+                        ? el('div', { className: 'text-small text-muted mt-1', text: `Requirements: ${t.requirementIds.join(', ')}${t.verificationMethod ? ` · Check: ${t.verificationMethod}` : ''}` })
+                        : null
                     ]),
                     el('td', { className: 'text-small', text: t.assignedAi }),
                     el('td', {}, [

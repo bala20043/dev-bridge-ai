@@ -24,9 +24,17 @@ export const registerProjectInputSchema = z
   .object({
     project_id: safeIdSchema,
     project_name: z.string().trim().min(1).max(160),
-    project_description: z.string().trim().min(1).max(2000),
-    requirements: z.array(z.string().trim().min(1).max(1000)).min(1).max(30),
-    approved_workspace_ref: z.string().trim().min(1).max(260)
+    project_description: z.string().trim().min(1).max(32000),
+    requirements: z.array(z.string().trim().min(1).max(2000)).min(1).max(120),
+    approved_workspace_ref: z.string().trim().min(1).max(260),
+    raw_features: z.string().max(32000).optional(),
+    instructions: z.string().max(32000).optional(),
+    languages: z.string().max(500).optional(),
+    project_types: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
+    target_duration_minutes: z.number().int().min(0).optional(),
+    brief_revision: z.number().int().positive().optional(),
+    brief_hash: z.string().trim().max(128).optional(),
+    brief_spec: z.record(z.string(), z.unknown()).optional()
   })
   .strict();
 
@@ -223,6 +231,14 @@ export function registerAuthorizedProject(
       requirements: parsed.requirements,
       approved_workspace_ref: normalizedWorkspace,
       project_status: 'ACTIVE',
+      ...(parsed.raw_features !== undefined ? { raw_features: parsed.raw_features } : {}),
+      ...(parsed.instructions !== undefined ? { instructions: parsed.instructions } : {}),
+      ...(parsed.languages !== undefined ? { languages: parsed.languages } : {}),
+      ...(parsed.project_types !== undefined ? { project_types: parsed.project_types } : {}),
+      ...(parsed.target_duration_minutes !== undefined ? { target_duration_minutes: parsed.target_duration_minutes } : {}),
+      ...(parsed.brief_revision !== undefined ? { brief_revision: parsed.brief_revision } : {}),
+      ...(parsed.brief_hash !== undefined ? { brief_hash: parsed.brief_hash } : {}),
+      ...(parsed.brief_spec !== undefined ? { brief_spec: parsed.brief_spec } : {}),
       created_at: now,
       updated_at: now
     };

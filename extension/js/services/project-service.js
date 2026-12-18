@@ -282,6 +282,9 @@
           passedTests: Number(r.passed_tests || 0),
           failedTests: Number(r.failed_tests || 0),
           completionStatus: r.completion_status,
+          evidence: r.evidence && typeof r.evidence === 'object' ? r.evidence : null,
+          verificationRunId: r.verification_run_id || null,
+          sourceFingerprint: r.source_fingerprint || null,
           knownIssues: [],
           nextSteps: [],
           submittedAt: r.submitted_at,
@@ -313,6 +316,11 @@
           projectId: t.project_id,
           title: t.title,
           description: t.instructions || '',
+          requirementIds: Array.isArray(t.requirement_ids) ? t.requirement_ids : [],
+          verificationMethod: t.verification_method || '',
+          acceptanceCriteria: Array.isArray(t.acceptance_criteria)
+            ? t.acceptance_criteria.filter((c) => !/^\[devbridge:/i.test(String(c || '').trim()))
+            : [],
           dependencies: depList.length ? Array.from(new Set(depList)).join(', ') : '',
           status: mapDbTaskStatusToUi(t.status),
           dbStatus: t.status,
@@ -339,8 +347,67 @@
         const activeWorkersCount = pTasks.filter((t) =>
           ['CLAIMED', 'IN_PROGRESS', 'TESTING'].includes(String(t.dbStatus || ''))
         ).length;
-        const progress = pTasks.length ? Math.round((completed / pTasks.length) * 100) : 0;
+        const rawTaskPct = pTasks.length ? Math.floor((completed / pTasks.length) * 100) : 0;
+        const progress = completed < pTasks.length && rawTaskPct >= 100 ? 99 : rawTaskPct;
         const reqList = Array.isArray(p.requirements) ? p.requirements : [];
+        const dbBriefSpec = p.brief_spec && typeof p.brief_spec === 'object' ? p.brief_spec : null;
+        const dbVerSummary =
+          p.verification_summary && typeof p.verification_summary === 'object'
+            ? p.verification_summary
+            : null;
+        const derivedBrief =
+          dbBriefSpec && Array.isArray(dbBriefSpec.requirements)
+            ? dbBriefSpec
+            : DevBridge.BriefParser
+              ? DevBridge.BriefParser.parseProjectBrief({
+                  name: p.name,
+                  description: p.description || '',
+                  featuresList: reqList,
+                  instructions: p.additional_instructions || '',
+                  languages: p.preferred_languages || '',
+                  projectTypes: Array.isArray(p.project_types) ? p.project_types : [],
+                  targetDurationMinutes: Number(p.target_duration_minutes || 0),
+                  revision: Number(p.brief_revision || 1)
+                })
+              : null;
+        const totalMandatory =
+          dbVerSummary && typeof dbVerSummary.totalMandatory === 'number'
+            ? dbVerSummary.totalMandatory
+            : derivedBrief && Array.isArray(derivedBrief.mandatoryIds)
+              ? derivedBrief.mandatoryIds.length
+              : reqList.length;
+        const verifiedMandatory =
+          dbVerSummary && typeof dbVerSummary.verifiedMandatory === 'number'
+            ? dbVerSummary.verifiedMandatory
+            : 0;
+        const rawReqPct = totalMandatory > 0 ? Math.floor((verifiedMandatory / totalMandatory) * 100) : 0;
+        const verificationProgress =
+          totalMandatory === 0
+            ? 0
+            : verifiedMandatory < totalMandatory && rawReqPct >= 100
+              ? 99
+              : verifiedMandatory === totalMandatory
+                ? 100
+                : rawReqPct;
+        const optionalTotal =
+          dbVerSummary && typeof dbVerSummary.optionalTotal === 'number'
+            ? dbVerSummary.optionalTotal
+            : derivedBrief && Array.isArray(derivedBrief.optionalIds)
+              ? derivedBrief.optionalIds.length
+              : 0;
+        const optionalVerified =
+          dbVerSummary && typeof dbVerSummary.optionalVerified === 'number'
+            ? dbVerSummary.optionalVerified
+            : 0;
+        const releaseStatus =
+          (dbVerSummary && dbVerSummary.releaseStatus) ||
+          (p.status === 'COMPLETED'
+            ? dbBriefSpec && Number(dbBriefSpec.version || 1) >= 2
+              ? 'VERIFIED_COMPLETE'
+              : 'LEGACY_COMPLETE'
+            : p.status === 'PAUSED'
+              ? 'PARTIAL'
+              : 'UNVERIFIED');
         const effectiveSeconds = computeEffectiveElapsedSeconds(p);
         const targetMins = Number(p.target_duration_minutes || 0);
         const pEvents = rawEvents.filter((ev) => ev.project_id === p.id);
@@ -411,12 +478,35 @@
           name: p.name,
           folderRef: p.approved_workspace_ref || '',
           description: p.description || '',
-          features: reqList.join(', '),
-          projectType: 'Connected Supabase Project',
-          languages: 'Detected by MCP',
+          features: (dbBriefSpec && dbBriefSpec.rawFeatures) || reqList.join('\n'),
+          projectType:
+            (Array.isArray(p.project_types) && p.project_types[0]) ||
+            (derivedBrief && Array.isArray(derivedBrief.projectTypes) && derivedBrief.projectTypes[0]) ||
+            'Connected Supabase Project',
+          projectTypes:
+            Array.isArray(p.project_types) && p.project_types.length
+              ? p.project_types
+              : (derivedBrief && derivedBrief.projectTypes) || [],
+          languages:
+            p.preferred_languages ||
+            (derivedBrief && derivedBrief.languages) ||
+            'Detected by MCP',
           targetDuration: targetMins > 0 ? `${targetMins} minutes` : 'Let AI recommend',
           targetDurationMinutes: targetMins,
-          instructions: '',
+          instructions:
+            p.additional_instructions ||
+            (derivedBrief && derivedBrief.instructions) ||
+            '',
+          briefSpec: dbBriefSpec || derivedBrief,
+          briefRevision: Number(p.brief_revision || 1),
+          briefHash: p.brief_hash || (derivedBrief && derivedBrief.hash) || null,
+          verificationSummary: dbVerSummary,
+          totalMandatory,
+          verifiedMandatory,
+          verificationProgress,
+          optionalTotal,
+          optionalVerified,
+          releaseStatus,
           status: mapDbProjectStatusToUi(p.status),
           dbStatus: p.status,
           version: Number(p.version || 1),
@@ -568,10 +658,33 @@
             }
           }
 
-          const reqs = String(details.features || '')
-            .split(/[\n,;]+/)
-            .map((item) => item.trim())
-            .filter(Boolean);
+          const reqs =
+            DevBridge.BriefParser && typeof DevBridge.BriefParser.extractRequirementStrings === 'function'
+              ? DevBridge.BriefParser.extractRequirementStrings(details.features)
+              : String(details.features || '')
+                  .split(/\n+/)
+                  .map((item) => item.trim())
+                  .filter(Boolean);
+          const targetMinutesForBrief = parseTargetDurationMinutes(durationLabel);
+          const briefSpec =
+            DevBridge.BriefParser && typeof DevBridge.BriefParser.parseProjectBrief === 'function'
+              ? DevBridge.BriefParser.parseProjectBrief({
+                  name: details.name.trim(),
+                  description: details.description.trim(),
+                  rawFeatures: String(details.features || '').trim(),
+                  featuresList: reqs,
+                  projectTypes: Array.isArray(details.projectTypes)
+                    ? details.projectTypes
+                    : details.projectType
+                      ? [details.projectType]
+                      : [],
+                  projectType: details.projectType,
+                  languages: (details.languages || '').trim(),
+                  instructions: (details.instructions || '').trim(),
+                  targetDurationMinutes: targetMinutesForBrief,
+                  revision: 1
+                })
+              : null;
           const timeoutMs = (options && options.timeoutMs) || 20000;
 
           let createdRow = details._recoveredProjectRow && details._recoveredProjectRow.id ? details._recoveredProjectRow : null;
@@ -655,16 +768,46 @@
           }
 
           const targetMinutes = parseTargetDurationMinutes(durationLabel);
-          if (targetMinutes > 0) {
-            const patchRes = await supabaseRequest(
+          const fullMetaPatch = {
+            ...(targetMinutes > 0 ? { target_duration_minutes: targetMinutes } : {}),
+            ...(briefSpec
+              ? {
+                  brief_spec: briefSpec,
+                  brief_hash: briefSpec.hash,
+                  brief_revision: briefSpec.revision,
+                  project_types: briefSpec.projectTypes,
+                  preferred_languages: briefSpec.languages,
+                  additional_instructions: briefSpec.instructions
+                }
+              : {})
+          };
+          if (Object.keys(fullMetaPatch).length > 0) {
+            let patchRes = await supabaseRequest(
               `/rest/v1/projects?id=eq.${encodeURIComponent(createdRow.id)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
               session.accessToken,
               {
                 method: 'PATCH',
                 timeoutMs,
-                body: { target_duration_minutes: targetMinutes }
+                body: fullMetaPatch
               }
             );
+            // Graceful fallback when Phase 5 SQL migration columns are not yet applied in hosted DB
+            if (
+              !patchRes.ok &&
+              patchRes.status === 400 &&
+              targetMinutes > 0 &&
+              /column|PGRST204|42703/i.test(String((patchRes.data && patchRes.data.message) || ''))
+            ) {
+              patchRes = await supabaseRequest(
+                `/rest/v1/projects?id=eq.${encodeURIComponent(createdRow.id)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
+                session.accessToken,
+                {
+                  method: 'PATCH',
+                  timeoutMs,
+                  body: { target_duration_minutes: targetMinutes }
+                }
+              );
+            }
             if (!patchRes.ok && (patchRes.networkError || patchRes.status >= 500)) {
               return {
                 ok: false,
@@ -672,7 +815,7 @@
                 canRetry: true,
                 projectCreated: true,
                 projectId: createdRow.id,
-                message: 'Project saved, but updating target duration failed. Click Retry Creating Project to finish without duplicating.'
+                message: 'Project saved, but updating target duration/brief metadata failed. Click Retry Creating Project to finish without duplicating.'
               };
             }
           }
@@ -721,6 +864,13 @@
             targetDuration: durationLabel,
             targetDurationMinutes: targetMinutes,
             instructions: (details.instructions || '').trim() || 'None provided',
+            briefSpec,
+            totalMandatory: briefSpec ? briefSpec.mandatoryIds.length : reqs.length,
+            verifiedMandatory: 0,
+            verificationProgress: 0,
+            optionalTotal: briefSpec ? briefSpec.optionalIds.length : 0,
+            optionalVerified: 0,
+            releaseStatus: 'UNVERIFIED',
             status: 'Planning Queued (MCP)',
             version: Number(createdRow.version || 1),
             progress: 0,
@@ -1149,11 +1299,27 @@
         if (!session.ok) {
           return { ok: false, message: session.message || 'Please sign in again before saving changes.' };
         }
-        const reqs = String(details.features || '')
-          .split(/[\n,;]+/)
-          .map((item) => item.trim())
-          .filter(Boolean);
-        const patchRes = await supabaseRequest(
+        const reqs =
+          DevBridge.BriefParser && typeof DevBridge.BriefParser.extractRequirementStrings === 'function'
+            ? DevBridge.BriefParser.extractRequirementStrings(details.features)
+            : String(details.features || '')
+                .split(/\n+/)
+                .map((item) => item.trim())
+                .filter(Boolean);
+        const editBrief =
+          DevBridge.BriefParser && typeof DevBridge.BriefParser.parseProjectBrief === 'function'
+            ? DevBridge.BriefParser.parseProjectBrief({
+                name: details.name.trim(),
+                description: details.description.trim(),
+                rawFeatures: String(details.features || '').trim(),
+                featuresList: reqs,
+                projectType: details.projectType,
+                languages: (details.languages || '').trim(),
+                instructions: (details.instructions || '').trim(),
+                targetDurationMinutes: targetMinutes
+              })
+            : null;
+        let patchRes = await supabaseRequest(
           `/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
           session.accessToken,
           {
@@ -1164,10 +1330,40 @@
               description: details.description.trim(),
               requirements: reqs,
               approved_workspace_ref: details.folderRef.trim(),
-              target_duration_minutes: targetMinutes
+              target_duration_minutes: targetMinutes,
+              ...(editBrief
+                ? {
+                    brief_spec: editBrief,
+                    brief_hash: editBrief.hash,
+                    project_types: editBrief.projectTypes,
+                    preferred_languages: editBrief.languages,
+                    additional_instructions: editBrief.instructions
+                  }
+                : {})
             }
           }
         );
+        if (
+          !patchRes.ok &&
+          patchRes.status === 400 &&
+          /column|PGRST204|42703/i.test(String((patchRes.data && patchRes.data.message) || ''))
+        ) {
+          patchRes = await supabaseRequest(
+            `/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(session.userId)}`,
+            session.accessToken,
+            {
+              method: 'PATCH',
+              prefer: 'return=representation',
+              body: {
+                name: details.name.trim(),
+                description: details.description.trim(),
+                requirements: reqs,
+                approved_workspace_ref: details.folderRef.trim(),
+                target_duration_minutes: targetMinutes
+              }
+            }
+          );
+        }
         if (!patchRes.ok || !Array.isArray(patchRes.data) || patchRes.data.length === 0) {
           return {
             ok: false,
@@ -1327,6 +1523,58 @@
       );
       if (!res.ok) return { ok: false, progress: null };
       return res.json().catch(() => ({ ok: false, progress: null }));
+    },
+
+    async checkOriginalRequirements(projectId) {
+      const s = DevBridge.State.get();
+      const prj = s.projects.find((p) => p.id === projectId);
+      if (!prj) {
+        return { ok: false, message: 'Project not found.' };
+      }
+
+      if (isSignedIn()) {
+        const session = await DevBridge.AuthService.ensureValidSession();
+        const pairing =
+          DevBridge.ConnectionService &&
+          typeof DevBridge.ConnectionService.getActivePairing === 'function'
+            ? DevBridge.ConnectionService.getActivePairing()
+            : null;
+        if (session.ok && pairing && pairing.userId === session.userId) {
+          try {
+            const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
+            const nonce =
+              global.crypto && typeof global.crypto.randomUUID === 'function'
+                ? global.crypto.randomUUID()
+                : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+            const res = await global.fetch(
+              `${bridgeUrl}/v1/project/legacy-audit?projectId=${encodeURIComponent(projectId)}`,
+              {
+                method: 'GET',
+                headers: {
+                  Authorization: `Bearer ${session.accessToken}`,
+                  'X-DevBridge-Pairing': pairing.pairingToken,
+                  'X-DevBridge-Nonce': nonce,
+                  'X-DevBridge-Timestamp': String(Date.now())
+                }
+              }
+            );
+            const data = await res.json().catch(() => null);
+            if (res.ok && data && data.audit) {
+              return { ok: true, readOnly: true, source: 'bridge', audit: data.audit };
+            }
+          } catch {
+            // Fall through cleanly to local read-only analyzer without mutating state
+          }
+        }
+      }
+
+      if (!DevBridge.BriefParser || typeof DevBridge.BriefParser.analyzeLegacyProjectRequirements !== 'function') {
+        return { ok: false, message: 'Brief analyzer not loaded.' };
+      }
+      const pTasks = s.tasks.filter((t) => t.projectId === projectId);
+      const pReports = s.reports.filter((r) => r.projectId === projectId);
+      const audit = DevBridge.BriefParser.analyzeLegacyProjectRequirements(prj, pTasks, pReports);
+      return { ok: true, readOnly: true, source: 'local-readonly', audit };
     },
 
     async deleteProject(projectId) {

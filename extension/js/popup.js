@@ -76,9 +76,16 @@
 
     if (activeProject) {
       titleEl.textContent = activeProject.name;
-      subEl.textContent = `${activeProject.projectType} · ${activeProject.completedTasks}/${activeProject.totalTasks} tasks`;
+      const hasMand = Number(activeProject.totalMandatory || 0) > 0;
+      const reqSummary = hasMand
+        ? ` · Reqs: ${Number(activeProject.verifiedMandatory || 0)}/${Number(activeProject.totalMandatory || 0)}`
+        : '';
+      subEl.textContent = `${activeProject.projectType} · Tasks: ${activeProject.completedTasks}/${activeProject.totalTasks}${reqSummary}`;
       applyBadge(prjBadge, activeProject.status, DevBridge.Config.STATUS_BADGE_MAP[activeProject.status] || 'primary');
-      const pct = Math.max(0, Math.min(100, Number(activeProject.progress || 0)));
+      const pct = Math.max(
+        0,
+        Math.min(100, Number(hasMand ? activeProject.verificationProgress || 0 : activeProject.progress || 0))
+      );
       const step = Math.round(pct / 5) * 5;
       progressLabel.textContent = `${pct}%`;
       progressFill.className = `progress-fill w-pct-${step}`;

@@ -555,9 +555,11 @@
             el('div', {
               className: 'meta-value',
               text:
-                passedTotal + failedTotal > 0
-                  ? `${passedTotal} passed, ${failedTotal} failed${rpt && rpt.testEvidence ? ` (${rpt.testEvidence})` : ''}`
-                  : 'Not reported yet.'
+                dr && dr.testIdentitiesKnown && typeof dr.uniqueFinalTests === 'number'
+                  ? `${dr.uniqueFinalTests} unique final test(s) verified (${passedTotal} passed, ${failedTotal} failed; ${Number(dr.historicalTestPasses || passedTotal)} historical pass(es) across ${Number(dr.historicalRunCount || 1)} run(s))`
+                  : passedTotal + failedTotal > 0
+                    ? `${passedTotal} passed, ${failedTotal} failed (distinct final test count unknown — test identities missing)${rpt && rpt.testEvidence ? ` (${rpt.testEvidence})` : ''}`
+                    : 'Not reported yet.'
             })
           ])
         ]),

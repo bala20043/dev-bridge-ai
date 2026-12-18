@@ -32,6 +32,9 @@ export const submitReportInputSchema = z
     failed_tests: z.number().int().min(0).optional(),
     known_issues: z.array(z.string().trim().min(1).max(500)).max(20).optional(),
     completion_status: z.enum(['READY_FOR_REVIEW', 'BLOCKED', 'FAILED']).optional(),
+    evidence: z.record(z.string(), z.unknown()).optional(),
+    verification_run_id: safeIdSchema.optional(),
+    source_fingerprint: z.string().trim().max(128).optional(),
     idempotency_key: safeIdSchema.optional(),
     compact: z
       .boolean()
@@ -144,6 +147,9 @@ export function submitReport(
       failed_tests: parsed.failed_tests ?? 0,
       known_issues: parsed.known_issues ?? [],
       completion_status: completionStatus,
+      ...(parsed.evidence !== undefined ? { evidence: parsed.evidence } : {}),
+      ...(parsed.verification_run_id !== undefined ? { verification_run_id: parsed.verification_run_id } : {}),
+      ...(parsed.source_fingerprint !== undefined ? { source_fingerprint: parsed.source_fingerprint } : {}),
       submitted_at: nowIso
     };
 

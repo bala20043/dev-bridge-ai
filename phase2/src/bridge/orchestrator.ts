@@ -10,6 +10,16 @@ import {
   isProjectBudgetExceeded
 } from './elapsed-time.js';
 import { normalizeTelemetryForDebitRpc } from './token-telemetry.js';
+import {
+  computeWorkspaceSourceFingerprint,
+  evaluateProjectVerification,
+  parseProjectBrief,
+  validatePlanAgainstBrief,
+  type ProjectBriefSpec,
+  type ProjectVerificationSummary,
+  type StructuredPlanTaskInput
+} from '../verification/index.js';
+import { summarizeDeduplicatedTests } from '../verification/test-identity.js';
 
 export const DEFAULT_MAX_CORRECTION_ATTEMPTS = 2;
 export const DEFAULT_MAX_TIMEOUT_CONTINUATIONS = 3;
@@ -52,12 +62,21 @@ export interface FinalDeliveryReportSummary {
   totalTasks: number;
   passedTests: number;
   failedTests: number;
+  uniqueFinalTests?: number | null;
+  historicalTestPasses?: number;
+  historicalRunCount?: number;
+  testIdentitiesKnown?: boolean;
   modifiedFiles: string[];
   commandsExecuted: string[];
   acceptedReviews: number;
   reviewSummaries: string[];
   elapsedSeconds: number;
   creditsUsed: number;
+  deliveryReportId?: string;
+  verificationSummary?: ProjectVerificationSummary;
+  unresolvedGaps?: string[];
+  instructions?: string;
+  knownLimitations?: string[];
 }
 
 export interface CreditDebitInput {
@@ -77,10 +96,16 @@ export interface PlannerOutput {
   planKey: string;
   title: string;
   summary: string;
+  briefSpec?: ProjectBriefSpec;
+  planValidation?: Record<string, unknown>;
   tasks: Array<{
     taskKey: string;
     title: string;
     instructions: string;
+    acceptanceCriteria?: string[];
+    requirementIds?: string[];
+    verificationMethod?: string;
+    artifacts?: string[];
     priority?: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
     requiresReview?: boolean;
     dependsOn?: string[];
@@ -103,6 +128,9 @@ export interface WorkerExecutionOutput {
   passedTests: number;
   failedTests: number;
   completionStatus: 'READY_FOR_REVIEW' | 'BLOCKED' | 'FAILED';
+  evidence?: Record<string, unknown>;
+  verificationRunId?: string;
+  sourceFingerprint?: string;
   creditsUsed?: number;
   providerInputTokens?: number;
   providerCachedTokens?: number;
@@ -157,6 +185,8 @@ export interface EngineAdapters {
     userId: string;
     projectId: string;
     goalSummary: string;
+    project?: Record<string, unknown> | null;
+    briefSpec?: ProjectBriefSpec;
     workspacePath: string;
     stepTimeoutMs?: number | null;
     remainingProjectMs?: number | null;
@@ -221,6 +251,8 @@ export interface OrchestrationCycleResult {
   missingProviders?: string[];
   blockedTasks: string[];
   deliveryReport?: FinalDeliveryReportSummary;
+  verificationSummary?: ProjectVerificationSummary;
+  planValidation?: Record<string, unknown>;
 }
 
 export interface OrchestratorOptions {
@@ -886,23 +918,62 @@ export class EngineOrchestrator {
     return { ok: true, reconciledCount };
   }
 
+  private buildProjectBriefSpec(project: Record<string, unknown>): ProjectBriefSpec {
+    const rawBrief = project.brief_spec as Record<string, unknown> | undefined;
+    if (
+      rawBrief &&
+      Number(rawBrief.version ?? 0) >= 2 &&
+      Array.isArray(rawBrief.requirements) &&
+      (rawBrief.requirements as unknown[]).length > 0 &&
+      rawBrief.sourceComplete === true
+    ) {
+      return rawBrief as unknown as ProjectBriefSpec;
+    }
+    const reqList = Array.isArray(project.requirements)
+      ? (project.requirements as unknown[]).map((r) => String(r ?? '').trim()).filter(Boolean)
+      : [];
+    return parseProjectBrief({
+      projectId: String(project.id ?? project.project_id ?? ''),
+      name: String(project.name ?? 'Untitled Project'),
+      description: String(project.description ?? ''),
+      rawFeatures: String(project.raw_features ?? ''),
+      featuresList: reqList,
+      projectTypes: Array.isArray(project.project_types)
+        ? (project.project_types as unknown[]).map(String)
+        : undefined,
+      languages: String(project.preferred_languages ?? project.languages ?? ''),
+      instructions: String(project.additional_instructions ?? project.instructions ?? ''),
+      targetDurationMinutes: Number(project.target_duration_minutes ?? 0),
+      revision: Number(project.brief_revision ?? 1)
+    });
+  }
+
   private async buildAndPersistDeliveryReport(params: {
     accessToken: string;
     userId: string;
     projectId: string;
     project: Record<string, unknown>;
     allTasks: readonly Record<string, unknown>[];
+    knownReports?: readonly Record<string, unknown>[];
+    knownReviews?: readonly Record<string, unknown>[];
+    verificationSummary?: ProjectVerificationSummary;
+    deliveryReportId?: string;
+    emitEvent?: boolean;
   }): Promise<FinalDeliveryReportSummary> {
     const completedAt = new Date().toISOString();
     const [repRes, revRes, ledRes] = await Promise.all([
-      this.rest(
-        params.accessToken,
-        `/rest/v1/reports?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=submitted_at.desc`
-      ).catch(() => ({ ok: false, data: [] })),
-      this.rest(
-        params.accessToken,
-        `/rest/v1/reviews?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=created_at.desc`
-      ).catch(() => ({ ok: false, data: [] })),
+      params.knownReports
+        ? Promise.resolve({ ok: true, data: params.knownReports })
+        : this.rest(
+            params.accessToken,
+            `/rest/v1/reports?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=submitted_at.desc`
+          ).catch(() => ({ ok: false, data: [] })),
+      params.knownReviews
+        ? Promise.resolve({ ok: true, data: params.knownReviews })
+        : this.rest(
+            params.accessToken,
+            `/rest/v1/reviews?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=created_at.desc`
+          ).catch(() => ({ ok: false, data: [] })),
       this.rest(
         params.accessToken,
         `/rest/v1/token_ledger?project_id=eq.${encodeURIComponent(params.projectId)}&user_id=eq.${encodeURIComponent(params.userId)}&select=delta_tokens`
@@ -921,6 +992,25 @@ export class EngineOrchestrator {
         latestReportByTask.set(tid, r);
       }
     }
+
+    const dedup = summarizeDeduplicatedTests(
+      reports.map((rep) => {
+        const ev = (rep.evidence as Record<string, unknown> | undefined) ?? {};
+        return {
+          runId: String(rep.verification_run_id ?? rep.report_key ?? rep.id ?? ''),
+          taskId: String(rep.task_id ?? ''),
+          attemptNumber: Number(rep.attempt_number ?? 1),
+          sourceFingerprint: rep.source_fingerprint ? String(rep.source_fingerprint) : undefined,
+          passedCount: Number(rep.passed_tests ?? 0),
+          failedCount: Number(rep.failed_tests ?? 0),
+          skippedCount: 0,
+          testCases: Array.isArray(ev.testCases) ? (ev.testCases as any[]) : []
+        };
+      }),
+      params.verificationSummary?.sourceFingerprint !== 'no-workspace'
+        ? params.verificationSummary?.sourceFingerprint
+        : undefined
+    );
 
     const modifiedFiles = new Set<string>();
     const commandsExecuted = new Set<string>();
@@ -959,6 +1049,7 @@ export class EngineOrchestrator {
       (await this.getProject(params.userId, params.projectId, params.accessToken).catch(() => null)) ??
       params.project;
 
+    const reportId = params.deliveryReportId ?? `deliv-${params.projectId}-${Date.now()}`;
     const report: FinalDeliveryReportSummary = {
       projectId: params.projectId,
       projectName: String(refreshedProject.name ?? params.projectId),
@@ -966,28 +1057,44 @@ export class EngineOrchestrator {
       completedAt,
       completedTasks: params.allTasks.filter((t) => String(t.status ?? '') === 'COMPLETED').length,
       totalTasks: params.allTasks.length,
-      passedTests,
-      failedTests,
+      passedTests:
+        dedup.testIdentitiesKnown && dedup.uniqueFinalPassed !== null
+          ? dedup.uniqueFinalPassed
+          : passedTests,
+      failedTests:
+        dedup.testIdentitiesKnown && dedup.uniqueFinalFailed !== null
+          ? dedup.uniqueFinalFailed
+          : failedTests,
+      uniqueFinalTests: dedup.uniqueFinalTests,
+      historicalTestPasses: dedup.historicalTestPasses,
+      historicalRunCount: dedup.historicalRunCount,
+      testIdentitiesKnown: dedup.testIdentitiesKnown,
       modifiedFiles: Array.from(modifiedFiles),
       commandsExecuted: Array.from(commandsExecuted),
       acceptedReviews: acceptedReviews.length,
       reviewSummaries,
       elapsedSeconds: Math.max(0, Number(refreshedProject.elapsed_seconds ?? 0)),
-      creditsUsed
+      creditsUsed,
+      deliveryReportId: reportId,
+      verificationSummary: params.verificationSummary,
+      unresolvedGaps: params.verificationSummary?.unresolvedGaps ?? [],
+      knownLimitations: dedup.testIdentitiesKnown ? [] : [dedup.note]
     };
 
-    await this.rest(accessTokenSafe(params.accessToken), '/rest/v1/communication_events', {
-      method: 'POST',
-      body: {
-        project_id: params.projectId,
-        owner_id: params.userId,
-        task_id: null,
-        event_type: 'FINAL_DELIVERY_REPORT',
-        actor_role: 'system',
-        summary: `Project "${report.projectName}" verified and completed (${report.completedTasks}/${report.totalTasks} tasks, ${report.passedTests} passed tests).`,
-        metadata: report
-      }
-    }).catch(() => {});
+    if (params.emitEvent !== false) {
+      await this.rest(accessTokenSafe(params.accessToken), '/rest/v1/communication_events', {
+        method: 'POST',
+        body: {
+          project_id: params.projectId,
+          owner_id: params.userId,
+          task_id: null,
+          event_type: 'FINAL_DELIVERY_REPORT',
+          actor_role: 'system',
+          summary: `Project "${report.projectName}" verified and completed (${report.completedTasks}/${report.totalTasks} tasks, ${report.passedTests} verified tests).`,
+          metadata: report
+        }
+      }).catch(() => {});
+    }
 
     return report;
   }
@@ -1712,6 +1819,10 @@ export class EngineOrchestrator {
     );
     curVer = Number(testingRow.version ?? curVer + 1);
 
+    const computedFingerprint =
+      workOut.sourceFingerprint ??
+      (params.workspacePath ? computeWorkspaceSourceFingerprint(params.workspacePath) : undefined);
+
     await this.mustRest(
       params.accessToken,
       `/rest/v1/reports?on_conflict=project_id,idempotency_key`,
@@ -1731,6 +1842,9 @@ export class EngineOrchestrator {
           passed_tests: workOut.passedTests,
           failed_tests: workOut.failedTests,
           completion_status: workOut.completionStatus,
+          ...(workOut.evidence !== undefined ? { evidence: workOut.evidence } : {}),
+          ...(workOut.verificationRunId !== undefined ? { verification_run_id: workOut.verificationRunId } : {}),
+          ...(computedFingerprint !== undefined ? { source_fingerprint: computedFingerprint } : {}),
           idempotency_key: `rep:${taskId}:${nextAttempt}:${workOut.reportKey}`
         }
       },
@@ -1777,14 +1891,18 @@ export class EngineOrchestrator {
     };
   }
 
-  private async tryFinalizeCompletedProject(params: {
+  private async evaluateAndFinalizeProject(params: {
     accessToken: string;
     userId: string;
     projectId: string;
+    workspacePath?: string;
     knownProject?: Record<string, unknown> | null;
     knownTasks?: Array<Record<string, unknown>> | null;
     emitProgress: (event: Omit<WorkerProgressEvent, 'projectId'>) => void;
-  }): Promise<FinalDeliveryReportSummary | null> {
+  }): Promise<{
+    deliveryReport: FinalDeliveryReportSummary | null;
+    verificationSummary?: ProjectVerificationSummary;
+  }> {
     const tasks =
       params.knownTasks ??
       (await (async () => {
@@ -1797,31 +1915,134 @@ export class EngineOrchestrator {
           : [];
       })());
     if (tasks.length === 0 || !tasks.every((t) => String(t.status ?? '') === 'COMPLETED')) {
-      return null;
+      return { deliveryReport: null };
     }
     const project =
       params.knownProject ??
       (await this.getProject(params.userId, params.projectId, params.accessToken).catch(() => null));
-    if (!project) return null;
+    if (!project) return { deliveryReport: null };
 
-    await this.mustRest(
-      params.accessToken,
-      `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
-      { method: 'PATCH', body: { status: 'COMPLETED' } },
-      'complete_project'
-    );
+    const [repRes, revRes] = await Promise.all([
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reports?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=submitted_at.desc`
+      ).catch(() => ({ ok: false, data: [] })),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reviews?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=created_at.desc`
+      ).catch(() => ({ ok: false, data: [] }))
+    ]);
+    const reports = Array.isArray(repRes.data) ? (repRes.data as Record<string, unknown>[]) : [];
+    const reviews = Array.isArray(revRes.data) ? (revRes.data as Record<string, unknown>[]) : [];
+
+    const briefObj = project.brief_spec as Record<string, unknown> | undefined;
+    const isPhase5Verification =
+      Boolean(briefObj && Number(briefObj.version ?? 1) >= 2) ||
+      tasks.some((t) => Array.isArray(t.requirement_ids) && (t.requirement_ids as unknown[]).length > 0) ||
+      reports.some((r) => Boolean(r.evidence && Array.isArray((r.evidence as any).requirementChecks)));
+
+    if (!isPhase5Verification) {
+      await this.mustRest(
+        params.accessToken,
+        `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+        { method: 'PATCH', body: { status: 'COMPLETED' } },
+        'complete_project'
+      );
+      const deliveryReport = await this.buildAndPersistDeliveryReport({
+        accessToken: params.accessToken,
+        userId: params.userId,
+        projectId: params.projectId,
+        project,
+        allTasks: tasks,
+        knownReports: reports,
+        knownReviews: reviews
+      });
+      params.emitProgress({
+        phase: 'completed',
+        message: `Project verified and completed (${deliveryReport.completedTasks}/${deliveryReport.totalTasks} tasks).`
+      });
+      return { deliveryReport };
+    }
+
+    const brief = this.buildProjectBriefSpec(project);
+    const deliveryReportId = `deliv-${params.projectId}-r${brief.revision}`;
+    const verificationSummary = evaluateProjectVerification({
+      brief,
+      tasks,
+      reports,
+      reviews,
+      workspaceDir: params.workspacePath,
+      deliveryReportId
+    });
+
+    if (!verificationSummary.canMarkCompleted) {
+      await this.rest(
+        params.accessToken,
+        `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+        {
+          method: 'PATCH',
+          body: {
+            verification_summary: verificationSummary
+          }
+        }
+      ).catch(() => {});
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        verificationSummary.userMessage,
+        null
+      );
+      params.emitProgress({
+        phase: 'paused',
+        message: verificationSummary.userMessage
+      });
+      return { deliveryReport: null, verificationSummary };
+    }
+
+    // Persist durable delivery report FIRST so DB trigger sees a complete verified state and never emits premature completion
     const deliveryReport = await this.buildAndPersistDeliveryReport({
       accessToken: params.accessToken,
       userId: params.userId,
       projectId: params.projectId,
       project,
-      allTasks: tasks
+      allTasks: tasks,
+      knownReports: reports,
+      knownReviews: reviews,
+      verificationSummary,
+      deliveryReportId
     });
+
+    await this.mustRest(
+      params.accessToken,
+      `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`,
+      {
+        method: 'PATCH',
+        body: {
+          status: 'COMPLETED',
+          verification_summary: verificationSummary
+        }
+      },
+      'complete_project'
+    );
     params.emitProgress({
       phase: 'completed',
-      message: `Project verified and completed (${deliveryReport.completedTasks}/${deliveryReport.totalTasks} tasks).`
+      message: `Project verified and completed (${verificationSummary.verifiedMandatory}/${verificationSummary.totalMandatory} mandatory requirements verified).`
     });
-    return deliveryReport;
+    return { deliveryReport, verificationSummary };
+  }
+
+  private async tryFinalizeCompletedProject(params: {
+    accessToken: string;
+    userId: string;
+    projectId: string;
+    workspacePath?: string;
+    knownProject?: Record<string, unknown> | null;
+    knownTasks?: Array<Record<string, unknown>> | null;
+    emitProgress: (event: Omit<WorkerProgressEvent, 'projectId'>) => void;
+  }): Promise<FinalDeliveryReportSummary | null> {
+    const out = await this.evaluateAndFinalizeProject(params);
+    return out.deliveryReport;
   }
 
   public async runProjectCycle(params: {
@@ -1892,6 +2113,7 @@ export class EngineOrchestrator {
             accessToken: params.accessToken,
             userId: params.userId,
             projectId: params.projectId,
+            workspacePath: params.workspacePath,
             emitProgress
           });
           if (deliveryReport) {
@@ -1942,6 +2164,7 @@ export class EngineOrchestrator {
             accessToken: params.accessToken,
             userId: params.userId,
             projectId: params.projectId,
+            workspacePath: params.workspacePath,
             emitProgress
           });
           if (deliveryReport) {
@@ -2228,12 +2451,18 @@ export class EngineOrchestrator {
             }
             aiCalls += 1;
             emitProgress({ phase: 'planning', message: 'Codex planner generating tasks...' });
+            const projectForPlan =
+              (await this.getProject(params.userId, params.projectId, params.accessToken).catch(() => null)) ??
+              {};
+            const planBriefSpec = this.buildProjectBriefSpec(projectForPlan);
             let planOut: PlannerOutput;
             try {
               planOut = await params.adapters.runPlanner({
                 userId: params.userId,
                 projectId: params.projectId,
-                goalSummary: String(preq.goal_summary ?? ''),
+                goalSummary: String(preq.goal_summary || planBriefSpec.description || planBriefSpec.goalSummary || ''),
+                project: projectForPlan,
+                briefSpec: planBriefSpec,
                 workspacePath: params.workspacePath,
                 stepTimeoutMs: planBudget.allocatedMs,
                 remainingProjectMs: planBudget.remainingProjectMs,
@@ -2256,6 +2485,59 @@ export class EngineOrchestrator {
               );
               throw err;
             }
+            const effectiveBrief = planOut.briefSpec ?? planBriefSpec;
+            const hasStructuredBrief = Boolean(
+              (projectForPlan.brief_spec && Number((projectForPlan.brief_spec as any).version ?? 1) >= 2) ||
+                planOut.tasks.some((t) => Array.isArray(t.requirementIds) || Array.isArray(t.acceptanceCriteria))
+            );
+            if (hasStructuredBrief && effectiveBrief.requirements.length > 0) {
+              const structuredInputs: StructuredPlanTaskInput[] = planOut.tasks.map((t) => ({
+                taskKey: t.taskKey,
+                title: t.title,
+                instructions: t.instructions,
+                priority: t.priority,
+                requiresReview: t.requiresReview,
+                acceptanceCriteria: Array.isArray(t.acceptanceCriteria) ? t.acceptanceCriteria : [],
+                requirementIds: Array.isArray(t.requirementIds) ? t.requirementIds : [],
+                verificationMethod: t.verificationMethod,
+                artifacts: Array.isArray(t.artifacts) ? t.artifacts : [],
+                dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn : [],
+                targetFiles: Array.isArray(t.targetFiles) ? t.targetFiles : [],
+                parallelSafe: t.parallelSafe
+              }));
+              const planCheck = validatePlanAgainstBrief(effectiveBrief, structuredInputs);
+              if (!planCheck.valid) {
+                const invalidMsg = `Plan validation failed before execution: ${planCheck.errors.join(' ')}`;
+                await this.pauseProjectOnBlockingFailure(
+                  params.accessToken,
+                  params.userId,
+                  params.projectId,
+                  invalidMsg,
+                  null
+                );
+                emitProgress({ phase: 'paused', message: invalidMsg });
+                return {
+                  ok: false,
+                  idle: aiCalls === 0,
+                  aiCalls,
+                  tokensUsedThisCycle,
+                  plannedTasks,
+                  executedTasks,
+                  reviewedTasks,
+                  recoveredTasks,
+                  parallelBatches,
+                  verificationOnlyRecoveries,
+                  partialTimeoutContinuations,
+                  completedProject: false,
+                  hasMoreRunnableWork: false,
+                  pausedReason: 'INVALID_PLAN',
+                  error: invalidMsg,
+                  message: invalidMsg,
+                  planValidation: planCheck as unknown as Record<string, unknown>,
+                  blockedTasks
+                };
+              }
+            }
             tokensUsedThisCycle +=
               Number(planOut.providerInputTokens ?? 0) + Number(planOut.providerOutputTokens ?? 0);
             await this.mustRest(
@@ -2276,15 +2558,17 @@ export class EngineOrchestrator {
               'upsert_plan'
             );
             for (const t of planOut.tasks) {
-              const criteriaTags: string[] = [];
+              const criteriaList: string[] = Array.isArray(t.acceptanceCriteria)
+                ? [...t.acceptanceCriteria]
+                : [];
               if (Array.isArray(t.dependsOn) && t.dependsOn.length > 0) {
-                criteriaTags.push(`[devbridge:deps=${t.dependsOn.join(',')}]`);
+                criteriaList.push(`[devbridge:deps=${t.dependsOn.join(',')}]`);
               }
               if (Array.isArray(t.targetFiles) && t.targetFiles.length > 0) {
-                criteriaTags.push(`[devbridge:files=${t.targetFiles.join(',')}]`);
+                criteriaList.push(`[devbridge:files=${t.targetFiles.join(',')}]`);
               }
               if (t.parallelSafe === true) {
-                criteriaTags.push('[devbridge:parallel=true]');
+                criteriaList.push('[devbridge:parallel=true]');
               }
               const taskBody: Record<string, unknown> = {
                 task_key: t.taskKey,
@@ -2296,7 +2580,17 @@ export class EngineOrchestrator {
                 requires_review: t.requiresReview ?? true,
                 status: 'READY',
                 idempotency_key: `task:${params.projectId}:${t.taskKey}`,
-                ...(criteriaTags.length > 0 ? { acceptance_criteria: criteriaTags } : {})
+                ...(criteriaList.length > 0 ? { acceptance_criteria: criteriaList } : {}),
+                ...(Array.isArray(t.requirementIds) && t.requirementIds.length > 0
+                  ? { requirement_ids: t.requirementIds }
+                  : {}),
+                ...(t.verificationMethod ? { verification_method: t.verificationMethod } : {}),
+                ...(Array.isArray(t.artifacts) && t.artifacts.length > 0 ? { artifacts: t.artifacts } : {}),
+                ...(Array.isArray(t.targetFiles) && t.targetFiles.length > 0
+                  ? { target_files: t.targetFiles }
+                  : {}),
+                ...(Array.isArray(t.dependsOn) && t.dependsOn.length > 0 ? { depends_on: t.dependsOn } : {}),
+                ...(effectiveBrief.revision ? { brief_revision: effectiveBrief.revision } : {})
               };
               await this.mustRest(
                 params.accessToken,
@@ -2876,15 +3170,16 @@ export class EngineOrchestrator {
         }
 
         // Step D: Check completion, active non-expired remote leases, or eliminate zombie RUNNING state
-        const deliveryReport = await this.tryFinalizeCompletedProject({
+        const finalizeOut = await this.evaluateAndFinalizeProject({
           accessToken: params.accessToken,
           userId: params.userId,
           projectId: params.projectId,
+          workspacePath: params.workspacePath,
           knownProject: project,
           knownTasks: allTasks,
           emitProgress
         });
-        if (deliveryReport) {
+        if (finalizeOut.deliveryReport) {
           return {
             ok: true,
             idle: aiCalls === 0,
@@ -2900,7 +3195,29 @@ export class EngineOrchestrator {
             completedProject: true,
             hasMoreRunnableWork: false,
             blockedTasks,
-            deliveryReport
+            deliveryReport: finalizeOut.deliveryReport,
+            verificationSummary: finalizeOut.verificationSummary
+          };
+        }
+        if (finalizeOut.verificationSummary && !finalizeOut.verificationSummary.canMarkCompleted) {
+          return {
+            ok: false,
+            idle: aiCalls === 0,
+            aiCalls,
+            tokensUsedThisCycle,
+            plannedTasks,
+            executedTasks,
+            reviewedTasks,
+            recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
+            partialTimeoutContinuations,
+            completedProject: false,
+            hasMoreRunnableWork: false,
+            pausedReason: 'VERIFICATION_INCOMPLETE',
+            message: finalizeOut.verificationSummary.userMessage,
+            verificationSummary: finalizeOut.verificationSummary,
+            blockedTasks
           };
         }
 
@@ -2963,6 +3280,7 @@ export class EngineOrchestrator {
         accessToken: params.accessToken,
         userId: params.userId,
         projectId: params.projectId,
+        workspacePath: params.workspacePath,
         emitProgress
       });
       if (finalDeliveryReport) {

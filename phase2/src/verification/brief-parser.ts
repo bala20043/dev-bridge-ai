@@ -1,0 +1,409 @@
+import { createHash } from 'node:crypto';
+
+export type RequirementCategory =
+  | 'backend'
+  | 'ui'
+  | 'security'
+  | 'tests'
+  | 'delivery'
+  | 'general';
+
+export type VerificationMethod =
+  | 'http_api_and_db_restart'
+  | 'browser_dom_and_a11y'
+  | 'security_static_and_runtime'
+  | 'automated_test_suite'
+  | 'artifact_and_command'
+  | 'deterministic_or_review';
+
+export interface ParsedRequirement {
+  id: string;
+  title: string;
+  sourceText: string;
+  section: string;
+  mandatory: boolean;
+  optional: boolean;
+  isConstraint: boolean;
+  category: RequirementCategory;
+  verificationMethod: VerificationMethod;
+}
+
+export interface ProjectBriefInput {
+  projectId?: string;
+  name: string;
+  description: string;
+  rawFeatures?: string;
+  featuresList?: string[];
+  projectTypes?: string[];
+  projectType?: string;
+  languages?: string;
+  instructions?: string;
+  targetDurationMinutes?: number;
+  revision?: number;
+}
+
+export interface ProjectBriefSpec {
+  version: number;
+  projectId?: string;
+  name: string;
+  goalSummary: string;
+  description: string;
+  rawFeatures: string;
+  projectTypes: string[];
+  languages: string;
+  instructions: string;
+  targetDurationMinutes: number;
+  revision: number;
+  hash: string;
+  sourceComplete: boolean;
+  requirements: ParsedRequirement[];
+  mandatoryIds: string[];
+  optionalIds: string[];
+  constraints: string[];
+}
+
+export interface BriefSectionChunk {
+  index: number;
+  sectionTitle: string;
+  requirementIds: string[];
+  text: string;
+}
+
+export interface BriefChunkManifest {
+  briefHash: string;
+  revision: number;
+  totalMandatoryIds: string[];
+  chunks: BriefSectionChunk[];
+}
+
+const SECTION_HEADING_RE = /^(?:#{1,4}\s*(.+)|([A-Za-z0-9 &/+_(),.-]{2,96}):\s*)$/;
+const BULLET_PREFIX_RE = /^\s*(?:[-*+•]|\d+[.)]|\[[ xX]?\])\s+(.*)$/;
+const INLINE_NUMBERED_SPLIT_RE = /(?=(?:^|\s)\d+[.)]\s+)/;
+
+const OPTIONAL_SIGNAL_RE =
+  /\b(?:optional|nice[- ]to[- ]have|if supported|stretch goal|if time permits|bonus feature)\b/i;
+const CONSTRAINT_SIGNAL_RE =
+  /\b(?:never request real|must never|must not|do not ask for|do not store|never store|prohibit|exclude|without external api keys|no external api key|local-only|offline-only|simulated only|demo mode only|must remain safe)\b/i;
+const BACKEND_SIGNAL_RE =
+  /\b(?:rest|api|endpoint|route|routes|sqlite|sql|database|db|server|backend|postgres|express|fastify|order|orders|cart|checkout|stock|inventory|auth|authentication|login|role|rbac|admin|session|migration|persist)\b/i;
+const UI_BROWSER_SIGNAL_RE =
+  /\b(?:ui|page|pages|homepage|storefront|product detail|comparison|wishlist|responsive|mobile|animation|accessibility|a11y|wcag|aria|keyboard|reduced[- ]motion|prefers-reduced-motion|browser|dom|layout|modal|wizard)\b/i;
+const SECURITY_SIGNAL_RE =
+  /\b(?:card credentials|credit card|cvv|pci|security|xss|csrf|rbac|role boundary|unauthorized|sanitize|rls|permission|auth boundary)\b/i;
+const TEST_SIGNAL_RE =
+  /\b(?:quality tests?|unit tests?|integration tests?|e2e|end-to-end|playwright|vitest|jest|node --test|test suite|automated tests?|regression tests?)\b/i;
+const DELIVERY_SIGNAL_RE =
+  /\b(?:final delivery|delivery report|zip|startup instructions|readme|handoff)\b/i;
+
+function classifyRequirement(
+  text: string,
+  section: string
+): { category: RequirementCategory; verificationMethod: VerificationMethod; isConstraint: boolean; optional: boolean } {
+  const combined = `${section} ${text}`;
+  const isConstraint =
+    CONSTRAINT_SIGNAL_RE.test(combined) ||
+    /\b(?:constraints?|exclusions?|rules?|safety)\b/i.test(section);
+  const optional = !isConstraint && (OPTIONAL_SIGNAL_RE.test(text) || /^optional\b/i.test(section));
+
+  if (SECURITY_SIGNAL_RE.test(combined) || isConstraint) {
+    return {
+      category: 'security',
+      verificationMethod: 'security_static_and_runtime',
+      isConstraint,
+      optional
+    };
+  }
+  if (BACKEND_SIGNAL_RE.test(combined)) {
+    return {
+      category: 'backend',
+      verificationMethod: 'http_api_and_db_restart',
+      isConstraint,
+      optional
+    };
+  }
+  if (TEST_SIGNAL_RE.test(combined)) {
+    return {
+      category: 'tests',
+      verificationMethod: 'automated_test_suite',
+      isConstraint,
+      optional
+    };
+  }
+  if (DELIVERY_SIGNAL_RE.test(combined)) {
+    return {
+      category: 'delivery',
+      verificationMethod: 'artifact_and_command',
+      isConstraint,
+      optional
+    };
+  }
+  if (UI_BROWSER_SIGNAL_RE.test(combined)) {
+    return {
+      category: 'ui',
+      verificationMethod: 'browser_dom_and_a11y',
+      isConstraint,
+      optional
+    };
+  }
+  return {
+    category: 'general',
+    verificationMethod: 'deterministic_or_review',
+    isConstraint,
+    optional
+  };
+}
+
+function summarizeTitle(text: string): string {
+  const trimmed = text.replace(/\s+/g, ' ').trim();
+  if (trimmed.length <= 96) return trimmed;
+  return `${trimmed.slice(0, 93).trimEnd()}...`;
+}
+
+/**
+ * Splits multiline project briefs into structured items by sections and bullets,
+ * NEVER breaking inside commas (e.g. "Add, remove and update quantities.").
+ */
+export function parseRawBriefEntries(
+  rawText: string,
+  defaultSection = 'Requirements'
+): Array<{ section: string; text: string }> {
+  const normalized = String(rawText ?? '').replace(/\r\n/g, '\n').trim();
+  if (!normalized) return [];
+
+  const entries: Array<{ section: string; text: string }> = [];
+  const lines = normalized.split('\n');
+  let currentSection = defaultSection;
+  let pending: { section: string; text: string } | null = null;
+
+  const flushPending = () => {
+    if (pending && pending.text.trim()) {
+      entries.push({ section: pending.section, text: pending.text.replace(/\s+/g, ' ').trim() });
+    }
+    pending = null;
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushPending();
+      continue;
+    }
+
+    const headingMatch = SECTION_HEADING_RE.exec(trimmed);
+    if (headingMatch && !BULLET_PREFIX_RE.test(trimmed)) {
+      flushPending();
+      currentSection = (headingMatch[1] || headingMatch[2] || defaultSection).trim();
+      continue;
+    }
+
+    const bulletMatch = BULLET_PREFIX_RE.exec(rawLine);
+    if (bulletMatch) {
+      flushPending();
+      pending = { section: currentSection, text: bulletMatch[1].trim() };
+      continue;
+    }
+
+    // Continuation line when indented under a bullet or clearly continuing lowercase/punctuation
+    const isIndented = /^\s{2,}/.test(rawLine);
+    const startsContinuation = /^[,.;:)\]]|^(?:and|or|with|including|without)\b/i.test(trimmed);
+    if (pending && (isIndented || startsContinuation)) {
+      pending.text = `${pending.text} ${trimmed}`;
+      continue;
+    }
+
+    // Non-indented single-line item
+    flushPending();
+    if (/\d+[.)]\s+/.test(trimmed) && INLINE_NUMBERED_SPLIT_RE.test(trimmed)) {
+      const parts = trimmed
+        .split(INLINE_NUMBERED_SPLIT_RE)
+        .map((p) => p.replace(/^\s*\d+[.)]\s+/, '').trim())
+        .filter(Boolean);
+      for (const p of parts) {
+        entries.push({ section: currentSection, text: p });
+      }
+    } else {
+      pending = { section: currentSection, text: trimmed };
+    }
+  }
+  flushPending();
+  return entries;
+}
+
+export function computeBriefHash(payload: {
+  name: string;
+  description: string;
+  rawFeatures: string;
+  projectTypes: string[];
+  languages: string;
+  instructions: string;
+  targetDurationMinutes: number;
+}): string {
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+export function parseProjectBrief(input: ProjectBriefInput): ProjectBriefSpec {
+  const name = String(input.name ?? '').trim() || 'Untitled Project';
+  const description = String(input.description ?? '').trim();
+  const explicitList = Array.isArray(input.featuresList)
+    ? input.featuresList.map((item) => String(item ?? '').trim()).filter(Boolean)
+    : [];
+  const rawFeatures =
+    String(input.rawFeatures ?? '').trim() ||
+    (explicitList.length > 0 ? explicitList.map((item) => `- ${item}`).join('\n') : '');
+  const projectTypes = Array.from(
+    new Set(
+      [
+        ...(Array.isArray(input.projectTypes) ? input.projectTypes : []),
+        ...(input.projectType ? [input.projectType] : [])
+      ]
+        .map((t) => String(t ?? '').trim())
+        .filter(Boolean)
+    )
+  );
+  const languages = String(input.languages ?? '').trim();
+  const instructions = String(input.instructions ?? '').trim();
+  const targetDurationMinutes = Math.max(0, Math.round(Number(input.targetDurationMinutes ?? 0) || 0));
+
+  const parsedEntries: Array<{ section: string; text: string }> = [];
+  if (rawFeatures) {
+    parsedEntries.push(...parseRawBriefEntries(rawFeatures, 'Features'));
+  } else if (explicitList.length > 0) {
+    for (const item of explicitList) {
+      parsedEntries.push({ section: 'Features', text: item });
+    }
+  }
+
+  if (instructions) {
+    const instEntries = parseRawBriefEntries(instructions, 'Constraints & Instructions');
+    for (const item of instEntries) {
+      // Avoid duplicating identical text already listed under Features
+      if (!parsedEntries.some((existing) => existing.text === item.text)) {
+        parsedEntries.push(item);
+      }
+    }
+  }
+
+  if (parsedEntries.length === 0 && description) {
+    parsedEntries.push({ section: 'Core Goal', text: description });
+  }
+
+  const requirements: ParsedRequirement[] = parsedEntries.map((entry, idx) => {
+    const cls = classifyRequirement(entry.text, entry.section);
+    return {
+      id: `REQ-${String(idx + 1).padStart(3, '0')}`,
+      title: summarizeTitle(entry.text),
+      sourceText: entry.text,
+      section: entry.section,
+      mandatory: !cls.optional,
+      optional: cls.optional,
+      isConstraint: cls.isConstraint,
+      category: cls.category,
+      verificationMethod: cls.verificationMethod
+    };
+  });
+
+  const mandatoryIds = requirements.filter((r) => r.mandatory).map((r) => r.id);
+  const optionalIds = requirements.filter((r) => r.optional).map((r) => r.id);
+  const constraints = requirements.filter((r) => r.isConstraint).map((r) => r.sourceText);
+
+  const hash = computeBriefHash({
+    name,
+    description,
+    rawFeatures,
+    projectTypes,
+    languages,
+    instructions,
+    targetDurationMinutes
+  });
+
+  const goalSummary = `${name}: ${description || rawFeatures}`.replace(/\s+/g, ' ').trim().slice(0, 500);
+  const sourceComplete = Boolean(name && (description.length > 0 || requirements.length > 0) && requirements.length > 0);
+
+  return {
+    version: 2,
+    projectId: input.projectId,
+    name,
+    goalSummary,
+    description,
+    rawFeatures,
+    projectTypes,
+    languages,
+    instructions,
+    targetDurationMinutes,
+    revision: Math.max(1, Number(input.revision ?? 1) || 1),
+    hash,
+    sourceComplete,
+    requirements,
+    mandatoryIds,
+    optionalIds,
+    constraints
+  };
+}
+
+/**
+ * Splits a long brief into section-aligned bounded chunks with a manifest of all covered requirement IDs.
+ */
+export function buildBoundedBriefChunks(
+  brief: ProjectBriefSpec,
+  maxChunkChars = 3000
+): BriefChunkManifest {
+  const bySection = new Map<string, ParsedRequirement[]>();
+  for (const req of brief.requirements) {
+    const list = bySection.get(req.section) ?? [];
+    list.push(req);
+    bySection.set(req.section, list);
+  }
+
+  const chunks: BriefSectionChunk[] = [];
+  let idx = 1;
+  for (const [sectionTitle, reqs] of bySection.entries()) {
+    let currentReqs: ParsedRequirement[] = [];
+    let currentText = `## ${sectionTitle}\n`;
+
+    for (const req of reqs) {
+      const line = `- [${req.id}] (${req.mandatory ? 'MANDATORY' : 'OPTIONAL'}${req.isConstraint ? ', CONSTRAINT' : ''}) ${req.sourceText}\n`;
+      if (currentReqs.length > 0 && currentText.length + line.length > maxChunkChars) {
+        chunks.push({
+          index: idx++,
+          sectionTitle,
+          requirementIds: currentReqs.map((r) => r.id),
+          text: currentText.trimEnd()
+        });
+        currentReqs = [];
+        currentText = `## ${sectionTitle} (cont.)\n`;
+      }
+      currentReqs.push(req);
+      currentText += line;
+    }
+
+    if (currentReqs.length > 0) {
+      chunks.push({
+        index: idx++,
+        sectionTitle,
+        requirementIds: currentReqs.map((r) => r.id),
+        text: currentText.trimEnd()
+      });
+    }
+  }
+
+  return {
+    briefHash: brief.hash,
+    revision: brief.revision,
+    totalMandatoryIds: [...brief.mandatoryIds],
+    chunks
+  };
+}
+
+export function verifyManifestCompleteness(
+  brief: ProjectBriefSpec,
+  coveredIds: readonly string[]
+): { complete: boolean; missingMandatoryIds: string[]; missingAllIds: string[] } {
+  const covered = new Set(coveredIds.map((id) => id.trim()));
+  const missingMandatoryIds = brief.mandatoryIds.filter((id) => !covered.has(id));
+  const missingAllIds = brief.requirements.map((r) => r.id).filter((id) => !covered.has(id));
+  return {
+    complete: missingMandatoryIds.length === 0,
+    missingMandatoryIds,
+    missingAllIds
+  };
+}
