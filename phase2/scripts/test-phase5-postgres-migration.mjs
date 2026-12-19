@@ -770,6 +770,101 @@ assert.ok(Number(tick2.elapsed_seconds) >= 3, `Two consecutive 1.5s ticks accumu
 console.log('PASS STEP 5: Bounded server heartbeat (incl. Case F 300s cap & 1.5s fractional preservation) verified.');
 
 // ============================================================================
+// STEP 5b: Task Recovery Grant Authorization, RLS, Single-Use Consume & Rollback
+// ============================================================================
+const pRecId = (
+  await pg.query(`SELECT id FROM public.create_project_safe('rec-grant-key', 'Recovery Gate', 'Single-use recovery test', '["Feat 1"]'::jsonb, 'C:/Work/RecGate')`)
+).rows[0].id;
+const tRecId = (
+  await pg.query(
+    `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision)
+     VALUES ('TR1', $1, $2, 'Foundation', 'Build server', '["Server runs"]'::jsonb, 'BLOCKED', 'tr1-idem-k', 2, 1) RETURNING id`,
+    [pRecId, USER_A]
+  )
+).rows[0].id;
+
+const scopeDigest = 'a'.repeat(64);
+// Issue valid grant for attempt 2 -> 3
+const gRow = (
+  await pg.query(
+    `SELECT * FROM public.issue_task_recovery_grant($1, $2, 1, 2, $3, 'Reconciled target scope', 'rec-idem-1', '["package.json","src/**"]'::jsonb, 900)`,
+    [pRecId, tRecId, scopeDigest]
+  )
+).rows[0];
+assert.equal(gRow.status, 'AUTHORIZED');
+assert.equal(Number(gRow.authorized_attempt), 3);
+
+// Idempotent replay with same key returns same grant
+const gReplay = (
+  await pg.query(
+    `SELECT * FROM public.issue_task_recovery_grant($1, $2, 1, 2, $3, 'Reconciled target scope', 'rec-idem-1', '["package.json","src/**"]'::jsonb, 900)`,
+    [pRecId, tRecId, scopeDigest]
+  )
+).rows[0];
+assert.equal(gReplay.id, gRow.id);
+
+// Duplicate active grant with different idempotency key is rejected
+await expectSqlError(
+  () =>
+    pg.query(
+      `SELECT * FROM public.issue_task_recovery_grant($1, $2, 1, 2, $3, 'Duplicate grant', 'rec-idem-2')`,
+      [pRecId, tRecId, scopeDigest]
+    ),
+  /RECOVERY_GRANT_ALREADY_ACTIVE/,
+  'duplicate active recovery grant rejection'
+);
+
+// Cross-account user B cannot consume user A's grant
+await setAuthUser(USER_B);
+await expectSqlError(
+  () =>
+    pg.query(
+      `SELECT * FROM public.consume_task_recovery_grant($1, $2, 1, 2, 3, $3, 'exec-b')`,
+      [pRecId, tRecId, scopeDigest]
+    ),
+  /RECOVERY_GRANT_NOT_FOUND_OR_REPLAYED_OR_MISMATCH/,
+  'cross-account recovery grant consume rejection'
+);
+
+// Switch back to USER_A: wrong scope digest rejected; valid consume succeeds once; replay rejected
+await setAuthUser(USER_A);
+await expectSqlError(
+  () =>
+    pg.query(
+      `SELECT * FROM public.consume_task_recovery_grant($1, $2, 1, 2, 3, $3, 'exec-bad-digest')`,
+      [pRecId, tRecId, 'b'.repeat(64)]
+    ),
+  /RECOVERY_GRANT_NOT_FOUND_OR_REPLAYED_OR_MISMATCH/,
+  'wrong scope digest consume rejection'
+);
+const gConsumed = (
+  await pg.query(
+    `SELECT * FROM public.consume_task_recovery_grant($1, $2, 1, 2, 3, $3, 'exec-a-1')`,
+    [pRecId, tRecId, scopeDigest]
+  )
+).rows[0];
+assert.equal(gConsumed.status, 'CONSUMED');
+await expectSqlError(
+  () =>
+    pg.query(
+      `SELECT * FROM public.consume_task_recovery_grant($1, $2, 1, 2, 3, $3, 'exec-a-replay')`,
+      [pRecId, tRecId, scopeDigest]
+    ),
+  /RECOVERY_GRANT_NOT_FOUND_OR_REPLAYED_OR_MISMATCH/,
+  'spent recovery grant replay rejection'
+);
+
+// Test clean rollback of 20261219150000_phase5_task_recovery_grant.sql
+const recRollbackSql = fs.readFileSync(
+  path.resolve(MIGRATIONS_DIR, '..', 'rollback', '20261219150000_phase5_task_recovery_grant.down.sql'),
+  'utf8'
+);
+await pg.exec(recRollbackSql);
+const recFnGone = (await pg.query(`SELECT COUNT(*)::int AS c FROM pg_proc WHERE proname = 'consume_task_recovery_grant'`)).rows[0].c;
+assert.equal(recFnGone, 0, 'Task recovery grant RPC dropped cleanly on rollback');
+console.log('PASS STEP 5b: Task recovery grant migration, RLS, idempotency, single-use consume, and rollback verified.');
+
+// ============================================================================
 // STEP 6: Rollback Verification (Restoring 20261205190000 Trigger & Preservation)
 // ============================================================================
 const prevTriggerSql = fs.readFileSync(

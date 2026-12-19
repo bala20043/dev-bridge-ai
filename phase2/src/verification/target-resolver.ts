@@ -59,6 +59,64 @@ export function isUnsafeTargetPath(raw: string): boolean {
   return parts.some((p) => p === '..');
 }
 
+function getStaticPrefixSegments(normalizedPattern: string): string[] {
+  const parts = normalizedPattern.split('/').filter(Boolean);
+  const prefix: string[] = [];
+  for (const part of parts) {
+    if (isGlobPattern(part)) break;
+    prefix.push(part);
+  }
+  return prefix;
+}
+
+function getExplicitLiteralExtension(normalizedPattern: string): string | null {
+  const parts = normalizedPattern.split('/').filter(Boolean);
+  if (parts.length === 0) return null;
+  const last = parts[parts.length - 1];
+  if (last === '**' || last === '*' || last.endsWith('*') || last.endsWith('?')) return null;
+  const dotIdx = last.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === last.length - 1) return null;
+  const ext = last.slice(dotIdx);
+  return isGlobPattern(ext) ? null : ext;
+}
+
+/**
+ * Conservative target-pattern overlap check for parallel task scheduling.
+ * Handles Windows/POSIX separators, case-insensitivity, literal files, directories,
+ * and nested globs (e.g. "backend/src/**" overlaps "backend/src/server.js" and
+ * "backend\src\**\*.ts"). Returns true when overlap cannot be safely ruled out.
+ */
+export function targetPatternsOverlap(rawA: string, rawB: string): boolean {
+  const a = normalizeRelativePattern(rawA).toLowerCase().replace(/\/+$/, '');
+  const b = normalizeRelativePattern(rawB).toLowerCase().replace(/\/+$/, '');
+  if (!a || !b) return true;
+  if (a === b) return true;
+
+  const aHasGlob = isGlobPattern(a);
+  const bHasGlob = isGlobPattern(b);
+  if (!aHasGlob && !bHasGlob) {
+    // Handle bare directory vs contained file path (e.g. "backend/src" vs "backend/src/server.js").
+    return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  }
+
+  // Fast check: explicit literal extensions on disjoint globs (e.g. src/**/*.ts vs src/**/*.css)
+  const extA = getExplicitLiteralExtension(a);
+  const extB = getExplicitLiteralExtension(b);
+  if (extA && extB && extA !== extB) {
+    return false;
+  }
+
+  const prefA = getStaticPrefixSegments(a);
+  const prefB = getStaticPrefixSegments(b);
+  const minLen = Math.min(prefA.length, prefB.length);
+  for (let i = 0; i < minLen; i += 1) {
+    if (prefA[i] !== prefB[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Converts a workspace-relative glob pattern (supporting **, *, ?) into a safe anchored RegExp.
  */

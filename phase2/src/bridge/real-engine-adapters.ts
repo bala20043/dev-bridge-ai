@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -639,18 +640,27 @@ export interface WorkerRequirementContextResult {
   dependsOn: string[];
   briefRevision: number | null;
   briefHash: string | null;
+  contextDigest: string;
+  truncated: boolean;
+  overflow: boolean;
+  deliveredRequirementCount: number;
+  deliveredConstraintCount: number;
+  deliveredCriteriaCount: number;
+  contextChunks: string[];
   summaryBlock: string;
 }
 
 /**
  * Resolves and validates complete assigned requirement context for a worker task.
- * Ensures every assigned requirement ID maps to its canonical brief entry so
- * requirement-linked tasks never execute with missing mandatory context.
+ * Ensures every assigned requirement ID, full requirement text, acceptance criterion,
+ * and mandatory constraint is delivered verbatim without silent truncation.
+ * If the complete context exceeds maxContextChars, it partitions cleanly into
+ * ordered contextChunks and sets overflow=true (never silently dropping items).
  */
 export function buildWorkerRequirementContext(
   task: Record<string, unknown>,
   briefSpec?: ProjectBriefSpec | null,
-  maxContextChars = 12_000
+  maxContextChars = 128_000
 ): WorkerRequirementContextResult {
   const assignedRequirementIds = Array.isArray(task.requirement_ids)
     ? Array.from(new Set(task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)))
@@ -694,50 +704,65 @@ export function buildWorkerRequirementContext(
   const briefRevision = briefSpec ? Number(briefSpec.revision ?? 1) : null;
   const briefHash = briefSpec?.hash ? String(briefSpec.hash) : null;
 
-  const lines: string[] = [];
+  const headerLines: string[] = [];
   if (briefRevision !== null || briefHash) {
-    lines.push(
+    headerLines.push(
       `Brief: rev ${briefRevision ?? 1}${briefHash ? `, hash ${briefHash.slice(0, 16)}` : ''}.`
     );
   }
   if (targetFiles.length > 0) {
-    lines.push(`Target files: ${targetFiles.join(', ')}.`);
+    headerLines.push(`Target files: ${targetFiles.join(', ')}.`);
   }
   if (dependsOn.length > 0) {
-    lines.push(`Dependencies: ${dependsOn.join(', ')}.`);
+    headerLines.push(`Dependencies: ${dependsOn.join(', ')}.`);
   }
   if (verificationMethod) {
-    lines.push(`Verification method: ${verificationMethod}.`);
+    headerLines.push(`Verification method: ${verificationMethod}.`);
   }
   if (acceptanceCriteria.length > 0) {
-    lines.push(`Acceptance criteria: ${acceptanceCriteria.slice(0, 20).join(' | ')}.`);
+    headerLines.push(`Acceptance criteria (${acceptanceCriteria.length}): ${acceptanceCriteria.join(' | ')}.`);
   }
   if (constraints.length > 0) {
-    lines.push(`Mandatory constraints: ${constraints.slice(0, 12).join(' | ')}.`);
+    headerLines.push(`Mandatory constraints: ${constraints.join(' | ')}.`);
   }
   if (assignedRequirementIds.length > 0) {
-    // Always preserve every assigned requirement ID verbatim, then append bounded requirement text.
-    lines.push(`Assigned requirement IDs (${assignedRequirementIds.length}): ${assignedRequirementIds.join(', ')}.`);
-    let usedChars = lines.join('\n').length;
-    const detailLines: string[] = [];
-    for (const req of assignedRequirements) {
-      const compact = `- [${req.id}] (${req.section}/${req.category}) ${req.sourceText}`;
-      const snippet = compact.length > 260 ? `${compact.slice(0, 257)}...` : compact;
-      if (usedChars + snippet.length + 1 > maxContextChars) {
-        const remaining = assignedRequirements.length - detailLines.length;
-        detailLines.push(`- ... (${remaining} additional assigned requirement(s) listed by ID above; inspect registered brief/store if needed).`);
-        break;
-      }
-      detailLines.push(snippet);
-      usedChars += snippet.length + 1;
-    }
-    if (detailLines.length > 0) {
-      lines.push(`Assigned requirements:\n${detailLines.join('\n')}`);
+    headerLines.push(`Assigned requirement IDs (${assignedRequirementIds.length}): ${assignedRequirementIds.join(', ')}.`);
+  }
+
+  const detailLines = assignedRequirements.map(
+    (req) => `- [${req.id}] (${req.section}/${req.category}) ${req.sourceText}`
+  );
+  const fullBlock = [
+    ...headerLines,
+    ...(detailLines.length > 0 ? [`Assigned requirements (${detailLines.length}):\n${detailLines.join('\n')}`] : [])
+  ].join('\n');
+
+  const contextDigest = createHash('sha256').update(fullBlock, 'utf8').digest('hex');
+
+  // Partition into complete ordered chunks without dropping any requirement, criterion, or constraint.
+  const contextChunks: string[] = [];
+  if (fullBlock.length <= maxContextChars) {
+    if (fullBlock) contextChunks.push(fullBlock);
+  } else {
+    const chunkCap = Math.max(512, maxContextChars);
+    let offset = 0;
+    while (offset < fullBlock.length) {
+      contextChunks.push(fullBlock.slice(offset, offset + chunkCap));
+      offset += chunkCap;
     }
   }
 
+  const overflow = fullBlock.length > maxContextChars;
+  const integrityComplete =
+    missingRequirementIds.length === 0 &&
+    (assignedRequirementIds.length === 0 || Boolean(briefSpec)) &&
+    assignedRequirements.length === assignedRequirementIds.length &&
+    constraints.every((c) => fullBlock.includes(c)) &&
+    acceptanceCriteria.every((a) => fullBlock.includes(a)) &&
+    assignedRequirementIds.every((id) => fullBlock.includes(id));
+
   return {
-    valid: missingRequirementIds.length === 0 && (assignedRequirementIds.length === 0 || Boolean(briefSpec)),
+    valid: integrityComplete,
     missingRequirementIds,
     assignedRequirementIds,
     assignedRequirements,
@@ -748,7 +773,14 @@ export function buildWorkerRequirementContext(
     dependsOn,
     briefRevision,
     briefHash,
-    summaryBlock: lines.join('\n')
+    contextDigest,
+    truncated: false,
+    overflow,
+    deliveredRequirementCount: assignedRequirements.length,
+    deliveredConstraintCount: constraints.length,
+    deliveredCriteriaCount: acceptanceCriteria.length,
+    contextChunks,
+    summaryBlock: fullBlock
   };
 }
 
@@ -2959,6 +2991,12 @@ async function runAntigravityCliStep(params: {
     throw new DevBridgeDomainError(
       'MISSING_REQUIREMENT_CONTEXT',
       `Worker task "${params.taskId ?? title}" cannot start with missing requirement context: ${requirementContext.missingRequirementIds.join(', ')}`
+    );
+  }
+  if (requirementContext.overflow) {
+    throw new DevBridgeDomainError(
+      'WORKER_CONTEXT_OVERFLOW',
+      `Worker task "${params.taskId ?? title}" complete context (${requirementContext.summaryBlock.length} chars across ${requirementContext.contextChunks.length} chunks, digest=${requirementContext.contextDigest.slice(0, 12)}) exceeds single-turn CLI limit without truncating mandatory items.`
     );
   }
   const beforeSnapshot = snapshotWorkspaceState(params.workspacePath);

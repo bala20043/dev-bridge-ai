@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { DevBridgeDomainError } from '../communication/schemas.js';
 import {
   DEFAULT_SUPABASE_PUBLISHABLE_KEY,
@@ -16,6 +17,8 @@ import {
   computeWorkspaceSourceFingerprint,
   evaluateProjectVerification,
   parseProjectBrief,
+  reconcileBackendTargetLayout,
+  targetPatternsOverlap,
   validatePlanAgainstBrief,
   type ProjectBriefSpec,
   type ProjectVerificationSummary,
@@ -413,7 +416,7 @@ export function selectRunnableTaskBatch(
   }
 
   const chosen: Record<string, unknown>[] = [];
-  const claimedFiles = new Set<string>();
+  const claimedFiles: string[] = [];
   let batchHasUnscopedTask = false;
 
   for (const candidate of eligible) {
@@ -421,25 +424,66 @@ export function selectRunnableTaskBatch(
     const files = candidate.meta.targetFiles;
     if (chosen.length === 0) {
       chosen.push(candidate.task);
-      for (const f of files) claimedFiles.add(f);
+      for (const f of files) claimedFiles.push(f);
       if (files.length === 0 && !candidate.meta.parallelSafe) {
         batchHasUnscopedTask = true;
       }
       continue;
     }
 
-    // Only co-schedule additional tasks when targetFiles are known & disjoint (or explicitly parallelSafe).
+    // Only co-schedule additional tasks when targetFiles are known & conservatively disjoint (or explicitly parallelSafe).
     if (batchHasUnscopedTask || (files.length === 0 && !candidate.meta.parallelSafe)) {
       continue;
     }
-    const overlaps = files.some((f) => claimedFiles.has(f));
+    const overlaps = files.some((f) => claimedFiles.some((existing) => targetPatternsOverlap(existing, f)));
     if (overlaps) continue;
 
     chosen.push(candidate.task);
-    for (const f of files) claimedFiles.add(f);
+    for (const f of files) claimedFiles.push(f);
   }
 
   return { batch: chosen, waitingOnDependencies, deadlockedTasks };
+}
+
+export function buildRecoveryScopeDigest(params: {
+  projectId: string;
+  taskId: string;
+  briefRevision: number;
+  lastReviewedAttempt: number;
+  targetFiles: readonly string[];
+}): string {
+  const normalizedFiles = Array.from(
+    new Set(
+      params.targetFiles
+        .map((f) => String(f ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase())
+        .filter(Boolean)
+    )
+  ).sort();
+  const payload = JSON.stringify({
+    projectId: String(params.projectId).trim(),
+    taskId: String(params.taskId).trim(),
+    briefRevision: Math.max(1, Number(params.briefRevision ?? 1)),
+    lastReviewedAttempt: Math.max(0, Number(params.lastReviewedAttempt ?? 0)),
+    targetFiles: normalizedFiles
+  });
+  return createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+export interface TaskRecoveryPreflightResult {
+  projectId: string;
+  taskId: string;
+  currentStatus: string;
+  currentAttempt: number;
+  nextAuthorizedAttempt: number;
+  briefRevision: number;
+  scopeDigest: string;
+  targetFiles: string[];
+  hasUnreviewedSavedReport: boolean;
+  latestReviewDecision: string | null;
+  layoutCheck: ReturnType<typeof reconcileBackendTargetLayout> | null;
+  missingRequirementIds: string[];
+  requiresExplicitGrant: boolean;
+  recommendedAction: string;
 }
 
 export class EngineOrchestrator {
@@ -708,6 +752,169 @@ export class EngineOrchestrator {
         this.activeTaskIdsByProject.delete(lockKey);
       }
     }
+  }
+
+  public async preflightTaskRecovery(params: {
+    accessToken: string;
+    userId: string;
+    projectId: string;
+    task: Record<string, unknown>;
+    briefSpec?: ProjectBriefSpec | null;
+    workspacePath?: string | null;
+    proposedTargetFiles?: readonly string[];
+  }): Promise<TaskRecoveryPreflightResult> {
+    const taskId = String(params.task.id ?? '');
+    const currentStatus = String(params.task.status ?? '');
+    const currentAttempt = Math.max(0, Number(params.task.attempt_number ?? 0));
+    const briefRevision = Math.max(1, Number(params.task.brief_revision ?? params.briefSpec?.revision ?? 1));
+    const metaTargets = extractTaskSchedulingMeta(params.task).targetFiles;
+    const targetFiles =
+      Array.isArray(params.proposedTargetFiles) && params.proposedTargetFiles.length > 0
+        ? params.proposedTargetFiles.map((f) => String(f ?? '').trim()).filter(Boolean)
+        : metaTargets;
+
+    const [repRes, revRes] = await Promise.all([
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=attempt_number.desc&limit=5`
+      ).catch(() => ({ ok: false, data: [] })),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=created_at.desc&limit=5`
+      ).catch(() => ({ ok: false, data: [] }))
+    ]);
+    const reports = Array.isArray(repRes.data) ? (repRes.data as Array<Record<string, unknown>>) : [];
+    const reviews = Array.isArray(revRes.data) ? (revRes.data as Array<Record<string, unknown>>) : [];
+    const reviewedIds = new Set(reviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean));
+    const hasUnreviewedSavedReport = reports.some(
+      (r) =>
+        String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
+        Number(r.attempt_number ?? 0) >= Math.max(1, currentAttempt) &&
+        !reviewedIds.has(String(r.id ?? ''))
+    );
+    const latestReviewDecision = reviews[0] ? String(reviews[0].review_decision ?? '') || null : null;
+
+    const reqIds = Array.isArray(params.task.requirement_ids)
+      ? params.task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+      : [];
+    const knownReqIds = new Set((params.briefSpec?.requirements ?? []).map((r) => r.id));
+    const missingRequirementIds =
+      params.briefSpec ? reqIds.filter((id) => !knownReqIds.has(id)) : reqIds.length > 0 ? reqIds : [];
+
+    const layoutCheck =
+      params.workspacePath && targetFiles.length > 0
+        ? reconcileBackendTargetLayout(params.workspacePath, targetFiles)
+        : null;
+
+    const requiresExplicitGrant = !hasUnreviewedSavedReport && currentAttempt >= this.maxCorrectionAttempts;
+    const scopeDigest = buildRecoveryScopeDigest({
+      projectId: params.projectId,
+      taskId,
+      briefRevision,
+      lastReviewedAttempt: currentAttempt,
+      targetFiles
+    });
+
+    const recommendedAction = hasUnreviewedSavedReport
+      ? 'Review the saved unreviewed report without spending credits on a new worker call.'
+      : missingRequirementIds.length > 0
+        ? 'Restore canonical brief context before authorizing any recovery attempt.'
+        : layoutCheck && !layoutCheck.ok
+          ? layoutCheck.recommendedAction
+          : requiresExplicitGrant
+            ? `Authorize exactly one recovery attempt (attempt ${currentAttempt + 1}) bound to scope digest ${scopeDigest.slice(0, 12)}.`
+            : 'Resume normally once connections are ready.';
+
+    return {
+      projectId: params.projectId,
+      taskId,
+      currentStatus,
+      currentAttempt,
+      nextAuthorizedAttempt: currentAttempt + 1,
+      briefRevision,
+      scopeDigest,
+      targetFiles,
+      hasUnreviewedSavedReport,
+      latestReviewDecision,
+      layoutCheck,
+      missingRequirementIds,
+      requiresExplicitGrant,
+      recommendedAction
+    };
+  }
+
+  public async authorizeSingleRecoveryAttempt(params: {
+    accessToken: string;
+    userId: string;
+    projectId: string;
+    task: Record<string, unknown>;
+    briefSpec?: ProjectBriefSpec | null;
+    workspacePath?: string | null;
+    proposedTargetFiles?: readonly string[];
+    reason: string;
+    idempotencyKey?: string;
+    ttlSeconds?: number;
+  }): Promise<{ ok: boolean; code?: string; grant?: Record<string, unknown>; preflight: TaskRecoveryPreflightResult; message: string }> {
+    if (!params.accessToken || !params.userId) {
+      throw new DevBridgeDomainError('AUTHENTICATION_REQUIRED', 'Authenticated session required to authorize task recovery.');
+    }
+    const preflight = await this.preflightTaskRecovery(params);
+    if (preflight.hasUnreviewedSavedReport) {
+      return {
+        ok: false,
+        code: 'UNREVIEWED_REPORT_EXISTS',
+        preflight,
+        message: 'A saved report is awaiting review; recover and review it before authorizing a new billable attempt.'
+      };
+    }
+    if (preflight.missingRequirementIds.length > 0) {
+      return {
+        ok: false,
+        code: 'MISSING_REQUIREMENT_CONTEXT',
+        preflight,
+        message: `Cannot authorize recovery while required brief context is missing (${preflight.missingRequirementIds.length} IDs).`
+      };
+    }
+    if (preflight.layoutCheck && !preflight.layoutCheck.ok && preflight.layoutCheck.mode === 'unsafe_target') {
+      return {
+        ok: false,
+        code: 'UNSAFE_TARGET_PATH',
+        preflight,
+        message: preflight.layoutCheck.reason
+      };
+    }
+    const idemKey =
+      params.idempotencyKey?.trim() ||
+      `recovery:${preflight.taskId}:r${preflight.briefRevision}:a${preflight.nextAuthorizedAttempt}:${preflight.scopeDigest.slice(0, 12)}`;
+    const rpcRes = await this.rest(params.accessToken, '/rest/v1/rpc/issue_task_recovery_grant', {
+      method: 'POST',
+      body: {
+        p_project_id: params.projectId,
+        p_task_id: preflight.taskId,
+        p_brief_revision: preflight.briefRevision,
+        p_last_reviewed_attempt: preflight.currentAttempt,
+        p_scope_digest: preflight.scopeDigest,
+        p_reason: String(params.reason ?? '').trim() || 'User-authorized recovery attempt after preflight',
+        p_idempotency_key: idemKey,
+        p_proposed_target_files: preflight.targetFiles,
+        p_ttl_seconds: params.ttlSeconds ?? 900
+      }
+    });
+    if (!rpcRes.ok) {
+      return {
+        ok: false,
+        code: 'RECOVERY_GRANT_REJECTED',
+        preflight,
+        message: String((rpcRes.data as { message?: string } | null)?.message ?? 'Recovery authorization rejected.')
+      };
+    }
+    const grantRow = (Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data) as Record<string, unknown>;
+    return {
+      ok: true,
+      grant: grantRow,
+      preflight,
+      message: `Authorized single recovery attempt ${preflight.nextAuthorizedAttempt} for task ${preflight.taskId}.`
+    };
   }
 
   private async pauseProjectOnBlockingFailure(
@@ -1343,53 +1550,17 @@ export class EngineOrchestrator {
     const contKey = `${params.lockKey}:${taskId}`;
     const priorContinuation = this.partialContinuations.get(contKey);
     const contCount = priorContinuation?.count ?? 0;
-    const nextAttempt = Number(task.attempt_number ?? 0) + 1;
+    const currentAttempt = Number(task.attempt_number ?? 0);
+    const nextAttempt = currentAttempt + 1;
     const nonTimeoutAttempt = nextAttempt - contCount;
-    if (nonTimeoutAttempt > this.maxCorrectionAttempts) {
-      const affectedRequirements = Array.isArray(task.requirement_ids)
-        ? task.requirement_ids.map(String).filter(Boolean)
-        : [];
-      const expectedPaths = Array.isArray(task.target_files)
-        ? task.target_files.map(String).filter(Boolean)
-        : [];
-      const blockReason = `Task "${String(task.title ?? taskId)}" reached the correction limit (${this.maxCorrectionAttempts}) and was paused for review.`;
-      await this.patchTaskChecked(
-        params.accessToken,
-        params.userId,
-        taskId,
-        Number(task.version ?? 1),
-        { status: 'BLOCKED' },
-        'READY->BLOCKED(maxAttempts)'
-      );
-      await this.pauseProjectOnBlockingFailure(
-        params.accessToken,
-        params.userId,
-        params.projectId,
-        blockReason,
-        taskId,
-        {
-          reasonCode: 'MAX_CORRECTION_ATTEMPTS_REACHED',
-          maxCorrectionAttempts: this.maxCorrectionAttempts,
-          affectedRequirements: affectedRequirements.slice(0, 50),
-          expectedPaths: expectedPaths.slice(0, 30),
-          recommendedAction:
-            'Inspect the latest review feedback and workspace files, resolve target path or requirement gaps, then click Resume.'
-        }
-      );
-      return {
-        ranWorker: false,
-        blocked: true,
-        tokensUsed: 0,
-        verificationOnlyRecovery: false,
-        creditExhausted: false
-      };
-    }
 
+    // FIRST check for saved unreviewed reports BEFORE applying the correction limit so existing
+    // completed work is always reconciled/reviewed without charging or discarding saved output.
     const [dupRepCheck, existingRevCheck] = await Promise.all([
       this.rest(
         params.accessToken,
         `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=attempt_number.desc&limit=5`
-      ),
+      ).catch(() => ({ ok: false, data: [] })),
       this.rest(
         params.accessToken,
         `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&select=report_id`
@@ -1402,7 +1573,7 @@ export class EngineOrchestrator {
             .filter(Boolean)
         : []
     );
-    const currentAttemptFloor = Math.max(1, Number(task.attempt_number ?? 0));
+    const currentAttemptFloor = Math.max(1, currentAttempt);
     const unreviewedPersistedReport = Array.isArray(dupRepCheck.data)
       ? (dupRepCheck.data as Array<Record<string, unknown>>).find((r) => {
           const rTaskId = String(r.task_id ?? taskId);
@@ -1420,6 +1591,77 @@ export class EngineOrchestrator {
           );
         })
       : undefined;
+
+    if (!unreviewedPersistedReport && nonTimeoutAttempt > this.maxCorrectionAttempts) {
+      // READY or Resume alone NEVER grants a new billable attempt beyond the correction limit.
+      // Require an explicit, single-use, owner/project/task/revision/attempt/scope-bound recovery grant.
+      const briefRevision = Math.max(1, Number(task.brief_revision ?? params.project?.brief_revision ?? 1));
+      const scopeTargets = extractTaskSchedulingMeta(task).targetFiles;
+      const scopeDigest = buildRecoveryScopeDigest({
+        projectId: params.projectId,
+        taskId,
+        briefRevision,
+        lastReviewedAttempt: currentAttempt,
+        targetFiles: scopeTargets
+      });
+      const executionId = `orch-recovery-${taskId}-a${nextAttempt}-${Date.now()}`;
+      const consumeRes = await this.rest(
+        params.accessToken,
+        '/rest/v1/rpc/consume_task_recovery_grant',
+        {
+          method: 'POST',
+          body: {
+            p_project_id: params.projectId,
+            p_task_id: taskId,
+            p_brief_revision: briefRevision,
+            p_last_reviewed_attempt: currentAttempt,
+            p_authorized_attempt: nextAttempt,
+            p_scope_digest: scopeDigest,
+            p_execution_id: executionId
+          }
+        }
+      ).catch(() => ({ ok: false, data: null }));
+
+      if (!consumeRes.ok || !consumeRes.data) {
+        const affectedRequirements = Array.isArray(task.requirement_ids)
+          ? task.requirement_ids.map(String).filter(Boolean)
+          : [];
+        const expectedPaths = Array.isArray(task.target_files)
+          ? task.target_files.map(String).filter(Boolean)
+          : [];
+        const blockReason = `Task "${String(task.title ?? taskId)}" reached the correction limit (${this.maxCorrectionAttempts}) and was paused for review.`;
+        await this.patchTaskChecked(
+          params.accessToken,
+          params.userId,
+          taskId,
+          Number(task.version ?? 1),
+          { status: 'BLOCKED' },
+          'READY->BLOCKED(maxAttempts)'
+        );
+        await this.pauseProjectOnBlockingFailure(
+          params.accessToken,
+          params.userId,
+          params.projectId,
+          blockReason,
+          taskId,
+          {
+            reasonCode: 'MAX_CORRECTION_ATTEMPTS_REACHED',
+            maxCorrectionAttempts: this.maxCorrectionAttempts,
+            affectedRequirements: affectedRequirements.slice(0, 50),
+            expectedPaths: expectedPaths.slice(0, 30),
+            recommendedAction:
+              'Run recovery preflight, reconcile target_files if needed, and authorize exactly one recovery attempt before resuming.'
+          }
+        );
+        return {
+          ranWorker: false,
+          blocked: true,
+          tokensUsed: 0,
+          verificationOnlyRecovery: false,
+          creditExhausted: false
+        };
+      }
+    }
     if (unreviewedPersistedReport) {
       const recoveredAttempt = Math.max(1, Number(unreviewedPersistedReport.attempt_number ?? nextAttempt));
       const claimDup = await params.sync.claimTask(

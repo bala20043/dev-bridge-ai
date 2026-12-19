@@ -14,6 +14,7 @@ import {
   summarizeDeduplicatedTests
 } from './test-identity.js';
 import { scanDemoPaymentSafety } from './backend-verifier.js';
+import { isGlobPattern, isUnsafeTargetPath, resolveSafeTargetPatterns } from './target-resolver.js';
 
 export type RequirementVerificationStatus =
   | 'VERIFIED'
@@ -250,7 +251,33 @@ export function collectWorkspaceDependencyClosure(
     queue.push(cleanRel);
   };
 
-  for (const s of seedRelativeFiles) enqueueRel(s);
+  // Validate and expand wildcard/directory seeds safely BEFORE collecting import closures.
+  const hasUnsafeSeed = seedRelativeFiles.some((s) => isUnsafeTargetPath(s));
+  if (hasUnsafeSeed) {
+    throw new Error(
+      `UNSAFE_TARGET_PATH: Traversal or absolute path rejected in seed targets (${seedRelativeFiles.filter(isUnsafeTargetPath).join(', ')}).`
+    );
+  }
+  const hasGlobOrDirSeed = seedRelativeFiles.some((s) => {
+    const clean = String(s ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!clean) return false;
+    if (isGlobPattern(clean)) return true;
+    const abs = resolve(canonicalRoot, clean);
+    return existsSync(abs) && lstatSync(abs).isDirectory();
+  });
+  const seedsToWalk = hasGlobOrDirSeed
+    ? (() => {
+        const resolved = resolveSafeTargetPatterns(canonicalRoot, seedRelativeFiles);
+        if (resolved.rejectedUnsafePaths.length > 0) {
+          throw new Error(
+            `WORKSPACE_ESCAPE_OR_SYMLINK: Rejected unsafe target(s): ${resolved.rejectedUnsafePaths.join(', ')}`
+          );
+        }
+        return resolved.expandedFiles;
+      })()
+    : seedRelativeFiles;
+
+  for (const s of seedsToWalk) enqueueRel(s);
 
   while (queue.length > 0) {
     const rel = queue.shift()!;
@@ -287,20 +314,43 @@ export function computeWorkspaceSourceFingerprint(
     return 'no-workspace';
   }
   const canonicalRoot = realpathSync(workspaceDir);
-  const expandedTargets =
-    Array.isArray(targetRelativeFiles) && targetRelativeFiles.length > 0
-      ? collectWorkspaceDependencyClosure(canonicalRoot, targetRelativeFiles)
-      : [];
-  const targetFilter =
-    Array.isArray(targetRelativeFiles) && targetRelativeFiles.length > 0
-      ? new Set(
-          (expandedTargets.length > 0 ? expandedTargets : targetRelativeFiles)
-            .map((f) => String(f ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase())
-            .filter(Boolean)
-        )
-      : null;
+  const hasScopedTargets = Array.isArray(targetRelativeFiles) && targetRelativeFiles.length > 0;
+  let unmatchedTargetPatterns: string[] = [];
+  let expandedTargets: string[] = [];
+
+  if (hasScopedTargets) {
+    const unsafeInputs = targetRelativeFiles.filter((f) => isUnsafeTargetPath(f));
+    if (unsafeInputs.length > 0) {
+      throw new Error(
+        `UNSAFE_TARGET_PATH: Traversal or absolute path rejected in fingerprint targets (${unsafeInputs.join(', ')}).`
+      );
+    }
+    const targetResolution = resolveSafeTargetPatterns(canonicalRoot, targetRelativeFiles);
+    if (targetResolution.rejectedUnsafePaths.length > 0) {
+      throw new Error(
+        `SYMLINK_OR_ESCAPE_DETECTED: Unsafe target(s) rejected during fingerprinting: ${targetResolution.rejectedUnsafePaths.join(', ')}`
+      );
+    }
+    unmatchedTargetPatterns = [...targetResolution.unmatchedPatterns, ...targetResolution.missingLiteralFiles].sort();
+    expandedTargets =
+      targetResolution.expandedFiles.length > 0
+        ? collectWorkspaceDependencyClosure(canonicalRoot, targetResolution.expandedFiles)
+        : [];
+  }
+
+  const targetFilter = hasScopedTargets
+    ? new Set(
+        (expandedTargets.length > 0 ? expandedTargets : targetRelativeFiles)
+          .map((f) => String(f ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase())
+          .filter(Boolean)
+      )
+    : null;
 
   const hasher = createHash('sha256');
+  if (unmatchedTargetPatterns.length > 0) {
+    // Bind unmatched/missing patterns into the digest so unverifiable globs never collapse to package.json alone.
+    hasher.update(`UNMATCHED_TARGETS:${unmatchedTargetPatterns.join('|')}\n`);
+  }
   const fileEntries: Array<{ full: string; rel: string; size: number }> = [];
 
   const walk = (dir: string) => {

@@ -21,6 +21,17 @@ const {
   runDeterministicWorkspaceVerification
 } = await import('../dist/src/bridge/real-engine-adapters.js');
 
+const {
+  selectRunnableTaskBatch,
+  EngineOrchestrator,
+  buildRecoveryScopeDigest
+} = await import('../dist/src/bridge/orchestrator.js');
+
+const {
+  collectWorkspaceDependencyClosure,
+  computeWorkspaceSourceFingerprint
+} = await import('../dist/src/verification/index.js');
+
 const { registerAuthorizedProject } = await import('../dist/src/communication/project-service.js');
 const { readCommStoreSnapshot, getCommStorePaths } = await import('../dist/src/storage/shared-store.js');
 
@@ -271,7 +282,355 @@ try {
   assert.equal(stageCheck.verified, true, `Expected wildcard backend foundation task to verify cleanly: ${stageCheck.failureHint ?? ''}`);
   console.log('PASS 4: Wildcard expansion, traversal rejection, helper-file tolerance, mismatch detection, missing backend rejection, and stage-aware verification passed.');
 
-  console.log('CAMPUSBITE_ARCH_REGRESSION: ALL 4 GROUPS PASSED');
+  // ---------------------------------------------------------------------------
+  // 5. Complete non-truncating context delivery (106 reqs, 75 constraints, >20 criteria)
+  // ---------------------------------------------------------------------------
+  const exactConstraints = Array.from({ length: 75 }, (_, i) => `Constraint-${i + 1}: ${'Z'.repeat(30)}`);
+  const manyCriteria = Array.from({ length: 28 }, (_, i) => `Criterion-${i + 1}: verify contract #${i + 1}`);
+  const longReqText = `LongRequirement: ${'R'.repeat(340)}`;
+  const overflowBrief = {
+    hash: 'b'.repeat(64),
+    revision: 1,
+    requirements: [
+      { id: 'REQ-LONG-001', sourceText: longReqText, section: 'Foundation', category: 'backend', verificationMethod: 'unit', isConstraint: false },
+      ...task1ReqIds.slice(1).map((id, i) => ({
+        id,
+        sourceText: `Req ${i + 2} detail`,
+        section: 'Core',
+        category: 'backend',
+        verificationMethod: 'unit',
+        isConstraint: false
+      }))
+    ],
+    constraints: exactConstraints
+  };
+  const fullTask = {
+    ...task1,
+    requirement_ids: overflowBrief.requirements.map((r) => r.id),
+    acceptance_criteria: manyCriteria
+  };
+  const fullCtx = buildWorkerRequirementContext(fullTask, overflowBrief);
+  assert.equal(fullCtx.valid, true);
+  assert.equal(fullCtx.truncated, false);
+  assert.equal(fullCtx.overflow, false);
+  assert.equal(fullCtx.deliveredConstraintCount, 75);
+  assert.equal(fullCtx.deliveredCriteriaCount, 28);
+  assert.equal(fullCtx.deliveredRequirementCount, 106);
+  assert.match(fullCtx.contextDigest, /^[a-f0-9]{64}$/);
+  assert.ok(fullCtx.summaryBlock.includes(longReqText), 'Full requirement text >260 chars must not be truncated');
+  for (const c of exactConstraints) assert.ok(fullCtx.summaryBlock.includes(c), `Missing constraint: ${c}`);
+  for (const a of manyCriteria) assert.ok(fullCtx.summaryBlock.includes(a), `Missing criterion: ${a}`);
+
+  // When explicit maxContextChars is smaller than fullBlock, partition cleanly without losing bytes
+  const chunkedCtx = buildWorkerRequirementContext(fullTask, overflowBrief, 1500);
+  assert.equal(chunkedCtx.truncated, false);
+  assert.equal(chunkedCtx.overflow, true);
+  assert.ok(chunkedCtx.contextChunks.length > 1);
+  assert.equal(chunkedCtx.contextChunks.join(''), chunkedCtx.summaryBlock, 'Ordered chunks must reconstruct full context losslessly');
+  console.log('PASS 5: Complete non-truncating worker context delivery (75 constraints, 28 criteria, >260-char lines, lossless chunking) verified.');
+
+  // ---------------------------------------------------------------------------
+  // 6. Conservative glob overlap detection in selectRunnableTaskBatch
+  // ---------------------------------------------------------------------------
+  const mkTask = (id, targets) => ({
+    id,
+    task_key: id,
+    status: 'READY',
+    priority: 'HIGH',
+    target_files: targets,
+    acceptance_criteria: [],
+    depends_on: []
+  });
+  assert.equal(
+    selectRunnableTaskBatch([mkTask('a', ['backend/src/**']), mkTask('b', ['backend/src/server.js'])], 2).batch.length,
+    1,
+    'backend/src/** and backend/src/server.js must not run concurrently'
+  );
+  assert.equal(
+    selectRunnableTaskBatch([mkTask('a', ['backend\\src\\**']), mkTask('b', ['BACKEND/SRC/sub/app.js'])], 2).batch.length,
+    1,
+    'Windows separator and case-variant overlapping globs must serialize'
+  );
+  assert.equal(
+    selectRunnableTaskBatch([mkTask('a', ['backend/**']), mkTask('b', ['backend/src/**/*.ts'])], 2).batch.length,
+    1,
+    'Nested globs must serialize'
+  );
+  assert.equal(
+    selectRunnableTaskBatch([mkTask('a', ['package.json']), mkTask('b', ['backend/src/**'])], 2).batch.length,
+    2,
+    'Disjoint package.json and backend/src/** should remain parallel'
+  );
+  assert.equal(
+    selectRunnableTaskBatch([mkTask('a', ['frontend/src/**']), mkTask('b', ['backend/src/**'])], 2).batch.length,
+    2,
+    'Disjoint frontend/src/** and backend/src/** should remain parallel'
+  );
+  assert.equal(
+    selectRunnableTaskBatch([mkTask('a', ['src/**/*.ts']), mkTask('b', ['src/**/*.css'])], 2).batch.length,
+    2,
+    'Disjoint extension globs src/**/*.ts and src/**/*.css should remain parallel'
+  );
+  console.log('PASS 6: Conservative glob overlap detection verified (Windows separators, case, nested globs, disjoint parallelism).');
+
+  // ---------------------------------------------------------------------------
+  // 7. Glob resolution in collectWorkspaceDependencyClosure & computeWorkspaceSourceFingerprint
+  // ---------------------------------------------------------------------------
+  const fpRoot = fs.mkdtempSync(path.join(tmpRoot, 'fp-glob-'));
+  fs.mkdirSync(path.join(fpRoot, 'backend', 'src'), { recursive: true });
+  fs.writeFileSync(path.join(fpRoot, 'package.json'), '{"name":"fp"}', 'utf8');
+  const serverTarget = path.join(fpRoot, 'backend', 'src', 'server.js');
+  fs.writeFileSync(serverTarget, 'export const v = 1;\n', 'utf8');
+
+  const targets = ['package.json', 'backend/src/**'];
+  const closure1 = collectWorkspaceDependencyClosure(fpRoot, targets);
+  assert.ok(closure1.includes('backend/src/server.js'), 'Dependency closure must expand glob targets');
+  assert.ok(closure1.includes('package.json'));
+  const fp1 = computeWorkspaceSourceFingerprint(fpRoot, targets);
+
+  // Edit matched file
+  fs.writeFileSync(serverTarget, 'export const v = 2;\n', 'utf8');
+  const fp2 = computeWorkspaceSourceFingerprint(fpRoot, targets);
+  assert.notEqual(fp1, fp2, 'Editing backend/src/server.js must invalidate scoped fingerprint');
+
+  // Add file inside glob
+  const extraTarget = path.join(fpRoot, 'backend', 'src', 'helper.js');
+  fs.writeFileSync(extraTarget, 'export const h = 1;\n', 'utf8');
+  const fp3 = computeWorkspaceSourceFingerprint(fpRoot, targets);
+  assert.notEqual(fp2, fp3, 'Adding a file matching backend/src/** must invalidate scoped fingerprint');
+
+  // Remove all matched files inside glob -> must NOT silently match package.json alone
+  fs.rmSync(serverTarget);
+  fs.rmSync(extraTarget);
+  const fp4 = computeWorkspaceSourceFingerprint(fpRoot, targets);
+  assert.notEqual(fp3, fp4, 'Removing matched glob files must invalidate scoped fingerprint');
+  const fpPkgOnly = computeWorkspaceSourceFingerprint(fpRoot, ['package.json']);
+  assert.notEqual(fp4, fpPkgOnly, 'Unmatched backend/src/** must not collapse to package.json fingerprint alone');
+
+  // Unsafe traversal target rejected
+  assert.throws(
+    () => collectWorkspaceDependencyClosure(fpRoot, ['../escape.js']),
+    /UNSAFE_TARGET_PATH/
+  );
+  console.log('PASS 7: Dependency closure & scoped fingerprints expand globs and invalidate on edits, additions, removals, and unmatched patterns.');
+
+  // ---------------------------------------------------------------------------
+  // 8. Explicit single-use recovery authorization path (no auto-grant on READY/Resume)
+  // ---------------------------------------------------------------------------
+  const grantStore = new Map();
+  let debitCalls = 0;
+  let workerCalls = 0;
+  const mockEvents = [];
+  const mockTasks = new Map();
+  const recTask = {
+    id: 'task-rec-1',
+    project_id: 'proj-rec-1',
+    owner_id: 'user-owner',
+    title: 'Foundation',
+    status: 'READY',
+    version: 5,
+    attempt_number: 2,
+    brief_revision: 1,
+    requirement_ids: [tsBrief.mandatoryIds[0]],
+    target_files: ['package.json', 'backend/src/**']
+  };
+  mockTasks.set(recTask.id, { ...recTask });
+  let mockReports = [];
+  let mockReviews = [{ id: 'rv-2', report_id: 'rep-2', task_id: recTask.id, review_decision: 'CHANGES_REQUIRED' }];
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    const body = init.body ? JSON.parse(String(init.body)) : {};
+    if (u.includes('/rest/v1/reports')) {
+      return new Response(JSON.stringify(mockReports), { status: 200 });
+    }
+    if (u.includes('/rest/v1/reviews')) {
+      return new Response(JSON.stringify(mockReviews), { status: 200 });
+    }
+    if (u.includes('/rest/v1/communication_events')) {
+      mockEvents.push(body);
+      return new Response(JSON.stringify([body]), { status: 201 });
+    }
+    if (u.includes('/rest/v1/projects')) {
+      return new Response(JSON.stringify([{ id: 'proj-rec-1', status: 'PAUSED' }]), { status: 200 });
+    }
+    if (u.includes('/rest/v1/rpc/issue_task_recovery_grant')) {
+      const k = `${body.p_task_id}:${body.p_last_reviewed_attempt + 1}`;
+      if (grantStore.has(k) && grantStore.get(k).idempotency_key !== body.p_idempotency_key) {
+        return new Response(JSON.stringify({ message: 'RECOVERY_GRANT_ALREADY_ACTIVE' }), { status: 409 });
+      }
+      if (!grantStore.has(k)) {
+        grantStore.set(k, {
+          id: `grant-${k}`,
+          owner_id: body._uid || 'user-owner',
+          project_id: body.p_project_id,
+          task_id: body.p_task_id,
+          brief_revision: body.p_brief_revision,
+          last_reviewed_attempt: body.p_last_reviewed_attempt,
+          authorized_attempt: body.p_last_reviewed_attempt + 1,
+          scope_digest: body.p_scope_digest,
+          idempotency_key: body.p_idempotency_key,
+          status: 'AUTHORIZED'
+        });
+      }
+      return new Response(JSON.stringify(grantStore.get(k)), { status: 200 });
+    }
+    if (u.includes('/rest/v1/rpc/consume_task_recovery_grant')) {
+      const k = `${body.p_task_id}:${body.p_authorized_attempt}`;
+      const g = grantStore.get(k);
+      if (
+        !g ||
+        g.status !== 'AUTHORIZED' ||
+        g.project_id !== body.p_project_id ||
+        g.brief_revision !== body.p_brief_revision ||
+        g.last_reviewed_attempt !== body.p_last_reviewed_attempt ||
+        g.scope_digest !== body.p_scope_digest ||
+        (init.headers && String(init.headers.Authorization || '').includes('wrong-user'))
+      ) {
+        return new Response(JSON.stringify({ message: 'RECOVERY_GRANT_NOT_FOUND_OR_REPLAYED_OR_MISMATCH' }), { status: 400 });
+      }
+      g.status = 'CONSUMED';
+      return new Response(JSON.stringify(g), { status: 200 });
+    }
+    if (u.includes('/rest/v1/tasks')) {
+      return new Response(JSON.stringify([{ ...recTask, version: 6 }]), { status: 200 });
+    }
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+
+  const orch = new EngineOrchestrator({ fetchFn: mockFetch });
+  const fakeSync = {
+    claimTask: async (tid, ver) => ({ ok: true, task: { ...mockTasks.get(tid), version: ver + 1 } })
+  };
+
+  // (a) READY / Resume alone at attempt 2 without grant MUST block with 0 tokens / 0 debits
+  const blockedRes = await orch.executeSingleTask({
+    task: { ...recTask },
+    lockKey: 'local',
+    projectId: 'proj-rec-1',
+    userId: 'user-owner',
+    accessToken: 'tok-owner',
+    sync: fakeSync,
+    emitProgress: () => {},
+    workspacePath: wsWorking,
+    workspaceApproved: true,
+    adapters: {
+      runWorker: async () => { workerCalls += 1; throw new Error('Should not run without grant'); }
+    },
+    debitCreditsFn: async () => { debitCalls += 1; return { ok: true }; }
+  });
+  assert.equal(blockedRes.blocked, true);
+  assert.equal(blockedRes.ranWorker, false);
+  assert.equal(blockedRes.tokensUsed, 0);
+  assert.equal(workerCalls, 0);
+  assert.equal(debitCalls, 0);
+  assert.ok(mockEvents.some((e) => e.event_type === 'EXECUTION_BLOCKED'), 'EXECUTION_BLOCKED event must persist on max attempts');
+
+  // (b) Saved unreviewed report at attempt 2 MUST be recovered BEFORE correction limit blocks!
+  mockReports = [{ id: 'rep-unrev', task_id: recTask.id, attempt_number: 2, completion_status: 'READY_FOR_REVIEW', modified_files: [], implementation_summary: 'Verification-only recovery passed' }];
+  const recoveredRes = await orch.executeSingleTask({
+    task: { ...recTask },
+    lockKey: 'local',
+    projectId: 'proj-rec-1',
+    userId: 'user-owner',
+    accessToken: 'tok-owner',
+    sync: fakeSync,
+    emitProgress: () => {},
+    workspacePath: wsWorking,
+    workspaceApproved: true,
+    adapters: {
+      runWorker: async () => { workerCalls += 1; throw new Error('Should not rerun worker on saved report'); }
+    },
+    debitCreditsFn: async () => { debitCalls += 1; return { ok: true }; }
+  });
+  assert.equal(recoveredRes.blocked, false, 'Saved unreviewed report must reconcile before correction limit blocks');
+  assert.equal(workerCalls, 0);
+  mockReports = [];
+
+  // (c) No-charge preflight + authorizeSingleRecoveryAttempt + replay/stale/unauthorized checks
+  const preflight = await orch.preflightTaskRecovery({
+    accessToken: 'tok-owner',
+    userId: 'user-owner',
+    projectId: 'proj-rec-1',
+    task: recTask,
+    briefSpec: tsBrief,
+    workspacePath: wsWorking
+  });
+  assert.equal(preflight.requiresExplicitGrant, true);
+  assert.equal(preflight.nextAuthorizedAttempt, 3);
+  assert.equal(preflight.missingRequirementIds.length, 0);
+  assert.equal(debitCalls, 0, 'Preflight must never charge credits');
+
+  const authRes = await orch.authorizeSingleRecoveryAttempt({
+    accessToken: 'tok-owner',
+    userId: 'user-owner',
+    projectId: 'proj-rec-1',
+    task: recTask,
+    briefSpec: tsBrief,
+    workspacePath: wsWorking,
+    reason: 'Scope reconciled after review'
+  });
+  assert.equal(authRes.ok, true);
+
+  // Wrong-user consume attempt rejected (grant stays AUTHORIZED)
+  const wrongUserConsume = await mockFetch('http://local/rest/v1/rpc/consume_task_recovery_grant', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer wrong-user' },
+    body: JSON.stringify({
+      p_project_id: 'proj-rec-1',
+      p_task_id: recTask.id,
+      p_brief_revision: 1,
+      p_last_reviewed_attempt: 2,
+      p_authorized_attempt: 3,
+      p_scope_digest: preflight.scopeDigest,
+      p_execution_id: 'exec-wrong'
+    })
+  });
+  assert.equal(wrongUserConsume.ok, false, 'Unauthorized user must not consume recovery grant');
+
+  // Valid single consume succeeds once; replay fails immediately
+  const validConsume = await mockFetch('http://local/rest/v1/rpc/consume_task_recovery_grant', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer tok-owner' },
+    body: JSON.stringify({
+      p_project_id: 'proj-rec-1',
+      p_task_id: recTask.id,
+      p_brief_revision: 1,
+      p_last_reviewed_attempt: 2,
+      p_authorized_attempt: 3,
+      p_scope_digest: preflight.scopeDigest,
+      p_execution_id: 'exec-ok-1'
+    })
+  });
+  assert.equal(validConsume.ok, true, 'Matching authorized grant must consume once');
+
+  const replayConsume = await mockFetch('http://local/rest/v1/rpc/consume_task_recovery_grant', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer tok-owner' },
+    body: JSON.stringify({
+      p_project_id: 'proj-rec-1',
+      p_task_id: recTask.id,
+      p_brief_revision: 1,
+      p_last_reviewed_attempt: 2,
+      p_authorized_attempt: 3,
+      p_scope_digest: preflight.scopeDigest,
+      p_execution_id: 'exec-replay'
+    })
+  });
+  assert.equal(replayConsume.ok, false, 'Replayed consume of spent recovery grant must be rejected');
+
+  // Verify scope digest changes on revision/attempt/target edits (stale request protection)
+  const alteredDigest = buildRecoveryScopeDigest({
+    projectId: 'proj-rec-1',
+    taskId: recTask.id,
+    briefRevision: 2,
+    lastReviewedAttempt: 2,
+    targetFiles: ['package.json', 'backend/src/**']
+  });
+  assert.notEqual(alteredDigest, preflight.scopeDigest, 'Scope digest must change when brief revision changes');
+  console.log('PASS 8: Explicit single-use recovery authorization, unreviewed-report-first recovery, no-charge preflight, and replay/unauthorized guards passed.');
+
+  console.log('CAMPUSBITE_ARCH_REGRESSION: ALL 8 GROUPS PASSED');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }
