@@ -25,6 +25,7 @@ import {
   type StructuredPlanTaskInput
 } from '../verification/index.js';
 import { summarizeDeduplicatedTests } from '../verification/test-identity.js';
+import { validateWorkerCommandBudgetForTask } from './real-engine-adapters.js';
 
 export const DEFAULT_MAX_CORRECTION_ATTEMPTS = 2;
 export const DEFAULT_MAX_TIMEOUT_CONTINUATIONS = 3;
@@ -352,12 +353,19 @@ export function extractTaskSchedulingMeta(task: Record<string, unknown>): TaskSc
   };
 }
 
+export interface RunnableTaskSelectionOptions {
+  authorizedRecoveryTaskIds?: ReadonlySet<string>;
+  unreviewedReportTaskIds?: ReadonlySet<string>;
+}
+
 /**
- * Selects dependency-satisfied READY tasks that can safely execute concurrently without overlapping targetFiles.
+ * Selects dependency-satisfied READY tasks (and BLOCKED/FAILED tasks backed by an active
+ * single-use recovery grant or unreviewed saved report) without overlapping targetFiles.
  */
 export function selectRunnableTaskBatch(
   allTasks: readonly Record<string, unknown>[],
-  maxBatchSize: number
+  maxBatchSize: number,
+  options?: RunnableTaskSelectionOptions
 ): {
   batch: Record<string, unknown>[];
   waitingOnDependencies: Record<string, unknown>[];
@@ -366,6 +374,22 @@ export function selectRunnableTaskBatch(
   const completedKeys = new Set<string>();
   const terminalFailedKeys = new Set<string>();
   const allKeys = new Set<string>();
+
+  const hasActiveRecoveryOrUnreviewed = (t: Record<string, unknown>): boolean => {
+    const id = String(t.id ?? '');
+    const status = String(t.status ?? '');
+    if (status !== 'BLOCKED' && status !== 'FAILED') return false;
+    return Boolean(
+      (id && options?.authorizedRecoveryTaskIds?.has(id)) ||
+        (id && options?.unreviewedReportTaskIds?.has(id)) ||
+        t.has_active_recovery_grant === true ||
+        t.recovery_grant_active === true ||
+        (t.recovery_grant &&
+          typeof t.recovery_grant === 'object' &&
+          String((t.recovery_grant as Record<string, unknown>).status ?? '') === 'AUTHORIZED') ||
+        t.has_unreviewed_saved_report === true
+    );
+  };
 
   for (const t of allTasks) {
     const id = String(t.id ?? '');
@@ -376,14 +400,17 @@ export function selectRunnableTaskBatch(
     if (status === 'COMPLETED') {
       if (id) completedKeys.add(id);
       if (key) completedKeys.add(key);
-    } else if (status === 'FAILED' || status === 'BLOCKED' || status === 'CANCELLED') {
+    } else if (
+      (status === 'FAILED' && !hasActiveRecoveryOrUnreviewed(t)) ||
+      status === 'CANCELLED'
+    ) {
       if (id) terminalFailedKeys.add(id);
       if (key) terminalFailedKeys.add(key);
     }
   }
 
   const readyTasks = allTasks
-    .filter((t) => String(t.status ?? '') === 'READY')
+    .filter((t) => String(t.status ?? '') === 'READY' || hasActiveRecoveryOrUnreviewed(t))
     .sort((a, b) => {
       const pw = (PRIORITY_WEIGHT[String(b.priority ?? 'MEDIUM')] ?? 2) -
         (PRIORITY_WEIGHT[String(a.priority ?? 'MEDIUM')] ?? 2);
@@ -780,11 +807,17 @@ export class EngineOrchestrator {
       ).catch(() => ({ ok: false, data: [] })),
       this.rest(
         params.accessToken,
-        `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=created_at.desc&limit=5`
+        `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=review_timestamp.desc,id.desc&limit=5`
       ).catch(() => ({ ok: false, data: [] }))
     ]);
-    const reports = Array.isArray(repRes.data) ? (repRes.data as Array<Record<string, unknown>>) : [];
-    const reviews = Array.isArray(revRes.data) ? (revRes.data as Array<Record<string, unknown>>) : [];
+    if (!repRes.ok || !Array.isArray(repRes.data) || !revRes.ok || !Array.isArray(revRes.data)) {
+      throw new DevBridgeDomainError(
+        'CLOUD_READ_FAILED',
+        'Failed to load task reports or reviews for recovery preflight.'
+      );
+    }
+    const reports = repRes.data as Array<Record<string, unknown>>;
+    const reviews = revRes.data as Array<Record<string, unknown>>;
     const reviewedIds = new Set(reviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean));
     const hasUnreviewedSavedReport = reports.some(
       (r) =>
@@ -1230,7 +1263,7 @@ export class EngineOrchestrator {
         ? Promise.resolve({ ok: true, data: params.knownReviews })
         : this.rest(
             params.accessToken,
-            `/rest/v1/reviews?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=created_at.desc`
+            `/rest/v1/reviews?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=review_timestamp.desc,id.desc`
           ).catch(() => ({ ok: false, data: [] })),
       this.rest(
         params.accessToken,
@@ -1387,7 +1420,100 @@ export class EngineOrchestrator {
       const exp = t.claim_expiry ? Date.parse(String(t.claim_expiry)) : NaN;
       return Number.isFinite(exp) && exp <= Date.now();
     })) return true;
-    return selectRunnableTaskBatch(tasks, 1).batch.length > 0;
+    const recoverySets = await this.loadRecoveryEligibilitySets(
+      accessToken,
+      userId,
+      projectId,
+      1,
+      tasks
+    );
+    return selectRunnableTaskBatch(tasks, 1, recoverySets).batch.length > 0;
+  }
+
+  private async loadRecoveryEligibilitySets(
+    accessToken: string,
+    userId: string,
+    projectId: string,
+    projectBriefRevision: number,
+    tasks: readonly Record<string, unknown>[]
+  ): Promise<RunnableTaskSelectionOptions> {
+    const authorizedRecoveryTaskIds = new Set<string>();
+    const unreviewedReportTaskIds = new Set<string>();
+    const blockedOrFailed = tasks.filter((t) =>
+      ['BLOCKED', 'FAILED'].includes(String(t.status ?? ''))
+    );
+    if (blockedOrFailed.length === 0) {
+      return { authorizedRecoveryTaskIds, unreviewedReportTaskIds };
+    }
+
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const t of blockedOrFailed) {
+      const id = String(t.id ?? '');
+      if (id) byId.set(id, t);
+    }
+
+    const [grantsRes, repRes, revRes] = await Promise.all([
+      this.rest(
+        accessToken,
+        `/rest/v1/task_recovery_grants?project_id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(userId)}&status=eq.AUTHORIZED`
+      ).catch(() => ({ ok: false, data: [] })),
+      this.rest(
+        accessToken,
+        `/rest/v1/reports?project_id=eq.${encodeURIComponent(projectId)}&completion_status=eq.READY_FOR_REVIEW&order=attempt_number.desc`
+      ).catch(() => ({ ok: false, data: [] })),
+      this.rest(
+        accessToken,
+        `/rest/v1/reviews?project_id=eq.${encodeURIComponent(projectId)}&order=review_timestamp.desc,id.desc`
+      ).catch(() => ({ ok: false, data: [] }))
+    ]);
+
+    const nowMs = Date.now();
+    if (grantsRes.ok && Array.isArray(grantsRes.data)) {
+      for (const rawGrant of grantsRes.data as Array<Record<string, unknown>>) {
+        const tid = String(rawGrant.task_id ?? '');
+        const t = byId.get(tid);
+        if (!t) continue;
+        if (String(rawGrant.status ?? '') !== 'AUTHORIZED') continue;
+        if (rawGrant.expires_at) {
+          const expMs = Date.parse(String(rawGrant.expires_at));
+          if (Number.isFinite(expMs) && expMs <= nowMs) continue;
+        }
+        const taskAttempt = Math.max(0, Number(t.attempt_number ?? 0));
+        const taskRev = Math.max(1, Number(t.brief_revision ?? projectBriefRevision ?? 1));
+        if (
+          Number(rawGrant.last_reviewed_attempt ?? -1) === taskAttempt &&
+          Number(rawGrant.brief_revision ?? 0) === taskRev
+        ) {
+          authorizedRecoveryTaskIds.add(tid);
+        }
+      }
+    }
+
+    const reviewedReportIds = new Set<string>(
+      revRes.ok && Array.isArray(revRes.data)
+        ? (revRes.data as Array<Record<string, unknown>>).map((rv) => String(rv.report_id ?? '')).filter(Boolean)
+        : []
+    );
+    if (repRes.ok && Array.isArray(repRes.data)) {
+      for (const rep of repRes.data as Array<Record<string, unknown>>) {
+        const tid = String(rep.task_id ?? '');
+        const t = byId.get(tid);
+        if (!t) continue;
+        const rId = String(rep.id ?? '');
+        const repAttempt = Number(rep.attempt_number ?? 0);
+        const minAttempt = Math.max(1, Number(t.attempt_number ?? 0));
+        if (
+          String(rep.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
+          repAttempt >= minAttempt &&
+          !this.reviewedAttemptKeys.has(`${tid}:${repAttempt}`) &&
+          (!rId || !reviewedReportIds.has(rId))
+        ) {
+          unreviewedReportTaskIds.add(tid);
+        }
+      }
+    }
+
+    return { authorizedRecoveryTaskIds, unreviewedReportTaskIds };
   }
 
   private async reviewSingleTask(params: {
@@ -1634,8 +1760,87 @@ export class EngineOrchestrator {
         })
       : undefined;
 
+    const taskStatus = String(task.status ?? '');
+    let priorReviewSummary: string | undefined;
+    let priorRequestedCorrections: string[] | undefined;
+    if (!unreviewedPersistedReport && nextAttempt > 1) {
+      const priorRevRes = await this.rest(
+        params.accessToken,
+        `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=review_timestamp.desc,id.desc&limit=1`
+      ).catch(() => ({ ok: false, data: [] }));
+      if (priorRevRes.ok && Array.isArray(priorRevRes.data) && priorRevRes.data[0]) {
+        const rev = priorRevRes.data[0] as Record<string, unknown>;
+        priorReviewSummary = typeof rev.review_summary === 'string' ? rev.review_summary : '';
+        priorRequestedCorrections = Array.isArray(rev.requested_corrections)
+          ? rev.requested_corrections.map(String)
+          : [];
+      }
+    }
+
+    // Validate complete prompt context AND Windows CreateProcessW budget (with real workspace manifest
+    // and review corrections) BEFORE claiming the task or spending any single-use recovery grant.
+    if (!unreviewedPersistedReport) {
+      const briefSpecForBudget = params.project
+        ? this.buildProjectBriefSpec(params.project)
+        : task.project_brief_spec && typeof task.project_brief_spec === 'object'
+          ? (task.project_brief_spec as ProjectBriefSpec)
+          : null;
+      const preClaimBudget = validateWorkerCommandBudgetForTask({
+        task,
+        briefSpec: briefSpecForBudget,
+        workspacePath: params.workspacePath ?? 'local',
+        attemptNumber: nextAttempt,
+        reviewSummary: priorReviewSummary,
+        requestedCorrections: priorRequestedCorrections,
+        stepTimeoutMs: params.stepTimeoutMs ?? 600_000,
+        antigravityExecutable: process.env.DEVBRIDGE_AGY_PATH
+      });
+      const enforceContext = Boolean(briefSpecForBudget);
+      if ((enforceContext && !preClaimBudget.contextValid) || !preClaimBudget.ok) {
+        const reasonCode = !preClaimBudget.contextValid
+          ? 'WORKER_CONTEXT_INCOMPLETE'
+          : 'WORKER_COMMAND_LINE_TOO_LONG';
+        const reasonMsg = !preClaimBudget.contextValid
+          ? `Canonical brief context missing requirement IDs: ${preClaimBudget.missingRequirementIds.join(', ')}`
+          : (preClaimBudget.reason ?? 'Worker command line exceeds Windows limit.');
+        if (taskStatus === 'READY') {
+          await this.patchTaskChecked(
+            params.accessToken,
+            params.userId,
+            taskId,
+            Number(task.version ?? 1),
+            { status: 'BLOCKED' },
+            'READY->BLOCKED(preClaimBudget)'
+          ).catch(() => {});
+        }
+        await this.pauseProjectOnBlockingFailure(
+          params.accessToken,
+          params.userId,
+          params.projectId,
+          reasonMsg,
+          taskId,
+          {
+            reasonCode,
+            estimatedCommandLength: preClaimBudget.estimatedLength,
+            safeLimit: preClaimBudget.limit,
+            missingRequirementIds: preClaimBudget.missingRequirementIds.slice(0, 50)
+          }
+        );
+        return {
+          ranWorker: false,
+          blocked: true,
+          tokensUsed: 0,
+          verificationOnlyRecovery: false,
+          creditExhausted: false
+        };
+      }
+    }
+
     let atomicClaimedTask: Record<string, unknown> | null = null;
-    if (!unreviewedPersistedReport && nonTimeoutAttempt > this.maxCorrectionAttempts) {
+    if (
+      !unreviewedPersistedReport &&
+      (nonTimeoutAttempt > this.maxCorrectionAttempts || taskStatus === 'BLOCKED' || taskStatus === 'FAILED')
+    ) {
       // READY or Resume alone NEVER grants a new billable attempt beyond the correction limit.
       // Atomically consume the single-use recovery grant AND claim the task inside ONE Postgres
       // transaction (claim_task_with_recovery_grant) so a rejected claim NEVER burns authorization.
@@ -1683,14 +1888,16 @@ export class EngineOrchestrator {
         const blockReason = isMissingMigration
           ? `Task "${String(task.title ?? taskId)}" requires the Phase 5 recovery grant migration before authorizing another attempt.`
           : `Task "${String(task.title ?? taskId)}" reached the correction limit (${this.maxCorrectionAttempts}) and was paused for review.`;
-        await this.patchTaskChecked(
-          params.accessToken,
-          params.userId,
-          taskId,
-          Number(task.version ?? 1),
-          { status: 'BLOCKED' },
-          'READY->BLOCKED(maxAttempts)'
-        );
+        if (taskStatus === 'READY') {
+          await this.patchTaskChecked(
+            params.accessToken,
+            params.userId,
+            taskId,
+            Number(task.version ?? 1),
+            { status: 'BLOCKED' },
+            'READY->BLOCKED(maxAttempts)'
+          );
+        }
         await this.pauseProjectOnBlockingFailure(
           params.accessToken,
           params.userId,
@@ -1827,16 +2034,21 @@ export class EngineOrchestrator {
       ...(params.project ? { project_brief_spec: this.buildProjectBriefSpec(params.project) } : {})
     };
     if (nextAttempt > 1) {
-      const priorRevRes = await this.rest(
-        params.accessToken,
-        `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=created_at.desc&limit=1`
-      ).catch(() => ({ ok: false, data: [] }));
-      if (Array.isArray(priorRevRes.data) && priorRevRes.data[0]) {
-        const rev = priorRevRes.data[0] as Record<string, unknown>;
-        taskForWorker.latest_review_summary = rev.review_summary ?? '';
-        taskForWorker.requested_corrections = Array.isArray(rev.requested_corrections)
-          ? rev.requested_corrections
-          : [];
+      if (priorReviewSummary !== undefined || priorRequestedCorrections !== undefined) {
+        taskForWorker.latest_review_summary = priorReviewSummary ?? '';
+        taskForWorker.requested_corrections = priorRequestedCorrections ?? [];
+      } else {
+        const priorRevRes = await this.rest(
+          params.accessToken,
+          `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=review_timestamp.desc,id.desc&limit=1`
+        ).catch(() => ({ ok: false, data: [] }));
+        if (priorRevRes.ok && Array.isArray(priorRevRes.data) && priorRevRes.data[0]) {
+          const rev = priorRevRes.data[0] as Record<string, unknown>;
+          taskForWorker.latest_review_summary = rev.review_summary ?? '';
+          taskForWorker.requested_corrections = Array.isArray(rev.requested_corrections)
+            ? rev.requested_corrections
+            : [];
+        }
       }
     }
 
@@ -2285,11 +2497,11 @@ export class EngineOrchestrator {
       ).catch(() => ({ ok: false, data: [] })),
       this.rest(
         params.accessToken,
-        `/rest/v1/reviews?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=created_at.desc`
+        `/rest/v1/reviews?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=review_timestamp.desc,id.desc`
       ).catch(() => ({ ok: false, data: [] }))
     ]);
-    const reports = Array.isArray(repRes.data) ? (repRes.data as Record<string, unknown>[]) : [];
-    const reviews = Array.isArray(revRes.data) ? (revRes.data as Record<string, unknown>[]) : [];
+    const reports = repRes.ok && Array.isArray(repRes.data) ? (repRes.data as Record<string, unknown>[]) : [];
+    const reviews = revRes.ok && Array.isArray(revRes.data) ? (revRes.data as Record<string, unknown>[]) : [];
 
     const briefObj = project.brief_spec as Record<string, unknown> | undefined;
     const isPhase5Verification =
@@ -3438,10 +3650,19 @@ export class EngineOrchestrator {
         }
 
         // Step C: Dependency-aware parallel selection and execution of READY tasks
+        // plus BLOCKED/FAILED tasks backed by an active recovery grant or unreviewed saved report.
         const remainingCallBudget = Math.max(1, maxAiCalls - aiCalls);
+        const recoverySets = await this.loadRecoveryEligibilitySets(
+          params.accessToken,
+          params.userId,
+          params.projectId,
+          Number(project.brief_revision ?? 1),
+          allTasks
+        );
         const { batch, deadlockedTasks } = selectRunnableTaskBatch(
           allTasks,
-          Math.min(maxParallel, remainingCallBudget)
+          Math.min(maxParallel, remainingCallBudget),
+          recoverySets
         );
         if (deadlockedTasks.length > 0 && batch.length === 0) {
           for (const dt of deadlockedTasks) {

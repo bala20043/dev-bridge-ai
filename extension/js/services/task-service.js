@@ -169,6 +169,14 @@
       return '';
     },
 
+    _mintRecoveryConsentKey(preflight) {
+      const nonce =
+        global.crypto && typeof global.crypto.randomUUID === 'function'
+          ? global.crypto.randomUUID()
+          : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      return `recovery:${preflight.taskId}:r${preflight.briefRevision}:a${preflight.nextAuthorizedAttempt}:${String(preflight.scopeDigest || '').slice(0, 12)}:${nonce}`;
+    },
+
     async preflightTaskRecovery(taskId, options) {
       const s = DevBridge.State.get();
       const task = s.tasks.find((t) => t.id === taskId);
@@ -225,7 +233,11 @@
               userId: session.userId,
               projectId: task.projectId,
               taskId: task.id,
-              workspacePath: (parentProject && parentProject.workspacePath) || undefined,
+              workspacePath:
+                (options && options.workspacePath) ||
+                (parentProject &&
+                  (parentProject.workspacePath || parentProject.folderRef || parentProject.approvedWorkspaceRef)) ||
+                undefined,
               proposedTargetFiles: options && Array.isArray(options.proposedTargetFiles) ? options.proposedTargetFiles : undefined
             })
           });
@@ -234,7 +246,8 @@
             return {
               ok: false,
               code: data.code || 'PREFLIGHT_FAILED',
-              message: data.message || 'Recovery preflight failed.'
+              message: data.message || 'Recovery preflight failed.',
+              technicalDetails: data.technicalDetails || ''
             };
           }
           return data;
@@ -333,9 +346,11 @@
         };
       }
       const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
+      // Each fresh explicit user confirmation uses a fresh consent key; callers pass options.idempotencyKey
+      // only for retrying/deduplicating that exact confirmation request.
       const idemKey =
-        options.idempotencyKey ||
-        `recovery:${preflight.taskId}:r${preflight.briefRevision}:a${preflight.nextAuthorizedAttempt}:${preflight.scopeDigest.slice(0, 12)}`;
+        (options && typeof options.idempotencyKey === 'string' && options.idempotencyKey.trim()) ||
+        this._mintRecoveryConsentKey(preflight);
       const nonce = `rec-auth-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       let res;
       let data = {};
@@ -376,7 +391,8 @@
         return {
           ok: false,
           code: data.code || 'RECOVERY_GRANT_REJECTED',
-          message: data.message || 'Recovery authorization rejected.'
+          message: data.message || 'Recovery authorization rejected.',
+          technicalDetails: data.technicalDetails || ''
         };
       }
       await DevBridge.State.update((draft) => {
@@ -395,157 +411,228 @@
 
     async openRecoveryModal(taskId, ui) {
       const { el, openModal, closeModal, toast } = ui || DevBridge.UI || {};
-      const preflight = await this.preflightTaskRecovery(taskId);
-      if (!preflight || !preflight.ok) {
-        const msg = (preflight && preflight.message) || 'Could not run recovery preflight.';
+      let currentPreflight = await this.preflightTaskRecovery(taskId);
+      if (!currentPreflight || !currentPreflight.ok) {
+        const msg = (currentPreflight && currentPreflight.message) || 'Could not run recovery preflight.';
         if (toast) toast(msg, 'error');
-        return { ok: false, code: (preflight && preflight.code) || 'PREFLIGHT_FAILED', message: msg };
+        return {
+          ok: false,
+          code: (currentPreflight && currentPreflight.code) || 'PREFLIGHT_FAILED',
+          message: msg,
+          technicalDetails: (currentPreflight && currentPreflight.technicalDetails) || ''
+        };
       }
 
       if (!openModal || !el) {
-        return { ok: true, preflight };
+        return { ok: true, preflight: currentPreflight };
       }
 
-      let consentBillable = false;
-      let approveReconcile = !preflight.targetReconciliationRequired;
-      const latestRev = preflight.latestReview || null;
-      const latestRep = preflight.latestReport || null;
-      const curTargets = Array.isArray(preflight.currentTargetFiles) ? preflight.currentTargetFiles : [];
-      const propTargets = Array.isArray(preflight.proposedTargetFiles) ? preflight.proposedTargetFiles : [];
-      const actualPaths =
-        preflight.currentLayoutCheck && Array.isArray(preflight.currentLayoutCheck.actualPaths)
-          ? preflight.currentLayoutCheck.actualPaths
-          : [];
-      const cmdBad = Boolean(preflight.commandBudget && preflight.commandBudget.ok === false);
-      const missingReqs = Array.isArray(preflight.missingRequirementIds) ? preflight.missingRequirementIds : [];
-      const blockedByPreflight =
-        preflight.hasUnreviewedSavedReport || cmdBad || missingReqs.length > 0;
+      const parseTargetsText = (rawText) =>
+        String(rawText || '')
+          .split(/[\r\n,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
 
-      const btnAuthorize = el(
-        'button',
-        {
-          type: 'button',
-          className: 'btn btn-primary',
-          disabled: blockedByPreflight || !consentBillable || (preflight.targetReconciliationRequired && !approveReconcile),
-          onClick: async () => {
-            btnAuthorize.disabled = true;
-            const authRes = await DevBridge.TaskService.authorizeTaskRecovery(taskId, {
-              preflight,
-              approveTargetReconciliation: approveReconcile,
-              userConfirmedBillableAttempt: consentBillable,
-              reason: 'User-confirmed recovery attempt after preflight review'
-            });
-            if (!authRes || !authRes.ok) {
-              btnAuthorize.disabled = false;
-              toast((authRes && authRes.message) || 'Recovery authorization rejected.', 'error');
-              return;
+      const renderModal = (preflight) => {
+        let consentBillable = false;
+        let approveReconcile = !preflight.targetReconciliationRequired;
+        let consentSessionKey = this._mintRecoveryConsentKey(preflight);
+        const latestRev = preflight.latestReview || null;
+        const latestRep = preflight.latestReport || null;
+        const curTargets = Array.isArray(preflight.currentTargetFiles) ? preflight.currentTargetFiles : [];
+        const propTargets = Array.isArray(preflight.proposedTargetFiles) ? preflight.proposedTargetFiles : [];
+        const actualPaths =
+          preflight.currentLayoutCheck && Array.isArray(preflight.currentLayoutCheck.actualPaths)
+            ? preflight.currentLayoutCheck.actualPaths
+            : [];
+        const cmdBad = Boolean(preflight.commandBudget && preflight.commandBudget.ok === false);
+        const missingReqs = Array.isArray(preflight.missingRequirementIds) ? preflight.missingRequirementIds : [];
+        const unresolvedLayout = Boolean(
+          preflight.targetReconciliationRequired &&
+            preflight.layoutCheck &&
+            !preflight.layoutCheck.ok
+        );
+        const blockedByPreflight =
+          preflight.hasUnreviewedSavedReport || cmdBad || missingReqs.length > 0 || unresolvedLayout;
+
+        const targetInput = el('textarea', {
+          rows: 3,
+          className: 'input',
+          value: propTargets.join('\n')
+        });
+        if (targetInput && 'value' in targetInput) {
+          targetInput.value = propTargets.join('\n');
+        }
+
+        const btnAuthorize = el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-primary',
+            disabled: blockedByPreflight || !consentBillable || (preflight.targetReconciliationRequired && !approveReconcile),
+            onClick: async () => {
+              btnAuthorize.disabled = true;
+              const authRes = await DevBridge.TaskService.authorizeTaskRecovery(taskId, {
+                preflight,
+                approveTargetReconciliation: approveReconcile,
+                userConfirmedBillableAttempt: consentBillable,
+                idempotencyKey: consentSessionKey,
+                reason: 'User-confirmed recovery attempt after preflight review'
+              });
+              if (!authRes || !authRes.ok) {
+                if (
+                  authRes &&
+                  /RECOVERY_GRANT_(?:EXPIRED|CANCELLED)/i.test(String(authRes.message || authRes.code || ''))
+                ) {
+                  consentSessionKey = DevBridge.TaskService._mintRecoveryConsentKey(preflight);
+                }
+                btnAuthorize.disabled = false;
+                if (toast) toast((authRes && authRes.message) || 'Recovery authorization rejected.', 'error');
+                return;
+              }
+              closeModal();
+              if (toast) {
+                toast(
+                  `Authorized single recovery attempt ${preflight.nextAuthorizedAttempt}. Click Resume separately to start.`,
+                  'success'
+                );
+              }
             }
-            closeModal();
-            toast(
-              `Authorized single recovery attempt ${preflight.nextAuthorizedAttempt}. Click Resume separately to start.`,
-              'success'
-            );
-          }
-        },
-        `Authorize Attempt ${preflight.nextAuthorizedAttempt}`
-      );
+          },
+          `Authorize Attempt ${preflight.nextAuthorizedAttempt}`
+        );
 
-      const syncBtn = () => {
-        btnAuthorize.disabled =
-          blockedByPreflight ||
-          !consentBillable ||
-          (Boolean(preflight.targetReconciliationRequired) && !approveReconcile);
-      };
+        const syncBtn = () => {
+          btnAuthorize.disabled =
+            blockedByPreflight ||
+            !consentBillable ||
+            (Boolean(preflight.targetReconciliationRequired) && !approveReconcile);
+        };
 
-      const bodyChildren = [
-        el('p', {
-          className: 'text-sm text-secondary',
-          text: `Task ${taskId} · Status: ${preflight.currentStatus} · Attempt ${preflight.currentAttempt} · Brief rev ${preflight.briefRevision} (No charge, zero workers run during preflight.)`
-        }),
-        preflight.hasUnreviewedSavedReport
-          ? el('div', { className: 'banner banner-warning', role: 'alert' }, [
-              el('strong', { text: 'Saved unreviewed report found' }),
-              el('p', {
-                className: 'text-sm',
-                text: 'A saved report is awaiting review. Reuse and review it first before authorizing any new billable attempt.'
-              })
+        const btnRerunPreflight = el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-outline btn-sm',
+            onClick: async () => {
+              const editedTargets = parseTargetsText(targetInput && targetInput.value);
+              const nextPreflight = await DevBridge.TaskService.preflightTaskRecovery(taskId, {
+                proposedTargetFiles: editedTargets
+              });
+              if (!nextPreflight || !nextPreflight.ok) {
+                if (toast) toast((nextPreflight && nextPreflight.message) || 'Preflight failed for edited targets.', 'error');
+                return;
+              }
+              currentPreflight = nextPreflight;
+              renderModal(nextPreflight);
+            }
+          },
+          'Re-run Preflight'
+        );
+
+        const bodyChildren = [
+          el('p', {
+            className: 'text-sm text-secondary',
+            text: `Task ${taskId} · Status: ${preflight.currentStatus} · Attempt ${preflight.currentAttempt} · Brief rev ${preflight.briefRevision} (No charge, zero workers run during preflight.)`
+          }),
+          preflight.hasUnreviewedSavedReport
+            ? el('div', { className: 'banner banner-warning', role: 'alert' }, [
+                el('strong', { text: 'Saved unreviewed report found' }),
+                el('p', {
+                  className: 'text-sm',
+                  text: 'A saved report is awaiting review. Reuse and review it first before authorizing any new billable attempt.'
+                })
+              ])
+            : null,
+          latestRev
+            ? el('div', { className: 'detail-block' }, [
+                el('div', { className: 'detail-label', text: `Latest Review (${latestRev.review_decision || 'REVIEWED'})` }),
+                el('p', { className: 'text-sm', text: latestRev.review_summary || 'No summary.' })
+              ])
+            : null,
+          latestRep
+            ? el('div', { className: 'detail-block' }, [
+                el('div', { className: 'detail-label', text: `Saved Report (Attempt ${latestRep.attempt_number || 1})` }),
+                el('p', { className: 'text-sm', text: latestRep.test_results || latestRep.implementation_summary || 'Recorded.' })
+              ])
+            : null,
+          el('div', { className: 'detail-block' }, [
+            el('div', { className: 'detail-label', text: 'Expected vs Actual Target Paths' }),
+            el('p', { className: 'text-sm', text: `Current target_files: ${curTargets.join(', ') || '(none)'}` }),
+            actualPaths.length
+              ? el('p', { className: 'text-sm', text: `Detected workspace paths: ${actualPaths.join(', ')}` })
+              : null,
+            preflight.targetReconciliationRequired
+              ? el('p', {
+                  className: 'text-sm',
+                  text: `Proposed reconciled targets: ${propTargets.join(', ')} (${preflight.devbridgeFilesTag || ''})`
+                })
+              : null,
+            el('div', { className: 'stack-xs' }, [
+              el('label', { className: 'detail-label', text: 'Editable target_files (one per line or comma-separated)' }),
+              targetInput,
+              btnRerunPreflight
             ])
-          : null,
-        latestRev
-          ? el('div', { className: 'detail-block' }, [
-              el('div', { className: 'detail-label', text: `Latest Review (${latestRev.review_decision || 'REVIEWED'})` }),
-              el('p', { className: 'text-sm', text: latestRev.review_summary || 'No summary.' })
-            ])
-          : null,
-        latestRep
-          ? el('div', { className: 'detail-block' }, [
-              el('div', { className: 'detail-label', text: `Saved Report (Attempt ${latestRep.attempt_number || 1})` }),
-              el('p', { className: 'text-sm', text: latestRep.test_results || latestRep.implementation_summary || 'Recorded.' })
-            ])
-          : null,
-        el('div', { className: 'detail-block' }, [
-          el('div', { className: 'detail-label', text: 'Expected vs Actual Target Paths' }),
-          el('p', { className: 'text-sm', text: `Current target_files: ${curTargets.join(', ') || '(none)'}` }),
-          actualPaths.length
-            ? el('p', { className: 'text-sm', text: `Detected workspace paths: ${actualPaths.join(', ')}` })
+          ]),
+          unresolvedLayout
+            ? el('div', { className: 'banner banner-error', role: 'alert' }, [
+                el('strong', { text: 'Proposed Target Layout Unresolved' }),
+                el('p', { className: 'text-sm', text: preflight.layoutCheck.reason || 'Proposed targets do not match runnable implementation.' })
+              ])
+            : null,
+          cmdBad
+            ? el('div', { className: 'banner banner-error', role: 'alert' }, [
+                el('strong', { text: 'Task Prompt Exceeds Windows Command-Line Limit' }),
+                el('p', { className: 'text-sm', text: preflight.commandBudget.reason })
+              ])
+            : null,
+          missingReqs.length > 0
+            ? el('div', { className: 'banner banner-error', role: 'alert' }, [
+                el('strong', { text: 'Missing Canonical Brief Context' }),
+                el('p', { className: 'text-sm', text: `Missing requirement IDs: ${missingReqs.slice(0, 10).join(', ')}` })
+              ])
             : null,
           preflight.targetReconciliationRequired
-            ? el('p', {
-                className: 'text-sm',
-                text: `Proposed reconciled targets: ${propTargets.join(', ')} (${preflight.devbridgeFilesTag || ''})`
-              })
+            ? el('label', { className: 'checkbox-row' }, [
+                el('input', {
+                  type: 'checkbox',
+                  onChange: (e) => {
+                    approveReconcile = Boolean(e.target.checked);
+                    syncBtn();
+                  }
+                }),
+                el('span', { className: 'text-sm', text: 'Approve updating task target_files and [devbridge:files=...] tag to the reconciled paths above.' })
+              ])
+            : null,
+          !blockedByPreflight
+            ? el('label', { className: 'checkbox-row' }, [
+                el('input', {
+                  type: 'checkbox',
+                  onChange: (e) => {
+                    consentBillable = Boolean(e.target.checked);
+                    syncBtn();
+                  }
+                }),
+                el('span', {
+                  className: 'text-sm',
+                  text: `I consent to authorizing exactly one potentially billable correction attempt (attempt ${preflight.nextAuthorizedAttempt}). Resume must be clicked separately.`
+                })
+              ])
             : null
-        ]),
-        cmdBad
-          ? el('div', { className: 'banner banner-error', role: 'alert' }, [
-              el('strong', { text: 'Task Prompt Exceeds Windows Command-Line Limit' }),
-              el('p', { className: 'text-sm', text: preflight.commandBudget.reason })
-            ])
-          : null,
-        missingReqs.length > 0
-          ? el('div', { className: 'banner banner-error', role: 'alert' }, [
-              el('strong', { text: 'Missing Canonical Brief Context' }),
-              el('p', { className: 'text-sm', text: `Missing requirement IDs: ${missingReqs.slice(0, 10).join(', ')}` })
-            ])
-          : null,
-        preflight.targetReconciliationRequired
-          ? el('label', { className: 'checkbox-row' }, [
-              el('input', {
-                type: 'checkbox',
-                onChange: (e) => {
-                  approveReconcile = Boolean(e.target.checked);
-                  syncBtn();
-                }
-              }),
-              el('span', { className: 'text-sm', text: 'Approve updating task target_files and [devbridge:files=...] tag to the reconciled paths above.' })
-            ])
-          : null,
-        !blockedByPreflight
-          ? el('label', { className: 'checkbox-row' }, [
-              el('input', {
-                type: 'checkbox',
-                onChange: (e) => {
-                  consentBillable = Boolean(e.target.checked);
-                  syncBtn();
-                }
-              }),
-              el('span', {
-                className: 'text-sm',
-                text: `I consent to authorizing exactly one potentially billable correction attempt (attempt ${preflight.nextAuthorizedAttempt}). Resume must be clicked separately.`
-              })
-            ])
-          : null
-      ].filter(Boolean);
+        ].filter(Boolean);
 
-      openModal({
-        title: `Recovery Preflight — ${taskId}`,
-        body: el('div', { className: 'stack-sm' }, bodyChildren),
-        footerButtons: [
-          el('button', { type: 'button', className: 'btn btn-outline', onClick: closeModal }, 'Cancel'),
-          btnAuthorize
-        ]
-      });
-      return { ok: true, preflight };
+        openModal({
+          title: `Recovery Preflight — ${taskId}`,
+          body: el('div', { className: 'stack-sm' }, bodyChildren),
+          footerButtons: [
+            el('button', { type: 'button', className: 'btn btn-outline', onClick: closeModal }, 'Cancel'),
+            btnAuthorize
+          ]
+        });
+      };
+
+      renderModal(currentPreflight);
+      return { ok: true, preflight: currentPreflight };
     },
 
     async retryFailedTask(taskId) {

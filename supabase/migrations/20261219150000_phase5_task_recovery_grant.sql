@@ -111,26 +111,8 @@ CREATE TRIGGER trg_enforce_task_recovery_grant_guards
   FOR EACH ROW
   EXECUTE FUNCTION private.enforce_task_recovery_grant_guards();
 
--- Transactional helper: expires stale AUTHORIZED rows for a task cleanly so the partial unique index stays accurate.
-CREATE OR REPLACE FUNCTION private.expire_stale_task_recovery_grants(p_task_id uuid)
-RETURNS integer
-LANGUAGE plpgsql
-SET search_path = ''
-AS $$
-DECLARE
-  v_count integer := 0;
-BEGIN
-  UPDATE public.task_recovery_grants
-  SET status = 'EXPIRED'
-  WHERE task_id = p_task_id
-    AND status = 'AUTHORIZED'
-    AND expires_at <= now();
-  GET DIAGNOSTICS v_count = ROW_COUNT;
-  RETURN v_count;
-END;
-$$;
-
-REVOKE ALL ON FUNCTION private.expire_stale_task_recovery_grants(uuid) FROM PUBLIC, anon, authenticated;
+-- Inline expiry cleanup runs under SECURITY INVOKER with caller's authenticated RLS scope.
+DROP FUNCTION IF EXISTS private.expire_stale_task_recovery_grants(uuid);
 
 -- Version-checked approved target reconciliation: keeps target_files and [devbridge:files=...] tag consistent.
 CREATE OR REPLACE FUNCTION public.reconcile_task_recovery_targets(
@@ -265,8 +247,14 @@ BEGIN
   END IF;
 
   -- Transactionally expire stale AUTHORIZED grants FIRST so expired rows never occupy the unique index
-  -- or get returned as usable grants.
-  PERFORM private.expire_stale_task_recovery_grants(p_task_id);
+  -- or get returned as usable grants. Runs directly under authenticated RLS scope (least privilege).
+  UPDATE public.task_recovery_grants
+  SET status = 'EXPIRED'
+  WHERE owner_id = v_uid
+    AND project_id = p_project_id
+    AND task_id = p_task_id
+    AND status = 'AUTHORIZED'
+    AND expires_at <= now();
 
   -- Idempotent replay returns existing non-expired/non-cancelled grant; rejects expired keys clearly.
   SELECT * INTO v_existing
@@ -419,7 +407,13 @@ BEGIN
     RAISE EXCEPTION 'EXECUTION_ID_REQUIRED';
   END IF;
 
-  PERFORM private.expire_stale_task_recovery_grants(p_task_id);
+  UPDATE public.task_recovery_grants
+  SET status = 'EXPIRED'
+  WHERE owner_id = v_uid
+    AND project_id = p_project_id
+    AND task_id = p_task_id
+    AND status = 'AUTHORIZED'
+    AND expires_at <= now();
 
   UPDATE public.task_recovery_grants
   SET status = 'CONSUMED',
@@ -522,8 +516,14 @@ BEGIN
     RAISE EXCEPTION 'UNREVIEWED_REPORT_EXISTS';
   END IF;
 
-  -- 3. Expire stale grants, then consume the ONE matching non-expired grant.
-  PERFORM private.expire_stale_task_recovery_grants(p_task_id);
+  -- 3. Expire stale grants inline under caller's authenticated RLS scope, then consume ONE matching non-expired grant.
+  UPDATE public.task_recovery_grants
+  SET status = 'EXPIRED'
+  WHERE owner_id = v_uid
+    AND project_id = p_project_id
+    AND task_id = p_task_id
+    AND status = 'AUTHORIZED'
+    AND expires_at <= now();
 
   UPDATE public.task_recovery_grants
   SET status = 'CONSUMED',

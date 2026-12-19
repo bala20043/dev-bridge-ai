@@ -21,7 +21,8 @@ const {
   checkAntigravityCliCommandBudget,
   estimateWindowsCommandLineLength,
   quoteWindowsArg,
-  runDeterministicWorkspaceVerification
+  runDeterministicWorkspaceVerification,
+  validateWorkerCommandBudgetForTask
 } = await import('../dist/src/bridge/real-engine-adapters.js');
 const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
 
@@ -708,7 +709,7 @@ try {
       return new Response(JSON.stringify({ id: 'u-e2e', email: 'e2e@example.com' }), { status: 200 });
     }
     if (u.includes('/rest/v1/projects?')) {
-      return new Response(JSON.stringify([{ id: 'p-e2e', owner_id: 'u-e2e', name: 'E2E', description: 'Test', requirements: ['Build server'], brief_revision: 2, workspace_path: wsMismatch }]), { status: 200 });
+      return new Response(JSON.stringify([{ id: 'p-e2e', owner_id: 'u-e2e', name: 'E2E', description: 'Test', requirements: ['Build server'], brief_spec: tsBrief, brief_revision: 2, workspace_path: wsMismatch }]), { status: 200 });
     }
     if (u.includes('/rest/v1/tasks?')) {
       return new Response(JSON.stringify([{ id: 't-e2e', project_id: 'p-e2e', owner_id: 'u-e2e', title: 'Foundation', instructions: 'Build server', status: 'BLOCKED', version: bridgeTaskVersion, attempt_number: 2, brief_revision: 2, target_files: bridgeTargets, requirement_ids: [tsBrief.mandatoryIds[0]] }]), { status: 200 });
@@ -840,7 +841,381 @@ try {
   }
   console.log('PASS 9: Windows command-line budget guard, UI refusal honesty, and end-to-end bridge recovery workflow passed.');
 
-  console.log('CAMPUSBITE_ARCH_REGRESSION: ALL 9 GROUPS PASSED');
+  // 10. All 6 CampusBite-0262e6e recovery regressions:
+  // (a) reviews ordered by review_timestamp.desc,id.desc + error payloads rejected cleanly (never .map on error object)
+  // (b) folderRef / approved_workspace_ref resolution + auto-suggested reconciled targets (excluding data/**)
+  // (c) BLOCKED/FAILED tasks selected by scheduler ONLY when active grant or unreviewed report exists; children wait without false deadlock
+  // (d) fresh per-confirmation consent keys on modal re-open / expiry while deduplicating double-click inside modal
+  // (e) pre-claim Windows command-line manifest check prevents atomic grant consumption on overflow
+  fs.mkdirSync(path.join(wsMismatch, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(wsMismatch, 'scripts', 'build.js'), 'console.log("build");\n', 'utf8');
+  fs.mkdirSync(path.join(wsMismatch, 'test'), { recursive: true });
+  fs.writeFileSync(path.join(wsMismatch, 'test', 'app.test.js'), 'console.log("ok");\n', 'utf8');
+  fs.mkdirSync(path.join(wsMismatch, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(wsMismatch, 'data', 'app.sqlite'), 'SQLite format 3', 'utf8');
+
+  // 10a: Scheduler selection rules (never auto-grants BLOCKED/FAILED without active grant or unreviewed report)
+  const blkNoGrant = { id: 'blk-1', task_key: 'T_BLK', status: 'BLOCKED', attempt_number: 2 };
+  const fldNoGrant = { id: 'fld-1', task_key: 'T_FLD', status: 'FAILED', attempt_number: 2 };
+  const childOfBlk = { id: 'child-1', task_key: 'T_CHILD', status: 'READY', depends_on: ['T_BLK'] };
+  const schedWithoutGrant = selectRunnableTaskBatch([blkNoGrant, fldNoGrant, childOfBlk], 2);
+  assert.equal(schedWithoutGrant.batch.length, 0, 'Must never auto-run BLOCKED or FAILED without active grant/unreviewed report');
+  assert.equal(schedWithoutGrant.deadlockedTasks.length, 0, 'Dependent of BLOCKED task must wait cleanly without premature deadlock');
+  assert.equal(schedWithoutGrant.waitingOnDependencies.length, 1);
+
+  const schedWithGrant = selectRunnableTaskBatch([blkNoGrant, childOfBlk], 2, {
+    authorizedRecoveryTaskIds: new Set(['blk-1'])
+  });
+  assert.deepEqual(schedWithGrant.batch.map((t) => t.id), ['blk-1'], 'Authorized recovery grant makes BLOCKED task runnable');
+  assert.equal(schedWithGrant.deadlockedTasks.length, 0);
+  assert.equal(schedWithGrant.waitingOnDependencies.length, 1);
+
+  const schedWithUnreviewed = selectRunnableTaskBatch([fldNoGrant, childOfBlk], 2, {
+    unreviewedReportTaskIds: new Set(['fld-1'])
+  });
+  assert.deepEqual(schedWithUnreviewed.batch.map((t) => t.id), ['fld-1'], 'Unreviewed report makes FAILED task runnable for verification/review reuse');
+
+  // 10b: Pre-claim Windows command-line budget check with manifest runs BEFORE atomic grant consumption
+  const wsManifestOverflow = path.join(tmpRoot, 'ws-manifest-overflow');
+  fs.mkdirSync(path.join(wsManifestOverflow, 'src', 'components'), { recursive: true });
+  for (let i = 0; i < 30; i += 1) {
+    fs.writeFileSync(
+      path.join(wsManifestOverflow, 'src', 'components', `${'feature_module_'.repeat(3)}${i}.js`),
+      `export const mod${i} = ${i};\n`,
+      'utf8'
+    );
+  }
+  const largeBrief = parseProjectBrief({
+    projectId: 'proj-over',
+    name: 'Overflow',
+    description: 'Large manifest overflow check',
+    rawFeatures: `- ${'R'.repeat(27500)}`,
+    revision: 2
+  });
+  const bigTask = {
+    id: 'task-over-1',
+    project_id: 'proj-over',
+    title: 'Big manifest task',
+    instructions: 'Implement all modules safely',
+    status: 'BLOCKED',
+    version: 3,
+    attempt_number: 2,
+    brief_revision: 2,
+    target_files: ['src/**'],
+    requirement_ids: [largeBrief.mandatoryIds[0]]
+  };
+  let preClaimAtomicCalls = 0;
+  let pausedPayload = null;
+  const overOrch = new EngineOrchestrator({
+    fetchFn: async () => {
+      throw new Error('offline fixture only');
+    }
+  });
+  overOrch.rest = async (_tok, route) => {
+    if (String(route).includes('claim_task_with_recovery_grant')) {
+      preClaimAtomicCalls += 1;
+      return { ok: true, data: { task: { ...bigTask, status: 'CLAIMED', version: 4 } } };
+    }
+    if (String(route).includes('/rest/v1/reviews?')) {
+      assert.ok(String(route).includes('order=review_timestamp.desc,id.desc'), `Unexpected reviews ordering: ${route}`);
+      return { ok: true, data: [{ review_summary: 'Needs fix', requested_corrections: ['C'.repeat(400)] }] };
+    }
+    return { ok: true, data: [] };
+  };
+  overOrch.pauseProjectOnBlockingFailure = async (_t, _u, _p, msg, _tid, meta) => {
+    pausedPayload = { msg, meta };
+  };
+  const noCliBudgetCheck = validateWorkerCommandBudgetForTask({
+    task: bigTask,
+    briefSpec: largeBrief,
+    workspacePath: wsManifestOverflow,
+    attemptNumber: 3,
+    antigravityExecutable: path.join(tmpRoot, 'nonexistent-agy.exe')
+  });
+  assert.equal(typeof noCliBudgetCheck.cliAvailable, 'boolean', 'Budget helper reports cliAvailable without throwing');
+  if (process.platform === 'win32') {
+    assert.equal(noCliBudgetCheck.ok, false, 'Manifest + large brief must fail Windows CLI budget before claim');
+    const preClaimOut = await overOrch.executeSingleTask({
+      lockKey: 'u:proj-over',
+      userId: 'u',
+      accessToken: 'tok',
+      projectId: 'proj-over',
+      project: {
+        id: 'proj-over',
+        name: 'Overflow',
+        description: 'Large manifest overflow check',
+        brief_spec: largeBrief,
+        brief_revision: 2
+      },
+      workspacePath: wsManifestOverflow,
+      task: bigTask,
+      stepTimeoutMs: 600_000,
+      remainingProjectMs: 600_000,
+      sync: {},
+      debitCreditsFn: async () => ({ ok: true, balance: 1000 }),
+      emitProgress: () => {},
+      adapters: {
+        runWorker: async () => {
+          throw new Error('must never spawn worker when pre-claim budget overflows');
+        }
+      }
+    });
+    assert.equal(preClaimOut.blocked, true);
+    assert.equal(preClaimAtomicCalls, 0, 'Pre-claim budget failure MUST NOT consume recovery grant');
+    assert.equal(pausedPayload?.meta?.reasonCode, 'WORKER_COMMAND_LINE_TOO_LONG');
+  }
+
+  // 10c: Bridge preflight auto-suggests layout targets using folderRef/approved_workspace_ref, excludes data/**,
+  // rejects unsafe/data/** targets, rejects reviews HTTP error payloads cleanly, and UI mints fresh consent keys!
+  const store10c = path.join(tmpRoot, 'bridge-store-10c');
+  fs.mkdirSync(store10c, { recursive: true });
+  const observedReviewsQueries = [];
+  let simulateReviewsColumnError = true;
+  let b10cTargets = ['package.json', 'backend/src/**', 'database/**'];
+  let b10cVersion = 1;
+  const authKeysSeen = [];
+  const fetch10c = async (url, init = {}) => {
+    const u = String(url);
+    const body = init.body ? JSON.parse(String(init.body)) : {};
+    if (u.includes('/auth/v1/user')) {
+      return new Response(JSON.stringify({ id: 'u-10c', email: '10c@example.com' }), { status: 200 });
+    }
+    if (u.includes('/rest/v1/projects?')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'p-10c',
+            owner_id: 'u-10c',
+            name: '10c App',
+            description: 'Layout mismatch app',
+            requirements: ['Build server'],
+            brief_spec: tsBrief,
+            brief_revision: 2,
+            approved_workspace_ref: wsMismatch
+          }
+        ]),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/rest/v1/tasks?')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 't-10c',
+            project_id: 'p-10c',
+            owner_id: 'u-10c',
+            title: 'Foundation',
+            instructions: 'Build server',
+            status: 'BLOCKED',
+            version: b10cVersion,
+            attempt_number: 2,
+            brief_revision: 2,
+            target_files: b10cTargets,
+            requirement_ids: [tsBrief.mandatoryIds[0]]
+          }
+        ]),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/rest/v1/reports?')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'rep-10c-2',
+            task_id: 't-10c',
+            attempt_number: 2,
+            completion_status: 'READY_FOR_REVIEW',
+            passed_tests: 17,
+            failed_tests: 0
+          }
+        ]),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/rest/v1/reviews?')) {
+      observedReviewsQueries.push(u);
+      assert.ok(!u.includes('created_at'), `reviews query must never order by created_at: ${u}`);
+      if (simulateReviewsColumnError) {
+        return new Response(JSON.stringify({ code: '42703', message: 'column reviews.broken does not exist' }), { status: 400 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'rv-10c-2',
+            report_id: 'rep-10c-2',
+            review_decision: 'CHANGES_REQUIRED',
+            review_summary: 'Layout mismatch',
+            review_timestamp: new Date().toISOString()
+          }
+        ]),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/rest/v1/task_recovery_grants')) {
+      return new Response('[]', { status: 200 });
+    }
+    if (u.includes('/rest/v1/rpc/reconcile_task_recovery_targets')) {
+      b10cTargets = body.p_target_files;
+      b10cVersion += 1;
+      return new Response(JSON.stringify({ id: 't-10c', version: b10cVersion, target_files: b10cTargets }), { status: 200 });
+    }
+    if (u.includes('/rest/v1/rpc/issue_task_recovery_grant')) {
+      authKeysSeen.push(body.p_idempotency_key);
+      return new Response(JSON.stringify({ id: 'g-10c-1', status: 'AUTHORIZED', authorized_attempt: 3 }), { status: 200 });
+    }
+    return new Response('[]', { status: 200 });
+  };
+  const bridge10c = new LocalBridgeServer({
+    port: 0,
+    storeDir: store10c,
+    supabaseUrl: 'http://supabase.local',
+    publishableKey: 'pub-local',
+    fetchFn: fetch10c,
+    allowedRoots: [tmpRoot]
+  });
+  const started10c = await bridge10c.start();
+  try {
+    const EXT_ORIGIN = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const pairChal = await (await fetch(`${started10c.url}/v1/pairing/challenge`, { method: 'POST', headers: { Origin: EXT_ORIGIN, Authorization: 'Bearer tok-10c' } })).json();
+    const pairOk = await (await fetch(`${started10c.url}/v1/pairing/verify`, { method: 'POST', headers: { Origin: EXT_ORIGIN, Authorization: 'Bearer tok-10c', 'Content-Type': 'application/json' }, body: JSON.stringify({ challengeId: pairChal.challengeId, nonce: pairChal.nonce }) })).json();
+    const hdrs10c = (lbl) => ({
+      Origin: EXT_ORIGIN,
+      Authorization: 'Bearer tok-10c',
+      'X-DevBridge-Pairing': pairOk.pairingToken,
+      'X-DevBridge-Nonce': `${lbl}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      'X-DevBridge-Timestamp': String(Date.now()),
+      'Content-Type': 'application/json'
+    });
+
+    // Load extension ProjectService + TaskService inside VM sandbox
+    const uiNodes = [];
+    let currentModal = null;
+    const toasts = [];
+    const extState = {
+      auth: { status: 'signed_in', user: { id: 'u-10c', email: '10c@example.com' } },
+      projects: [
+        {
+          id: 'p-10c',
+          name: '10c App',
+          folderRef: wsMismatch,
+          briefRevision: 2
+        }
+      ],
+      tasks: [
+        {
+          id: 't-10c',
+          projectId: 'p-10c',
+          title: 'Foundation',
+          status: 'Blocked',
+          attemptNumber: 2,
+          briefRevision: 2,
+          version: 1,
+          targetFiles: ['package.json', 'backend/src/**', 'database/**']
+        }
+      ],
+      activities: []
+    };
+    const sandbox = {
+      window: null,
+      fetch: (u, init = {}) =>
+        fetch(u, {
+          ...init,
+          headers: { Origin: EXT_ORIGIN, ...(init.headers || {}) }
+        }),
+      crypto: globalThis.crypto,
+      TextEncoder: globalThis.TextEncoder,
+      DevBridge: {
+        Config: {
+          LOCAL_BRIDGE_URL: started10c.url,
+          SUPABASE: { URL: 'http://supabase.local', PUBLISHABLE_KEY: 'pub-local' }
+        },
+        State: {
+          get: () => extState,
+          update: async (fn) => {
+            fn(extState);
+            return extState;
+          }
+        },
+        AuthService: {
+          ensureValidSession: async () => ({ ok: true, userId: 'u-10c', accessToken: 'tok-10c', email: '10c@example.com' })
+        },
+        ConnectionService: {
+          getActivePairing: () => ({ pairingToken: pairOk.pairingToken, userId: 'u-10c' })
+        },
+        UI: {
+          el: (tag, props = {}, children = []) => {
+            const node = { tag, ...props, children: Array.isArray(children) ? children : [children] };
+            uiNodes.push(node);
+            return node;
+          },
+          openModal: (m) => {
+            currentModal = m;
+          },
+          closeModal: () => {
+            currentModal = null;
+          },
+          toast: (msg, type) => {
+            toasts.push({ msg, type });
+          }
+        }
+      }
+    };
+    sandbox.window = sandbox;
+    vm.runInNewContext(fs.readFileSync(path.join(REPO_ROOT, 'extension', 'js', 'services', 'task-service.js'), 'utf8'), sandbox);
+
+    // 1. Reviews HTTP 400 error MUST fail closed cleanly (NEVER .map on error payload)
+    const errPre = await sandbox.DevBridge.TaskService.preflightTaskRecovery('t-10c');
+    assert.equal(errPre.ok, false);
+    assert.equal(errPre.code, 'CLOUD_READ_FAILED');
+    assert.ok(observedReviewsQueries.some((q) => q.includes('order=review_timestamp.desc,id.desc')));
+
+    // 2. Healthy reviews response: default preflight uses folderRef/approved_workspace_ref, detects mismatch,
+    // suggests dynamic target_files excluding data/**, AND keeps modal Re-run Preflight functional!
+    simulateReviewsColumnError = false;
+    const modalOpen1 = await sandbox.DevBridge.TaskService.openRecoveryModal('t-10c', sandbox.DevBridge.UI);
+    assert.equal(modalOpen1.ok, true);
+    assert.equal(modalOpen1.preflight.currentLayoutCheck.mode, 'reconciled_mismatch');
+    assert.equal(modalOpen1.preflight.targetReconciliationRequired, true);
+    assert.ok(modalOpen1.preflight.proposedTargetFiles.includes('src/**'));
+    assert.ok(!modalOpen1.preflight.proposedTargetFiles.some((p) => /(?:^|\/)data(?:\/|$)/i.test(p)), 'Must exclude runtime data/**');
+
+    // Editing targets to include runtime data/** is rejected cleanly via bridge preflight
+    const badDataPre = await fetch(`${started10c.url}/v1/task/recovery/preflight`, {
+      method: 'POST',
+      headers: hdrs10c('baddata'),
+      body: JSON.stringify({
+        userId: 'u-10c',
+        projectId: 'p-10c',
+        taskId: 't-10c',
+        proposedTargetFiles: ['package.json', 'data/**']
+      })
+    });
+    assert.equal(badDataPre.status, 400);
+    assert.equal((await badDataPre.json()).code, 'RUNTIME_DATA_TARGET_FORBIDDEN');
+
+    // Double-clicking inside modal sends same idempotency key; re-opening modal mints a FRESH key
+    for (const box of uiNodes.filter((n) => n.type === 'checkbox')) {
+      box.onChange({ target: { checked: true } });
+    }
+    const authBtn1 = currentModal.footerButtons[1];
+    assert.equal(authBtn1.disabled, false);
+    await authBtn1.onClick();
+    assert.equal(authKeysSeen.length, 1);
+
+    uiNodes.length = 0;
+    await sandbox.DevBridge.TaskService.openRecoveryModal('t-10c', sandbox.DevBridge.UI);
+    for (const box of uiNodes.filter((n) => n.type === 'checkbox')) {
+      box.onChange({ target: { checked: true } });
+    }
+    await currentModal.footerButtons[1].onClick();
+    assert.equal(authKeysSeen.length, 2);
+    assert.notEqual(authKeysSeen[0], authKeysSeen[1], 'Fresh modal confirmation must mint a fresh consent idempotency key');
+  } finally {
+    await bridge10c.stop();
+  }
+  console.log('PASS 10: Complete recovery regressions (ordering, folderRef, manifest budget, scheduler grant reachability, fresh consent keys) passed.');
+
+  console.log('CAMPUSBITE_ARCH_REGRESSION: ALL 10 GROUPS PASSED');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

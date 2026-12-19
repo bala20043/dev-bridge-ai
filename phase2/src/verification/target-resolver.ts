@@ -411,3 +411,140 @@ export function reconcileBackendTargetLayout(
     recommendedAction: 'Implement a runnable HTTP server and/or database handler module inside the approved backend targets and cover it with integration tests.'
   };
 }
+
+export interface TargetValidationResult {
+  ok: boolean;
+  normalized: string[];
+  rejected: Array<{ pattern: string; reason: string }>;
+}
+
+/**
+ * Validates user- or auto-proposed target_files patterns strictly:
+ * rejects empty values, traversal, absolute/drive paths, external symlinks, and runtime data/** dirs.
+ */
+export function validateProposedTargetFiles(
+  workspacePath: string | null | undefined,
+  patterns: readonly string[]
+): TargetValidationResult {
+  const normalized: string[] = [];
+  const rejected: Array<{ pattern: string; reason: string }> = [];
+  const seen = new Set<string>();
+
+  for (const raw of patterns) {
+    const cleaned = String(raw ?? '').trim();
+    if (!cleaned) continue;
+    const slashNorm = normalizeRelativePattern(cleaned);
+    if (isUnsafeTargetPath(cleaned) || /[[:cntrl:]]|[\u0000-\u001f]/.test(cleaned)) {
+      rejected.push({ pattern: cleaned, reason: 'Unsafe target path (traversal, absolute path, or control char).' });
+      continue;
+    }
+    if (/^(?:\.\/)?data(?:\/|$)/i.test(slashNorm)) {
+      rejected.push({ pattern: cleaned, reason: 'Runtime data/** paths cannot be added to source target_files.' });
+      continue;
+    }
+    if (!seen.has(slashNorm)) {
+      seen.add(slashNorm);
+      normalized.push(slashNorm);
+    }
+  }
+
+  if (workspacePath && normalized.length > 0 && fs.existsSync(workspacePath)) {
+    const resolved = resolveSafeTargetPatterns(workspacePath, normalized);
+    for (const unsafe of resolved.rejectedUnsafePaths) {
+      rejected.push({ pattern: unsafe, reason: 'External symlink or path escaping canonical workspace.' });
+    }
+  }
+
+  return {
+    ok: rejected.length === 0 && normalized.length > 0,
+    normalized,
+    rejected
+  };
+}
+
+/**
+ * Suggests concrete workspace-relative target_files when planned targets missed the actual
+ * working layout (reconciled_mismatch), dynamically derived from on-disk source/script/test folders
+ * while excluding runtime data/** and empty planned directories.
+ */
+export function suggestReconciledTargetFiles(
+  workspacePath: string,
+  currentTargets: readonly string[],
+  layoutCheck: BackendLayoutReconciliationResult | null
+): string[] {
+  if (
+    !layoutCheck ||
+    layoutCheck.ok ||
+    layoutCheck.mode !== 'reconciled_mismatch' ||
+    layoutCheck.matchedEntrypoints.length === 0
+  ) {
+    return currentTargets.map(normalizeRelativePattern).filter(Boolean);
+  }
+
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = fs.realpathSync(workspacePath);
+  } catch {
+    return currentTargets.map(normalizeRelativePattern).filter(Boolean);
+  }
+
+  const walked = walkWorkspaceContainedFiles(canonicalRoot);
+  const nonDataFiles = walked.files.filter((f) => !/^(?:\.\/)?data(?:\/|$)/i.test(f));
+  const suggestions: string[] = [];
+  const addSuggestion = (pat: string) => {
+    const norm = normalizeRelativePattern(pat);
+    if (!norm || /^(?:\.\/)?data(?:\/|$)/i.test(norm)) return;
+    if (!suggestions.includes(norm)) suggestions.push(norm);
+  };
+
+  // Preserve valid existing literal root files (e.g., package.json, tsconfig.json) and non-empty planned globs.
+  const currentNorm = currentTargets.map(normalizeRelativePattern).filter(Boolean);
+  if (nonDataFiles.includes('package.json')) {
+    addSuggestion('package.json');
+  }
+  for (const pat of currentNorm) {
+    if (!isGlobPattern(pat) && nonDataFiles.includes(pat)) {
+      addSuggestion(pat);
+    }
+  }
+
+  // Add scripts/** (or single script file) and non-empty matched entrypoint top directories (e.g. src/**).
+  const scriptFiles = nonDataFiles.filter((f) => /^scripts\//i.test(f));
+  if (scriptFiles.length === 1) {
+    addSuggestion(scriptFiles[0]);
+  } else if (scriptFiles.length > 1) {
+    addSuggestion('scripts/**');
+  }
+
+  for (const entry of layoutCheck.matchedEntrypoints) {
+    const normEntry = normalizeRelativePattern(entry);
+    const parts = normEntry.split('/').filter(Boolean);
+    if (parts.length > 1) {
+      addSuggestion(`${parts[0]}/**`);
+    } else if (parts[0]) {
+      addSuggestion(parts[0]);
+    }
+  }
+
+  // Keep any non-empty planned directory globs (e.g., backend/src/** if wrapper/helpers exist on disk).
+  for (const pat of currentNorm) {
+    if (isGlobPattern(pat)) {
+      const re = globPatternToRegExp(pat);
+      if (nonDataFiles.some((f) => re.test(f))) {
+        addSuggestion(pat);
+      }
+    }
+  }
+
+  // Include existing test/tests folders if tests exist on disk.
+  for (const dir of ['test', 'tests', 'spec']) {
+    if (nonDataFiles.some((f) => f.toLowerCase().startsWith(`${dir}/`))) {
+      addSuggestion(`${dir}/**`);
+    }
+  }
+
+  const validated = validateProposedTargetFiles(canonicalRoot, suggestions);
+  return validated.ok && validated.normalized.length > 0
+    ? validated.normalized
+    : currentNorm;
+}

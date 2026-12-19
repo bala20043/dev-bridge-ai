@@ -105,6 +105,108 @@ export function resolveAntigravityExecutable(explicitPath?: string): string {
   );
 }
 
+/**
+ * Non-throwing lookup for offline preflight, connection probing, and verification-only recovery.
+ * Provides a deterministic canonical fallback executable path so Windows command-line budget checks
+ * still run accurately when `agy` is absent on disk (e.g. CI/Linux containers).
+ */
+export function tryResolveAntigravityExecutable(explicitPath?: string): {
+  path: string | null;
+  found: boolean;
+  fallbackBudgetPath: string;
+} {
+  try {
+    const resolved = resolveAntigravityExecutable(explicitPath);
+    return { path: resolved, found: true, fallbackBudgetPath: resolved };
+  } catch {
+    const binName = process.platform === 'win32' ? 'agy.exe' : 'agy';
+    const trimmed = explicitPath?.trim();
+    const fallbackBudgetPath = trimmed || path.join(os.homedir(), '.gemini', 'bin', binName);
+    return { path: null, found: false, fallbackBudgetPath };
+  }
+}
+
+/**
+ * Single authoritative builder/validator for the complete Antigravity worker prompt and
+ * Windows CreateProcessW command-line budget (including workspace manifest, review corrections,
+ * canonical requirement context, executable path, quoting, escaping, flags, and NUL).
+ * Shared by /v1/task/recovery/preflight, /v1/task/recovery/authorize, orchestrator pre-claim, and runWorker.
+ */
+export function validateWorkerCommandBudgetForTask(params: {
+  task: Record<string, unknown>;
+  briefSpec?: ProjectBriefSpec | null;
+  workspacePath: string;
+  attemptNumber: number;
+  reviewSummary?: string;
+  requestedCorrections?: readonly string[];
+  stepTimeoutMs?: number | null;
+  antigravityExecutable?: string;
+  agyArgsPrefix?: readonly string[];
+  conversationId?: string | null;
+  changedFilesHint?: readonly string[];
+  partialSummaryHint?: string;
+  divideRecommended?: boolean;
+}): {
+  ok: boolean;
+  estimatedLength: number;
+  limit: number;
+  hardLimit: number;
+  reason?: string;
+  cliAvailable: boolean;
+  resolvedAgyExe: string | null;
+  missingRequirementIds: string[];
+  contextValid: boolean;
+  contextOverflow: boolean;
+  prompt: string;
+} {
+  const reqCtx = buildWorkerRequirementContext(params.task, params.briefSpec ?? undefined);
+  const wsReady = Boolean(params.workspacePath && fs.existsSync(params.workspacePath));
+  const existingFiles = wsReady ? listWorkspaceFilesSummary(params.workspacePath) : [];
+  const compactManifest = wsReady ? buildCompactWorkspaceManifest(params.workspacePath) : undefined;
+  const prompt = buildAntigravityWorkerPrompt({
+    title: String(params.task.title ?? 'Implement task'),
+    instructions: String(params.task.instructions ?? 'Implement and test in workspace.'),
+    workspacePath: params.workspacePath || 'local',
+    attemptNumber: Math.max(1, Number(params.attemptNumber || 1)),
+    existingFiles,
+    compactManifest,
+    reviewSummary:
+      params.reviewSummary ??
+      (typeof params.task.latest_review_summary === 'string'
+        ? params.task.latest_review_summary
+        : undefined),
+    requestedCorrections:
+      params.requestedCorrections?.map(String) ??
+      (Array.isArray(params.task.requested_corrections)
+        ? params.task.requested_corrections.map(String)
+        : undefined),
+    conversationId: params.conversationId,
+    changedFilesHint: params.changedFilesHint ? [...params.changedFilesHint] : undefined,
+    partialSummaryHint: params.partialSummaryHint,
+    divideRecommended: params.divideRecommended,
+    stepTimeoutMs: params.stepTimeoutMs,
+    requirementContext: reqCtx
+  });
+  const exeInfo = tryResolveAntigravityExecutable(params.antigravityExecutable);
+  const budget = checkAntigravityCliCommandBudget({
+    agyExe: exeInfo.fallbackBudgetPath,
+    agyArgsPrefix: params.agyArgsPrefix,
+    prompt,
+    workspacePath: params.workspacePath || 'local',
+    printTimeoutSec: computeWorkerPrintTimeoutSeconds(params.stepTimeoutMs ?? 600_000),
+    conversationId: params.conversationId
+  });
+  return {
+    ...budget,
+    cliAvailable: exeInfo.found,
+    resolvedAgyExe: exeInfo.path,
+    missingRequirementIds: reqCtx.missingRequirementIds,
+    contextValid: reqCtx.valid,
+    contextOverflow: reqCtx.overflow,
+    prompt
+  };
+}
+
 function normalizeCanonicalForCompare(p: string): string {
   const resolved = path.resolve(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
@@ -3104,7 +3206,7 @@ async function runAntigravityCliStep(params: {
     requestedCorrections,
     verificationFailureHint: params.verificationFailureHint,
     conversationId: params.conversationId,
-    changedFilesHint: params.changedFilesHint,
+    changedFilesHint: params.changedFilesHint ? [...params.changedFilesHint] : undefined,
     partialSummaryHint: params.partialSummaryHint,
     divideRecommended: params.divideRecommended,
     stepTimeoutMs: params.timeoutMs,
@@ -3714,33 +3816,18 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
             `Worker task "${localTaskId}" complete context (${preCtx.summaryBlock.length} chars) exceeds single-turn limit without truncating mandatory items.`
           );
         }
-        const previewPrompt = buildAntigravityWorkerPrompt({
-          title: String(task.title ?? 'Implement task'),
-          instructions: String(task.instructions ?? 'Implement and test in workspace.'),
+        const previewBudget = validateWorkerCommandBudgetForTask({
+          task,
+          briefSpec: resolvedBrief,
           workspacePath: canonicalWorkspace,
           attemptNumber,
-          existingFiles: listWorkspaceFilesSummary(canonicalWorkspace),
-          compactManifest: buildCompactWorkspaceManifest(canonicalWorkspace),
-          reviewSummary: typeof task.latest_review_summary === 'string' ? task.latest_review_summary : undefined,
-          requestedCorrections: Array.isArray(task.requested_corrections)
-            ? task.requested_corrections.map((c) => String(c))
-            : undefined,
+          stepTimeoutMs: resolveEffectiveStepTimeout(stepTimeoutMs, defaultWorkerTimeoutMs),
+          antigravityExecutable: options.antigravityExecutable,
+          agyArgsPrefix: options.antigravityArgsPrefix,
           conversationId,
           changedFilesHint,
           partialSummaryHint,
-          divideRecommended,
-          stepTimeoutMs,
-          requirementContext: preCtx
-        });
-        const previewBudget = checkAntigravityCliCommandBudget({
-          agyExe: resolveAntigravityExecutable(options.antigravityExecutable),
-          agyArgsPrefix: options.antigravityArgsPrefix,
-          prompt: previewPrompt,
-          workspacePath: canonicalWorkspace,
-          printTimeoutSec: computeWorkerPrintTimeoutSeconds(
-            resolveEffectiveStepTimeout(stepTimeoutMs, defaultWorkerTimeoutMs)
-          ),
-          conversationId
+          divideRecommended
         });
         if (!previewBudget.ok) {
           throw new DevBridgeDomainError(

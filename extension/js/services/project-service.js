@@ -248,7 +248,7 @@
           supabaseRequest(`/rest/v1/projects?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
           supabaseRequest(`/rest/v1/tasks?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
           supabaseRequest(`/rest/v1/reports?owner_id=eq.${uid}&order=submitted_at.desc`, session.accessToken),
-          supabaseRequest(`/rest/v1/reviews?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
+          supabaseRequest(`/rest/v1/reviews?owner_id=eq.${uid}&order=review_timestamp.desc,id.desc`, session.accessToken),
           supabaseRequest(`/rest/v1/plans?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
           supabaseRequest(`/rest/v1/communication_events?owner_id=eq.${uid}&order=created_at.desc&limit=50`, session.accessToken),
           supabaseRequest(`/rest/v1/approval_requests?owner_id=eq.${uid}&order=created_at.desc`, session.accessToken),
@@ -269,10 +269,29 @@
         await markStale(msg);
         return { ok: false, stale: true, code: 'PROJECT_SYNC_FAILED', message: msg };
       }
+      const failedSyncRes = [
+        { name: 'tasks', res: taskRes },
+        { name: 'reports', res: repRes },
+        { name: 'reviews', res: revRes }
+      ].find((entry) => !entry.res || !entry.res.ok || !Array.isArray(entry.res.data));
+      if (failedSyncRes) {
+        const errPayload = failedSyncRes.res && failedSyncRes.res.data;
+        const detailMsg =
+          (errPayload && typeof errPayload === 'object' && errPayload.message) ||
+          `HTTP ${failedSyncRes.res ? failedSyncRes.res.status : 'error'} loading ${failedSyncRes.name}`;
+        await markStale(`Could not load ${failedSyncRes.name} from Supabase.`);
+        return {
+          ok: false,
+          stale: true,
+          code: 'PROJECT_SYNC_FAILED',
+          message: `Could not load ${failedSyncRes.name} from Supabase. Refresh and retry.`,
+          technicalDetails: String(detailMsg)
+        };
+      }
 
-      const rawTasks = Array.isArray(taskRes.data) ? taskRes.data : [];
-      const rawReports = Array.isArray(repRes.data) ? repRes.data : [];
-      const rawReviews = Array.isArray(revRes.data) ? revRes.data : [];
+      const rawTasks = taskRes.data;
+      const rawReports = repRes.data;
+      const rawReviews = revRes.data;
       const rawPlans = Array.isArray(planRes.data) ? planRes.data : [];
       const rawEvents = Array.isArray(eventRes.data) ? eventRes.data : [];
       const rawApprovals = Array.isArray(apRes.data) ? apRes.data : [];
