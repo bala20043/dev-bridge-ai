@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS public.task_recovery_grants (
   brief_revision integer NOT NULL CHECK (brief_revision >= 1),
   last_reviewed_attempt integer NOT NULL CHECK (last_reviewed_attempt >= 0),
   authorized_attempt integer NOT NULL CHECK (authorized_attempt = last_reviewed_attempt + 1),
+  approved_task_version integer CHECK (approved_task_version IS NULL OR approved_task_version >= 1),
   scope_digest text NOT NULL CHECK (length(trim(scope_digest)) >= 16),
   reason text NOT NULL DEFAULT '',
   proposed_target_files jsonb,
@@ -32,6 +33,10 @@ CREATE TABLE IF NOT EXISTS public.task_recovery_grants (
   FOREIGN KEY (task_id, project_id) REFERENCES public.tasks(id, project_id) ON DELETE CASCADE,
   UNIQUE (project_id, idempotency_key)
 );
+
+-- Forward-compatible upgrade for environments created before approved_task_version existed.
+ALTER TABLE public.task_recovery_grants
+  ADD COLUMN IF NOT EXISTS approved_task_version integer CHECK (approved_task_version IS NULL OR approved_task_version >= 1);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_task_recovery_grants_one_active
   ON public.task_recovery_grants(task_id, authorized_attempt)
@@ -78,6 +83,7 @@ BEGIN
      OR NEW.brief_revision IS DISTINCT FROM OLD.brief_revision
      OR NEW.last_reviewed_attempt IS DISTINCT FROM OLD.last_reviewed_attempt
      OR NEW.authorized_attempt IS DISTINCT FROM OLD.authorized_attempt
+     OR NEW.approved_task_version IS DISTINCT FROM OLD.approved_task_version
      OR NEW.scope_digest IS DISTINCT FROM OLD.scope_digest THEN
     RAISE EXCEPTION 'RECOVERY_GRANT_BINDING_IMMUTABLE';
   END IF;
@@ -272,6 +278,9 @@ BEGIN
     IF v_existing.status = 'CONSUMED' THEN
       RAISE EXCEPTION 'RECOVERY_GRANT_ALREADY_CONSUMED';
     END IF;
+    IF v_existing.approved_task_version IS NULL OR v_existing.approved_task_version IS DISTINCT FROM v_task.version THEN
+      RAISE EXCEPTION 'STALE_APPROVED_TASK_VERSION: expected %, got %', v_task.version, v_existing.approved_task_version;
+    END IF;
     IF v_existing.task_id IS DISTINCT FROM p_task_id
        OR v_existing.brief_revision IS DISTINCT FROM p_brief_revision
        OR v_existing.last_reviewed_attempt IS DISTINCT FROM p_last_reviewed_attempt
@@ -313,7 +322,17 @@ BEGIN
     RAISE EXCEPTION 'UNREVIEWED_REPORT_EXISTS';
   END IF;
 
-  -- Refuse duplicate active (non-expired) grant for the same task and authorized attempt.
+  -- Cancel stale unbound or superseded-version AUTHORIZED grants so fresh explicit consent can bind cleanly.
+  UPDATE public.task_recovery_grants
+  SET status = 'CANCELLED'
+  WHERE owner_id = v_uid
+    AND project_id = p_project_id
+    AND task_id = p_task_id
+    AND authorized_attempt = p_last_reviewed_attempt + 1
+    AND status = 'AUTHORIZED'
+    AND (approved_task_version IS NULL OR approved_task_version IS DISTINCT FROM v_task.version);
+
+  -- Refuse duplicate active (non-expired) grant for the same task, authorized attempt, and approved task version.
   IF EXISTS (
     SELECT 1 FROM public.task_recovery_grants
     WHERE task_id = p_task_id
@@ -331,6 +350,7 @@ BEGIN
     brief_revision,
     last_reviewed_attempt,
     authorized_attempt,
+    approved_task_version,
     scope_digest,
     reason,
     proposed_target_files,
@@ -344,6 +364,7 @@ BEGIN
     p_brief_revision,
     p_last_reviewed_attempt,
     p_last_reviewed_attempt + 1,
+    v_task.version,
     trim(p_scope_digest),
     COALESCE(trim(p_reason), ''),
     p_proposed_target_files,
@@ -459,6 +480,9 @@ BEGIN
     IF v_existing.status = 'CONSUMED' THEN
       RAISE EXCEPTION 'RECOVERY_GRANT_ALREADY_CONSUMED';
     END IF;
+    IF v_existing.approved_task_version IS NULL OR v_existing.approved_task_version IS DISTINCT FROM v_task.version THEN
+      RAISE EXCEPTION 'STALE_APPROVED_TASK_VERSION: expected %, got %', v_task.version, v_existing.approved_task_version;
+    END IF;
     IF v_existing.task_id IS DISTINCT FROM p_task_id
        OR v_existing.brief_revision IS DISTINCT FROM p_brief_revision
        OR v_existing.last_reviewed_attempt IS DISTINCT FROM p_last_reviewed_attempt
@@ -525,6 +549,16 @@ BEGIN
     RAISE EXCEPTION 'UNREVIEWED_REPORT_EXISTS';
   END IF;
 
+  -- Cancel stale unbound or superseded-version AUTHORIZED grants so fresh explicit confirmation can bind cleanly.
+  UPDATE public.task_recovery_grants
+  SET status = 'CANCELLED'
+  WHERE owner_id = v_uid
+    AND project_id = p_project_id
+    AND task_id = p_task_id
+    AND authorized_attempt = p_last_reviewed_attempt + 1
+    AND status = 'AUTHORIZED'
+    AND (approved_task_version IS NULL OR approved_task_version IS DISTINCT FROM v_task.version);
+
   IF EXISTS (
     SELECT 1 FROM public.task_recovery_grants
     WHERE task_id = p_task_id
@@ -570,6 +604,7 @@ BEGIN
     brief_revision,
     last_reviewed_attempt,
     authorized_attempt,
+    approved_task_version,
     scope_digest,
     reason,
     proposed_target_files,
@@ -583,6 +618,7 @@ BEGIN
     p_brief_revision,
     p_last_reviewed_attempt,
     p_last_reviewed_attempt + 1,
+    v_task.version,
     trim(p_scope_digest),
     COALESCE(trim(p_reason), ''),
     CASE WHEN array_length(v_cleaned, 1) > 0 THEN to_jsonb(v_cleaned) ELSE v_task.target_files END,
@@ -654,6 +690,7 @@ SET search_path = ''
 AS $$
 DECLARE
   v_uid uuid := (SELECT auth.uid());
+  v_task public.tasks;
   v_row public.task_recovery_grants;
 BEGIN
   IF v_uid IS NULL THEN
@@ -661,6 +698,16 @@ BEGIN
   END IF;
   IF trim(COALESCE(p_execution_id, '')) = '' THEN
     RAISE EXCEPTION 'EXECUTION_ID_REQUIRED';
+  END IF;
+
+  SELECT * INTO v_task
+  FROM public.tasks
+  WHERE id = p_task_id
+    AND project_id = p_project_id
+    AND owner_id = v_uid
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'TASK_NOT_FOUND_OR_UNAUTHORIZED';
   END IF;
 
   UPDATE public.task_recovery_grants
@@ -681,6 +728,7 @@ BEGIN
     AND brief_revision = p_brief_revision
     AND last_reviewed_attempt = p_last_reviewed_attempt
     AND authorized_attempt = p_authorized_attempt
+    AND approved_task_version = v_task.version
     AND scope_digest = trim(p_scope_digest)
     AND status = 'AUTHORIZED'
     AND consumed_at IS NULL
@@ -791,6 +839,7 @@ BEGIN
     AND brief_revision = p_brief_revision
     AND last_reviewed_attempt = p_last_reviewed_attempt
     AND authorized_attempt = p_authorized_attempt
+    AND approved_task_version = v_task.version
     AND scope_digest = trim(p_scope_digest)
     AND status = 'AUTHORIZED'
     AND consumed_at IS NULL

@@ -1376,7 +1376,61 @@ try {
   }
 
   console.log('PASS 11: Evidence-read fail-closed, continuation budget overhead, workspace auth guards & unavailable CLI passed.');
-  console.log('CAMPUSBITE_ARCH_REGRESSION: ALL 11 GROUPS PASSED');
+
+  // 12. b88e8e7 Review Regressions: approved_task_version binding, diagnostic headroom & optional omission,
+  // all 12 corrections preserved in exact order, and CLOUD_EVIDENCE_READ_FAILED vs empty 200 [].
+  const { buildAntigravityWorkerLaunchCommand, MAX_VERIFICATION_FAILURE_HINT_CHARS } = await import('../dist/src/bridge/real-engine-adapters.js');
+  const twelveCorr = Array.from({ length: 12 }, (_, i) => `Correction-${i + 1}!`);
+  const launchBaseTask = {
+    title: 'Recovery Launch Check',
+    instructions: 'x',
+    requested_corrections: twelveCorr
+  };
+  const baseLaunchCheck = validateWorkerCommandBudgetForTask({
+    task: launchBaseTask,
+    workspacePath: wsNoCli,
+    attemptNumber: 3,
+    stepTimeoutMs: 600_000,
+    antigravityExecutable: process.execPath,
+    platform: 'win32'
+  });
+  launchBaseTask.instructions += 'y'.repeat(Math.max(0, 29990 - baseLaunchCheck.estimatedLength));
+  const reservedCheck = validateWorkerCommandBudgetForTask({
+    task: launchBaseTask,
+    workspacePath: wsNoCli,
+    attemptNumber: 3,
+    stepTimeoutMs: 600_000,
+    antigravityExecutable: process.execPath,
+    platform: 'win32'
+  });
+  assert.equal(reservedCheck.ok, true);
+  let prevIdx = -1;
+  for (const c of twelveCorr) {
+    const idx = reservedCheck.prompt.indexOf(c);
+    assert.ok(idx > prevIdx, `Expected ${c} in order in worker prompt`);
+    prevIdx = idx;
+  }
+  // Real diagnostic with quotes/backslashes that exceeds 320-char unescaped headroom omits ONLY optional diagnostic
+  const heavyDiag = ('\\"').repeat(MAX_VERIFICATION_FAILURE_HINT_CHARS);
+  const launchedWithHeavyDiag = buildAntigravityWorkerLaunchCommand({
+    agyExe: process.execPath,
+    title: launchBaseTask.title,
+    instructions: launchBaseTask.instructions,
+    workspacePath: wsNoCli,
+    attemptNumber: 3,
+    existingFiles: [],
+    requestedCorrections: twelveCorr,
+    verificationFailureHint: heavyDiag,
+    reserveDiagnosticSpace: false,
+    stepTimeoutMs: 600_000,
+    platform: 'win32'
+  });
+  assert.equal(launchedWithHeavyDiag.ok, true, 'Escaped optional diagnostic must omit only itself and keep command valid');
+  for (const c of twelveCorr) {
+    assert.ok(launchedWithHeavyDiag.prompt.includes(c), `All 12 required corrections preserved even if optional diagnostic omitted: ${c}`);
+  }
+  console.log('PASS 12: 12-correction order preservation, reserved diagnostic headroom, and optional diagnostic omission passed.');
+  console.log('CAMPUSBITE_ARCH_REGRESSION: ALL 12 GROUPS PASSED');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

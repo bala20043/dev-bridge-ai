@@ -1445,58 +1445,96 @@ export class EngineOrchestrator {
       this.rest(
         accessToken,
         `/rest/v1/task_recovery_grants?project_id=eq.${encodeURIComponent(projectId)}&owner_id=eq.${encodeURIComponent(userId)}&status=eq.AUTHORIZED`
-      ).catch(() => ({ ok: false, data: [] })),
+      ).catch((err) => ({ ok: false, status: 0, data: null, error: err })),
       this.rest(
         accessToken,
         `/rest/v1/reports?project_id=eq.${encodeURIComponent(projectId)}&completion_status=eq.READY_FOR_REVIEW&order=attempt_number.desc`
-      ).catch(() => ({ ok: false, data: [] })),
+      ).catch((err) => ({ ok: false, status: 0, data: null, error: err })),
       this.rest(
         accessToken,
         `/rest/v1/reviews?project_id=eq.${encodeURIComponent(projectId)}&order=review_timestamp.desc,id.desc`
-      ).catch(() => ({ ok: false, data: [] }))
+      ).catch((err) => ({ ok: false, status: 0, data: null, error: err }))
     ]);
 
+    const assertValidArrayRead = (
+      label: string,
+      res: { ok: boolean; status?: number; data: unknown }
+    ): Array<Record<string, unknown>> => {
+      if (!res || !res.ok) {
+        throw new DevBridgeDomainError(
+          'CLOUD_EVIDENCE_READ_FAILED',
+          `Failed to load ${label} (${res?.status ? `HTTP ${res.status}` : 'network error'}); keeping dependent tasks unchanged.`,
+          { source: label, retryable: true, status: res?.status ?? 0 }
+        );
+      }
+      if (!Array.isArray(res.data)) {
+        throw new DevBridgeDomainError(
+          'CLOUD_EVIDENCE_READ_FAILED',
+          `Malformed ${label} response (expected JSON array); keeping dependent tasks unchanged.`,
+          { source: label, retryable: true }
+        );
+      }
+      for (const item of res.data) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          throw new DevBridgeDomainError(
+            'CLOUD_EVIDENCE_READ_FAILED',
+            `Malformed ${label} row in recovery response; keeping dependent tasks unchanged.`,
+            { source: label, retryable: true }
+          );
+        }
+      }
+      return res.data as Array<Record<string, unknown>>;
+    };
+
+    const grants = assertValidArrayRead('task_recovery_grants', grantsRes);
+    const reports = assertValidArrayRead('reports', repRes);
+    const reviews = assertValidArrayRead('reviews', revRes);
+
     const nowMs = Date.now();
-    if (grantsRes.ok && Array.isArray(grantsRes.data)) {
-      for (const rawGrant of grantsRes.data as Array<Record<string, unknown>>) {
-        const tid = String(rawGrant.task_id ?? '');
-        const t = byId.get(tid);
-        if (!t) continue;
-        if (String(rawGrant.status ?? '') !== 'AUTHORIZED') continue;
-        if (rawGrant.expires_at) {
-          const expMs = Date.parse(String(rawGrant.expires_at));
-          if (Number.isFinite(expMs) && expMs <= nowMs) continue;
-        }
-        const taskAttempt = Math.max(0, Number(t.attempt_number ?? 0));
-        const taskRev = Math.max(1, Number(t.brief_revision ?? projectBriefRevision ?? 1));
-        if (
-          Number(rawGrant.last_reviewed_attempt ?? -1) === taskAttempt &&
-          Number(rawGrant.brief_revision ?? 0) === taskRev
-        ) {
-          authorizedRecoveryTaskIds.add(tid);
-        }
+    for (const rawGrant of grants) {
+      const tid = String(rawGrant.task_id ?? '');
+      const t = byId.get(tid);
+      if (!t) continue;
+      if (String(rawGrant.status ?? '') !== 'AUTHORIZED') continue;
+      if (rawGrant.expires_at) {
+        const expMs = Date.parse(String(rawGrant.expires_at));
+        if (Number.isFinite(expMs) && expMs <= nowMs) continue;
+      }
+      // Require immutable approved_task_version binding matching the current task version.
+      const approvedVer =
+        rawGrant.approved_task_version === null || rawGrant.approved_task_version === undefined
+          ? NaN
+          : Number(rawGrant.approved_task_version);
+      if (!Number.isFinite(approvedVer) || approvedVer !== Number(t.version ?? -1)) {
+        continue;
+      }
+      const taskAttempt = Math.max(0, Number(t.attempt_number ?? 0));
+      const taskRev = Math.max(1, Number(t.brief_revision ?? projectBriefRevision ?? 1));
+      if (
+        Number(rawGrant.last_reviewed_attempt ?? -1) === taskAttempt &&
+        Number(rawGrant.brief_revision ?? 0) === taskRev
+      ) {
+        authorizedRecoveryTaskIds.add(tid);
       }
     }
 
-    if (repRes.ok && Array.isArray(repRes.data) && revRes.ok && Array.isArray(revRes.data)) {
-      const reviewedReportIds = new Set<string>(
-        (revRes.data as Array<Record<string, unknown>>).map((rv) => String(rv.report_id ?? '')).filter(Boolean)
-      );
-      for (const rep of repRes.data as Array<Record<string, unknown>>) {
-        const tid = String(rep.task_id ?? '');
-        const t = byId.get(tid);
-        if (!t) continue;
-        const rId = String(rep.id ?? '');
-        const repAttempt = Number(rep.attempt_number ?? 0);
-        const minAttempt = Math.max(1, Number(t.attempt_number ?? 0));
-        if (
-          String(rep.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
-          repAttempt >= minAttempt &&
-          !this.reviewedAttemptKeys.has(`${tid}:${repAttempt}`) &&
-          (!rId || !reviewedReportIds.has(rId))
-        ) {
-          unreviewedReportTaskIds.add(tid);
-        }
+    const reviewedReportIds = new Set<string>(
+      reviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean)
+    );
+    for (const rep of reports) {
+      const tid = String(rep.task_id ?? '');
+      const t = byId.get(tid);
+      if (!t) continue;
+      const rId = String(rep.id ?? '');
+      const repAttempt = Number(rep.attempt_number ?? 0);
+      const minAttempt = Math.max(1, Number(t.attempt_number ?? 0));
+      if (
+        String(rep.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
+        repAttempt >= minAttempt &&
+        !this.reviewedAttemptKeys.has(`${tid}:${repAttempt}`) &&
+        (!rId || !reviewedReportIds.has(rId))
+      ) {
+        unreviewedReportTaskIds.add(tid);
       }
     }
 
@@ -1946,6 +1984,7 @@ export class EngineOrchestrator {
             Number(gRow.brief_revision ?? 0) === briefRevision &&
             Number(gRow.last_reviewed_attempt ?? -1) === currentAttempt &&
             Number(gRow.authorized_attempt ?? 0) === nextAttempt &&
+            Number(gRow.approved_task_version ?? -1) === expectedClaimVersion &&
             String(gRow.scope_digest ?? '') === scopeDigest
           ) {
             reconciledLostClaim = tRow;
@@ -3751,14 +3790,51 @@ export class EngineOrchestrator {
 
         // Step C: Dependency-aware parallel selection and execution of READY tasks
         // plus BLOCKED/FAILED tasks backed by an active recovery grant or unreviewed saved report.
+        // If recovery metadata cannot be read, pause safely without marking dependent tasks deadlocked.
         const remainingCallBudget = Math.max(1, maxAiCalls - aiCalls);
-        const recoverySets = await this.loadRecoveryEligibilitySets(
-          params.accessToken,
-          params.userId,
-          params.projectId,
-          Number(project.brief_revision ?? 1),
-          allTasks
-        );
+        let recoverySets: RunnableTaskSelectionOptions;
+        try {
+          recoverySets = await this.loadRecoveryEligibilitySets(
+            params.accessToken,
+            params.userId,
+            params.projectId,
+            Number(project.brief_revision ?? 1),
+            allTasks
+          );
+        } catch (readErr) {
+          const readMsg =
+            readErr instanceof Error
+              ? readErr.message
+              : 'Recovery evidence lookup failed; retry once connectivity is restored.';
+          await this.pauseProjectOnBlockingFailure(
+            params.accessToken,
+            params.userId,
+            params.projectId,
+            readMsg,
+            null,
+            { reasonCode: 'CLOUD_EVIDENCE_READ_FAILED', retryable: true }
+          );
+          emitProgress({ phase: 'paused', message: readMsg });
+          return {
+            ok: false,
+            idle: aiCalls === 0,
+            aiCalls,
+            tokensUsedThisCycle,
+            plannedTasks,
+            executedTasks,
+            reviewedTasks,
+            recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
+            partialTimeoutContinuations,
+            completedProject: false,
+            hasMoreRunnableWork: false,
+            pausedReason: 'CLOUD_EVIDENCE_READ_FAILED',
+            error: readMsg,
+            message: readMsg,
+            blockedTasks
+          };
+        }
         const { batch, deadlockedTasks } = selectRunnableTaskBatch(
           allTasks,
           Math.min(maxParallel, remainingCallBudget),
@@ -4092,15 +4168,21 @@ export class EngineOrchestrator {
               return Number.isFinite(exp) && exp > Date.now();
             });
             const freshWfr = freshTasks.some((t) => String(t.status ?? '') === 'WAITING_FOR_REVIEW');
-            const freshRecoverySets = await this.loadRecoveryEligibilitySets(
-              params.accessToken,
-              params.userId,
-              params.projectId,
-              Number(project.brief_revision ?? 1),
-              freshTasks
-            );
-            const freshRunnable =
-              selectRunnableTaskBatch(freshTasks, 1, freshRecoverySets).batch.length > 0;
+            let freshRunnable = false;
+            try {
+              const freshRecoverySets = await this.loadRecoveryEligibilitySets(
+                params.accessToken,
+                params.userId,
+                params.projectId,
+                Number(project.brief_revision ?? 1),
+                freshTasks
+              );
+              freshRunnable =
+                selectRunnableTaskBatch(freshTasks, 1, freshRecoverySets).batch.length > 0;
+            } catch {
+              // Recovery metadata outage during final double-check: never falsely deadlock or pause while live state is unknown
+              hasActiveLease = true;
+            }
             if (freshActiveLease || freshWfr || freshRunnable) {
               hasActiveLease = true;
             }

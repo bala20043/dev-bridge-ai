@@ -126,10 +126,126 @@ export function tryResolveAntigravityExecutable(explicitPath?: string): {
   }
 }
 
+export const MAX_VERIFICATION_FAILURE_HINT_CHARS = 320;
+const WORST_CASE_DIAGNOSTIC_HINT = 'X'.repeat(MAX_VERIFICATION_FAILURE_HINT_CHARS);
+
+/**
+ * Shared builder for the final Antigravity CLI launch command and CreateProcessW length check.
+ * Reserves worst-case optional verification diagnostic space during pre-claim sizing when
+ * `verificationFailureHint` is not yet known, so post-claim diagnostics never blow past the limit.
+ */
+export function buildAntigravityWorkerLaunchCommand(params: {
+  agyExe: string;
+  agyArgsPrefix?: readonly string[];
+  title: string;
+  instructions: string;
+  workspacePath: string;
+  attemptNumber: number;
+  existingFiles: string[];
+  compactManifest?: string[];
+  reviewSummary?: string;
+  requestedCorrections?: readonly string[];
+  verificationFailureHint?: string;
+  reserveDiagnosticSpace?: boolean;
+  conversationId?: string | null;
+  changedFilesHint?: readonly string[];
+  partialSummaryHint?: string;
+  divideRecommended?: boolean;
+  stepTimeoutMs?: number | null;
+  requirementContext?: WorkerRequirementContextResult | null;
+  platform?: NodeJS.Platform;
+  safeLimit?: number;
+}): {
+  prompt: string;
+  cliArgs: string[];
+  args: string[];
+  printTimeoutSec: number;
+  omittedOptionalDiagnostic: boolean;
+  ok: boolean;
+  estimatedLength: number;
+  limit: number;
+  hardLimit: number;
+  reason?: string;
+} {
+  const buildForDiag = (diagHint: string | undefined) => {
+    const prompt = buildAntigravityWorkerPrompt({
+      title: params.title,
+      instructions: params.instructions,
+      workspacePath: params.workspacePath,
+      attemptNumber: params.attemptNumber,
+      existingFiles: params.existingFiles,
+      compactManifest: params.compactManifest,
+      reviewSummary: params.reviewSummary,
+      requestedCorrections: params.requestedCorrections?.map(String),
+      verificationFailureHint: diagHint,
+      conversationId: params.conversationId,
+      changedFilesHint: params.changedFilesHint ? [...params.changedFilesHint] : undefined,
+      partialSummaryHint: params.partialSummaryHint,
+      divideRecommended: params.divideRecommended,
+      stepTimeoutMs: params.stepTimeoutMs,
+      requirementContext: params.requirementContext
+    });
+    const printTimeoutSec = computeWorkerPrintTimeoutSeconds(
+      params.stepTimeoutMs === undefined ? 600_000 : params.stepTimeoutMs
+    );
+    const budget = checkAntigravityCliCommandBudget({
+      agyExe: params.agyExe,
+      agyArgsPrefix: params.agyArgsPrefix,
+      prompt,
+      workspacePath: params.workspacePath,
+      printTimeoutSec,
+      conversationId: params.conversationId,
+      platform: params.platform,
+      safeLimit: params.safeLimit
+    });
+    const cliArgs = buildAntigravityCliArgs({
+      prompt,
+      workspacePath: params.workspacePath,
+      printTimeoutSec,
+      conversationId: params.conversationId
+    });
+    return {
+      prompt,
+      cliArgs,
+      args: [...(params.agyArgsPrefix ?? []), ...cliArgs],
+      printTimeoutSec,
+      ...budget
+    };
+  };
+
+  if (params.verificationFailureHint) {
+    const withDiag = buildForDiag(params.verificationFailureHint);
+    if (withDiag.ok) {
+      return { ...withDiag, omittedOptionalDiagnostic: false };
+    }
+    // Optional pre-check diagnostic must never cause an already-budgeted task to fail;
+    // omit ONLY the optional diagnostic while keeping every required correction intact.
+    const withoutDiag = buildForDiag(undefined);
+    if (withoutDiag.ok) {
+      return { ...withoutDiag, omittedOptionalDiagnostic: true };
+    }
+    return { ...withoutDiag, omittedOptionalDiagnostic: true };
+  }
+
+  const base = buildForDiag(undefined);
+  if (params.reserveDiagnosticSpace !== false) {
+    const reserved = buildForDiag(WORST_CASE_DIAGNOSTIC_HINT);
+    return {
+      ...base,
+      ok: reserved.ok,
+      estimatedLength: reserved.estimatedLength,
+      reason: reserved.reason,
+      omittedOptionalDiagnostic: false
+    };
+  }
+  return { ...base, omittedOptionalDiagnostic: false };
+}
+
 /**
  * Single authoritative builder/validator for the complete Antigravity worker prompt and
  * Windows CreateProcessW command-line budget (including workspace manifest, review corrections,
- * canonical requirement context, executable path, quoting, escaping, flags, and NUL).
+ * canonical requirement context, executable path, quoting, escaping, flags, worst-case optional
+ * verification diagnostic headroom, and NUL).
  * Shared by /v1/task/recovery/preflight, /v1/task/recovery/authorize, orchestrator pre-claim, and runWorker.
  */
 export function validateWorkerCommandBudgetForTask(params: {
@@ -139,6 +255,8 @@ export function validateWorkerCommandBudgetForTask(params: {
   attemptNumber: number;
   reviewSummary?: string;
   requestedCorrections?: readonly string[];
+  verificationFailureHint?: string;
+  reserveDiagnosticSpace?: boolean;
   stepTimeoutMs?: number | null;
   antigravityExecutable?: string;
   agyArgsPrefix?: readonly string[];
@@ -146,6 +264,8 @@ export function validateWorkerCommandBudgetForTask(params: {
   changedFilesHint?: readonly string[];
   partialSummaryHint?: string;
   divideRecommended?: boolean;
+  platform?: NodeJS.Platform;
+  safeLimit?: number;
 }): {
   ok: boolean;
   estimatedLength: number;
@@ -163,7 +283,10 @@ export function validateWorkerCommandBudgetForTask(params: {
   const wsReady = Boolean(params.workspacePath && fs.existsSync(params.workspacePath));
   const existingFiles = wsReady ? listWorkspaceFilesSummary(params.workspacePath) : [];
   const compactManifest = wsReady ? buildCompactWorkspaceManifest(params.workspacePath) : undefined;
-  const prompt = buildAntigravityWorkerPrompt({
+  const exeInfo = tryResolveAntigravityExecutable(params.antigravityExecutable);
+  const launch = buildAntigravityWorkerLaunchCommand({
+    agyExe: exeInfo.fallbackBudgetPath,
+    agyArgsPrefix: params.agyArgsPrefix,
     title: String(params.task.title ?? 'Implement task'),
     instructions: String(params.task.instructions ?? 'Implement and test in workspace.'),
     workspacePath: params.workspacePath || 'local',
@@ -180,30 +303,29 @@ export function validateWorkerCommandBudgetForTask(params: {
       (Array.isArray(params.task.requested_corrections)
         ? params.task.requested_corrections.map(String)
         : undefined),
+    verificationFailureHint: params.verificationFailureHint,
+    reserveDiagnosticSpace: params.reserveDiagnosticSpace,
     conversationId: params.conversationId,
     changedFilesHint: params.changedFilesHint ? [...params.changedFilesHint] : undefined,
     partialSummaryHint: params.partialSummaryHint,
     divideRecommended: params.divideRecommended,
     stepTimeoutMs: params.stepTimeoutMs,
-    requirementContext: reqCtx
-  });
-  const exeInfo = tryResolveAntigravityExecutable(params.antigravityExecutable);
-  const budget = checkAntigravityCliCommandBudget({
-    agyExe: exeInfo.fallbackBudgetPath,
-    agyArgsPrefix: params.agyArgsPrefix,
-    prompt,
-    workspacePath: params.workspacePath || 'local',
-    printTimeoutSec: computeWorkerPrintTimeoutSeconds(params.stepTimeoutMs ?? 600_000),
-    conversationId: params.conversationId
+    requirementContext: reqCtx,
+    platform: params.platform,
+    safeLimit: params.safeLimit
   });
   return {
-    ...budget,
+    ok: launch.ok,
+    estimatedLength: launch.estimatedLength,
+    limit: launch.limit,
+    hardLimit: launch.hardLimit,
+    reason: launch.reason,
     cliAvailable: exeInfo.found,
     resolvedAgyExe: exeInfo.path,
     missingRequirementIds: reqCtx.missingRequirementIds,
     contextValid: reqCtx.valid,
     contextOverflow: reqCtx.overflow,
-    prompt
+    prompt: launch.prompt
   };
 }
 
@@ -1002,7 +1124,7 @@ export function buildAntigravityWorkerPrompt(params: {
       : '';
 
   const correctionsList = Array.isArray(params.requestedCorrections)
-    ? params.requestedCorrections.map((c) => c.trim()).filter(Boolean).slice(0, 10)
+    ? params.requestedCorrections.map((c) => String(c ?? '').trim()).filter(Boolean)
     : [];
   const reviewHint =
     params.attemptNumber > 1 && (params.reviewSummary || correctionsList.length > 0)
@@ -1034,7 +1156,7 @@ export function buildAntigravityWorkerPrompt(params: {
       : 'Complete and test early once requirements pass.';
 
   const precheckHint = params.verificationFailureHint
-    ? `Pre-check failure: ${params.verificationFailureHint.slice(0, 320)}`
+    ? `Pre-check failure: ${params.verificationFailureHint.slice(0, MAX_VERIFICATION_FAILURE_HINT_CHARS)}`
     : '';
 
   const reqBlock = params.requirementContext?.summaryBlock ?? '';
@@ -3192,7 +3314,9 @@ async function runAntigravityCliStep(params: {
   const requestedCorrections = Array.isArray(params.task.requested_corrections)
     ? params.task.requested_corrections.map((c) => String(c))
     : undefined;
-  const prompt = buildAntigravityWorkerPrompt({
+  const launch = buildAntigravityWorkerLaunchCommand({
+    agyExe: params.agyExe,
+    agyArgsPrefix: params.agyArgsPrefix,
     title,
     instructions,
     workspacePath: params.workspacePath,
@@ -3205,6 +3329,7 @@ async function runAntigravityCliStep(params: {
         : undefined,
     requestedCorrections,
     verificationFailureHint: params.verificationFailureHint,
+    reserveDiagnosticSpace: false,
     conversationId: params.conversationId,
     changedFilesHint: params.changedFilesHint ? [...params.changedFilesHint] : undefined,
     partialSummaryHint: params.partialSummaryHint,
@@ -3212,29 +3337,21 @@ async function runAntigravityCliStep(params: {
     stepTimeoutMs: params.timeoutMs,
     requirementContext
   });
-
-  const printTimeoutSec = computeWorkerPrintTimeoutSeconds(params.timeoutMs);
-  const cmdBudget = checkAntigravityCliCommandBudget({
-    agyExe: params.agyExe,
-    agyArgsPrefix: params.agyArgsPrefix,
-    prompt,
-    workspacePath: params.workspacePath,
-    printTimeoutSec,
-    conversationId: params.conversationId
-  });
-  if (!cmdBudget.ok) {
+  if (launch.omittedOptionalDiagnostic) {
+    params.logger.warn('antigravity_optional_diagnostic_omitted', {
+      workspacePath: params.workspacePath,
+      attemptNumber: params.attemptNumber,
+      estimatedLength: launch.estimatedLength,
+      limit: launch.limit
+    });
+  }
+  if (!launch.ok) {
     throw new DevBridgeDomainError(
       'WORKER_COMMAND_LINE_TOO_LONG',
-      cmdBudget.reason ?? 'Task prompt exceeds Windows command-line limit; split the task into smaller batches.'
+      launch.reason ?? 'Task prompt exceeds Windows command-line limit; split the task into smaller batches.'
     );
   }
-  const cliArgs = buildAntigravityCliArgs({
-    prompt,
-    workspacePath: params.workspacePath,
-    printTimeoutSec,
-    conversationId: params.conversationId
-  });
-  const args = [...(params.agyArgsPrefix ?? []), ...cliArgs];
+  const { prompt, printTimeoutSec, args } = launch;
 
   params.logger.info('antigravity_worker_spawn', {
     agyExe: params.agyExe,

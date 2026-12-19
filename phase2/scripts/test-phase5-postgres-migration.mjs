@@ -2010,6 +2010,442 @@ try {
 }
 console.log('PASS STEP 5d: Issue pre/post transport loss, lost claim reconciliation, foreign session rejection, FAILED recovery, and concurrent Resume verified.');
 
+// ============================================================================
+// STEP 5e: Permanent Regressions for b88e8e7 Review (Approved Version Binding,
+// Unavailable Recovery Evidence, 12 Corrections Order, Shared Command Budget)
+// ============================================================================
+const tmp5e = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-pg-step5e-'));
+try {
+  const ws5e = path.join(tmp5e, 'ws-5e');
+  fs.mkdirSync(path.join(ws5e, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(ws5e, 'test'), { recursive: true });
+  fs.writeFileSync(path.join(ws5e, 'package.json'), JSON.stringify({ name: 'step5e-app' }), 'utf8');
+  fs.writeFileSync(path.join(ws5e, 'src', 'server.js'), 'export const ok = true;\n', 'utf8');
+  fs.writeFileSync(path.join(ws5e, 'test', 'app.test.js'), 'export const t = true;\n', 'utf8');
+
+  const {
+    buildAntigravityWorkerPrompt,
+    buildWorkerRequirementContext,
+    checkAntigravityCliCommandBudget,
+    computeWorkerPrintTimeoutSeconds,
+    validateWorkerCommandBudgetForTask
+  } = await import('../dist/src/bridge/real-engine-adapters.js');
+  const { buildRecoveryScopeDigest, selectRunnableTaskBatch } = await import('../dist/src/bridge/orchestrator.js');
+
+  await setAuthUser(USER_C);
+  const walletBefore5e = Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [USER_C])).rows[0].balance);
+
+  const p5eId = (
+    await pg.query(
+      `SELECT id FROM public.create_project_safe('s5e-proj-key', 'Step 5e Review App', 'b88e8e7 regressions', '["Server runs"]'::jsonb, $1)`,
+      [ws5e]
+    )
+  ).rows[0].id;
+  const walletAfterCreate5e = Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [USER_C])).rows[0].balance);
+  assert.equal(walletAfterCreate5e, walletBefore5e, 'create_project_safe alone does not debit worker credits');
+  await pg.query(`UPDATE public.projects SET status = 'PAUSED', brief_revision = 2, target_duration_minutes = 60 WHERE id = $1`, [p5eId]);
+
+  const t5eVerId = (
+    await pg.query(
+      `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision, target_files)
+       VALUES ('S5E_VER', $1, $2, 'Approved Version Task', 'Initial instructions', '["Server runs","[devbridge:files=package.json,backend/src/**,database/**]"]'::jsonb, 'BLOCKED', 's5e-ver-k', 2, 2, '["package.json","backend/src/**","database/**"]'::jsonb) RETURNING id`,
+      [p5eId, USER_C]
+    )
+  ).rows[0].id;
+  const rep5eVerId = (
+    await pg.query(
+      `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, submitted_by_role, idempotency_key, implementation_summary, test_results, passed_tests, failed_tests, completion_status)
+       VALUES ('rep-5e-v2', $1, $2, $3, 2, 'antigravity', 'rep-5e-vk2', 'Done', 'ok', 1, 0, 'READY_FOR_REVIEW') RETURNING id`,
+      [p5eId, USER_C, t5eVerId]
+    )
+  ).rows[0].id;
+  await pg.query(
+    `INSERT INTO public.reviews (review_key, project_id, owner_id, task_id, report_id, reviewed_by_role, idempotency_key, review_summary, requested_corrections, review_decision)
+     VALUES ('rev-5e-v2', $1, $2, $3, $4, 'chatgpt', 'rev-5e-vk2', 'Needs fix', '["Use src/**"]'::jsonb, 'CHANGES_REQUIRED')`,
+    [p5eId, USER_C, t5eVerId, rep5eVerId]
+  );
+
+  // Repair 1a: Authorize target reconciliation moves version 1 -> 2 and binds approved_task_version = 2
+  const files5e = ['package.json', 'src/**', 'test/**'];
+  const digest5e = buildRecoveryScopeDigest({
+    projectId: p5eId,
+    taskId: t5eVerId,
+    briefRevision: 2,
+    lastReviewedAttempt: 2,
+    targetFiles: files5e
+  });
+  const auth5eV2 = await runAsAuthC(async () =>
+    (
+      await pg.query(
+        `SELECT public.authorize_task_recovery_tx($1,$2,1,2,2,$3,'Approve v2','s5e-ver-idem-1',$4::jsonb,true,900) AS res`,
+        [p5eId, t5eVerId, digest5e, JSON.stringify(files5e)]
+      )
+    ).rows[0].res
+  );
+  assert.equal(Number(auth5eV2.task.version), 2);
+  assert.equal(Number(auth5eV2.grant.approved_task_version), 2);
+
+  // Immediate replay returns original grant without extra write or version bump
+  const replay5eV2 = await runAsAuthC(async () =>
+    (
+      await pg.query(
+        `SELECT public.authorize_task_recovery_tx($1,$2,1,2,2,$3,'Approve v2','s5e-ver-idem-1',$4::jsonb,true,900) AS res`,
+        [p5eId, t5eVerId, digest5e, JSON.stringify(files5e)]
+      )
+    ).rows[0].res
+  );
+  assert.equal(replay5eV2.idempotentReplay, true);
+  assert.equal(replay5eV2.grant.id, auth5eV2.grant.id);
+  assert.equal(Number((await pg.query(`SELECT version FROM public.tasks WHERE id = $1`, [t5eVerId])).rows[0].version), 2);
+
+  // Editing ONLY instructions moves version 2 -> 3 (same brief_revision, target_files, attempt_number)
+  const edited5e = (
+    await pg.query(
+      `UPDATE public.tasks SET instructions = 'Different instructions after approval' WHERE id = $1 RETURNING version`,
+      [t5eVerId]
+    )
+  ).rows[0];
+  assert.equal(Number(edited5e.version), 3);
+
+  // Stale replay via authorize_task_recovery_tx AND issue_task_recovery_grant MUST reject
+  await expectSqlError(
+    () =>
+      runAsAuthC(() =>
+        pg.query(
+          `SELECT public.authorize_task_recovery_tx($1,$2,1,2,2,$3,'Replay stale','s5e-ver-idem-1',$4::jsonb,true,900)`,
+          [p5eId, t5eVerId, digest5e, JSON.stringify(files5e)]
+        )
+      ),
+    /STALE_APPROVED_TASK_VERSION/,
+    'stale authorize_task_recovery_tx replay rejected'
+  );
+  await expectSqlError(
+    () =>
+      runAsAuthC(() =>
+        pg.query(
+          `SELECT * FROM public.issue_task_recovery_grant($1,$2,2,2,$3,'Replay stale','s5e-ver-idem-1')`,
+          [p5eId, t5eVerId, digest5e]
+        )
+      ),
+    /STALE_APPROVED_TASK_VERSION/,
+    'stale issue_task_recovery_grant replay rejected'
+  );
+
+  // Stale claim & consume with version=3 MUST reject without burning the grant
+  await expectSqlError(
+    () =>
+      runAsAuthC(() =>
+        pg.query(
+          `SELECT public.claim_task_with_recovery_grant($1,$2,3,2,2,3,$3,'exec-stale-v3','sess-stale-v3',900)`,
+          [p5eId, t5eVerId, digest5e]
+        )
+      ),
+    /RECOVERY_GRANT_NOT_FOUND_OR_REPLAYED_OR_MISMATCH/,
+    'stale claim rejected after instruction edit'
+  );
+  await expectSqlError(
+    () =>
+      runAsAuthC(() =>
+        pg.query(
+          `SELECT * FROM public.consume_task_recovery_grant($1,$2,2,2,3,$3,'exec-stale-consume')`,
+          [p5eId, t5eVerId, digest5e]
+        )
+      ),
+    /RECOVERY_GRANT_NOT_FOUND_OR_REPLAYED_OR_MISMATCH/,
+    'stale consume rejected after instruction edit'
+  );
+  assert.equal(
+    (await pg.query(`SELECT status FROM public.task_recovery_grants WHERE id = $1`, [auth5eV2.grant.id])).rows[0].status,
+    'AUTHORIZED',
+    'Rejected stale claim/consume must NOT spend the grant'
+  );
+
+  // Repair 1b: Legacy unbound grant (approved_task_version IS NULL) is rejected safely everywhere
+  await pg.query(`UPDATE public.task_recovery_grants SET status = 'CANCELLED' WHERE id = $1`, [auth5eV2.grant.id]);
+  const nullGrantRow = (
+    await pg.query(
+      `INSERT INTO public.task_recovery_grants
+       (owner_id, project_id, task_id, brief_revision, last_reviewed_attempt, authorized_attempt, approved_task_version, scope_digest, reason, idempotency_key, status, expires_at)
+       VALUES ($1,$2,$3,2,2,3,NULL,$4,'Legacy unbound','s5e-null-key','AUTHORIZED',now() + interval '15 minutes') RETURNING id`,
+      [USER_C, p5eId, t5eVerId, digest5e]
+    )
+  ).rows[0];
+  const orch5eEligibility = new EngineOrchestrator({ env: {}, fetchFn: pgPostgrestFetch });
+  const nullSet = await orch5eEligibility.loadRecoveryEligibilitySets('tok-c', USER_C, p5eId, 2, [
+    { id: t5eVerId, task_key: 'S5E_VER', status: 'BLOCKED', version: 3, attempt_number: 2, brief_revision: 2 }
+  ]);
+  assert.equal(nullSet.authorizedRecoveryTaskIds.has(t5eVerId), false, 'Legacy unbound grant must not make task eligible');
+  await expectSqlError(
+    () =>
+      runAsAuthC(() =>
+        pg.query(
+          `SELECT * FROM public.issue_task_recovery_grant($1,$2,2,2,$3,'Replay null','s5e-null-key')`,
+          [p5eId, t5eVerId, digest5e]
+        )
+      ),
+    /STALE_APPROVED_TASK_VERSION/,
+    'legacy unbound grant replay rejected'
+  );
+  await expectSqlError(
+    () =>
+      runAsAuthC(() =>
+        pg.query(
+          `SELECT public.claim_task_with_recovery_grant($1,$2,3,2,2,3,$3,'exec-null','sess-null',900)`,
+          [p5eId, t5eVerId, digest5e]
+        )
+      ),
+    /RECOVERY_GRANT_NOT_FOUND_OR_REPLAYED_OR_MISMATCH/,
+    'legacy unbound grant claim rejected'
+  );
+
+  // Fresh explicit confirmation cancels stale NULL grant and binds to version = 3
+  const freshV3 = await runAsAuthC(async () =>
+    (
+      await pg.query(
+        `SELECT public.authorize_task_recovery_tx($1,$2,3,2,2,$3,'Fresh v3 confirm','s5e-ver-fresh-v3',NULL,false,900) AS res`,
+        [p5eId, t5eVerId, digest5e]
+      )
+    ).rows[0].res
+  );
+  assert.equal(Number(freshV3.grant.approved_task_version), 3);
+  assert.equal(
+    (await pg.query(`SELECT status FROM public.task_recovery_grants WHERE id = $1`, [nullGrantRow.id])).rows[0].status,
+    'CANCELLED',
+    'Fresh explicit confirmation cancels legacy unbound grant cleanly'
+  );
+  assert.equal(
+    Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [USER_C])).rows[0].balance),
+    walletAfterCreate5e,
+    'Zero wallet debits across stale replays, claims, consumes, and fresh authorization'
+  );
+
+  // Repair 2: Unavailable recovery evidence (503, network throw, malformed 200) on grants/reports/reviews
+  // leaves dependent READY tasks unchanged in PostgreSQL and returns retryable CLOUD_EVIDENCE_READ_FAILED.
+  const t5eParentId = (
+    await pg.query(
+      `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, status, idempotency_key, attempt_number, brief_revision, target_files)
+       VALUES ('S5E_PARENT', $1, $2, 'Parent Failed', 'Fix me', 'FAILED', 's5e-par-k', 2, 2, '["src/**"]'::jsonb) RETURNING id`,
+      [p5eId, USER_C]
+    )
+  ).rows[0].id;
+  const t5eChildId = (
+    await pg.query(
+      `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, status, idempotency_key, attempt_number, brief_revision, depends_on, target_files)
+       VALUES ('S5E_CHILD', $1, $2, 'Child Waiting', 'Wait for parent', 'READY', 's5e-chi-k', 0, 2, '["S5E_PARENT"]'::jsonb, '["test/**"]'::jsonb) RETURNING id`,
+      [p5eId, USER_C]
+    )
+  ).rows[0].id;
+  const outageTasks = [
+    { id: t5eParentId, task_key: 'S5E_PARENT', status: 'FAILED', version: 1, attempt_number: 2, brief_revision: 2 },
+    { id: t5eChildId, task_key: 'S5E_CHILD', status: 'READY', version: 1, attempt_number: 0, brief_revision: 2, depends_on: ['S5E_PARENT'] }
+  ];
+  for (const endpoint of ['task_recovery_grants', 'reports', 'reviews']) {
+    for (const mode of ['http503', 'network', 'malformedObject', 'malformedRow']) {
+      const orchFault = new EngineOrchestrator({
+        env: {},
+        fetchFn: async (url) => {
+          if (!String(url).includes(`/rest/v1/${endpoint}`)) return new Response('[]', { status: 200 });
+          if (mode === 'http503') return new Response('{"message":"offline"}', { status: 503 });
+          if (mode === 'network') throw new Error('ECONNRESET');
+          if (mode === 'malformedObject') return new Response('{"unexpected":true}', { status: 200 });
+          return new Response('[null]', { status: 200 });
+        }
+      });
+      await assert.rejects(
+        () => orchFault.loadRecoveryEligibilitySets('tok-c', USER_C, p5eId, 2, outageTasks),
+        (err) => err && err.code === 'CLOUD_EVIDENCE_READ_FAILED' && err.details?.retryable === true,
+        `${endpoint}:${mode} must raise retryable CLOUD_EVIDENCE_READ_FAILED`
+      );
+    }
+  }
+  // Successful empty arrays succeed cleanly and distinguish true missing grant from an outage
+  const orchEmpty = new EngineOrchestrator({ env: {}, fetchFn: async () => new Response('[]', { status: 200 }) });
+  const emptySets = await orchEmpty.loadRecoveryEligibilitySets('tok-c', USER_C, p5eId, 2, outageTasks);
+  assert.equal(emptySets.authorizedRecoveryTaskIds.size, 0);
+  assert.equal(emptySets.unreviewedReportTaskIds.size, 0);
+  assert.equal(selectRunnableTaskBatch(outageTasks, 1, emptySets).deadlockedTasks.length, 1);
+
+  // Full runProjectCycle with 503 on task_recovery_grants pauses safely with child READY in PostgreSQL
+  await pg.query(`UPDATE public.projects SET status = 'RUNNING' WHERE id = $1`, [p5eId]);
+  const orchCycle503 = new EngineOrchestrator({
+    env: {},
+    fetchFn: async (url, init) => {
+      if (String(url).includes('/rest/v1/task_recovery_grants')) {
+        return new Response('{"message":"temporarily unavailable"}', { status: 503 });
+      }
+      return pgPostgrestFetch(url, init);
+    }
+  });
+  const cycle503 = await orchCycle503.runProjectCycle({
+    userId: USER_C,
+    accessToken: 'tok-c',
+    projectId: p5eId,
+    workspacePath: ws5e,
+    workspaceApproved: true,
+    adapters: {
+      async runPlanner() { throw new Error('no plan'); },
+      async runWorker() { throw new Error('must not run on grant outage'); },
+      async runReviewer() { throw new Error('must not review on grant outage'); }
+    }
+  });
+  assert.equal(cycle503.ok, false);
+  assert.equal(cycle503.pausedReason, 'CLOUD_EVIDENCE_READ_FAILED');
+  assert.equal(
+    (await pg.query(`SELECT status FROM public.tasks WHERE id = $1`, [t5eChildId])).rows[0].status,
+    'READY',
+    'Dependent READY task must stay READY in PostgreSQL during grant lookup outage'
+  );
+  assert.equal(
+    (await pg.query(`SELECT status FROM public.projects WHERE id = $1`, [p5eId])).rows[0].status,
+    'PAUSED',
+    'Project clock pauses safely during recovery evidence outage'
+  );
+
+  // Repair 3 & 4: All 12 corrections preserved in order + worst-case diagnostic headroom +
+  // scheduler refuses oversized prompt BEFORE consuming recovery grant!
+  const twelve = Array.from({ length: 12 }, (_, i) => `Correction-${i + 1}!`);
+  const tBudgetTask = {
+    title: 'Recovery',
+    instructions: 'x',
+    requested_corrections: twelve
+  };
+  const bParams = {
+    task: tBudgetTask,
+    workspacePath: ws5e,
+    attemptNumber: 3,
+    stepTimeoutMs: 600_000,
+    antigravityExecutable: process.execPath
+  };
+  const curSize = validateWorkerCommandBudgetForTask(bParams);
+  tBudgetTask.instructions += 'y'.repeat(Math.max(0, 29990 - curSize.estimatedLength));
+  const preFit = validateWorkerCommandBudgetForTask(bParams);
+  let lastIdx = -1;
+  for (const c of twelve) {
+    const idx = preFit.prompt.indexOf(c);
+    assert.ok(idx > lastIdx, `Missing or out-of-order correction: ${c}`);
+    lastIdx = idx;
+  }
+  const actualWithDiag = buildAntigravityWorkerPrompt({
+    title: tBudgetTask.title,
+    instructions: tBudgetTask.instructions,
+    workspacePath: ws5e,
+    attemptNumber: 3,
+    existingFiles: [],
+    requestedCorrections: twelve,
+    stepTimeoutMs: 600_000,
+    requirementContext: buildWorkerRequirementContext(tBudgetTask),
+    verificationFailureHint: 'Diagnostic '.repeat(25)
+  });
+  const winActual = checkAntigravityCliCommandBudget({
+    platform: 'win32',
+    agyExe: process.execPath,
+    workspacePath: ws5e,
+    prompt: actualWithDiag,
+    printTimeoutSec: computeWorkerPrintTimeoutSeconds(600_000)
+  });
+  assert.equal(preFit.ok, true);
+  assert.equal(winActual.ok, true, 'Reserved diagnostic space must keep actual launch inside Windows limit');
+
+  if (process.platform === 'win32') {
+    const pOverId = (
+      await pg.query(
+        `SELECT id FROM public.create_project_safe('s5e-over-key', 'Step 5e Overflow App', 'Refused pre-claim', '["Server runs"]'::jsonb, $1)`,
+        [ws5e]
+      )
+    ).rows[0].id;
+    await pg.query(`UPDATE public.projects SET status = 'RUNNING', brief_revision = 2, target_duration_minutes = 60 WHERE id = $1`, [pOverId]);
+    const tOverId = (
+      await pg.query(
+        `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision, target_files)
+         VALUES ('S5E_OVER', $1, $2, 'Oversized Recovery', $3, '["Server runs"]'::jsonb, 'BLOCKED', 's5e-over-k', 2, 2, '["package.json","src/**","test/**"]'::jsonb) RETURNING id`,
+        [pOverId, USER_C, 'z'.repeat(28500)]
+      )
+    ).rows[0].id;
+    const repOverId = (
+      await pg.query(
+        `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, submitted_by_role, idempotency_key, implementation_summary, test_results, passed_tests, failed_tests, completion_status)
+         VALUES ('rep-5e-over', $1, $2, $3, 2, 'antigravity', 'rep-5e-ok2', 'Done', 'ok', 1, 0, 'READY_FOR_REVIEW') RETURNING id`,
+        [pOverId, USER_C, tOverId]
+      )
+    ).rows[0].id;
+    await pg.query(
+      `INSERT INTO public.reviews (review_key, project_id, owner_id, task_id, report_id, reviewed_by_role, idempotency_key, review_summary, requested_corrections, review_decision)
+       VALUES ('rev-5e-over', $1, $2, $3, $4, 'chatgpt', 'rev-5e-ok2', 'Split work', $5::jsonb, 'CHANGES_REQUIRED')`,
+      [pOverId, USER_C, tOverId, repOverId, JSON.stringify(twelve.map((c) => `${c} ${'q'.repeat(200)}`))]
+    );
+    const overDigest = buildRecoveryScopeDigest({
+      projectId: pOverId,
+      taskId: tOverId,
+      briefRevision: 2,
+      lastReviewedAttempt: 2,
+      targetFiles: ['package.json', 'src/**', 'test/**']
+    });
+    const overGrant = await runAsAuthC(async () =>
+      (
+        await pg.query(
+          `SELECT public.authorize_task_recovery_tx($1,$2,1,2,2,$3,'Pre-claim overflow test','s5e-over-grant',NULL,false,900) AS res`,
+          [pOverId, tOverId, overDigest]
+        )
+      ).rows[0].res
+    );
+    const walletBeforeOver = Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [USER_C])).rows[0].balance);
+    let overWorkerCalls = 0;
+    const orchOver = new EngineOrchestrator({ env: {}, fetchFn: pgPostgrestFetch });
+    const overRes = await orchOver.runProjectCycle({
+      userId: USER_C,
+      accessToken: 'tok-c',
+      projectId: pOverId,
+      workspacePath: ws5e,
+      workspaceApproved: true,
+      adapters: {
+        async runPlanner() { throw new Error('no plan'); },
+        async runWorker() { overWorkerCalls += 1; throw new Error('must never run oversized command'); },
+        async runReviewer() { throw new Error('must never review'); }
+      }
+    });
+    assert.ok(overRes.blockedTasks.length > 0, `Expected oversized task to be blocked, got ${JSON.stringify(overRes)}`);
+    assert.equal(overRes.aiCalls, 0, 'Refused oversized command must make zero AI calls');
+    assert.equal(overWorkerCalls, 0, 'Refused oversized command must invoke zero workers');
+    const overEvents = (
+      await pg.query(`SELECT event_type, metadata FROM public.communication_events WHERE project_id = $1`, [pOverId])
+    ).rows;
+    assert.ok(
+      overEvents.some((e) => e.metadata && e.metadata.reasonCode === 'WORKER_COMMAND_LINE_TOO_LONG'),
+      `Expected WORKER_COMMAND_LINE_TOO_LONG pause event, got ${JSON.stringify(overEvents)}`
+    );
+    assert.equal(
+      (await pg.query(`SELECT status FROM public.tasks WHERE id = $1`, [tOverId])).rows[0].status,
+      'BLOCKED',
+      'Refused oversized task remains BLOCKED'
+    );
+    assert.equal(
+      (await pg.query(`SELECT status FROM public.projects WHERE id = $1`, [pOverId])).rows[0].status,
+      'PAUSED',
+      'Project pauses safely when pre-claim command budget fails'
+    );
+    assert.equal(
+      (await pg.query(`SELECT status FROM public.task_recovery_grants WHERE id = $1`, [overGrant.grant.id])).rows[0].status,
+      'AUTHORIZED',
+      'Refused oversized command must NOT consume the recovery grant'
+    );
+    const overLedger = (
+      await pg.query(`SELECT idempotency_key FROM public.token_ledger WHERE project_id = $1 ORDER BY idempotency_key`, [pOverId])
+    ).rows.map((r) => r.idempotency_key);
+    assert.ok(
+      !overLedger.some((k) => k.endsWith(':3')),
+      `Refused oversized attempt 3 must never debit attempt 3 credits; ledger=${JSON.stringify(overLedger)}`
+    );
+    const overWalletAfter = Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [USER_C])).rows[0].balance);
+    assert.ok(
+      overWalletAfter <= walletBeforeOver,
+      `Unexpected wallet change: before=${walletBeforeOver}, after=${overWalletAfter}, ledger=${JSON.stringify(overLedger)}`
+    );
+  }
+} finally {
+  fs.rmSync(tmp5e, { recursive: true, force: true });
+}
+console.log('PASS STEP 5e: Approved task version binding, recovery evidence outage handling, 12-correction preservation, and shared diagnostic command budget verified.');
+
 await pg.exec('RESET ROLE;');
 await pg.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [USER_A]);
 

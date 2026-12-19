@@ -2753,6 +2753,14 @@ export class LocalBridgeServer {
                 this.writeJson(res, 409, { ok: false, code: 'RECOVERY_GRANT_ALREADY_CONSUMED', message: 'RECOVERY_GRANT_ALREADY_CONSUMED' }, origin);
                 return;
               }
+              const approvedVer =
+                existingByKey.approved_task_version === null || existingByKey.approved_task_version === undefined
+                  ? NaN
+                  : Number(existingByKey.approved_task_version);
+              if (!Number.isFinite(approvedVer) || approvedVer !== Number(authTask.version ?? -1)) {
+                this.writeJson(res, 409, { ok: false, code: 'STALE_APPROVED_TASK_VERSION', message: 'STALE_APPROVED_TASK_VERSION' }, origin);
+                return;
+              }
               if (
                 String(existingByKey.scope_digest ?? '') !== computedScopeDigest ||
                 Number(existingByKey.brief_revision ?? 0) !== dbBriefRev ||
@@ -2766,7 +2774,10 @@ export class LocalBridgeServer {
                 (g) =>
                   Number(g.authorized_attempt ?? 0) === dbAttempt + 1 &&
                   String(g.status ?? '') === 'AUTHORIZED' &&
-                  (!g.expires_at || Date.parse(String(g.expires_at)) > Date.now())
+                  (!g.expires_at || Date.parse(String(g.expires_at)) > Date.now()) &&
+                  g.approved_task_version !== null &&
+                  g.approved_task_version !== undefined &&
+                  Number(g.approved_task_version) === Number(authTask.version ?? -1)
               );
               if (activeDup) {
                 this.writeJson(res, 409, { ok: false, code: 'RECOVERY_GRANT_ALREADY_ACTIVE', message: 'RECOVERY_GRANT_ALREADY_ACTIVE' }, origin);
