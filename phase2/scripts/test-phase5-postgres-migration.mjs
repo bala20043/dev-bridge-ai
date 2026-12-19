@@ -942,6 +942,57 @@ await expectSqlError(
   'replayed/concurrent atomic claim rejection'
 );
 
+// Replay of CONSUMED idempotency key MUST fail cleanly (never return spent grant row as reusable)
+await expectSqlError(
+  () =>
+    pg.query(
+      `SELECT * FROM public.issue_task_recovery_grant($1, $2, 2, 2, $3, 'Replay consumed key', 'rec-active-atomic')`,
+      [pRecId, tRecId, scopeDigest]
+    ),
+  /RECOVERY_GRANT_ALREADY_CONSUMED/,
+  'replaying CONSUMED idempotency key raises RECOVERY_GRANT_ALREADY_CONSUMED'
+);
+
+// Atomic authorize_task_recovery_tx: if grant insert rejects (e.g. EXPIRED/CONSUMED key or duplicate), target_files & version stay unchanged!
+const tAtomicTxId = (
+  await pg.query(
+    `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision, target_files)
+     VALUES ('TR_ATOM', $1, $2, 'Atomic Tx', 'Build server', '["Server runs","[devbridge:files=package.json,backend/src/**,database/**]"]'::jsonb, 'BLOCKED', 'tr-atom-k', 2, 2, '["package.json","backend/src/**","database/**"]'::jsonb) RETURNING id`,
+    [pRecId, USER_A]
+  )
+).rows[0].id;
+await expectSqlError(
+  () =>
+    pg.query(
+      `SELECT public.authorize_task_recovery_tx($1, $2, 1, 2, 2, $3, 'Should roll back targets on spent key', 'rec-active-atomic', '["package.json","src/**"]'::jsonb, true, 900)`,
+      [pRecId, tAtomicTxId, scopeDigest]
+    ),
+  /RECOVERY_GRANT_ALREADY_CONSUMED/,
+  'authorize_task_recovery_tx rejects consumed key'
+);
+const atomicUnchanged = (await pg.query(`SELECT version, target_files FROM public.tasks WHERE id = $1`, [tAtomicTxId])).rows[0];
+assert.equal(Number(atomicUnchanged.version), 1, 'Failed authorize_task_recovery_tx must leave task version unchanged');
+assert.ok(atomicUnchanged.target_files.includes('database/**'), 'Failed authorize_task_recovery_tx must leave target_files unchanged');
+
+// Successful authorize_task_recovery_tx commits targets + grant in ONE tx, and retrying with SAME key + original version=1 replays idempotently!
+const txOk1 = (
+  await pg.query(
+    `SELECT public.authorize_task_recovery_tx($1, $2, 1, 2, 2, $3, 'Atomic commit', 'tx-idem-ok-1', '["package.json","src/**","test/**"]'::jsonb, true, 900) AS res`,
+    [pRecId, tAtomicTxId, scopeDigest]
+  )
+).rows[0].res;
+assert.equal(txOk1.grant.status, 'AUTHORIZED');
+assert.equal(Number(txOk1.task.version), 2);
+const txReplay = (
+  await pg.query(
+    `SELECT public.authorize_task_recovery_tx($1, $2, 1, 2, 2, $3, 'Lost reply retry with original expectedVersion=1', 'tx-idem-ok-1', '["package.json","src/**","test/**"]'::jsonb, true, 900) AS res`,
+    [pRecId, tAtomicTxId, scopeDigest]
+  )
+).rows[0].res;
+assert.equal(txReplay.idempotentReplay, true);
+assert.equal(txReplay.grant.id, txOk1.grant.id);
+assert.equal(Number((await pg.query(`SELECT version FROM public.tasks WHERE id = $1`, [tAtomicTxId])).rows[0].version), 2);
+
 await pg.exec('RESET ROLE;');
 console.log('PASS STEP 5b: Task recovery grant happy paths & guards verified under SET ROLE authenticated.');
 
@@ -1061,6 +1112,25 @@ const pgPostgrestFetch = async (url, init = {}) => {
     return await runAsAuthC(async () => {
       if (p.startsWith('/rest/v1/rpc/')) {
         const fn = p.slice('/rest/v1/rpc/'.length);
+        if (fn === 'authorize_task_recovery_tx') {
+          const r = await pg.query(
+            `SELECT public.authorize_task_recovery_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS res`,
+            [
+              body.p_project_id,
+              body.p_task_id,
+              body.p_expected_version,
+              body.p_brief_revision,
+              body.p_last_reviewed_attempt,
+              body.p_scope_digest,
+              body.p_reason ?? '',
+              body.p_idempotency_key,
+              body.p_target_files ? JSON.stringify(body.p_target_files) : null,
+              Boolean(body.p_approve_target_reconciliation),
+              body.p_ttl_seconds ?? 900
+            ]
+          );
+          return new Response(JSON.stringify(r.rows[0].res), { status: 200 });
+        }
         if (fn === 'reconcile_task_recovery_targets') {
           const r = await pg.query(`SELECT row_to_json(t) AS res FROM public.reconcile_task_recovery_targets($1,$2,$3,$4,$5) t`, [
             body.p_project_id,
@@ -1267,10 +1337,19 @@ const pgPostgrestFetch = async (url, init = {}) => {
 
       if (p === '/rest/v1/task_recovery_grants') {
         const pid = eq('project_id');
+        const tid = eq('task_id');
         const st = eq('status');
-        const r = st
-          ? await pg.query(`SELECT * FROM public.task_recovery_grants WHERE project_id = $1 AND status = $2`, [pid, st])
-          : await pg.query(`SELECT * FROM public.task_recovery_grants WHERE project_id = $1`, [pid]);
+        const paramsArr = [pid];
+        let sql = `SELECT * FROM public.task_recovery_grants WHERE project_id = $1`;
+        if (tid) {
+          paramsArr.push(tid);
+          sql += ` AND task_id = $${paramsArr.length}`;
+        }
+        if (st) {
+          paramsArr.push(st);
+          sql += ` AND status = $${paramsArr.length}`;
+        }
+        const r = await pg.query(sql, paramsArr);
         return new Response(JSON.stringify(r.rows), { status: 200 });
       }
 
@@ -1309,13 +1388,55 @@ const pgPostgrestFetch = async (url, init = {}) => {
   }
 };
 
+const workerAttempts = [];
+const simulatedAdapters = {
+  async runPlanner() { throw new Error('Should not re-plan'); },
+  async runWorker(wCtx) {
+    workerAttempts.push({ taskId: String(wCtx.task.id), attemptNumber: wCtx.attemptNumber });
+    return {
+      reportKey: `RPT-E2E-${wCtx.task.id}-A${wCtx.attemptNumber}`,
+      implementationSummary: 'Implemented verified server and tests cleanly',
+      modifiedFiles: ['src/server.js'],
+      commandsExecuted: ['node --test test/app.test.js'],
+      testResults: '1 passed, 0 failed',
+      passedTests: 1,
+      failedTests: 0,
+      completionStatus: 'READY_FOR_REVIEW',
+      creditsUsed: 1500,
+      providerInputTokens: 100,
+      providerCachedTokens: 0,
+      providerOutputTokens: 50
+    };
+  },
+  async runReviewer(rCtx) {
+    return {
+      reviewKey: `REV-E2E-${rCtx.task.id}-A${Number(rCtx.task.attempt_number ?? 1)}`,
+      reviewSummary: 'Verified implementation and tests',
+      reviewDecision: 'ACCEPTED',
+      requestedCorrections: [],
+      creditsUsed: 200,
+      providerInputTokens: 50,
+      providerCachedTokens: 0,
+      providerOutputTokens: 25
+    };
+  }
+};
+
 const bridgeE2E = new LocalBridgeServer({
   port: 0,
   storeDir: bridgeStoreE2E,
   supabaseUrl: 'http://supabase.e2e.local',
   publishableKey: 'pub-e2e',
   fetchFn: pgPostgrestFetch,
-  allowedRoots: [tmpE2E]
+  allowedRoots: [tmpE2E],
+  engineAdapters: simulatedAdapters,
+  verifyProviderOverride: async (provider) => ({
+    ok: true,
+    provider,
+    connected: true,
+    status: 'Connected',
+    checks: {}
+  })
 });
 const startedE2E = await bridgeE2E.start();
 try {
@@ -1330,6 +1451,15 @@ try {
     'X-DevBridge-Timestamp': String(Date.now()),
     'Content-Type': 'application/json'
   });
+
+  // Preflight BEFORE workspace authorization MUST fail cleanly (403 WORKSPACE_NOT_AUTHORIZED)
+  const unauthPreflight = await fetch(`${startedE2E.url}/v1/task/recovery/preflight`, {
+    method: 'POST',
+    headers: hdrsC('unauth-pre'),
+    body: JSON.stringify({ userId: USER_C, projectId: pE2EId, taskId: tE2EId, workspacePath: wsE2E })
+  });
+  assert.equal(unauthPreflight.status, 403, 'Preflight must fail closed before workspace authorization');
+  assert.equal((await unauthPreflight.json()).code, 'WORKSPACE_NOT_AUTHORIZED');
 
   // Explicitly authorize workspace in paired bridge
   const authWsRes = await fetch(`${startedE2E.url}/v1/workspace/authorize`, {
@@ -1402,93 +1532,483 @@ try {
   assert.equal(Number(dbAfterAuth.version), 2, 'Target reconciliation bumped task version cleanly');
   assert.ok(dbAfterAuth.target_files.includes('src/**'));
 
-  // Step 3: Manual Resume via local bridge /v1/project/lifecycle (autoOrchestrate:false to run controlled simulated workers directly)
+  // Step 3: Manual Resume via local bridge /v1/project/lifecycle starts scheduler directly with mock providers (no 409 fallback or manual PATCH RUNNING)
   const resumeRes = await fetch(`${startedE2E.url}/v1/project/lifecycle`, {
     method: 'POST',
     headers: hdrsC('resume'),
     body: JSON.stringify({ projectId: pE2EId, action: 'resume' })
   });
-  // Verify lifecycle returns PROVIDER_NOT_READY or RUNNING cleanly without bypassing guards; for offline worker simulation run orchestrator with fake adapters:
-  assert.ok([200, 409].includes(resumeRes.status));
-  if (resumeRes.status !== 200) {
-    // Allow synthetic connection-ready lifecycle patch if host lacks live Codex/agy credentials
-    await pgPostgrestFetch(`http://supabase.e2e.local/rest/v1/projects?id=eq.${encodeURIComponent(pE2EId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status: 'RUNNING' })
-    });
+  assert.equal(resumeRes.status, 200, 'Manual Resume must succeed HTTP 200 with paired providers ready');
+  const resumeJson = await resumeRes.json();
+  assert.equal(resumeJson.ok, true);
+  assert.equal(resumeJson.project.status, 'RUNNING');
+
+  // Wait for bridge scheduler cycle triggered by manual Resume to finish completing both tasks cleanly
+  const deadlineMs = Date.now() + 15000;
+  while (Date.now() < deadlineMs) {
+    const tRows = (await pg.query(`SELECT status FROM public.tasks WHERE project_id = $1`, [pE2EId])).rows;
+    if (tRows.every((r) => r.status === 'COMPLETED')) break;
+    await new Promise((r) => setTimeout(r, 80));
   }
 
-  // Step 4: Orchestrator runProjectCycle selects BLOCKED task with AUTHORIZED grant -> claims atomically -> simulated worker -> report & credit reconciliation -> unblocks child!
-  const workerAttempts = [];
-  const simulatedAdapters = {
-    async runPlanner() { throw new Error('Should not re-plan'); },
-    async runWorker(wCtx) {
-      workerAttempts.push({ taskId: String(wCtx.task.id), attemptNumber: wCtx.attemptNumber });
-      return {
-        reportKey: `RPT-E2E-${wCtx.task.id}-A${wCtx.attemptNumber}`,
-        implementationSummary: 'Implemented verified server and tests cleanly',
-        modifiedFiles: ['src/server.js'],
-        commandsExecuted: ['node --test test/app.test.js'],
-        testResults: '1 passed, 0 failed',
-        passedTests: 1,
-        failedTests: 0,
-        completionStatus: 'READY_FOR_REVIEW',
-        creditsUsed: 1500,
-        providerInputTokens: 100,
-        providerCachedTokens: 0,
-        providerOutputTokens: 50
-      };
-    },
-    async runReviewer(rCtx) {
-      return {
-        reviewKey: `REV-E2E-${rCtx.task.id}-A${Number(rCtx.task.attempt_number ?? 1)}`,
-        reviewSummary: 'Verified implementation and tests',
-        reviewDecision: 'ACCEPTED',
-        requestedCorrections: [],
-        creditsUsed: 200,
-        providerInputTokens: 50,
-        providerCachedTokens: 0,
-        providerOutputTokens: 25
-      };
-    }
-  };
-  const orchE2E = new EngineOrchestrator({
-    fetchFn: pgPostgrestFetch,
-    maxAiCallsPerCycle: 10,
-    maxParallelWorkers: 1,
-    env: {}
-  });
-  const cycleRes = await orchE2E.runProjectCycle({
-    userId: USER_C,
-    accessToken: 'tok-c',
-    projectId: pE2EId,
-    workspacePath: wsE2E,
-    workspaceApproved: true,
-    adapters: simulatedAdapters
-  });
   const finalTask1 = (await pg.query(`SELECT status, attempt_number FROM public.tasks WHERE id = $1`, [tE2EId])).rows[0];
   const finalTask2 = (await pg.query(`SELECT status, attempt_number FROM public.tasks WHERE id = $1`, [tE2EDepId])).rows[0];
   assert.equal(
     workerAttempts.length,
     2,
-    `Expected both TR_FOUNDATION and TR_VERIFY to run; cycle=${JSON.stringify(cycleRes)} t1=${JSON.stringify(finalTask1)} t2=${JSON.stringify(finalTask2)}`
+    `Expected both TR_FOUNDATION and TR_VERIFY to run via bridge scheduler; attempts=${JSON.stringify(workerAttempts)} t1=${JSON.stringify(finalTask1)} t2=${JSON.stringify(finalTask2)}`
   );
+  assert.deepEqual(workerAttempts[0], { taskId: tE2EId, attemptNumber: 3 });
+  assert.deepEqual(workerAttempts[1], { taskId: tE2EDepId, attemptNumber: 1 });
   const finalGrant = (await pg.query(`SELECT status, consumed_by_execution_id FROM public.task_recovery_grants WHERE task_id = $1`, [tE2EId])).rows[0];
   const finalWallet = (await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [USER_C])).rows[0];
-  const finalLedger = (await pg.query(`SELECT COUNT(*)::int AS c FROM public.token_ledger WHERE project_id = $1`, [pE2EId])).rows[0].c;
+  const ledgerKeys = (
+    await pg.query(`SELECT idempotency_key FROM public.token_ledger WHERE project_id = $1 ORDER BY idempotency_key`, [pE2EId])
+  ).rows.map((r) => r.idempotency_key);
   assert.equal(finalTask1.status, 'COMPLETED');
   assert.equal(Number(finalTask1.attempt_number), 3);
   assert.equal(finalTask2.status, 'COMPLETED');
   assert.equal(finalGrant.status, 'CONSUMED');
   assert.ok(finalGrant.consumed_by_execution_id);
   assert.ok(Number(finalWallet.balance) < 50000, 'Wallet balance reconciled for verified worker + review stages');
-  assert.ok(finalLedger >= 4, 'Canonical ledger debits recorded without duplicate charges');
-  assert.ok(cycleRes.executedTasks >= 2);
+  const expectedDebitKeys = [
+    `debit:rev:${tE2EDepId}:1`,
+    `debit:rev:${tE2EId}:2`,
+    `debit:rev:${tE2EId}:3`,
+    `debit:work:${tE2EDepId}:1`,
+    `debit:work:${tE2EId}:2`,
+    `debit:work:${tE2EId}:3`
+  ].sort();
+  assert.deepEqual(ledgerKeys, expectedDebitKeys, 'Exact canonical stage debit keys recorded with zero duplicates');
 } finally {
   await bridgeE2E.stop();
   fs.rmSync(tmpE2E, { recursive: true, force: true });
 }
-console.log('PASS STEP 5c: Full E2E Recovery Workflow (UI -> Paired Bridge -> Authenticated PGlite -> Manual Resume -> Scheduler -> Atomic Claim -> Worker -> Report & Credits) verified.');
+console.log('PASS STEP 5c: Full E2E Recovery Workflow (UI -> Paired Bridge -> Authenticated PGlite -> Manual Resume -> Scheduler -> Atomic Claim -> Worker -> Report & Exact Credits) verified.');
+
+// ============================================================================
+// STEP 5d: Permanent Regressions for Transport Loss, Lost Claim, Foreign Session, FAILED Recovery & Concurrent Resume
+// ============================================================================
+const tmp5d = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-pg-step5d-'));
+const ws5d = path.join(tmp5d, 'ws-5d');
+const store5d = path.join(tmp5d, 'store-5d');
+fs.mkdirSync(path.join(ws5d, 'src'), { recursive: true });
+fs.mkdirSync(path.join(ws5d, 'scripts'), { recursive: true });
+fs.mkdirSync(path.join(ws5d, 'test'), { recursive: true });
+fs.mkdirSync(store5d, { recursive: true });
+fs.writeFileSync(path.join(ws5d, 'package.json'), JSON.stringify({ name: 'step5d-app' }), 'utf8');
+fs.writeFileSync(path.join(ws5d, 'scripts', 'build.js'), 'console.log("ok");\n', 'utf8');
+fs.writeFileSync(path.join(ws5d, 'src', 'server.js'), "import http from 'node:http'; export function s(){ return http.createServer(); }\n", 'utf8');
+fs.writeFileSync(path.join(ws5d, 'test', 'app.test.js'), "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', ()=>assert.ok(true));\n", 'utf8');
+
+await setAuthUser(USER_C);
+const p5dId = (
+  await pg.query(
+    `SELECT id FROM public.create_project_safe('s5d-proj-key', 'Step 5d App', 'Recovery transport & concurrency', '["Server runs"]'::jsonb, $1)`,
+    [ws5d]
+  )
+).rows[0].id;
+await pg.query(`UPDATE public.projects SET brief_revision = 2, target_duration_minutes = 60 WHERE id = $1`, [p5dId]);
+const t5dIssueId = (
+  await pg.query(
+    `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision, target_files)
+     VALUES ('S5D_ISSUE', $1, $2, 'Issue Check', 'Build server', '["Server runs","[devbridge:files=package.json,backend/src/**,database/**]"]'::jsonb, 'BLOCKED', 's5d-issue-k', 2, 2, '["package.json","backend/src/**","database/**"]'::jsonb) RETURNING id`,
+    [p5dId, USER_C]
+  )
+).rows[0].id;
+const t5dFailedId = (
+  await pg.query(
+    `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision, target_files)
+     VALUES ('S5D_FAIL', $1, $2, 'Failed Task Recovery', 'Recover failed task', '["Server runs","[devbridge:files=package.json,src/**,test/**]"]'::jsonb, 'FAILED', 's5d-fail-k', 2, 2, '["package.json","src/**","test/**"]'::jsonb) RETURNING id`,
+    [p5dId, USER_C]
+  )
+).rows[0].id;
+const rep5dIssueId = (
+  await pg.query(
+    `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, submitted_by_role, idempotency_key, implementation_summary, test_results, passed_tests, failed_tests, completion_status)
+     VALUES ('rep-5d-i2', $1, $2, $3, 2, 'antigravity', 'rep-5d-ik2', 'Work', 'ok', 1, 0, 'READY_FOR_REVIEW') RETURNING id`,
+    [p5dId, USER_C, t5dIssueId]
+  )
+).rows[0].id;
+await pg.query(
+  `INSERT INTO public.reviews (review_key, project_id, owner_id, task_id, report_id, reviewed_by_role, idempotency_key, review_summary, requested_corrections, review_decision)
+   VALUES ('rev-5d-i2', $1, $2, $3, $4, 'chatgpt', 'rev-5d-ik2', 'Reconcile paths', '["Use src/**"]'::jsonb, 'CHANGES_REQUIRED')`,
+  [p5dId, USER_C, t5dIssueId, rep5dIssueId]
+);
+const rep5dFailId = (
+  await pg.query(
+    `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, submitted_by_role, idempotency_key, implementation_summary, test_results, passed_tests, failed_tests, completion_status)
+     VALUES ('rep-5d-f2', $1, $2, $3, 2, 'antigravity', 'rep-5d-fk2', 'Work', 'fail', 0, 1, 'READY_FOR_REVIEW') RETURNING id`,
+    [p5dId, USER_C, t5dFailedId]
+  )
+).rows[0].id;
+await pg.query(
+  `INSERT INTO public.reviews (review_key, project_id, owner_id, task_id, report_id, reviewed_by_role, idempotency_key, review_summary, requested_corrections, review_decision)
+   VALUES ('rev-5d-f2', $1, $2, $3, $4, 'chatgpt', 'rev-5d-fk2', 'Fix test', '["Fix assertion"]'::jsonb, 'CHANGES_REQUIRED')`,
+  [p5dId, USER_C, t5dFailedId, rep5dFailId]
+);
+
+let faultMode5d = 'none';
+const fetch5d = async (url, init) => {
+  const sUrl = String(url);
+  if (faultMode5d === 'drop-before-authorize' && sUrl.endsWith('/rpc/authorize_task_recovery_tx')) {
+    throw new Error('offline before atomic authorize');
+  }
+  const resp = await pgPostgrestFetch(url, init);
+  if (faultMode5d === 'drop-after-authorize-once' && resp.ok && sUrl.endsWith('/rpc/authorize_task_recovery_tx')) {
+    faultMode5d = 'none';
+    throw new Error('lost successful authorize reply');
+  }
+  if (faultMode5d === 'drop-after-claim-once' && resp.ok && sUrl.endsWith('/rpc/claim_task_with_recovery_grant')) {
+    faultMode5d = 'none';
+    throw new Error('lost successful claim response');
+  }
+  return resp;
+};
+
+const workers5d = [];
+const adapters5d = {
+  async runPlanner() { throw new Error('no plan'); },
+  async runWorker(ctx) {
+    workers5d.push(`${ctx.task.id}:${ctx.attemptNumber}`);
+    return {
+      reportKey: `R5D-${ctx.task.id}-A${ctx.attemptNumber}`,
+      implementationSummary: 'Recovered',
+      modifiedFiles: ['src/server.js'],
+      commandsExecuted: ['node --test test/app.test.js'],
+      testResults: '1 passed',
+      passedTests: 1,
+      failedTests: 0,
+      completionStatus: 'READY_FOR_REVIEW',
+      creditsUsed: 1500,
+      providerInputTokens: 100,
+      providerCachedTokens: 0,
+      providerOutputTokens: 50
+    };
+  },
+  async runReviewer(ctx) {
+    return {
+      reviewKey: `REV5D-${ctx.task.id}-A${ctx.attemptNumber ?? 3}`,
+      reviewSummary: 'Accepted',
+      reviewDecision: 'ACCEPTED',
+      requestedCorrections: [],
+      creditsUsed: 200,
+      providerInputTokens: 50,
+      providerCachedTokens: 0,
+      providerOutputTokens: 25
+    };
+  }
+};
+
+const bridge5d = new LocalBridgeServer({
+  port: 0,
+  storeDir: store5d,
+  supabaseUrl: 'http://supabase.5d.local',
+  publishableKey: 'pub-5d',
+  fetchFn: fetch5d,
+  allowedRoots: [tmp5d],
+  engineAdapters: adapters5d,
+  verifyProviderOverride: async (provider) => ({ ok: true, provider, connected: true, status: 'Connected', checks: {} })
+});
+const started5d = await bridge5d.start();
+try {
+  const EXT_ORIGIN = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const ch = await (await fetch(`${started5d.url}/v1/pairing/challenge`, { method: 'POST', headers: { Origin: EXT_ORIGIN, Authorization: 'Bearer tok-c' } })).json();
+  const vr = await (await fetch(`${started5d.url}/v1/pairing/verify`, { method: 'POST', headers: { Origin: EXT_ORIGIN, Authorization: 'Bearer tok-c', 'Content-Type': 'application/json' }, body: JSON.stringify({ challengeId: ch.challengeId, nonce: ch.nonce }) })).json();
+  const h5d = (lbl) => ({
+    Origin: EXT_ORIGIN,
+    Authorization: 'Bearer tok-c',
+    'X-DevBridge-Pairing': vr.pairingToken,
+    'X-DevBridge-Nonce': `${lbl}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    'X-DevBridge-Timestamp': String(Date.now()),
+    'Content-Type': 'application/json'
+  });
+
+  assert.equal(
+    (await fetch(`${started5d.url}/v1/workspace/authorize`, { method: 'POST', headers: h5d('ws'), body: JSON.stringify({ approvedByUser: true, projectId: p5dId, workspacePath: ws5d }) })).status,
+    200
+  );
+
+  const preIssue = await (
+    await fetch(`${started5d.url}/v1/task/recovery/preflight`, {
+      method: 'POST',
+      headers: h5d('prei'),
+      body: JSON.stringify({ userId: USER_C, projectId: p5dId, taskId: t5dIssueId, workspacePath: ws5d })
+    })
+  ).json();
+  assert.equal(preIssue.ok, true);
+  assert.equal(preIssue.targetReconciliationRequired, true);
+
+  // Forged scopeDigest MUST be rejected even when targets match
+  const forgedRes = await fetch(`${started5d.url}/v1/task/recovery/authorize`, {
+    method: 'POST',
+    headers: h5d('forge'),
+    body: JSON.stringify({
+      projectId: p5dId,
+      taskId: t5dIssueId,
+      expectedVersion: preIssue.taskVersion,
+      briefRevision: preIssue.briefRevision,
+      lastReviewedAttempt: preIssue.currentAttempt,
+      scopeDigest: 'f'.repeat(64),
+      proposedTargetFiles: preIssue.proposedTargetFiles,
+      approveTargetReconciliation: true,
+      userConfirmedBillableAttempt: true,
+      idempotencyKey: 'forged-scope-key'
+    })
+  });
+  assert.equal(forgedRes.status, 409);
+  assert.equal((await forgedRes.json()).code, 'RECOVERY_SCOPE_MISMATCH');
+
+  // 5d.1 Drop transport BEFORE authorize_task_recovery_tx -> zero partial write to task_version or target_files!
+  faultMode5d = 'drop-before-authorize';
+  const dropBefore = await fetch(`${started5d.url}/v1/task/recovery/authorize`, {
+    method: 'POST',
+    headers: h5d('dropb'),
+    body: JSON.stringify({
+      projectId: p5dId,
+      taskId: t5dIssueId,
+      expectedVersion: preIssue.taskVersion,
+      briefRevision: preIssue.briefRevision,
+      lastReviewedAttempt: preIssue.currentAttempt,
+      scopeDigest: preIssue.scopeDigest,
+      proposedTargetFiles: preIssue.proposedTargetFiles,
+      approveTargetReconciliation: true,
+      userConfirmedBillableAttempt: true,
+      idempotencyKey: 'idem-5d-issue-key'
+    })
+  });
+  assert.equal(dropBefore.status, 500);
+  faultMode5d = 'none';
+  const taskAfterDrop = (await pg.query(`SELECT version, target_files FROM public.tasks WHERE id = $1`, [t5dIssueId])).rows[0];
+  const grantsAfterDrop = (await pg.query(`SELECT status FROM public.task_recovery_grants WHERE task_id = $1`, [t5dIssueId])).rows;
+  assert.equal(Number(taskAfterDrop.version), 1, 'Dropped pre-RPC authorize must leave task version unchanged');
+  assert.ok(taskAfterDrop.target_files.includes('database/**'));
+  assert.equal(grantsAfterDrop.length, 0);
+
+  // 5d.2 Lost reply AFTER authorize_task_recovery_tx commit + retry with original idempotencyKey & original version=1
+  faultMode5d = 'drop-after-authorize-once';
+  const lostReply = await fetch(`${started5d.url}/v1/task/recovery/authorize`, {
+    method: 'POST',
+    headers: h5d('lost'),
+    body: JSON.stringify({
+      projectId: p5dId,
+      taskId: t5dIssueId,
+      expectedVersion: 1,
+      briefRevision: preIssue.briefRevision,
+      lastReviewedAttempt: preIssue.currentAttempt,
+      scopeDigest: preIssue.scopeDigest,
+      proposedTargetFiles: preIssue.proposedTargetFiles,
+      approveTargetReconciliation: true,
+      userConfirmedBillableAttempt: true,
+      idempotencyKey: 'idem-5d-retry-1'
+    })
+  });
+  assert.equal(lostReply.status, 500);
+  const retryAuth = await fetch(`${started5d.url}/v1/task/recovery/authorize`, {
+    method: 'POST',
+    headers: h5d('retry'),
+    body: JSON.stringify({
+      projectId: p5dId,
+      taskId: t5dIssueId,
+      expectedVersion: 1,
+      briefRevision: preIssue.briefRevision,
+      lastReviewedAttempt: preIssue.currentAttempt,
+      scopeDigest: preIssue.scopeDigest,
+      proposedTargetFiles: preIssue.proposedTargetFiles,
+      approveTargetReconciliation: true,
+      userConfirmedBillableAttempt: true,
+      idempotencyKey: 'idem-5d-retry-1'
+    })
+  });
+  assert.equal(retryAuth.status, 200);
+  const retryJson = await retryAuth.json();
+  assert.equal(retryJson.idempotentReplay, true);
+  assert.equal(retryJson.grant.status, 'AUTHORIZED');
+  assert.equal(Number((await pg.query(`SELECT version FROM public.tasks WHERE id = $1`, [t5dIssueId])).rows[0].version), 2);
+
+  // 5d.3 Authorize FAILED task as well (testing BOTH BLOCKED and FAILED recovery), then run lost-claim recovery + concurrent cycles!
+  const preFail = await (
+    await fetch(`${started5d.url}/v1/task/recovery/preflight`, {
+      method: 'POST',
+      headers: h5d('pref'),
+      body: JSON.stringify({ userId: USER_C, projectId: p5dId, taskId: t5dFailedId, workspacePath: ws5d })
+    })
+  ).json();
+  const authFail = await fetch(`${started5d.url}/v1/task/recovery/authorize`, {
+    method: 'POST',
+    headers: h5d('authf'),
+    body: JSON.stringify({
+      projectId: p5dId,
+      taskId: t5dFailedId,
+      expectedVersion: preFail.taskVersion,
+      briefRevision: preFail.briefRevision,
+      lastReviewedAttempt: preFail.currentAttempt,
+      scopeDigest: preFail.scopeDigest,
+      proposedTargetFiles: preFail.proposedTargetFiles,
+      approveTargetReconciliation: false,
+      userConfirmedBillableAttempt: true,
+      idempotencyKey: 'idem-5d-fail-1'
+    })
+  });
+  assert.equal(authFail.status, 200);
+
+  // Trigger lost successful claim response on FIRST claim while two concurrent orchestrators execute!
+  faultMode5d = 'drop-after-claim-once';
+  const patchRunRes = await pgPostgrestFetch(`http://supabase.5d.local/rest/v1/projects?id=eq.${encodeURIComponent(p5dId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ status: 'RUNNING' })
+  });
+  assert.equal(patchRunRes.status, 200);
+  const orchA = new EngineOrchestrator({ fetchFn: fetch5d, maxAiCallsPerCycle: 10, maxParallelWorkers: 1, env: {} });
+  const orchB = new EngineOrchestrator({ fetchFn: fetch5d, maxAiCallsPerCycle: 10, maxParallelWorkers: 1, env: {} });
+  let resA;
+  let resB;
+  try {
+    [resA, resB] = await Promise.all([
+      orchA.runProjectCycle({ userId: USER_C, accessToken: 'tok-c', projectId: p5dId, workspacePath: ws5d, workspaceApproved: true, adapters: adapters5d }),
+      orchB.runProjectCycle({ userId: USER_C, accessToken: 'tok-c', projectId: p5dId, workspacePath: ws5d, workspaceApproved: true, adapters: adapters5d })
+    ]);
+  } catch (concErr) {
+    const dbgProj = (await pg.query(`SELECT status, elapsed_seconds, version FROM public.projects WHERE id = $1`, [p5dId])).rows;
+    const dbgTasks = (await pg.query(`SELECT task_key, status, attempt_number, claim_session_id FROM public.tasks WHERE project_id = $1`, [p5dId])).rows;
+    const dbgEvents = (await pg.query(`SELECT event_type, summary FROM public.communication_events WHERE project_id = $1`, [p5dId])).rows;
+    throw new Error(`Conc failure: ${concErr instanceof Error ? concErr.message : String(concErr)} | proj=${JSON.stringify(dbgProj)} tasks=${JSON.stringify(dbgTasks)} events=${JSON.stringify(dbgEvents)}`);
+  }
+  assert.ok(resA.ok || resB.ok);
+
+  const rowIssue = (await pg.query(`SELECT status, attempt_number FROM public.tasks WHERE id = $1`, [t5dIssueId])).rows[0];
+  const rowFail = (await pg.query(`SELECT status, attempt_number FROM public.tasks WHERE id = $1`, [t5dFailedId])).rows[0];
+  const ledger5d = (await pg.query(`SELECT idempotency_key FROM public.token_ledger WHERE project_id = $1 ORDER BY idempotency_key`, [p5dId])).rows.map((r) => r.idempotency_key);
+  assert.equal(rowIssue.status, 'COMPLETED');
+  assert.equal(Number(rowIssue.attempt_number), 3);
+  assert.equal(rowFail.status, 'COMPLETED');
+  assert.equal(Number(rowFail.attempt_number), 3);
+  assert.equal(workers5d.length, 2, `Each recovered task executes once even across lost claim & concurrent cycle: ${JSON.stringify(workers5d)}`);
+  assert.deepEqual(
+    ledger5d,
+    [
+      `debit:rev:${t5dFailedId}:2`,
+      `debit:rev:${t5dFailedId}:3`,
+      `debit:rev:${t5dIssueId}:2`,
+      `debit:rev:${t5dIssueId}:3`,
+      `debit:work:${t5dFailedId}:2`,
+      `debit:work:${t5dFailedId}:3`,
+      `debit:work:${t5dIssueId}:2`,
+      `debit:work:${t5dIssueId}:3`
+    ].sort(),
+    'Exact canonical debit keys recorded for reconciled prior attempts and single recovery executions'
+  );
+
+  // 5d.4 Foreign claim_session_id MUST NOT be adopted when claim RPC fails!
+  const tForeignId = (
+    await pg.query(
+      `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, status, idempotency_key, attempt_number, brief_revision, claim_owner, claim_session_id, claim_expiry)
+       VALUES ('S5D_FOREIGN', $1, $2, 'Foreign Claim', 'Test', 'CLAIMED', 's5d-foreign-k', 2, 2, 'antigravity', 'other-session-xyz', now() + interval '10 minutes') RETURNING id`,
+      [p5dId, USER_C]
+    )
+  ).rows[0].id;
+  let foreignWorkerRan = false;
+  const orchForeign = new EngineOrchestrator({
+    fetchFn: async (url, init) => {
+      const sUrl = String(url);
+      if (sUrl.endsWith('/rpc/claim_task_with_recovery_grant')) {
+        return new Response(JSON.stringify({ message: 'lost network' }), { status: 500 });
+      }
+      return pgPostgrestFetch(url, init);
+    }
+  });
+  const foreignOut = await orchForeign.executeSingleTask({
+    lockKey: 'u:foreign',
+    userId: USER_C,
+    accessToken: 'tok-c',
+    projectId: p5dId,
+    workspacePath: ws5d,
+    task: { id: tForeignId, project_id: p5dId, owner_id: USER_C, title: 'Foreign Claim', status: 'BLOCKED', version: 1, attempt_number: 2, brief_revision: 2 },
+    stepTimeoutMs: 600_000,
+    remainingProjectMs: 600_000,
+    sync: {},
+    debitCreditsFn: async () => ({ ok: true, balance: 1000 }),
+    emitProgress: () => {},
+    adapters: {
+      runWorker: async () => {
+        foreignWorkerRan = true;
+        throw new Error('must never adopt foreign session');
+      }
+    }
+  });
+  assert.equal(foreignOut.ranWorker, false);
+  assert.equal(foreignWorkerRan, false);
+  const foreignRowAfter = (await pg.query(`SELECT status, claim_session_id FROM public.tasks WHERE id = $1`, [tForeignId])).rows[0];
+  assert.equal(foreignRowAfter.status, 'CLAIMED');
+  assert.equal(foreignRowAfter.claim_session_id, 'other-session-xyz', 'Foreign live claim session remains untouched');
+
+  // 5d.5 Concurrent bridge /v1/project/lifecycle Resume requests deduplicate cleanly
+  const pConcId = (
+    await pg.query(
+      `SELECT id FROM public.create_project_safe('s5d-conc-key', 'Concurrent Resume App', 'Dedup concurrent resume', '["Runs"]'::jsonb, $1)`,
+      [ws5d]
+    )
+  ).rows[0].id;
+  await pg.query(`UPDATE public.projects SET status = 'PAUSED', brief_revision = 2, target_duration_minutes = 60 WHERE id = $1`, [pConcId]);
+  const tConcId = (
+    await pg.query(
+      `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision, target_files)
+       VALUES ('S5D_CONC', $1, $2, 'Concurrent Task', 'Recover', '["Runs","[devbridge:files=package.json,src/**,test/**]"]'::jsonb, 'BLOCKED', 's5d-conc-k', 2, 2, '["package.json","src/**","test/**"]'::jsonb) RETURNING id`,
+      [pConcId, USER_C]
+    )
+  ).rows[0].id;
+  await fetch(`${started5d.url}/v1/workspace/authorize`, {
+    method: 'POST',
+    headers: h5d('wsconc'),
+    body: JSON.stringify({ approvedByUser: true, projectId: pConcId, workspacePath: ws5d })
+  });
+  const preConc = await (
+    await fetch(`${started5d.url}/v1/task/recovery/preflight`, {
+      method: 'POST',
+      headers: h5d('preconc'),
+      body: JSON.stringify({ userId: USER_C, projectId: pConcId, taskId: tConcId, workspacePath: ws5d })
+    })
+  ).json();
+  assert.equal(
+    (
+      await fetch(`${started5d.url}/v1/task/recovery/authorize`, {
+        method: 'POST',
+        headers: h5d('authconc'),
+        body: JSON.stringify({
+          projectId: pConcId,
+          taskId: tConcId,
+          expectedVersion: preConc.taskVersion,
+          briefRevision: preConc.briefRevision,
+          lastReviewedAttempt: preConc.currentAttempt,
+          scopeDigest: preConc.scopeDigest,
+          proposedTargetFiles: preConc.proposedTargetFiles,
+          approveTargetReconciliation: false,
+          userConfirmedBillableAttempt: true,
+          idempotencyKey: 'idem-conc-1'
+        })
+      })
+    ).status,
+    200
+  );
+  const [concR1, concR2] = await Promise.all([
+    fetch(`${started5d.url}/v1/project/lifecycle`, { method: 'POST', headers: h5d('rc1'), body: JSON.stringify({ projectId: pConcId, action: 'resume' }) }),
+    fetch(`${started5d.url}/v1/project/lifecycle`, { method: 'POST', headers: h5d('rc2'), body: JSON.stringify({ projectId: pConcId, action: 'resume' }) })
+  ]);
+  assert.equal(concR1.status, 200);
+  assert.equal(concR2.status, 200);
+  const concDeadline = Date.now() + 15000;
+  while (Date.now() < concDeadline) {
+    const r = (await pg.query(`SELECT status FROM public.tasks WHERE id = $1`, [tConcId])).rows[0];
+    if (r.status === 'COMPLETED') break;
+    await new Promise((res) => setTimeout(res, 80));
+  }
+  assert.equal((await pg.query(`SELECT status FROM public.tasks WHERE id = $1`, [tConcId])).rows[0].status, 'COMPLETED');
+  assert.equal(workers5d.filter((w) => w.startsWith(`${tConcId}:`)).length, 1, 'Concurrent bridge Resume must execute worker only once');
+} finally {
+  await bridge5d.stop();
+  fs.rmSync(tmp5d, { recursive: true, force: true });
+}
+console.log('PASS STEP 5d: Issue pre/post transport loss, lost claim reconciliation, foreign session rejection, FAILED recovery, and concurrent Resume verified.');
 
 await pg.exec('RESET ROLE;');
 await pg.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [USER_A]);

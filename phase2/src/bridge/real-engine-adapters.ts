@@ -4021,7 +4021,14 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                 conversationId: conversationId ?? null
               };
             }
-            const agyExe = resolveAntigravityExecutable(options.antigravityExecutable);
+            const agyLookup = tryResolveAntigravityExecutable(options.antigravityExecutable);
+            if (!agyLookup.found || !agyLookup.path) {
+              throw new DevBridgeDomainError(
+                'ANTIGRAVITY_CLI_UNAVAILABLE',
+                `Antigravity CLI is unavailable on this host (${agyLookup.fallbackBudgetPath}). Install agy or configure DEVBRIDGE_AGY_PATH before executing a live worker step.`
+              );
+            }
+            const agyExe = agyLookup.path;
             const safeConvId =
               CLI_PROVIDER_CAPABILITIES.antigravity.supportsConversationResume &&
               isValidConversationId(conversationId)

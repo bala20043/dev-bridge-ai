@@ -459,6 +459,34 @@ try {
     if (u.includes('/rest/v1/projects')) {
       return new Response(JSON.stringify([{ id: 'proj-rec-1', status: 'PAUSED' }]), { status: 200 });
     }
+    if (u.includes('/rest/v1/rpc/authorize_task_recovery_tx')) {
+      const k = `${body.p_task_id}:${body.p_last_reviewed_attempt + 1}`;
+      const existingByKey = Array.from(grantStore.values()).find((g) => g.idempotency_key === body.p_idempotency_key);
+      if (existingByKey) {
+        if (existingByKey.status === 'CONSUMED') return new Response(JSON.stringify({ message: 'RECOVERY_GRANT_ALREADY_CONSUMED' }), { status: 409 });
+        if (existingByKey.status === 'CANCELLED') return new Response(JSON.stringify({ message: 'RECOVERY_GRANT_CANCELLED' }), { status: 409 });
+        if (existingByKey.status === 'EXPIRED') return new Response(JSON.stringify({ message: 'RECOVERY_GRANT_EXPIRED' }), { status: 409 });
+        return new Response(JSON.stringify({ grant: existingByKey, task: { ...recTask, target_files: body.p_target_files } }), { status: 200 });
+      }
+      if (grantStore.has(k) && grantStore.get(k).status === 'AUTHORIZED') {
+        return new Response(JSON.stringify({ message: 'RECOVERY_GRANT_ALREADY_ACTIVE' }), { status: 409 });
+      }
+      const row = {
+        id: `grant-${k}`,
+        owner_id: body._uid || 'user-owner',
+        project_id: body.p_project_id,
+        task_id: body.p_task_id,
+        brief_revision: body.p_brief_revision,
+        last_reviewed_attempt: body.p_last_reviewed_attempt,
+        authorized_attempt: body.p_last_reviewed_attempt + 1,
+        scope_digest: body.p_scope_digest,
+        proposed_target_files: body.p_target_files,
+        idempotency_key: body.p_idempotency_key,
+        status: 'AUTHORIZED'
+      };
+      grantStore.set(k, row);
+      return new Response(JSON.stringify({ grant: row, task: { ...recTask, version: 6, target_files: body.p_target_files } }), { status: 200 });
+    }
     if (u.includes('/rest/v1/rpc/issue_task_recovery_grant')) {
       const k = `${body.p_task_id}:${body.p_last_reviewed_attempt + 1}`;
       if (grantStore.has(k) && grantStore.get(k).idempotency_key !== body.p_idempotency_key) {
@@ -664,7 +692,7 @@ try {
 
   // Verify project-workspace.js retry handler NEVER shows fake success when retryFailedTask refuses
   const uiTask = { id: 't-ui-blk', projectId: 'p-ui', attemptNumber: 2, status: 'Blocked', briefRevision: 2, targetFiles: ['package.json', 'backend/src/**'] };
-  const uiState = { auth: { status: 'signed_in' }, tasks: [uiTask], projects: [{ id: 'p-ui', briefRevision: 2, workspacePath: wsMismatch }], activities: [] };
+  const uiState = { auth: { status: 'signed_in' }, tasks: [uiTask], projects: [{ id: 'p-ui', briefRevision: 2, folderRef: wsMismatch, approvedWorkspaceRef: wsMismatch }], activities: [] };
   const modalOpened = [];
   const toasts = [];
   const DevBridgeUi = {
@@ -709,7 +737,7 @@ try {
       return new Response(JSON.stringify({ id: 'u-e2e', email: 'e2e@example.com' }), { status: 200 });
     }
     if (u.includes('/rest/v1/projects?')) {
-      return new Response(JSON.stringify([{ id: 'p-e2e', owner_id: 'u-e2e', name: 'E2E', description: 'Test', requirements: ['Build server'], brief_spec: tsBrief, brief_revision: 2, workspace_path: wsMismatch }]), { status: 200 });
+      return new Response(JSON.stringify([{ id: 'p-e2e', owner_id: 'u-e2e', name: 'E2E', description: 'Test', requirements: ['Build server'], brief_spec: tsBrief, brief_revision: 2, approved_workspace_ref: wsMismatch }]), { status: 200 });
     }
     if (u.includes('/rest/v1/tasks?')) {
       return new Response(JSON.stringify([{ id: 't-e2e', project_id: 'p-e2e', owner_id: 'u-e2e', title: 'Foundation', instructions: 'Build server', status: 'BLOCKED', version: bridgeTaskVersion, attempt_number: 2, brief_revision: 2, target_files: bridgeTargets, requirement_ids: [tsBrief.mandatoryIds[0]] }]), { status: 200 });
@@ -718,17 +746,19 @@ try {
     if (u.includes('/rest/v1/reviews?')) {
       return new Response(JSON.stringify([{ id: 'rv-e2e', report_id: 'rep-2', review_decision: 'CHANGES_REQUIRED', review_summary: 'Mismatch layout' }]), { status: 200 });
     }
-    if (u.includes('/rest/v1/rpc/reconcile_task_recovery_targets')) {
-      if (body.p_expected_version !== bridgeTaskVersion) return new Response(JSON.stringify({ message: 'TASK_VERSION_CONFLICT' }), { status: 409 });
-      bridgeTargets = body.p_target_files;
-      bridgeTaskVersion += 1;
-      return new Response(JSON.stringify({ id: 't-e2e', version: bridgeTaskVersion, target_files: bridgeTargets }), { status: 200 });
+    if (u.includes('/rest/v1/task_recovery_grants?')) {
+      return new Response(JSON.stringify(Array.from(bridgeGrants.values())), { status: 200 });
     }
-    if (u.includes('/rest/v1/rpc/issue_task_recovery_grant')) {
+    if (u.includes('/rest/v1/rpc/authorize_task_recovery_tx')) {
+      if (body.p_expected_version !== bridgeTaskVersion) return new Response(JSON.stringify({ message: 'TASK_VERSION_CONFLICT' }), { status: 409 });
+      if (body.p_approve_target_reconciliation) {
+        bridgeTargets = body.p_target_files;
+        bridgeTaskVersion += 1;
+      }
       bridgeAuthCalls.push(body);
-      const row = { id: 'g-e2e-1', status: 'AUTHORIZED', authorized_attempt: body.p_last_reviewed_attempt + 1 };
+      const row = { id: 'g-e2e-1', status: 'AUTHORIZED', authorized_attempt: body.p_last_reviewed_attempt + 1, scope_digest: body.p_scope_digest, idempotency_key: body.p_idempotency_key };
       bridgeGrants.set(row.id, row);
-      return new Response(JSON.stringify(row), { status: 200 });
+      return new Response(JSON.stringify({ grant: row, task: { id: 't-e2e', version: bridgeTaskVersion, target_files: bridgeTargets } }), { status: 200 });
     }
     if (u.includes('/rest/v1/rpc/cancel_task_recovery_grant')) {
       const row = bridgeGrants.get(body.p_grant_id);
@@ -771,6 +801,14 @@ try {
       'X-DevBridge-Timestamp': String(Date.now()),
       'Content-Type': 'application/json'
     });
+
+    // Authorize project workspace before preflight cleanly (works cross-platform on Windows & Linux)
+    const wsAuth9 = await fetch(`${baseUrl}/v1/workspace/authorize`, {
+      method: 'POST',
+      headers: pairedHeaders('ws9'),
+      body: JSON.stringify({ approvedByUser: true, projectId: 'p-e2e', workspacePath: wsMismatch })
+    });
+    assert.equal(wsAuth9.status, 200);
 
     const preRes = await fetch(`${baseUrl}/v1/task/recovery/preflight`, {
       method: 'POST',
@@ -917,8 +955,11 @@ try {
       return { ok: true, data: { task: { ...bigTask, status: 'CLAIMED', version: 4 } } };
     }
     if (String(route).includes('/rest/v1/reviews?')) {
-      assert.ok(String(route).includes('order=review_timestamp.desc,id.desc'), `Unexpected reviews ordering: ${route}`);
-      return { ok: true, data: [{ review_summary: 'Needs fix', requested_corrections: ['C'.repeat(400)] }] };
+      if (String(route).includes('order=')) {
+        assert.ok(String(route).includes('order=review_timestamp.desc,id.desc'), `Unexpected reviews ordering: ${route}`);
+        return { ok: true, data: [{ review_summary: 'Needs fix', requested_corrections: ['C'.repeat(400)] }] };
+      }
+      return { ok: true, data: [] };
     }
     return { ok: true, data: [] };
   };
@@ -1054,14 +1095,14 @@ try {
     if (u.includes('/rest/v1/task_recovery_grants')) {
       return new Response('[]', { status: 200 });
     }
-    if (u.includes('/rest/v1/rpc/reconcile_task_recovery_targets')) {
-      b10cTargets = body.p_target_files;
-      b10cVersion += 1;
-      return new Response(JSON.stringify({ id: 't-10c', version: b10cVersion, target_files: b10cTargets }), { status: 200 });
-    }
-    if (u.includes('/rest/v1/rpc/issue_task_recovery_grant')) {
+    if (u.includes('/rest/v1/rpc/authorize_task_recovery_tx')) {
+      if (body.p_approve_target_reconciliation) {
+        b10cTargets = body.p_target_files;
+        b10cVersion += 1;
+      }
       authKeysSeen.push(body.p_idempotency_key);
-      return new Response(JSON.stringify({ id: 'g-10c-1', status: 'AUTHORIZED', authorized_attempt: 3 }), { status: 200 });
+      const row = { id: 'g-10c-1', status: 'AUTHORIZED', authorized_attempt: 3, scope_digest: body.p_scope_digest, idempotency_key: body.p_idempotency_key };
+      return new Response(JSON.stringify({ grant: row, task: { id: 't-10c', version: b10cVersion, target_files: b10cTargets } }), { status: 200 });
     }
     return new Response('[]', { status: 200 });
   };
@@ -1086,6 +1127,23 @@ try {
       'X-DevBridge-Timestamp': String(Date.now()),
       'Content-Type': 'application/json'
     });
+
+    // Preflight BEFORE workspace authorization must fail 403 WORKSPACE_NOT_AUTHORIZED
+    const unauthPre = await fetch(`${started10c.url}/v1/task/recovery/preflight`, {
+      method: 'POST',
+      headers: hdrs10c('unauthpre'),
+      body: JSON.stringify({ userId: 'u-10c', projectId: 'p-10c', taskId: 't-10c', workspacePath: wsMismatch })
+    });
+    assert.equal(unauthPre.status, 403);
+    assert.equal((await unauthPre.json()).code, 'WORKSPACE_NOT_AUTHORIZED');
+
+    // Authorize project workspace cleanly for paired user before preflight
+    const authWs10c = await fetch(`${started10c.url}/v1/workspace/authorize`, {
+      method: 'POST',
+      headers: hdrs10c('ws10c'),
+      body: JSON.stringify({ approvedByUser: true, projectId: 'p-10c', workspacePath: wsMismatch })
+    });
+    assert.equal(authWs10c.status, 200);
 
     // Load extension ProjectService + TaskService inside VM sandbox
     const uiNodes = [];
@@ -1170,8 +1228,16 @@ try {
     assert.ok(observedReviewsQueries.some((q) => q.includes('order=review_timestamp.desc,id.desc')));
 
     // 2. Healthy reviews response: default preflight uses folderRef/approved_workspace_ref, detects mismatch,
-    // suggests dynamic target_files excluding data/**, AND keeps modal Re-run Preflight functional!
+    // suggests dynamic target_files excluding data/**, AND enforces WORKSPACE_BINDING_MISMATCH + modal Re-run Preflight!
     simulateReviewsColumnError = false;
+    const badWsPre = await fetch(`${started10c.url}/v1/task/recovery/preflight`, {
+      method: 'POST',
+      headers: hdrs10c('badbind'),
+      body: JSON.stringify({ userId: 'u-10c', projectId: 'p-10c', taskId: 't-10c', workspacePath: wsManifestOverflow })
+    });
+    assert.equal(badWsPre.status, 409);
+    assert.equal((await badWsPre.json()).code, 'WORKSPACE_BINDING_MISMATCH');
+
     const modalOpen1 = await sandbox.DevBridge.TaskService.openRecoveryModal('t-10c', sandbox.DevBridge.UI);
     assert.equal(modalOpen1.ok, true);
     assert.equal(modalOpen1.preflight.currentLayoutCheck.mode, 'reconciled_mismatch');
@@ -1215,7 +1281,102 @@ try {
   }
   console.log('PASS 10: Complete recovery regressions (ordering, folderRef, manifest budget, scheduler grant reachability, fresh consent keys) passed.');
 
-  console.log('CAMPUSBITE_ARCH_REGRESSION: ALL 10 GROUPS PASSED');
+  // 11. Additional Priority 3 & 4 offline regressions:
+  // (a) Failed/malformed evidence reads in executeSingleTask stop immediately without claim or worker
+  const failReadOrch = new EngineOrchestrator({
+    fetchFn: async () => {
+      throw new Error('offline fixture');
+    }
+  });
+  let pausedEvidenceCode = null;
+  let workerRanOnBadRead = false;
+  failReadOrch.rest = async (_t, route) => {
+    if (String(route).includes('/rest/v1/reports?')) return { ok: false, status: 500, data: { message: 'db timeout' } };
+    if (String(route).includes('/rest/v1/reviews?')) return { ok: true, data: [] };
+    return { ok: true, data: [] };
+  };
+  failReadOrch.pauseProjectOnBlockingFailure = async (_t, _u, _p, _m, _tid, meta) => {
+    pausedEvidenceCode = meta?.reasonCode;
+  };
+  const badReadOut = await failReadOrch.executeSingleTask({
+    lockKey: 'u:p-badread',
+    userId: 'u',
+    accessToken: 'tok',
+    projectId: 'p-badread',
+    workspacePath: wsMismatch,
+    task: { id: 't-br', title: 'Read fail', status: 'BLOCKED', version: 2, attempt_number: 2, brief_revision: 2 },
+    stepTimeoutMs: 600_000,
+    remainingProjectMs: 600_000,
+    sync: {},
+    debitCreditsFn: async () => ({ ok: true, balance: 1000 }),
+    emitProgress: () => {},
+    adapters: {
+      runWorker: async () => {
+        workerRanOnBadRead = true;
+        throw new Error('must not run');
+      }
+    }
+  });
+  assert.equal(badReadOut.blocked, true);
+  assert.equal(workerRanOnBadRead, false);
+  assert.equal(pausedEvidenceCode, 'CLOUD_EVIDENCE_READ_FAILED');
+
+  // (b) Unavailable CLI for real worker throws structured ANTIGRAVITY_CLI_UNAVAILABLE while preserving verification-only recovery
+  const { createRealEngineAdapters } = await import('../dist/src/bridge/real-engine-adapters.js');
+  const wsNoCli = path.join(tmpRoot, 'ws-no-cli');
+  fs.mkdirSync(wsNoCli, { recursive: true });
+  fs.writeFileSync(path.join(wsNoCli, 'calc.js'), 'export const add = (a, b) => a + b;\n', 'utf8');
+  const missingCliPath = path.join(tmpRoot, 'missing-agy-dir', 'agy-none.exe');
+  const origAgyEnv = process.env.DEVBRIDGE_AGY_PATH;
+  delete process.env.DEVBRIDGE_AGY_PATH;
+  try {
+    const adapterMissingCli = createRealEngineAdapters({
+      storeDir: path.join(tmpRoot, 'store-nocli'),
+      antigravityExecutable: missingCliPath,
+      workspaceGuard: { allowedRoots: [tmpRoot] }
+    });
+    const baseContBudget = validateWorkerCommandBudgetForTask({
+      task: { id: 't-cont', title: 'Continuation', instructions: 'Resume work', target_files: ['calc.js'] },
+      workspacePath: wsNoCli,
+      attemptNumber: 2,
+      antigravityExecutable: missingCliPath
+    });
+    const contBudget = validateWorkerCommandBudgetForTask({
+      task: { id: 't-cont', title: 'Continuation', instructions: 'Resume work', target_files: ['calc.js'] },
+      workspacePath: wsNoCli,
+      attemptNumber: 2,
+      conversationId: 'conv-1234-5678',
+      changedFilesHint: ['calc.js'],
+      partialSummaryHint: 'H'.repeat(80),
+      divideRecommended: true,
+      stepTimeoutMs: 120_000,
+      antigravityExecutable: missingCliPath
+    });
+    assert.ok(contBudget.prompt.includes('H'.repeat(80)));
+    assert.ok(contBudget.prompt.includes('Previous turn already created/updated: calc.js'));
+    assert.ok(contBudget.prompt.includes('Turn time slice ~120s'));
+    assert.ok(contBudget.estimatedLength > baseContBudget.estimatedLength, 'Continuation & diagnostic flags must count toward command budget');
+
+    if (!contBudget.cliAvailable) {
+      await assert.rejects(
+        () =>
+          adapterMissingCli.runWorker({
+            userId: 'u-nocli',
+            projectId: 'p-nocli',
+            task: { id: 't-nocli', task_key: 'TNC', title: 'Build', instructions: 'Build calc' },
+            workspacePath: wsNoCli,
+            attemptNumber: 1,
+            workspaceApproved: true
+          }),
+        (err) => err && err.code === 'ANTIGRAVITY_CLI_UNAVAILABLE'
+      );
+    }
+  } finally {
+    if (origAgyEnv !== undefined) process.env.DEVBRIDGE_AGY_PATH = origAgyEnv;
+  }
+
+  console.log('PASS 11: Evidence-read fail-closed, continuation budget overhead, workspace auth guards & unavailable CLI passed.');
+  console.log('CAMPUSBITE_ARCH_REGRESSION: ALL 11 GROUPS PASSED');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

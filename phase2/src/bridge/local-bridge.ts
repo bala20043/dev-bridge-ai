@@ -146,6 +146,8 @@ export interface LocalBridgeOptions {
   fetchFn?: typeof fetch;
   allowedOrigins?: readonly string[];
   workspaceGuard?: WorkspaceGuardOptions;
+  allowedRoots?: readonly string[];
+  storeDir?: string;
   env?: Record<string, string | undefined>;
   logger?: StderrLogger;
   engineAdapters?: EngineAdapters;
@@ -219,8 +221,13 @@ export class LocalBridgeServer {
     }
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
     this.allowedOrigins = options.allowedOrigins ? new Set(options.allowedOrigins) : null;
-    this.workspaceGuard = options.workspaceGuard ?? {};
-    this.env = options.env ?? process.env;
+    this.workspaceGuard =
+      options.workspaceGuard ??
+      (options.allowedRoots ? { allowedRoots: options.allowedRoots } : {});
+    const baseEnv = options.env ?? process.env;
+    this.env = options.storeDir
+      ? { ...baseEnv, DEVBRIDGE_STORE_DIR: options.storeDir }
+      : baseEnv;
     this.logger = options.logger ?? createStderrLogger('devbridge-local-bridge');
     this.engineAdapters = options.engineAdapters;
     this.autoOrchestrateDelayMs = Math.max(20, options.autoOrchestrateDelayMs ?? 250);
@@ -1648,6 +1655,95 @@ export class LocalBridgeServer {
     };
   }
 
+  private verifyAuthorizedRecoveryWorkspace(
+    userId: string,
+    projectId: string,
+    project: Record<string, unknown>,
+    bodyWorkspacePath: unknown,
+    origin: string | undefined,
+    res: http.ServerResponse
+  ): string | null {
+    const authorizedEntry = this.readUserWorkspaces(userId)[projectId];
+    if (!authorizedEntry || !String(authorizedEntry.workspacePath ?? '').trim()) {
+      this.writeJson(
+        res,
+        403,
+        {
+          ok: false,
+          code: 'WORKSPACE_NOT_AUTHORIZED',
+          message: 'Local workspace folder must be explicitly authorized for this signed-in account and project before recovery.'
+        },
+        origin
+      );
+      return null;
+    }
+
+    let authorizedCanonical: string;
+    try {
+      authorizedCanonical = validateAndAuthorizeWorkspacePath(authorizedEntry.workspacePath, this.workspaceGuard);
+    } catch (err) {
+      const code = err instanceof DevBridgeDomainError ? err.code : 'WORKSPACE_NOT_FOUND';
+      const msg = err instanceof Error ? err.message : 'Authorized workspace directory is invalid or missing.';
+      this.writeJson(res, 403, { ok: false, code, message: msg }, origin);
+      return null;
+    }
+
+    const normCmp = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const dbRefs = [project.approved_workspace_ref, project.workspace_path, project.folder_ref]
+      .map((r) => String(r ?? '').trim())
+      .filter(Boolean);
+    for (const ref of dbRefs) {
+      let refCanonical: string;
+      try {
+        refCanonical = validateAndAuthorizeWorkspacePath(ref, this.workspaceGuard);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Project approved workspace reference is invalid or inaccessible.';
+        this.writeJson(res, 409, { ok: false, code: 'WORKSPACE_BINDING_MISMATCH', message: msg }, origin);
+        return null;
+      }
+      if (normCmp(refCanonical) !== normCmp(authorizedCanonical)) {
+        this.writeJson(
+          res,
+          409,
+          {
+            ok: false,
+            code: 'WORKSPACE_BINDING_MISMATCH',
+            message: 'Paired authorized workspace directory does not match the project approved workspace reference.'
+          },
+          origin
+        );
+        return null;
+      }
+    }
+
+    const bodyWs = String(bodyWorkspacePath ?? '').trim();
+    if (bodyWs) {
+      let bodyCanonical: string;
+      try {
+        bodyCanonical = validateAndAuthorizeWorkspacePath(bodyWs, this.workspaceGuard);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Selected workspace folderRef is invalid or inaccessible.';
+        this.writeJson(res, 409, { ok: false, code: 'WORKSPACE_BINDING_MISMATCH', message: msg }, origin);
+        return null;
+      }
+      if (normCmp(bodyCanonical) !== normCmp(authorizedCanonical)) {
+        this.writeJson(
+          res,
+          409,
+          {
+            ok: false,
+            code: 'WORKSPACE_BINDING_MISMATCH',
+            message: 'Selected folderRef does not match the paired authorized workspace directory.'
+          },
+          origin
+        );
+        return null;
+      }
+    }
+
+    return authorizedCanonical;
+  }
+
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const host = req.headers.host;
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
@@ -2160,6 +2256,11 @@ export class LocalBridgeServer {
           this.writeJson(res, 400, { ok: false, code: 'INVALID_REQUEST', message: 'Authorization, projectId, and taskId are required.' }, origin);
           return;
         }
+        const pairedPreWs = this.readUserWorkspaces(verified.userId)[projectId];
+        if (!pairedPreWs || !String(pairedPreWs.workspacePath ?? '').trim()) {
+          this.writeJson(res, 403, { ok: false, code: 'WORKSPACE_NOT_AUTHORIZED', message: 'Local workspace folder must be explicitly authorized for this signed-in account and project before recovery.' }, origin);
+          return;
+        }
         const headers = { apikey: this.publishableKey, Authorization: bearer };
         const [projRes, taskRes, repRes, revRes] = await Promise.all([
           this.fetchFn(`${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=*`, { headers }),
@@ -2240,38 +2341,36 @@ export class LocalBridgeServer {
             !reviewedIds.has(String(r.id ?? ''))
         ) ?? null;
 
-        // Resolve workspace from explicit body, paired user workspace store, approved_workspace_ref, or folder_ref.
-        const authorizedEntry = this.readUserWorkspaces(verified.userId)[projectId];
-        const candidateWorkspace = String(
-          body.workspacePath ??
-            authorizedEntry?.workspacePath ??
-            project.approved_workspace_ref ??
-            project.workspace_path ??
-            project.folder_ref ??
-            ''
-        ).trim();
-        let wsPath = '';
-        if (candidateWorkspace) {
-          wsPath = validateAndAuthorizeWorkspacePath(candidateWorkspace, this.workspaceGuard);
-        } else if (authorizedEntry?.workspacePath) {
-          wsPath = validateAndAuthorizeWorkspacePath(authorizedEntry.workspacePath, this.workspaceGuard);
-        }
-        if (hasExplicitProposed) {
-          const targetCheck = validateProposedTargetFiles(wsPath || undefined, rawProposedTargets);
-          if (!targetCheck.ok) {
-            this.writeJson(
-              res,
-              400,
-              {
-                ok: false,
-                code: targetCheck.rejected.some((r) => /data\//i.test(r.reason))
-                  ? 'RUNTIME_DATA_TARGET_FORBIDDEN'
-                  : 'INVALID_TARGET_FILES',
-                message: targetCheck.rejected.map((r) => `${r.pattern}: ${r.reason}`).join('; ') || 'Invalid proposed target_files.'
-              },
-              origin
-            );
-            return;
+        const wsPath = this.verifyAuthorizedRecoveryWorkspace(
+          verified.userId,
+          projectId,
+          project,
+          body.workspacePath,
+          origin,
+          res
+        );
+        if (!wsPath) return;
+
+        // Validate BOTH proposed targets AND unchanged currentTargets against unsafe/data/** rules.
+        if (hasExplicitProposed || currentTargets.length > 0) {
+          const targetsToValidate = hasExplicitProposed ? rawProposedTargets : currentTargets;
+          const targetCheck = validateProposedTargetFiles(wsPath, targetsToValidate);
+          if (!targetCheck.ok && (hasExplicitProposed || targetCheck.rejected.some((r) => /unsafe|traversal|data\//i.test(r.reason)))) {
+            if (hasExplicitProposed) {
+              this.writeJson(
+                res,
+                400,
+                {
+                  ok: false,
+                  code: targetCheck.rejected.some((r) => /data\//i.test(r.reason))
+                    ? 'RUNTIME_DATA_TARGET_FORBIDDEN'
+                    : 'INVALID_TARGET_FILES',
+                  message: targetCheck.rejected.map((r) => `${r.pattern}: ${r.reason}`).join('; ') || 'Invalid proposed target_files.'
+                },
+                origin
+              );
+              return;
+            }
           }
         }
 
@@ -2417,12 +2516,16 @@ export class LocalBridgeServer {
           this.writeJson(res, 400, { ok: false, code: 'INVALID_REQUEST', message: 'Missing authoritative recovery metadata (projectId, taskId, expectedVersion, briefRevision, lastReviewedAttempt, scopeDigest).' }, origin);
           return;
         }
+        const pairedAuthWs = this.readUserWorkspaces(verified.userId)[projectId];
+        if (!pairedAuthWs || !String(pairedAuthWs.workspacePath ?? '').trim()) {
+          this.writeJson(res, 403, { ok: false, code: 'WORKSPACE_NOT_AUTHORIZED', message: 'Local workspace folder must be explicitly authorized for this signed-in account and project before recovery.' }, origin);
+          return;
+        }
         const headers = {
           apikey: this.publishableKey,
           Authorization: bearer,
           'Content-Type': 'application/json'
         };
-        const authorizedEntry = this.readUserWorkspaces(verified.userId)[projectId];
         const [authProjRes, authTaskRes, authRepRes, authRevRes] = await Promise.all([
           this.fetchFn(`${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=*`, { headers }),
           this.fetchFn(`${this.supabaseUrl}/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&select=*`, { headers }),
@@ -2454,45 +2557,82 @@ export class LocalBridgeServer {
           return;
         }
         const authProj = authProjRows[0] as Record<string, unknown>;
+        if (String(authProj.owner_id ?? '') !== verified.userId) {
+          this.writeJson(res, 403, { ok: false, code: 'WRONG_ACCOUNT', message: 'Project belongs to a different account.' }, origin);
+          return;
+        }
         const authTask = authTaskRows[0] as Record<string, unknown>;
         const authReports = authRepRows as Array<Record<string, unknown>>;
         const authReviews = authRevRows as Array<Record<string, unknown>>;
+
+        const wsPath = this.verifyAuthorizedRecoveryWorkspace(
+          verified.userId,
+          projectId,
+          authProj,
+          body.workspacePath,
+          origin,
+          res
+        );
+        if (!wsPath) return;
+
+        const dbBriefRev = Math.max(1, Number(authTask.brief_revision ?? authProj.brief_revision ?? 1));
+        const dbAttempt = Math.max(0, Number(authTask.attempt_number ?? 0));
+        if (dbBriefRev !== briefRevision) {
+          this.writeJson(res, 409, { ok: false, code: 'STALE_BRIEF_REVISION', message: `Stale briefRevision: expected ${dbBriefRev}, got ${briefRevision}.` }, origin);
+          return;
+        }
+        if (dbAttempt !== lastReviewedAttempt) {
+          this.writeJson(res, 409, { ok: false, code: 'STALE_RECOVERY_ATTEMPT', message: `Stale attempt: expected ${dbAttempt}, got ${lastReviewedAttempt}.` }, origin);
+          return;
+        }
+
         const currentTaskTargets = Array.isArray(authTask.target_files)
           ? (authTask.target_files as unknown[]).map((f) => String(f ?? '').trim()).filter(Boolean)
           : [];
-        const effectiveTargets = proposedTargetFiles.length > 0 ? proposedTargetFiles : currentTaskTargets;
-
-        const rawWsCandidate = String(
-          body.workspacePath ??
-            authorizedEntry?.workspacePath ??
-            authProj.approved_workspace_ref ??
-            authProj.workspace_path ??
-            ''
-        ).trim();
-        const wsPath = rawWsCandidate
-          ? validateAndAuthorizeWorkspacePath(rawWsCandidate, this.workspaceGuard)
-          : '';
-        if (proposedTargetFiles.length > 0) {
-          const targetCheck = validateProposedTargetFiles(wsPath || undefined, proposedTargetFiles);
-          if (!targetCheck.ok) {
-            this.writeJson(
-              res,
-              400,
-              {
-                ok: false,
-                code: targetCheck.rejected.some((r) => /data\//i.test(r.reason))
-                  ? 'RUNTIME_DATA_TARGET_FORBIDDEN'
-                  : 'INVALID_TARGET_FILES',
-                message: targetCheck.rejected.map((r) => `${r.pattern}: ${r.reason}`).join('; ') || 'Invalid target_files.'
-              },
-              origin
-            );
-            return;
-          }
+        const effectiveTargetsRaw = proposedTargetFiles.length > 0 ? proposedTargetFiles : currentTaskTargets;
+        const targetCheck = validateProposedTargetFiles(wsPath, effectiveTargetsRaw);
+        if (!targetCheck.ok) {
+          this.writeJson(
+            res,
+            400,
+            {
+              ok: false,
+              code: targetCheck.rejected.some((r) => /data\//i.test(r.reason))
+                ? 'RUNTIME_DATA_TARGET_FORBIDDEN'
+                : 'INVALID_TARGET_FILES',
+              message: targetCheck.rejected.map((r) => `${r.pattern}: ${r.reason}`).join('; ') || 'Invalid or unsafe target_files.'
+            },
+            origin
+          );
+          return;
         }
-        const targetsDiffer =
-          JSON.stringify([...currentTaskTargets].map((f) => f.replace(/\\/g, '/')).sort()) !==
-          JSON.stringify([...effectiveTargets].map((f) => f.replace(/\\/g, '/')).sort());
+        const effectiveTargets = targetCheck.normalized;
+
+        // Always recompute scopeDigest authoritatively from validated paths & DB state — never trust submitted digest blindly.
+        const computedScopeDigest = buildRecoveryScopeDigest({
+          projectId,
+          taskId,
+          briefRevision: dbBriefRev,
+          lastReviewedAttempt: dbAttempt,
+          targetFiles: effectiveTargets
+        });
+        if (scopeDigest !== computedScopeDigest) {
+          this.writeJson(
+            res,
+            409,
+            {
+              ok: false,
+              code: 'RECOVERY_SCOPE_MISMATCH',
+              message: 'Recovery scope digest does not match validated targets, brief revision, or attempt state. Re-run preflight.'
+            },
+            origin
+          );
+          return;
+        }
+
+        const normSet = (arr: string[]) =>
+          Array.from(new Set(arr.map((f) => f.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()).filter(Boolean))).sort();
+        const targetsDiffer = JSON.stringify(normSet(currentTaskTargets)) !== JSON.stringify(normSet(effectiveTargets));
         if (targetsDiffer && body.approveTargetReconciliation !== true) {
           this.writeJson(
             res,
@@ -2502,7 +2642,7 @@ export class LocalBridgeServer {
           );
           return;
         }
-        if (wsPath && fs.existsSync(wsPath) && effectiveTargets.length > 0 && targetsDiffer) {
+        if (effectiveTargets.length > 0 && targetsDiffer) {
           const postLayout = reconcileBackendTargetLayout(wsPath, effectiveTargets);
           if (!postLayout.ok) {
             this.writeJson(
@@ -2526,13 +2666,13 @@ export class LocalBridgeServer {
                 featuresList: Array.isArray(authProj.requirements) ? (authProj.requirements as unknown[]).map(String) : [],
                 instructions: String(authProj.additional_instructions ?? ''),
                 targetDurationMinutes: Number(authProj.target_duration_minutes ?? 0),
-                revision: briefRevision
+                revision: dbBriefRev
               });
         const authBudget = validateWorkerCommandBudgetForTask({
           task: { ...authTask, target_files: effectiveTargets },
           briefSpec: authBriefSpec,
-          workspacePath: wsPath || 'local',
-          attemptNumber: lastReviewedAttempt + 1,
+          workspacePath: wsPath,
+          attemptNumber: dbAttempt + 1,
           reviewSummary: authReviews[0] ? String(authReviews[0].review_summary ?? '') : undefined,
           requestedCorrections:
             authReviews[0] && Array.isArray(authReviews[0].requested_corrections)
@@ -2572,7 +2712,7 @@ export class LocalBridgeServer {
         const hasUnreviewed = authReports.some(
           (r) =>
             String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
-            Number(r.attempt_number ?? 0) >= Math.max(1, lastReviewedAttempt) &&
+            Number(r.attempt_number ?? 0) >= Math.max(1, dbAttempt) &&
             !reviewedIds.has(String(r.id ?? ''))
         );
         if (hasUnreviewed) {
@@ -2587,9 +2727,8 @@ export class LocalBridgeServer {
 
         const idemKey =
           String(body.idempotencyKey ?? '').trim() ||
-          `recovery:${taskId}:r${briefRevision}:a${lastReviewedAttempt + 1}:${scopeDigest.slice(0, 12)}:${crypto.randomUUID()}`;
+          `recovery:${taskId}:r${dbBriefRev}:a${dbAttempt + 1}:${computedScopeDigest.slice(0, 12)}:${crypto.randomUUID()}`;
 
-        // Pre-check grant key/active state before reconciling target_files so a rejected grant never mutates task metadata.
         const grantCheckRes = await this.fetchFn(
           `${this.supabaseUrl}/rest/v1/task_recovery_grants?project_id=eq.${encodeURIComponent(projectId)}&task_id=eq.${encodeURIComponent(taskId)}&select=*`,
           { headers }
@@ -2603,107 +2742,96 @@ export class LocalBridgeServer {
               const st = String(existingByKey.status ?? '');
               const exp = existingByKey.expires_at ? Date.parse(String(existingByKey.expires_at)) <= Date.now() : false;
               if (st === 'EXPIRED' || (st === 'AUTHORIZED' && exp)) {
-                this.writeJson(res, 409, { ok: false, code: 'RECOVERY_GRANT_REJECTED', message: 'RECOVERY_GRANT_EXPIRED' }, origin);
+                this.writeJson(res, 409, { ok: false, code: 'RECOVERY_GRANT_EXPIRED', message: 'RECOVERY_GRANT_EXPIRED' }, origin);
                 return;
               }
               if (st === 'CANCELLED') {
-                this.writeJson(res, 409, { ok: false, code: 'RECOVERY_GRANT_REJECTED', message: 'RECOVERY_GRANT_CANCELLED' }, origin);
+                this.writeJson(res, 409, { ok: false, code: 'RECOVERY_GRANT_CANCELLED', message: 'RECOVERY_GRANT_CANCELLED' }, origin);
+                return;
+              }
+              if (st === 'CONSUMED') {
+                this.writeJson(res, 409, { ok: false, code: 'RECOVERY_GRANT_ALREADY_CONSUMED', message: 'RECOVERY_GRANT_ALREADY_CONSUMED' }, origin);
+                return;
+              }
+              if (
+                String(existingByKey.scope_digest ?? '') !== computedScopeDigest ||
+                Number(existingByKey.brief_revision ?? 0) !== dbBriefRev ||
+                Number(existingByKey.last_reviewed_attempt ?? -1) !== dbAttempt
+              ) {
+                this.writeJson(res, 409, { ok: false, code: 'RECOVERY_GRANT_MISMATCH', message: 'RECOVERY_GRANT_MISMATCH' }, origin);
                 return;
               }
             } else {
               const activeDup = grantRows.find(
                 (g) =>
-                  Number(g.authorized_attempt ?? 0) === lastReviewedAttempt + 1 &&
+                  Number(g.authorized_attempt ?? 0) === dbAttempt + 1 &&
                   String(g.status ?? '') === 'AUTHORIZED' &&
                   (!g.expires_at || Date.parse(String(g.expires_at)) > Date.now())
               );
               if (activeDup) {
-                this.writeJson(res, 409, { ok: false, code: 'RECOVERY_GRANT_REJECTED', message: 'RECOVERY_GRANT_ALREADY_ACTIVE' }, origin);
+                this.writeJson(res, 409, { ok: false, code: 'RECOVERY_GRANT_ALREADY_ACTIVE', message: 'RECOVERY_GRANT_ALREADY_ACTIVE' }, origin);
                 return;
               }
             }
           }
         }
 
-        let reconciledVersion = Number(authTask.version ?? expectedVersion);
-        let didReconcileTargets = false;
-        if (body.approveTargetReconciliation === true && proposedTargetFiles.length > 0 && targetsDiffer) {
-          const reconRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/reconcile_task_recovery_targets`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              p_project_id: projectId,
-              p_task_id: taskId,
-              p_expected_version: expectedVersion,
-              p_brief_revision: briefRevision,
-              p_target_files: proposedTargetFiles
-            })
-          });
-          const reconData = (await reconRes.json().catch(() => ({}))) as Record<string, unknown>;
-          if (!reconRes.ok) {
-            const isMissing = reconRes.status === 404 || /does not exist|schema cache/i.test(String(reconData.message ?? ''));
-            this.writeJson(
-              res,
-              isMissing ? 503 : 409,
-              {
-                ok: false,
-                code: isMissing ? 'RECOVERY_MIGRATION_REQUIRED' : 'TARGET_RECONCILIATION_FAILED',
-                message: String(reconData.message ?? 'Target reconciliation failed.')
-              },
-              origin
-            );
-            return;
-          }
-          didReconcileTargets = true;
-          if (reconData && typeof reconData.version === 'number') {
-            reconciledVersion = reconData.version;
-          }
-        }
-
-        const grantRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/issue_task_recovery_grant`, {
+        // Single atomic PostgreSQL transaction: reconciles targets AND issues the grant together.
+        // If issuance or transport fails before commit, task version & targets remain unchanged.
+        const txRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/authorize_task_recovery_tx`, {
           method: 'POST',
           headers,
           body: JSON.stringify({
             p_project_id: projectId,
             p_task_id: taskId,
-            p_brief_revision: briefRevision,
-            p_last_reviewed_attempt: lastReviewedAttempt,
-            p_scope_digest: scopeDigest,
+            p_expected_version: expectedVersion,
+            p_brief_revision: dbBriefRev,
+            p_last_reviewed_attempt: dbAttempt,
+            p_scope_digest: computedScopeDigest,
             p_reason: String(body.reason ?? 'User-authorized recovery attempt after preflight'),
             p_idempotency_key: idemKey,
-            p_proposed_target_files: proposedTargetFiles.length > 0 ? proposedTargetFiles : null,
+            p_target_files: effectiveTargets,
+            p_approve_target_reconciliation: Boolean(body.approveTargetReconciliation),
             p_ttl_seconds: Number(body.ttlSeconds ?? 900)
           })
         });
-        const grantData = (await grantRes.json().catch(() => ({}))) as Record<string, unknown>;
-        if (!grantRes.ok) {
-          if (didReconcileTargets && currentTaskTargets.length > 0) {
-            await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/reconcile_task_recovery_targets`, {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({
-                p_project_id: projectId,
-                p_task_id: taskId,
-                p_expected_version: reconciledVersion,
-                p_brief_revision: briefRevision,
-                p_target_files: currentTaskTargets
-              })
-            }).catch(() => {});
-          }
-          const isMissing = grantRes.status === 404 || /does not exist|schema cache/i.test(String(grantData.message ?? ''));
+        const txData = (await txRes.json().catch(() => ({}))) as {
+          grant?: Record<string, unknown>;
+          task?: Record<string, unknown>;
+          idempotentReplay?: boolean;
+          message?: string;
+        };
+        if (!txRes.ok || !txData || !txData.grant) {
+          const msg = String(txData?.message ?? 'Recovery authorization rejected.');
+          const isMissing = txRes.status === 404 || /does not exist|schema cache/i.test(msg);
           this.writeJson(
             res,
             isMissing ? 503 : 409,
             {
               ok: false,
-              code: isMissing ? 'RECOVERY_MIGRATION_REQUIRED' : 'RECOVERY_GRANT_REJECTED',
-              message: String(grantData.message ?? 'Recovery authorization rejected.')
+              code: isMissing
+                ? 'RECOVERY_MIGRATION_REQUIRED'
+                : /TARGET_RECONCILIATION|UNSAFE_TARGET|RUNTIME_DATA_TARGET|INVALID_TARGET/i.test(msg)
+                  ? 'TARGET_RECONCILIATION_FAILED'
+                  : 'RECOVERY_GRANT_REJECTED',
+              message: msg
             },
             origin
           );
           return;
         }
-        this.writeJson(res, 200, { ok: true, grant: grantData, requiresManualResume: true }, origin);
+        this.writeJson(
+          res,
+          200,
+          {
+            ok: true,
+            grant: txData.grant,
+            task: txData.task ?? authTask,
+            idempotentReplay: Boolean(txData.idempotentReplay),
+            requiresManualResume: true
+          },
+          origin
+        );
         return;
       }
 

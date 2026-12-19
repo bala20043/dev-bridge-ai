@@ -919,70 +919,59 @@ export class EngineOrchestrator {
       };
     }
 
-    // If caller proposed reconciled target files differing from current task target_files,
-    // require explicit approval and apply version-checked DB reconciliation BEFORE issuing the grant.
+    // Single atomic DB transaction: validates targets/version and issues the recovery grant together.
     const currentTargetsNorm = extractTaskSchedulingMeta(effectiveTask).targetFiles.slice().sort().join('|');
     const proposedNorm = preflight.targetFiles
       .map((f) => f.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase())
       .filter(Boolean)
       .sort()
       .join('|');
-    if (proposedNorm !== currentTargetsNorm) {
-      if (!params.approveTargetReconciliation) {
-        return {
-          ok: false,
-          code: 'TARGET_RECONCILIATION_APPROVAL_REQUIRED',
-          preflight,
-          message: 'Proposed target files differ from current task target_files; explicit reconciliation approval is required.'
-        };
-      }
-      const reconRes = await this.rest(params.accessToken, '/rest/v1/rpc/reconcile_task_recovery_targets', {
-        method: 'POST',
-        body: {
-          p_project_id: params.projectId,
-          p_task_id: preflight.taskId,
-          p_expected_version: Number(effectiveTask.version ?? 1),
-          p_brief_revision: preflight.briefRevision,
-          p_target_files: preflight.targetFiles
-        }
-      });
-      if (!reconRes.ok) {
-        return {
-          ok: false,
-          code: 'TARGET_RECONCILIATION_FAILED',
-          preflight,
-          message: String((reconRes.data as { message?: string } | null)?.message ?? 'Failed to reconcile task target files.')
-        };
-      }
-      effectiveTask = (Array.isArray(reconRes.data) ? reconRes.data[0] : reconRes.data) as Record<string, unknown>;
+    const needsRecon = proposedNorm !== currentTargetsNorm;
+    if (needsRecon && !params.approveTargetReconciliation) {
+      return {
+        ok: false,
+        code: 'TARGET_RECONCILIATION_APPROVAL_REQUIRED',
+        preflight,
+        message: 'Proposed target files differ from current task target_files; explicit reconciliation approval is required.'
+      };
     }
 
     const idemKey =
       params.idempotencyKey?.trim() ||
-      `recovery:${preflight.taskId}:r${preflight.briefRevision}:a${preflight.nextAuthorizedAttempt}:${preflight.scopeDigest.slice(0, 12)}`;
-    const rpcRes = await this.rest(params.accessToken, '/rest/v1/rpc/issue_task_recovery_grant', {
+      `recovery:${preflight.taskId}:r${preflight.briefRevision}:a${preflight.nextAuthorizedAttempt}:${preflight.scopeDigest.slice(0, 12)}:${Date.now().toString(36)}`;
+    const txRes = await this.rest(params.accessToken, '/rest/v1/rpc/authorize_task_recovery_tx', {
       method: 'POST',
       body: {
         p_project_id: params.projectId,
         p_task_id: preflight.taskId,
+        p_expected_version: Number(effectiveTask.version ?? 1),
         p_brief_revision: preflight.briefRevision,
         p_last_reviewed_attempt: preflight.currentAttempt,
         p_scope_digest: preflight.scopeDigest,
         p_reason: String(params.reason ?? '').trim() || 'User-authorized recovery attempt after preflight',
         p_idempotency_key: idemKey,
-        p_proposed_target_files: preflight.targetFiles,
+        p_target_files: preflight.targetFiles,
+        p_approve_target_reconciliation: Boolean(params.approveTargetReconciliation),
         p_ttl_seconds: params.ttlSeconds ?? 900
       }
     });
-    if (!rpcRes.ok) {
+    if (!txRes.ok) {
+      const msg = String((txRes.data as { message?: string } | null)?.message ?? 'Recovery authorization rejected.');
       return {
         ok: false,
-        code: 'RECOVERY_GRANT_REJECTED',
+        code: /TARGET_RECONCILIATION|UNSAFE_TARGET|RUNTIME_DATA_TARGET|INVALID_TARGET/i.test(msg)
+          ? 'TARGET_RECONCILIATION_FAILED'
+          : 'RECOVERY_GRANT_REJECTED',
         preflight,
-        message: String((rpcRes.data as { message?: string } | null)?.message ?? 'Recovery authorization rejected.')
+        message: msg
       };
     }
-    const grantRow = (Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data) as Record<string, unknown>;
+    const txPayload = (Array.isArray(txRes.data) ? txRes.data[0] : txRes.data) as {
+      grant?: Record<string, unknown>;
+      task?: Record<string, unknown>;
+    } | null;
+    const grantRow = (txPayload?.grant ?? txPayload ?? {}) as Record<string, unknown>;
+    effectiveTask = txPayload?.task ?? effectiveTask;
     return {
       ok: true,
       grant: grantRow,
@@ -1489,12 +1478,10 @@ export class EngineOrchestrator {
       }
     }
 
-    const reviewedReportIds = new Set<string>(
-      revRes.ok && Array.isArray(revRes.data)
-        ? (revRes.data as Array<Record<string, unknown>>).map((rv) => String(rv.report_id ?? '')).filter(Boolean)
-        : []
-    );
-    if (repRes.ok && Array.isArray(repRes.data)) {
+    if (repRes.ok && Array.isArray(repRes.data) && revRes.ok && Array.isArray(revRes.data)) {
+      const reviewedReportIds = new Set<string>(
+        (revRes.data as Array<Record<string, unknown>>).map((rv) => String(rv.report_id ?? '')).filter(Boolean)
+      );
       for (const rep of repRes.data as Array<Record<string, unknown>>) {
         const tid = String(rep.task_id ?? '');
         const t = byId.get(tid);
@@ -1570,7 +1557,8 @@ export class EngineOrchestrator {
     } catch (err) {
       if (
         params.isConnectionAborted?.() ||
-        (err instanceof DevBridgeDomainError && err.code === 'PROVIDER_NOT_READY')
+        (err instanceof DevBridgeDomainError &&
+          (err.code === 'PROVIDER_NOT_READY' || err.code === 'ANTIGRAVITY_CLI_UNAVAILABLE'))
       ) {
         const abortInfo: ConnectionCheckOutcome = params.connectionAbortMessage?.() ?? {
           ok: false,
@@ -1724,41 +1712,60 @@ export class EngineOrchestrator {
 
     // FIRST check for saved unreviewed reports BEFORE applying the correction limit so existing
     // completed work is always reconciled/reviewed without charging or discarding saved output.
+    // Fail closed immediately if report or review evidence reads fail or return malformed payloads.
     const [dupRepCheck, existingRevCheck] = await Promise.all([
       this.rest(
         params.accessToken,
         `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=attempt_number.desc&limit=5`
-      ).catch(() => ({ ok: false, data: [] })),
+      ).catch(() => ({ ok: false, data: null })),
       this.rest(
         params.accessToken,
         `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&select=report_id`
-      ).catch(() => ({ ok: false, data: [] }))
+      ).catch(() => ({ ok: false, data: null }))
     ]);
+    if (
+      !dupRepCheck.ok ||
+      !Array.isArray(dupRepCheck.data) ||
+      !existingRevCheck.ok ||
+      !Array.isArray(existingRevCheck.data)
+    ) {
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        `Could not read task reports or reviews for "${String(task.title ?? taskId)}" before execution; paused safely.`,
+        taskId,
+        { reasonCode: 'CLOUD_EVIDENCE_READ_FAILED' }
+      );
+      return {
+        ranWorker: false,
+        blocked: true,
+        tokensUsed: 0,
+        verificationOnlyRecovery: false,
+        creditExhausted: false
+      };
+    }
     const reviewedReportIds = new Set<string>(
-      Array.isArray(existingRevCheck.data)
-        ? (existingRevCheck.data as Array<Record<string, unknown>>)
-            .map((rv) => String(rv.report_id ?? ''))
-            .filter(Boolean)
-        : []
+      (existingRevCheck.data as Array<Record<string, unknown>>)
+        .map((rv) => String(rv.report_id ?? ''))
+        .filter(Boolean)
     );
     const currentAttemptFloor = Math.max(1, currentAttempt);
-    const unreviewedPersistedReport = Array.isArray(dupRepCheck.data)
-      ? (dupRepCheck.data as Array<Record<string, unknown>>).find((r) => {
-          const rTaskId = String(r.task_id ?? taskId);
-          const rAttempt = Number(r.attempt_number ?? 0);
-          const rId = String(r.id ?? '');
-          const isReadyReport = String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW';
-          const matchesTargetAttempt =
-            rAttempt === nextAttempt ||
-            (rAttempt >= currentAttemptFloor && !this.reviewedAttemptKeys.has(`${taskId}:${rAttempt}`));
-          return (
-            rTaskId === taskId &&
-            isReadyReport &&
-            matchesTargetAttempt &&
-            (!rId || !reviewedReportIds.has(rId))
-          );
-        })
-      : undefined;
+    const unreviewedPersistedReport = (dupRepCheck.data as Array<Record<string, unknown>>).find((r) => {
+      const rTaskId = String(r.task_id ?? taskId);
+      const rAttempt = Number(r.attempt_number ?? 0);
+      const rId = String(r.id ?? '');
+      const isReadyReport = String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW';
+      const matchesTargetAttempt =
+        rAttempt === nextAttempt ||
+        (rAttempt >= currentAttemptFloor && !this.reviewedAttemptKeys.has(`${taskId}:${rAttempt}`));
+      return (
+        rTaskId === taskId &&
+        isReadyReport &&
+        matchesTargetAttempt &&
+        (!rId || !reviewedReportIds.has(rId))
+      );
+    });
 
     const taskStatus = String(task.status ?? '');
     let priorReviewSummary: string | undefined;
@@ -1767,8 +1774,25 @@ export class EngineOrchestrator {
       const priorRevRes = await this.rest(
         params.accessToken,
         `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=review_timestamp.desc,id.desc&limit=1`
-      ).catch(() => ({ ok: false, data: [] }));
-      if (priorRevRes.ok && Array.isArray(priorRevRes.data) && priorRevRes.data[0]) {
+      ).catch(() => ({ ok: false, data: null }));
+      if (!priorRevRes.ok || !Array.isArray(priorRevRes.data)) {
+        await this.pauseProjectOnBlockingFailure(
+          params.accessToken,
+          params.userId,
+          params.projectId,
+          `Could not verify prior review corrections for "${String(task.title ?? taskId)}"; paused safely.`,
+          taskId,
+          { reasonCode: 'CLOUD_EVIDENCE_READ_FAILED' }
+        );
+        return {
+          ranWorker: false,
+          blocked: true,
+          tokensUsed: 0,
+          verificationOnlyRecovery: false,
+          creditExhausted: false
+        };
+      }
+      if (priorRevRes.data[0]) {
         const rev = priorRevRes.data[0] as Record<string, unknown>;
         priorReviewSummary = typeof rev.review_summary === 'string' ? rev.review_summary : '';
         priorRequestedCorrections = Array.isArray(rev.requested_corrections)
@@ -1777,8 +1801,8 @@ export class EngineOrchestrator {
       }
     }
 
-    // Validate complete prompt context AND Windows CreateProcessW budget (with real workspace manifest
-    // and review corrections) BEFORE claiming the task or spending any single-use recovery grant.
+    // Validate complete prompt context AND Windows CreateProcessW budget (with prior review, workspace manifest,
+    // CLI path, flags, continuation metadata, and diagnostic overhead) BEFORE claiming or spending a recovery grant.
     if (!unreviewedPersistedReport) {
       const briefSpecForBudget = params.project
         ? this.buildProjectBriefSpec(params.project)
@@ -1793,7 +1817,11 @@ export class EngineOrchestrator {
         reviewSummary: priorReviewSummary,
         requestedCorrections: priorRequestedCorrections,
         stepTimeoutMs: params.stepTimeoutMs ?? 600_000,
-        antigravityExecutable: process.env.DEVBRIDGE_AGY_PATH
+        antigravityExecutable: process.env.DEVBRIDGE_AGY_PATH,
+        conversationId: priorContinuation?.conversationId ?? null,
+        changedFilesHint: priorContinuation?.changedFiles,
+        partialSummaryHint: priorContinuation?.partialSummary,
+        divideRecommended: params.divideRecommended
       });
       const enforceContext = Boolean(briefSpecForBudget);
       if ((enforceContext && !preClaimBudget.contextValid) || !preClaimBudget.ok) {
@@ -1855,6 +1883,7 @@ export class EngineOrchestrator {
       });
       const executionId = `orch-recovery-${taskId}-a${nextAttempt}-${Date.now()}`;
       const claimSessionId = `orch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const expectedClaimVersion = Number(task.version ?? 1);
       const atomicRes = await this.rest(
         params.accessToken,
         '/rest/v1/rpc/claim_task_with_recovery_grant',
@@ -1863,7 +1892,7 @@ export class EngineOrchestrator {
           body: {
             p_project_id: params.projectId,
             p_task_id: taskId,
-            p_expected_version: Number(task.version ?? 1),
+            p_expected_version: expectedClaimVersion,
             p_brief_revision: briefRevision,
             p_last_reviewed_attempt: currentAttempt,
             p_authorized_attempt: nextAttempt,
@@ -1876,7 +1905,74 @@ export class EngineOrchestrator {
       ).catch(() => ({ ok: false, status: 500, data: null }));
 
       const atomicData = atomicRes.data as { task?: Record<string, unknown>; grant?: Record<string, unknown>; message?: string } | null;
+      let reconciledLostClaim: Record<string, unknown> | null = null;
+      let heldByAnotherLiveSession = false;
       if (!atomicRes.ok || !atomicData || !atomicData.task) {
+        // Reconcile a possible lost HTTP response after commit ONLY when exact owner, project, task,
+        // session, bumped version, attempt, live lease, AND consumed grant execution ID all match.
+        const [chkTaskRes, chkGrantRes] = await Promise.all([
+          this.rest(
+            params.accessToken,
+            `/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}`
+          ).catch(() => ({ ok: false, data: null })),
+          this.rest(
+            params.accessToken,
+            `/rest/v1/task_recovery_grants?project_id=eq.${encodeURIComponent(params.projectId)}&task_id=eq.${encodeURIComponent(taskId)}`
+          ).catch(() => ({ ok: false, data: null }))
+        ]);
+        if (chkTaskRes.ok && Array.isArray(chkTaskRes.data) && chkGrantRes.ok && Array.isArray(chkGrantRes.data)) {
+          const tRow = (chkTaskRes.data as Array<Record<string, unknown>>).find(
+            (r) => String(r.id ?? '') === taskId && String(r.project_id ?? '') === params.projectId
+          );
+          const gRow = (chkGrantRes.data as Array<Record<string, unknown>>).find(
+            (g) => String(g.consumed_by_execution_id ?? '') === executionId
+          );
+          const leaseMs = tRow?.claim_expiry ? Date.parse(String(tRow.claim_expiry)) : NaN;
+          if (
+            tRow &&
+            gRow &&
+            String(tRow.owner_id ?? '') === params.userId &&
+            String(tRow.status ?? '') === 'CLAIMED' &&
+            String(tRow.claim_owner ?? '') === 'antigravity' &&
+            String(tRow.claim_session_id ?? '') === claimSessionId &&
+            Number(tRow.version ?? 0) > expectedClaimVersion &&
+            Number(tRow.attempt_number ?? 0) === currentAttempt &&
+            Number.isFinite(leaseMs) &&
+            leaseMs > Date.now() &&
+            String(gRow.owner_id ?? '') === params.userId &&
+            String(gRow.project_id ?? '') === params.projectId &&
+            String(gRow.task_id ?? '') === taskId &&
+            String(gRow.status ?? '') === 'CONSUMED' &&
+            Number(gRow.brief_revision ?? 0) === briefRevision &&
+            Number(gRow.last_reviewed_attempt ?? -1) === currentAttempt &&
+            Number(gRow.authorized_attempt ?? 0) === nextAttempt &&
+            String(gRow.scope_digest ?? '') === scopeDigest
+          ) {
+            reconciledLostClaim = tRow;
+          } else if (
+            tRow &&
+            (['WAITING_FOR_REVIEW', 'COMPLETED'].includes(String(tRow.status ?? '')) ||
+              (['CLAIMED', 'IN_PROGRESS', 'TESTING'].includes(String(tRow.status ?? '')) &&
+                Number.isFinite(leaseMs) &&
+                leaseMs > Date.now()))
+          ) {
+            // Another worker holds a live lease or already advanced the task; do NOT adopt or pause it.
+            heldByAnotherLiveSession = true;
+          }
+        }
+      }
+
+      if (reconciledLostClaim) {
+        atomicClaimedTask = reconciledLostClaim;
+      } else if (heldByAnotherLiveSession) {
+        return {
+          ranWorker: false,
+          blocked: false,
+          tokensUsed: 0,
+          verificationOnlyRecovery: false,
+          creditExhausted: false
+        };
+      } else if (!atomicRes.ok || !atomicData || !atomicData.task) {
         const affectedRequirements = Array.isArray(task.requirement_ids)
           ? task.requirement_ids.map(String).filter(Boolean)
           : [];
@@ -1893,7 +1989,7 @@ export class EngineOrchestrator {
             params.accessToken,
             params.userId,
             taskId,
-            Number(task.version ?? 1),
+            expectedClaimVersion,
             { status: 'BLOCKED' },
             'READY->BLOCKED(maxAttempts)'
           );
@@ -1922,8 +2018,9 @@ export class EngineOrchestrator {
           verificationOnlyRecovery: false,
           creditExhausted: false
         };
+      } else {
+        atomicClaimedTask = atomicData.task;
       }
-      atomicClaimedTask = atomicData.task;
     }
     if (unreviewedPersistedReport) {
       const recoveredAttempt = Math.max(1, Number(unreviewedPersistedReport.attempt_number ?? nextAttempt));
@@ -2233,11 +2330,12 @@ export class EngineOrchestrator {
 
       if (
         params.isConnectionAborted?.() ||
-        (err instanceof DevBridgeDomainError && err.code === 'PROVIDER_NOT_READY')
+        (err instanceof DevBridgeDomainError &&
+          (err.code === 'PROVIDER_NOT_READY' || err.code === 'ANTIGRAVITY_CLI_UNAVAILABLE'))
       ) {
         const abortInfo: ConnectionCheckOutcome = params.connectionAbortMessage?.() ?? {
           ok: false,
-          code: 'PROVIDER_NOT_READY',
+          code: err instanceof DevBridgeDomainError ? err.code : 'PROVIDER_NOT_READY',
           message: err instanceof Error ? err.message : String(err)
         };
         const repCheck = await this.rest(
@@ -2283,14 +2381,16 @@ export class EngineOrchestrator {
             'disconnect IN_PROGRESS->BLOCKED'
           );
           curVer = Number(blkRow.version ?? curVer + 1);
-          await this.patchTaskChecked(
-            params.accessToken,
-            params.userId,
-            taskId,
-            curVer,
-            { status: 'READY' },
-            'disconnect BLOCKED->READY(checkpoint-preserved)'
-          );
+          if (nonTimeoutAttempt <= this.maxCorrectionAttempts) {
+            await this.patchTaskChecked(
+              params.accessToken,
+              params.userId,
+              taskId,
+              curVer,
+              { status: 'READY' },
+              'disconnect BLOCKED->READY(checkpoint-preserved)'
+            );
+          }
         }
         await this.pauseProjectOnBlockingFailure(
           params.accessToken,
@@ -3973,10 +4073,39 @@ export class EngineOrchestrator {
         }
 
         // Active non-expired claim exists -> worker/claim still in flight externally; stay RUNNING cleanly
-        const hasActiveLease = inFlightTasks.some((t) => {
+        let hasActiveLease = inFlightTasks.some((t) => {
           const exp = t.claim_expiry ? Date.parse(String(t.claim_expiry)) : NaN;
           return Number.isFinite(exp) && exp > Date.now();
         });
+        if (!hasActiveLease && allTasks.length > 0) {
+          // Re-verify fresh task & recovery state before pausing so read-skew across concurrent
+          // claim_task_with_recovery_grant commits never pauses a live worker in another session.
+          const freshTasksRes = await this.rest(
+            params.accessToken,
+            `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&order=created_at.asc`
+          ).catch(() => ({ ok: false, data: [] }));
+          if (freshTasksRes.ok && Array.isArray(freshTasksRes.data)) {
+            const freshTasks = freshTasksRes.data as Array<Record<string, unknown>>;
+            const freshActiveLease = freshTasks.some((t) => {
+              if (!['CLAIMED', 'IN_PROGRESS', 'TESTING'].includes(String(t.status ?? ''))) return false;
+              const exp = t.claim_expiry ? Date.parse(String(t.claim_expiry)) : NaN;
+              return Number.isFinite(exp) && exp > Date.now();
+            });
+            const freshWfr = freshTasks.some((t) => String(t.status ?? '') === 'WAITING_FOR_REVIEW');
+            const freshRecoverySets = await this.loadRecoveryEligibilitySets(
+              params.accessToken,
+              params.userId,
+              params.projectId,
+              Number(project.brief_revision ?? 1),
+              freshTasks
+            );
+            const freshRunnable =
+              selectRunnableTaskBatch(freshTasks, 1, freshRecoverySets).batch.length > 0;
+            if (freshActiveLease || freshWfr || freshRunnable) {
+              hasActiveLease = true;
+            }
+          }
+        }
         if (hasActiveLease) {
           return {
             ok: true,
