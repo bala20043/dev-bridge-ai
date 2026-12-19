@@ -1054,37 +1054,35 @@ export async function verifyInRealBrowser(
             const pollIntervalMs = 60;
             const deadline = Date.now() + maxWaitMs;
             let after: CartSnapshot | null = null;
-            let settledChanged = false;
+            // Observe the full bounded interval. A first update may be optimistic.
             const errorStatusRe = /\b(?:cannot|failed|error|unable|try\s+again|retry|invalid|out\s+of\s+stock|sold\s+out)\b/i;
-
-            while (Date.now() <= deadline) {
-              await new Promise((r) => setTimeout(r, pollIntervalMs));
+            let rejection = '';
+            let stableSince = 0;
+            let previousState = '';
+            while (true) {
+              const remaining = deadline - Date.now();
+              if (remaining > 0) await new Promise((r) => setTimeout(r, Math.min(remaining, pollIntervalMs)));
               after = await readSnapshot();
               if (!after) break;
-              const valueChanged =
-                after.value !== null &&
-                (before.value === null ? after.value > 0 : after.value !== before.value);
-              const rowsChanged = after.uniqueItemCount !== before.uniqueItemCount;
-              const hasNewError =
-                Boolean(after.statusText && after.statusText !== before.statusText && errorStatusRe.test(after.statusText));
-
-              if ((valueChanged || rowsChanged) && !after.pending) {
-                // Allow one brief settle tick for any secondary synchronous/microtask update (e.g., double add).
-                await new Promise((r) => setTimeout(r, 80));
-                const settled = await readSnapshot();
-                if (settled) after = settled;
-                settledChanged = true;
+              if (after.statusText !== before.statusText && errorStatusRe.test(after.statusText)) {
+                rejection = after.statusText;
                 break;
               }
-              if (hasNewError && !after.pending) {
-                break;
-              }
-              if (!after.pending && Date.now() >= deadline - pollIntervalMs) {
-                break;
-              }
+              const state = JSON.stringify([after.metricKind, after.value, after.uniqueItemCount, after.pending, after.ambiguous]);
+              if (state !== previousState) stableSince = Date.now();
+              previousState = state;
+              if (Date.now() >= deadline) break;
             }
 
-            if (!after || before.ambiguous || after.ambiguous) {
+            if (rejection) {
+              const detail = 'Cart reported an error after Add: ' + rejection.slice(0, 240);
+              builtInGaps.push(detail);
+              behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
+            } else if (after && !after.pending && !after.ambiguous && Date.now() - stableSince < 2 * pollIntervalMs) {
+              const detail = 'UNVERIFIED: Cart state changed too close to the observation deadline.';
+              builtInGaps.push(detail);
+              behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
+            } else if (!after || before.ambiguous || after.ambiguous) {
               const detail = `UNVERIFIED: ${after?.reason || before.reason || 'Could not read unambiguous cart state after activating Add control.'}`;
               builtInGaps.push(detail);
               behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
@@ -1103,7 +1101,7 @@ export async function verifyInRealBrowser(
                 const detail = `UNVERIFIED: Cart state lacked a comparable before/after quantity (before=${before.metricKind}:${String(before.value)}, after=${after.metricKind}:${String(after.value)})${statusNote}.`;
                 builtInGaps.push(detail);
                 behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });
-              } else if (after.pending && !settledChanged) {
+              } else if (after.pending) {
                 const detail = `UNVERIFIED: Cart update remained pending after ${maxWaitMs}ms (before=${beforeVal}, after=${afterVal})${statusNote}.`;
                 builtInGaps.push(detail);
                 behavioralCases.push({ requirementId: flow.requirementId, id: 'browser_cart_add', passed: false, detail });

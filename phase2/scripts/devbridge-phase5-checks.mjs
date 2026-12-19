@@ -2713,3 +2713,125 @@ test('Cart outcome verifier enforces exact transitions, ignores status/prices, w
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// Cart Settlement Window Regression Tests (cart-settlement.patch)
+// ============================================================================
+test('Cart settlement observes the full window and rejects stale errors, optimistic rollbacks, and delayed duplicates', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cart-settlement-reg-'));
+
+  async function runSettlementCase(label, delayMs, finalQty, statusMsg) {
+    const subRoot = path.join(tmpRoot, label);
+    const ws = path.join(subRoot, 'app');
+    const store = path.join(subRoot, 'store');
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(store, { recursive: true });
+    const reqText =
+      'Provide a responsive client-only shopping cart demo page where pressing Add Widget to cart increases the cart quantity from 0 to 1';
+    const brief = parseProjectBrief({
+      name: `Settlement-${label}`,
+      description: 'Client-only cart settlement check',
+      rawFeatures: `- ${reqText}`,
+      targetDurationMinutes: 60
+    });
+    const html = [
+      '<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width,initial-scale=1">',
+      '<style>@media(prefers-reduced-motion:reduce){*{transition:none!important}}</style>',
+      '<title>Cart Settlement</title></head><body>',
+      '<h1>Shopping cart</h1><button id="add">Add Widget to cart</button>',
+      '<div id="cart"><p id="qty">Cart quantity: 0</p><p id="status" role="status"></p></div>',
+      '<script src="main.js"></script></body></html>'
+    ].join('');
+    const js = [
+      'document.querySelector("#add").onclick=()=>{',
+      '  const count=document.querySelector("#qty");',
+      '  count.textContent="Cart quantity: 1";',
+      '  setTimeout(()=>{',
+      `    count.textContent="Cart quantity: ${finalQty}";`,
+      `    document.querySelector("#status").textContent=${JSON.stringify(statusMsg)};`,
+      `  },${delayMs});`,
+      '};'
+    ].join('\n');
+    const task = {
+      id: `t-${label}`,
+      task_key: `TCS_${label.toUpperCase()}`,
+      title: `Cart settlement ${label}`,
+      instructions: reqText,
+      acceptance_criteria: [reqText],
+      requirement_ids: brief.mandatoryIds,
+      verification_method: 'browser_dom_and_a11y',
+      target_files: ['index.html', 'main.js'],
+      brief_revision: brief.revision,
+      attempt_number: 1,
+      requires_review: true
+    };
+    const adapters = createRealEngineAdapters({
+      storeDir: store,
+      workspaceGuard: { allowedRoots: [subRoot] },
+      antigravityExecutable: path.join(subRoot, 'missing.exe'),
+      executeWorkspaceStep: async () => {
+        fs.writeFileSync(path.join(ws, 'index.html'), html, 'utf8');
+        fs.writeFileSync(path.join(ws, 'main.js'), js, 'utf8');
+        return {
+          summary: 'Cart settlement fixture',
+          modifiedFiles: task.target_files,
+          commandsExecuted: ['node --check main.js'],
+          testResults: 'ok',
+          passedTests: 1,
+          failedTests: 0
+        };
+      }
+    });
+    const out = await adapters.runWorker({
+      userId: 'qa-cs',
+      projectId: `p-${label}`,
+      workspacePath: ws,
+      workspaceApproved: true,
+      briefSpec: brief,
+      attemptNumber: 1,
+      task
+    });
+    const rep = {
+      id: `rep-${label}`,
+      project_id: `p-${label}`,
+      task_id: task.id,
+      attempt_number: 1,
+      passed_tests: out.passedTests,
+      failed_tests: out.failedTests,
+      source_fingerprint: out.sourceFingerprint,
+      evidence: out.evidence,
+      completion_status: 'READY_FOR_REVIEW'
+    };
+    return {
+      out,
+      evalRes: evaluateProjectVerification({
+        brief,
+        tasks: [{ ...task, status: 'COMPLETED' }],
+        reports: [rep],
+        reviews: [{ id: `rv-${label}`, task_id: task.id, report_id: rep.id, review_decision: 'ACCEPTED' }],
+        workspaceDir: ws,
+        deliveryReportId: `deliv-${label}`
+      })
+    };
+  }
+
+  try {
+    // 1. Success: settles cleanly at 1 with non-error status
+    const ok = await runSettlementCase('success', 0, 1, 'Added to cart');
+    assert.equal(ok.evalRes.canMarkCompleted, true, `Expected settlement success to pass: ${ok.evalRes.userMessage}`);
+
+    // 2. Visible rejection with stale badge of 1
+    const staleErr = await runSettlementCase('stale-error', 0, 1, 'Failed to add Widget. Out of stock.');
+    assert.equal(staleErr.evalRes.canMarkCompleted, false, 'Error status beside stale quantity 1 must be rejected');
+
+    // 3. Optimistic update to 1 then rollback to 0 after 450ms
+    const rollback = await runSettlementCase('optimistic-rollback', 450, 0, 'Failed to add Widget. Out of stock.');
+    assert.equal(rollback.evalRes.canMarkCompleted, false, 'Optimistic update followed by rollback must be rejected');
+
+    // 4. Delayed duplicate update from 1 to 2 after 450ms
+    const delayedDup = await runSettlementCase('delayed-duplicate', 450, 2, '');
+    assert.equal(delayedDup.evalRes.canMarkCompleted, false, 'Delayed duplicate update from 1 to 2 must be rejected');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
