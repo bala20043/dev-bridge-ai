@@ -438,6 +438,91 @@ export function isValidConversationId(id: unknown): id is string {
   return typeof id === 'string' && /^[a-zA-Z0-9._:-]{4,128}$/.test(id.trim());
 }
 
+export const MAX_WINDOWS_COMMAND_LINE_CHARS = 32_767;
+export const SAFE_WINDOWS_COMMAND_LINE_LIMIT = 30_000;
+
+/**
+ * Exact Windows CRT CommandLineToArgvW quoting for accurate CreateProcessW length accounting.
+ */
+export function quoteWindowsArg(arg: string): string {
+  const s = String(arg ?? '');
+  if (s.length > 0 && !/[\s"]/.test(s)) {
+    return s;
+  }
+  let out = '"';
+  let backslashes = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '\\') {
+      backslashes += 1;
+    } else if (ch === '"') {
+      out += '\\'.repeat(backslashes * 2 + 1) + '"';
+      backslashes = 0;
+    } else {
+      if (backslashes > 0) out += '\\'.repeat(backslashes);
+      backslashes = 0;
+      out += ch;
+    }
+  }
+  if (backslashes > 0) out += '\\'.repeat(backslashes * 2);
+  out += '"';
+  return out;
+}
+
+/**
+ * Estimates full Windows CreateProcessW command-line length in UTF-16 code units:
+ * quoted executable + spaces + quoted/escaped arguments + terminating NUL character.
+ */
+export function estimateWindowsCommandLineLength(
+  exePath: string,
+  args: readonly string[]
+): number {
+  const full = [quoteWindowsArg(exePath), ...args.map(quoteWindowsArg)].join(' ');
+  return full.length + 1;
+}
+
+export function checkAntigravityCliCommandBudget(params: {
+  agyExe: string;
+  agyArgsPrefix?: readonly string[];
+  prompt: string;
+  workspacePath: string;
+  printTimeoutSec: number;
+  conversationId?: string | null;
+  platform?: NodeJS.Platform;
+  safeLimit?: number;
+}): { ok: boolean; estimatedLength: number; limit: number; hardLimit: number; reason?: string } {
+  const cliArgs = buildAntigravityCliArgs({
+    prompt: params.prompt,
+    workspacePath: params.workspacePath,
+    printTimeoutSec: params.printTimeoutSec,
+    conversationId: params.conversationId
+  });
+  const allArgs = [...(params.agyArgsPrefix ?? []), ...cliArgs];
+  const estimatedLength = estimateWindowsCommandLineLength(params.agyExe, allArgs);
+  const limit = params.safeLimit ?? SAFE_WINDOWS_COMMAND_LINE_LIMIT;
+  const hardLimit = MAX_WINDOWS_COMMAND_LINE_CHARS;
+  const platform = params.platform ?? process.platform;
+  if (platform === 'win32' && estimatedLength > limit) {
+    return {
+      ok: false,
+      estimatedLength,
+      limit,
+      hardLimit,
+      reason: `Estimated Windows command line (${estimatedLength} UTF-16 chars including exe, quoting, escaping, args, and NUL) exceeds safe limit ${limit} (hard OS limit ${hardLimit}). Split this task into smaller requirement batches instead of truncating mandatory context.`
+    };
+  }
+  if (estimatedLength > hardLimit) {
+    return {
+      ok: false,
+      estimatedLength,
+      limit,
+      hardLimit,
+      reason: `Estimated command line (${estimatedLength} chars) exceeds maximum portable limit ${hardLimit}. Split this task into smaller requirement batches instead of truncating mandatory context.`
+    };
+  }
+  return { ok: true, estimatedLength, limit, hardLimit };
+}
+
 export function buildAntigravityCliArgs(params: {
   prompt: string;
   workspacePath: string;
@@ -3027,6 +3112,20 @@ async function runAntigravityCliStep(params: {
   });
 
   const printTimeoutSec = computeWorkerPrintTimeoutSeconds(params.timeoutMs);
+  const cmdBudget = checkAntigravityCliCommandBudget({
+    agyExe: params.agyExe,
+    agyArgsPrefix: params.agyArgsPrefix,
+    prompt,
+    workspacePath: params.workspacePath,
+    printTimeoutSec,
+    conversationId: params.conversationId
+  });
+  if (!cmdBudget.ok) {
+    throw new DevBridgeDomainError(
+      'WORKER_COMMAND_LINE_TOO_LONG',
+      cmdBudget.reason ?? 'Task prompt exceeds Windows command-line limit; split the task into smaller batches.'
+    );
+  }
   const cliArgs = buildAntigravityCliArgs({
     prompt,
     workspacePath: params.workspacePath,
@@ -3598,6 +3697,57 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           'MISSING_CANONICAL_BRIEF',
           `Canonical project brief with SHA-256 hash is required before executing requirement-linked task "${localTaskId}". Pass briefSpec or register the project brief first.`
         );
+      }
+
+      // Fail early BEFORE claiming or spending recovery authorization if CLI command line would overflow on Windows.
+      if (!options.executeWorkspaceStep) {
+        const preCtx = buildWorkerRequirementContext(task, resolvedBrief);
+        if (!preCtx.valid) {
+          throw new DevBridgeDomainError(
+            'MISSING_REQUIREMENT_CONTEXT',
+            `Worker task "${localTaskId}" cannot start with missing requirement context: ${preCtx.missingRequirementIds.join(', ')}`
+          );
+        }
+        if (preCtx.overflow) {
+          throw new DevBridgeDomainError(
+            'WORKER_CONTEXT_OVERFLOW',
+            `Worker task "${localTaskId}" complete context (${preCtx.summaryBlock.length} chars) exceeds single-turn limit without truncating mandatory items.`
+          );
+        }
+        const previewPrompt = buildAntigravityWorkerPrompt({
+          title: String(task.title ?? 'Implement task'),
+          instructions: String(task.instructions ?? 'Implement and test in workspace.'),
+          workspacePath: canonicalWorkspace,
+          attemptNumber,
+          existingFiles: listWorkspaceFilesSummary(canonicalWorkspace),
+          compactManifest: buildCompactWorkspaceManifest(canonicalWorkspace),
+          reviewSummary: typeof task.latest_review_summary === 'string' ? task.latest_review_summary : undefined,
+          requestedCorrections: Array.isArray(task.requested_corrections)
+            ? task.requested_corrections.map((c) => String(c))
+            : undefined,
+          conversationId,
+          changedFilesHint,
+          partialSummaryHint,
+          divideRecommended,
+          stepTimeoutMs,
+          requirementContext: preCtx
+        });
+        const previewBudget = checkAntigravityCliCommandBudget({
+          agyExe: resolveAntigravityExecutable(options.antigravityExecutable),
+          agyArgsPrefix: options.antigravityArgsPrefix,
+          prompt: previewPrompt,
+          workspacePath: canonicalWorkspace,
+          printTimeoutSec: computeWorkerPrintTimeoutSeconds(
+            resolveEffectiveStepTimeout(stepTimeoutMs, defaultWorkerTimeoutMs)
+          ),
+          conversationId
+        });
+        if (!previewBudget.ok) {
+          throw new DevBridgeDomainError(
+            'WORKER_COMMAND_LINE_TOO_LONG',
+            previewBudget.reason ?? 'Task prompt exceeds Windows command-line limit; split the task into smaller batches.'
+          );
+        }
       }
 
       await ensureLocalTaskReadyForWorker(

@@ -851,13 +851,15 @@ export class EngineOrchestrator {
     briefSpec?: ProjectBriefSpec | null;
     workspacePath?: string | null;
     proposedTargetFiles?: readonly string[];
+    approveTargetReconciliation?: boolean;
     reason: string;
     idempotencyKey?: string;
     ttlSeconds?: number;
-  }): Promise<{ ok: boolean; code?: string; grant?: Record<string, unknown>; preflight: TaskRecoveryPreflightResult; message: string }> {
+  }): Promise<{ ok: boolean; code?: string; grant?: Record<string, unknown>; task?: Record<string, unknown>; preflight: TaskRecoveryPreflightResult; message: string }> {
     if (!params.accessToken || !params.userId) {
       throw new DevBridgeDomainError('AUTHENTICATION_REQUIRED', 'Authenticated session required to authorize task recovery.');
     }
+    let effectiveTask = params.task;
     const preflight = await this.preflightTaskRecovery(params);
     if (preflight.hasUnreviewedSavedReport) {
       return {
@@ -883,6 +885,45 @@ export class EngineOrchestrator {
         message: preflight.layoutCheck.reason
       };
     }
+
+    // If caller proposed reconciled target files differing from current task target_files,
+    // require explicit approval and apply version-checked DB reconciliation BEFORE issuing the grant.
+    const currentTargetsNorm = extractTaskSchedulingMeta(effectiveTask).targetFiles.slice().sort().join('|');
+    const proposedNorm = preflight.targetFiles
+      .map((f) => f.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase())
+      .filter(Boolean)
+      .sort()
+      .join('|');
+    if (proposedNorm !== currentTargetsNorm) {
+      if (!params.approveTargetReconciliation) {
+        return {
+          ok: false,
+          code: 'TARGET_RECONCILIATION_APPROVAL_REQUIRED',
+          preflight,
+          message: 'Proposed target files differ from current task target_files; explicit reconciliation approval is required.'
+        };
+      }
+      const reconRes = await this.rest(params.accessToken, '/rest/v1/rpc/reconcile_task_recovery_targets', {
+        method: 'POST',
+        body: {
+          p_project_id: params.projectId,
+          p_task_id: preflight.taskId,
+          p_expected_version: Number(effectiveTask.version ?? 1),
+          p_brief_revision: preflight.briefRevision,
+          p_target_files: preflight.targetFiles
+        }
+      });
+      if (!reconRes.ok) {
+        return {
+          ok: false,
+          code: 'TARGET_RECONCILIATION_FAILED',
+          preflight,
+          message: String((reconRes.data as { message?: string } | null)?.message ?? 'Failed to reconcile task target files.')
+        };
+      }
+      effectiveTask = (Array.isArray(reconRes.data) ? reconRes.data[0] : reconRes.data) as Record<string, unknown>;
+    }
+
     const idemKey =
       params.idempotencyKey?.trim() ||
       `recovery:${preflight.taskId}:r${preflight.briefRevision}:a${preflight.nextAuthorizedAttempt}:${preflight.scopeDigest.slice(0, 12)}`;
@@ -912,6 +953,7 @@ export class EngineOrchestrator {
     return {
       ok: true,
       grant: grantRow,
+      task: effectiveTask,
       preflight,
       message: `Authorized single recovery attempt ${preflight.nextAuthorizedAttempt} for task ${preflight.taskId}.`
     };
@@ -1592,9 +1634,11 @@ export class EngineOrchestrator {
         })
       : undefined;
 
+    let atomicClaimedTask: Record<string, unknown> | null = null;
     if (!unreviewedPersistedReport && nonTimeoutAttempt > this.maxCorrectionAttempts) {
       // READY or Resume alone NEVER grants a new billable attempt beyond the correction limit.
-      // Require an explicit, single-use, owner/project/task/revision/attempt/scope-bound recovery grant.
+      // Atomically consume the single-use recovery grant AND claim the task inside ONE Postgres
+      // transaction (claim_task_with_recovery_grant) so a rejected claim NEVER burns authorization.
       const briefRevision = Math.max(1, Number(task.brief_revision ?? params.project?.brief_revision ?? 1));
       const scopeTargets = extractTaskSchedulingMeta(task).targetFiles;
       const scopeDigest = buildRecoveryScopeDigest({
@@ -1605,31 +1649,40 @@ export class EngineOrchestrator {
         targetFiles: scopeTargets
       });
       const executionId = `orch-recovery-${taskId}-a${nextAttempt}-${Date.now()}`;
-      const consumeRes = await this.rest(
+      const claimSessionId = `orch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const atomicRes = await this.rest(
         params.accessToken,
-        '/rest/v1/rpc/consume_task_recovery_grant',
+        '/rest/v1/rpc/claim_task_with_recovery_grant',
         {
           method: 'POST',
           body: {
             p_project_id: params.projectId,
             p_task_id: taskId,
+            p_expected_version: Number(task.version ?? 1),
             p_brief_revision: briefRevision,
             p_last_reviewed_attempt: currentAttempt,
             p_authorized_attempt: nextAttempt,
             p_scope_digest: scopeDigest,
-            p_execution_id: executionId
+            p_execution_id: executionId,
+            p_claim_session_id: claimSessionId,
+            p_lease_seconds: 900
           }
         }
-      ).catch(() => ({ ok: false, data: null }));
+      ).catch(() => ({ ok: false, status: 500, data: null }));
 
-      if (!consumeRes.ok || !consumeRes.data) {
+      const atomicData = atomicRes.data as { task?: Record<string, unknown>; grant?: Record<string, unknown>; message?: string } | null;
+      if (!atomicRes.ok || !atomicData || !atomicData.task) {
         const affectedRequirements = Array.isArray(task.requirement_ids)
           ? task.requirement_ids.map(String).filter(Boolean)
           : [];
         const expectedPaths = Array.isArray(task.target_files)
           ? task.target_files.map(String).filter(Boolean)
           : [];
-        const blockReason = `Task "${String(task.title ?? taskId)}" reached the correction limit (${this.maxCorrectionAttempts}) and was paused for review.`;
+        const rpcReason = String(atomicData?.message ?? '');
+        const isMissingMigration = atomicRes.status === 404 || /does not exist|not found in the schema/i.test(rpcReason);
+        const blockReason = isMissingMigration
+          ? `Task "${String(task.title ?? taskId)}" requires the Phase 5 recovery grant migration before authorizing another attempt.`
+          : `Task "${String(task.title ?? taskId)}" reached the correction limit (${this.maxCorrectionAttempts}) and was paused for review.`;
         await this.patchTaskChecked(
           params.accessToken,
           params.userId,
@@ -1645,12 +1698,14 @@ export class EngineOrchestrator {
           blockReason,
           taskId,
           {
-            reasonCode: 'MAX_CORRECTION_ATTEMPTS_REACHED',
+            reasonCode: isMissingMigration ? 'RECOVERY_MIGRATION_REQUIRED' : 'MAX_CORRECTION_ATTEMPTS_REACHED',
             maxCorrectionAttempts: this.maxCorrectionAttempts,
             affectedRequirements: affectedRequirements.slice(0, 50),
             expectedPaths: expectedPaths.slice(0, 30),
-            recommendedAction:
-              'Run recovery preflight, reconcile target_files if needed, and authorize exactly one recovery attempt before resuming.'
+            rpcError: rpcReason.slice(0, 240) || undefined,
+            recommendedAction: isMissingMigration
+              ? 'Apply migration 20261219150000_phase5_task_recovery_grant.sql before authorizing recovery.'
+              : 'Run recovery preflight, reconcile target_files if needed, and authorize exactly one recovery attempt before resuming.'
           }
         );
         return {
@@ -1661,6 +1716,7 @@ export class EngineOrchestrator {
           creditExhausted: false
         };
       }
+      atomicClaimedTask = atomicData.task;
     }
     if (unreviewedPersistedReport) {
       const recoveredAttempt = Math.max(1, Number(unreviewedPersistedReport.attempt_number ?? nextAttempt));
@@ -1736,11 +1792,13 @@ export class EngineOrchestrator {
       phase: 'claiming',
       message: `Claiming "${String(task.title ?? taskId)}" (attempt ${nextAttempt})...`
     });
-    const claim = await params.sync.claimTask(
-      taskId,
-      Number(task.version ?? 1),
-      `orch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-    );
+    const claim = atomicClaimedTask
+      ? { ok: true as const, task: atomicClaimedTask }
+      : await params.sync.claimTask(
+          taskId,
+          Number(task.version ?? 1),
+          `orch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+        );
     if (!claim.ok) {
       return {
         ranWorker: false,

@@ -539,11 +539,20 @@
               disabled: failedTasks.length === 0,
               onClick: async () => {
                 if (!failedTasks[0]) return;
-                await DevBridge.TaskService.retryFailedTask(failedTasks[0].id);
-                toast(`Marked ${failedTasks[0].id} Ready for retry in demo UI.`);
+                const targetTask = failedTasks[0];
+                const res = await DevBridge.TaskService.retryFailedTask(targetTask.id);
+                if (!res || res.ok === false) {
+                  if (res && res.code === 'RECOVERY_AUTHORIZATION_REQUIRED' && typeof DevBridge.TaskService.openRecoveryModal === 'function') {
+                    await DevBridge.TaskService.openRecoveryModal(targetTask.id, DevBridge.UI);
+                    return;
+                  }
+                  toast((res && res.message) || `Retry refused for ${targetTask.id}.`, 'error');
+                  return;
+                }
+                toast(`Marked ${targetTask.id} Ready for retry.`);
               }
             },
-            'Retry Failed Task'
+            'Retry / Recover Task'
           )
         ])
       ])

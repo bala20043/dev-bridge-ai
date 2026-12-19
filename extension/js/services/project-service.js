@@ -332,6 +332,25 @@
             }
           }
         }
+        const rawCriteria = Array.isArray(t.acceptance_criteria) ? t.acceptance_criteria : [];
+        let tagFiles = [];
+        for (const c of rawCriteria) {
+          const fm = /^\[devbridge:files=([^\]]+)\]$/i.exec(String(c || '').trim());
+          if (fm) {
+            tagFiles.push(...fm[1].split(',').map((f) => f.trim()).filter(Boolean));
+          }
+        }
+        const hydratedTargets =
+          Array.isArray(t.target_files) && t.target_files.length > 0
+            ? t.target_files.map((f) => String(f || '').trim()).filter(Boolean)
+            : tagFiles;
+        const parentProj = projRes.data.find((p) => p.id === t.project_id);
+        const taskRevision =
+          t.brief_revision !== undefined && t.brief_revision !== null
+            ? Number(t.brief_revision)
+            : parentProj && parentProj.brief_revision !== undefined && parentProj.brief_revision !== null
+              ? Number(parentProj.brief_revision)
+              : null;
         return {
           id: t.id,
           taskKey: t.task_key,
@@ -340,9 +359,10 @@
           description: t.instructions || '',
           requirementIds: Array.isArray(t.requirement_ids) ? t.requirement_ids : [],
           verificationMethod: t.verification_method || '',
-          acceptanceCriteria: Array.isArray(t.acceptance_criteria)
-            ? t.acceptance_criteria.filter((c) => !/^\[devbridge:/i.test(String(c || '').trim()))
-            : [],
+          targetFiles: hydratedTargets,
+          rawAcceptanceCriteria: rawCriteria,
+          acceptanceCriteria: rawCriteria.filter((c) => !/^\[devbridge:/i.test(String(c || '').trim())),
+          briefRevision: taskRevision,
           dependencies: depList.length ? Array.from(new Set(depList)).join(', ') : '',
           status: mapDbTaskStatusToUi(t.status),
           dbStatus: t.status,
@@ -353,6 +373,8 @@
           testResult: testSummary,
           reviewDecision: latestRev ? latestRev.review_decision : null,
           reviewSummary: latestRev ? latestRev.review_summary : null,
+          requestedCorrections:
+            latestRev && Array.isArray(latestRev.requested_corrections) ? latestRev.requested_corrections : [],
           completedAt: t.status === 'COMPLETED' ? t.updated_at : null,
           createdAt: t.created_at,
           updatedAt: t.updated_at

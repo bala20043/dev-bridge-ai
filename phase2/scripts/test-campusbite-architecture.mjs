@@ -18,8 +18,12 @@ const {
 const {
   buildWorkerRequirementContext,
   buildAntigravityWorkerPrompt,
+  checkAntigravityCliCommandBudget,
+  estimateWindowsCommandLineLength,
+  quoteWindowsArg,
   runDeterministicWorkspaceVerification
 } = await import('../dist/src/bridge/real-engine-adapters.js');
+const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
 
 const {
   selectRunnableTaskBatch,
@@ -630,7 +634,213 @@ try {
   assert.notEqual(alteredDigest, preflight.scopeDigest, 'Scope digest must change when brief revision changes');
   console.log('PASS 8: Explicit single-use recovery authorization, unreviewed-report-first recovery, no-charge preflight, and replay/unauthorized guards passed.');
 
-  console.log('CAMPUSBITE_ARCH_REGRESSION: ALL 8 GROUPS PASSED');
+  // ---------------------------------------------------------------------------
+  // 9. Windows command-line length guard + UI refusal honesty + Bridge preflight/authorize flow
+  // ---------------------------------------------------------------------------
+  assert.equal(quoteWindowsArg('simple'), 'simple');
+  assert.equal(quoteWindowsArg('a b\\'), '"a b\\\\"');
+  const hugePrompt = 'P'.repeat(50_301);
+  const cmdEst = estimateWindowsCommandLineLength('C:\\Program Files\\Antigravity\\agy.exe', ['-p', hugePrompt, '--add-dir', 'C:\\tmp\\app']);
+  assert.ok(cmdEst > 50_301, 'Command-line estimate must include exe, quoting, args, and NUL');
+  const overBudget = checkAntigravityCliCommandBudget({
+    agyExe: 'C:\\Program Files\\Antigravity\\agy.exe',
+    prompt: hugePrompt,
+    workspacePath: 'C:\\tmp\\app',
+    printTimeoutSec: 60,
+    platform: 'win32'
+  });
+  assert.equal(overBudget.ok, false, '50,301-char prompt must fail Windows command-line budget');
+  assert.match(overBudget.reason || '', /Split this task/i);
+
+  const okBudget = checkAntigravityCliCommandBudget({
+    agyExe: 'C:\\Program Files\\Antigravity\\agy.exe',
+    prompt: 'Short task prompt',
+    workspacePath: 'C:\\tmp\\app',
+    printTimeoutSec: 60,
+    platform: 'win32'
+  });
+  assert.equal(okBudget.ok, true);
+
+  // Verify project-workspace.js retry handler NEVER shows fake success when retryFailedTask refuses
+  const uiTask = { id: 't-ui-blk', projectId: 'p-ui', attemptNumber: 2, status: 'Blocked', briefRevision: 2, targetFiles: ['package.json', 'backend/src/**'] };
+  const uiState = { auth: { status: 'signed_in' }, tasks: [uiTask], projects: [{ id: 'p-ui', briefRevision: 2, workspacePath: wsMismatch }], activities: [] };
+  const modalOpened = [];
+  const toasts = [];
+  const DevBridgeUi = {
+    State: { get: () => uiState, update: async (fn) => fn(uiState) },
+    AuthService: { ensureValidSession: async () => ({ ok: true, accessToken: 'tok-ui', userId: 'u-ui' }) },
+    ConnectionService: { getBridgeUrl: () => null },
+    UI: {
+      toast: (msg, tone) => toasts.push({ msg, tone }),
+      el: (tag, attrs, children) => ({ tag, attrs, children }),
+      openModal: (cfg) => modalOpened.push(cfg),
+      closeModal: () => {}
+    }
+  };
+  const taskSvcCode = fs.readFileSync(path.join(REPO_ROOT, 'extension', 'js', 'services', 'task-service.js'), 'utf8');
+  vm.runInNewContext(taskSvcCode, { window: { DevBridge: DevBridgeUi, crypto: globalThis.crypto, fetch: globalThis.fetch }, TextEncoder });
+  const wsPageSrc = fs.readFileSync(path.join(REPO_ROOT, 'extension', 'pages', 'project-workspace.js'), 'utf8');
+  const retryBtnIdx = wsPageSrc.indexOf('disabled: failedTasks.length === 0');
+  const onClickStart = wsPageSrc.indexOf('onClick:', retryBtnIdx);
+  const onClickEnd = wsPageSrc.indexOf("'Retry / Recover Task'", onClickStart);
+  assert.ok(onClickStart > 0 && onClickEnd > onClickStart, 'Workspace retry handler must exist');
+  const retryBlock = wsPageSrc.slice(onClickStart, wsPageSrc.lastIndexOf('}', onClickEnd));
+  const handler = vm.runInNewContext(`({${retryBlock}})`, {
+    DevBridge: DevBridgeUi,
+    failedTasks: [uiTask],
+    toast: (msg, tone) => toasts.push({ msg, tone })
+  });
+  await handler.onClick();
+  assert.equal(uiTask.status, 'Blocked', 'Refused retry must leave Blocked task untouched');
+  assert.ok(!toasts.some((t) => /Marked .* Ready/i.test(t.msg)), 'Workspace handler must NEVER announce Ready when refused');
+
+  // Verify LocalBridgeServer /v1/task/recovery/preflight + /authorize end-to-end with stubbed Supabase RPCs
+  const bridgeStoreDir = path.join(tmpRoot, 'bridge-store');
+  fs.mkdirSync(bridgeStoreDir, { recursive: true });
+  const bridgeAuthCalls = [];
+  const bridgeGrants = new Map();
+  let bridgeTaskVersion = 5;
+  let bridgeTargets = ['package.json', 'backend/src/**', 'database/**'];
+  const bridgeFetch = async (url, init = {}) => {
+    const u = String(url);
+    const body = init.body ? JSON.parse(String(init.body)) : {};
+    if (u.includes('/auth/v1/user')) {
+      return new Response(JSON.stringify({ id: 'u-e2e', email: 'e2e@example.com' }), { status: 200 });
+    }
+    if (u.includes('/rest/v1/projects?')) {
+      return new Response(JSON.stringify([{ id: 'p-e2e', owner_id: 'u-e2e', name: 'E2E', description: 'Test', requirements: ['Build server'], brief_revision: 2, workspace_path: wsMismatch }]), { status: 200 });
+    }
+    if (u.includes('/rest/v1/tasks?')) {
+      return new Response(JSON.stringify([{ id: 't-e2e', project_id: 'p-e2e', owner_id: 'u-e2e', title: 'Foundation', instructions: 'Build server', status: 'BLOCKED', version: bridgeTaskVersion, attempt_number: 2, brief_revision: 2, target_files: bridgeTargets, requirement_ids: [tsBrief.mandatoryIds[0]] }]), { status: 200 });
+    }
+    if (u.includes('/rest/v1/reports?')) return new Response('[]', { status: 200 });
+    if (u.includes('/rest/v1/reviews?')) {
+      return new Response(JSON.stringify([{ id: 'rv-e2e', report_id: 'rep-2', review_decision: 'CHANGES_REQUIRED', review_summary: 'Mismatch layout' }]), { status: 200 });
+    }
+    if (u.includes('/rest/v1/rpc/reconcile_task_recovery_targets')) {
+      if (body.p_expected_version !== bridgeTaskVersion) return new Response(JSON.stringify({ message: 'TASK_VERSION_CONFLICT' }), { status: 409 });
+      bridgeTargets = body.p_target_files;
+      bridgeTaskVersion += 1;
+      return new Response(JSON.stringify({ id: 't-e2e', version: bridgeTaskVersion, target_files: bridgeTargets }), { status: 200 });
+    }
+    if (u.includes('/rest/v1/rpc/issue_task_recovery_grant')) {
+      bridgeAuthCalls.push(body);
+      const row = { id: 'g-e2e-1', status: 'AUTHORIZED', authorized_attempt: body.p_last_reviewed_attempt + 1 };
+      bridgeGrants.set(row.id, row);
+      return new Response(JSON.stringify(row), { status: 200 });
+    }
+    if (u.includes('/rest/v1/rpc/cancel_task_recovery_grant')) {
+      const row = bridgeGrants.get(body.p_grant_id);
+      if (!row) return new Response(JSON.stringify({ message: 'NOT_FOUND' }), { status: 404 });
+      row.status = 'CANCELLED';
+      return new Response(JSON.stringify(row), { status: 200 });
+    }
+    return new Response('[]', { status: 200 });
+  };
+  const bridge = new LocalBridgeServer({
+    port: 0,
+    storeDir: bridgeStoreDir,
+    supabaseUrl: 'http://supabase.local',
+    publishableKey: 'pub-local',
+    fetchFn: bridgeFetch,
+    allowedRoots: [tmpRoot]
+  });
+  const started = await bridge.start();
+  try {
+    const baseUrl = started.url;
+    const EXT_ORIGIN = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const chalRes = await fetch(`${baseUrl}/v1/pairing/challenge`, {
+      method: 'POST',
+      headers: { Origin: EXT_ORIGIN, Authorization: 'Bearer tok-e2e' }
+    });
+    const chal = await chalRes.json();
+    assert.equal(chal.ok, true);
+    const verRes = await fetch(`${baseUrl}/v1/pairing/verify`, {
+      method: 'POST',
+      headers: { Origin: EXT_ORIGIN, Authorization: 'Bearer tok-e2e', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeId: chal.challengeId, nonce: chal.nonce })
+    });
+    const paired = await verRes.json();
+    assert.equal(paired.ok, true);
+    const pairedHeaders = (label) => ({
+      Origin: EXT_ORIGIN,
+      Authorization: 'Bearer tok-e2e',
+      'X-DevBridge-Pairing': paired.pairingToken,
+      'X-DevBridge-Nonce': `${label}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      'X-DevBridge-Timestamp': String(Date.now()),
+      'Content-Type': 'application/json'
+    });
+
+    const preRes = await fetch(`${baseUrl}/v1/task/recovery/preflight`, {
+      method: 'POST',
+      headers: pairedHeaders('pre'),
+      body: JSON.stringify({
+        userId: 'u-e2e',
+        projectId: 'p-e2e',
+        taskId: 't-e2e',
+        workspacePath: wsMismatch,
+        proposedTargetFiles: ['package.json', 'src/**', 'backend/src/**']
+      })
+    });
+    const preData = await preRes.json();
+    assert.equal(preRes.status, 200);
+    assert.equal(preData.noCharge, true);
+    assert.equal(preData.zeroWorkers, true);
+    assert.equal(preData.targetReconciliationRequired, true);
+    assert.equal(preData.currentLayoutCheck.mode, 'reconciled_mismatch');
+    assert.equal(bridgeAuthCalls.length, 0, 'Preflight must never issue grants');
+
+    // Authorize WITHOUT explicit consent must fail 400
+    const noConsentRes = await fetch(`${baseUrl}/v1/task/recovery/authorize`, {
+      method: 'POST',
+      headers: pairedHeaders('noconsent'),
+      body: JSON.stringify({
+        projectId: 'p-e2e',
+        taskId: 't-e2e',
+        expectedVersion: preData.taskVersion,
+        briefRevision: preData.briefRevision,
+        lastReviewedAttempt: preData.currentAttempt,
+        scopeDigest: preData.scopeDigest,
+        userConfirmedBillableAttempt: false
+      })
+    });
+    assert.equal(noConsentRes.status, 400);
+
+    // Authorize WITH consent and approved target reconciliation succeeds and requires manual Resume
+    const okAuthRes = await fetch(`${baseUrl}/v1/task/recovery/authorize`, {
+      method: 'POST',
+      headers: pairedHeaders('auth'),
+      body: JSON.stringify({
+        projectId: 'p-e2e',
+        taskId: 't-e2e',
+        expectedVersion: preData.taskVersion,
+        briefRevision: preData.briefRevision,
+        lastReviewedAttempt: preData.currentAttempt,
+        scopeDigest: preData.scopeDigest,
+        proposedTargetFiles: ['package.json', 'src/**', 'backend/src/**'],
+        approveTargetReconciliation: true,
+        userConfirmedBillableAttempt: true
+      })
+    });
+    const okAuthData = await okAuthRes.json();
+    assert.equal(okAuthRes.status, 200);
+    assert.equal(okAuthData.requiresManualResume, true);
+    assert.deepEqual(bridgeTargets, ['package.json', 'src/**', 'backend/src/**']);
+
+    // Cancel grant cleanly
+    const cancelRes = await fetch(`${baseUrl}/v1/task/recovery/cancel`, {
+      method: 'POST',
+      headers: pairedHeaders('cancel'),
+      body: JSON.stringify({ grantId: okAuthData.grant.id })
+    });
+    assert.equal(cancelRes.status, 200);
+    assert.equal((await cancelRes.json()).grant.status, 'CANCELLED');
+  } finally {
+    await bridge.stop();
+  }
+  console.log('PASS 9: Windows command-line budget guard, UI refusal honesty, and end-to-end bridge recovery workflow passed.');
+
+  console.log('CAMPUSBITE_ARCH_REGRESSION: ALL 9 GROUPS PASSED');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

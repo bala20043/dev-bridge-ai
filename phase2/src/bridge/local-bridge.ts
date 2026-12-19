@@ -28,9 +28,20 @@ import {
   isHeartbeatLeaseExpired,
   isProjectBudgetExceeded
 } from './elapsed-time.js';
-import { resolveAntigravityExecutable } from './real-engine-adapters.js';
-import { analyzeLegacyProjectRequirements } from '../verification/index.js';
 import {
+  buildAntigravityWorkerPrompt,
+  buildWorkerRequirementContext,
+  checkAntigravityCliCommandBudget,
+  computeWorkerPrintTimeoutSeconds,
+  resolveAntigravityExecutable
+} from './real-engine-adapters.js';
+import {
+  analyzeLegacyProjectRequirements,
+  parseProjectBrief,
+  reconcileBackendTargetLayout
+} from '../verification/index.js';
+import {
+  buildRecoveryScopeDigest,
   EngineOrchestrator,
   type ConnectionCheckOutcome,
   type EngineAdapters,
@@ -2132,6 +2143,276 @@ export class LocalBridgeServer {
           return;
         }
         this.writeJson(res, 200, { ok: true, approval: rpcData }, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/v1/task/recovery/preflight') {
+        const body = await this.readJsonBody(req);
+        const bearer = String(req.headers.authorization ?? '');
+        const userId = String(body.userId ?? '').trim();
+        const projectId = String(body.projectId ?? '').trim();
+        const taskId = String(body.taskId ?? '').trim();
+        if (!bearer || !projectId || !taskId) {
+          this.writeJson(res, 400, { ok: false, code: 'INVALID_REQUEST', message: 'Authorization, projectId, and taskId are required.' }, origin);
+          return;
+        }
+        const headers = { apikey: this.publishableKey, Authorization: bearer };
+        const [projRes, taskRes, repRes, revRes] = await Promise.all([
+          this.fetchFn(`${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=*`, { headers }),
+          this.fetchFn(`${this.supabaseUrl}/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&select=*`, { headers }),
+          this.fetchFn(`${this.supabaseUrl}/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=attempt_number.desc&limit=5`, { headers }),
+          this.fetchFn(`${this.supabaseUrl}/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=created_at.desc&limit=5`, { headers })
+        ]);
+        const projects = (await projRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        const tasks = (await taskRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        const reports = (await repRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        const reviews = (await revRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        if (!projRes.ok || !projects[0] || !taskRes.ok || !tasks[0]) {
+          this.writeJson(res, 404, { ok: false, code: 'TASK_NOT_FOUND_OR_UNAUTHORIZED', message: 'Task or project not found for the signed-in account.' }, origin);
+          return;
+        }
+        const project = projects[0];
+        if (userId && String(project.owner_id ?? '') !== userId) {
+          this.writeJson(res, 403, { ok: false, code: 'WRONG_ACCOUNT', message: 'Project belongs to a different account.' }, origin);
+          return;
+        }
+        const task = tasks[0];
+        const currentTargets = Array.isArray(task.target_files)
+          ? (task.target_files as unknown[]).map((f) => String(f ?? '').trim()).filter(Boolean)
+          : [];
+        const proposedTargetFiles = Array.isArray(body.proposedTargetFiles) && body.proposedTargetFiles.length > 0
+          ? (body.proposedTargetFiles as unknown[]).map((f) => String(f ?? '').trim()).filter(Boolean)
+          : currentTargets;
+        const briefRevision = Math.max(1, Number(task.brief_revision ?? project.brief_revision ?? 1));
+        const currentAttempt = Math.max(0, Number(task.attempt_number ?? 0));
+        const reviewedIds = new Set(reviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean));
+        const unreviewedSavedReport = reports.find(
+          (r) =>
+            String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
+            Number(r.attempt_number ?? 0) >= Math.max(1, currentAttempt) &&
+            !reviewedIds.has(String(r.id ?? ''))
+        ) ?? null;
+
+        const wsPath = String(body.workspacePath ?? project.workspace_path ?? '').trim();
+        const layoutCheck =
+          wsPath && fs.existsSync(wsPath) && proposedTargetFiles.length > 0
+            ? reconcileBackendTargetLayout(wsPath, proposedTargetFiles)
+            : null;
+        const currentLayoutCheck =
+          wsPath && fs.existsSync(wsPath) && currentTargets.length > 0
+            ? reconcileBackendTargetLayout(wsPath, currentTargets)
+            : null;
+
+        const briefSpec =
+          project.brief_spec && typeof project.brief_spec === 'object'
+            ? (project.brief_spec as ReturnType<typeof parseProjectBrief>)
+            : parseProjectBrief({
+                projectId,
+                name: String(project.name ?? ''),
+                description: String(project.description ?? ''),
+                rawFeatures: String(project.raw_features ?? ''),
+                featuresList: Array.isArray(project.requirements) ? (project.requirements as unknown[]).map(String) : [],
+                instructions: String(project.additional_instructions ?? ''),
+                targetDurationMinutes: Number(project.target_duration_minutes ?? 0),
+                revision: briefRevision
+              });
+        const reqCtx = buildWorkerRequirementContext(
+          { ...task, target_files: proposedTargetFiles },
+          briefSpec
+        );
+        const cliPrompt = buildAntigravityWorkerPrompt({
+          title: String(task.title ?? ''),
+          instructions: String(task.instructions ?? ''),
+          workspacePath: wsPath || 'local',
+          attemptNumber: currentAttempt + 1,
+          existingFiles: [],
+          reviewSummary: reviews[0] ? String(reviews[0].review_summary ?? '') : undefined,
+          requestedCorrections:
+            reviews[0] && Array.isArray(reviews[0].requested_corrections)
+              ? (reviews[0].requested_corrections as unknown[]).map(String)
+              : undefined,
+          requirementContext: reqCtx
+        });
+        const commandBudget = checkAntigravityCliCommandBudget({
+          agyExe: resolveAntigravityExecutable(),
+          prompt: cliPrompt,
+          workspacePath: wsPath || 'local',
+          printTimeoutSec: computeWorkerPrintTimeoutSeconds(600_000)
+        });
+        const scopeDigest = buildRecoveryScopeDigest({
+          projectId,
+          taskId,
+          briefRevision,
+          lastReviewedAttempt: currentAttempt,
+          targetFiles: proposedTargetFiles
+        });
+        const devbridgeFilesTag = `[devbridge:files=${proposedTargetFiles.join(',')}]`;
+
+        this.writeJson(
+          res,
+          200,
+          {
+            ok: true,
+            noCharge: true,
+            zeroWorkers: true,
+            projectId,
+            taskId,
+            taskVersion: Number(task.version ?? 1),
+            currentStatus: String(task.status ?? ''),
+            currentAttempt,
+            nextAuthorizedAttempt: currentAttempt + 1,
+            briefRevision,
+            currentTargetFiles: currentTargets,
+            proposedTargetFiles,
+            devbridgeFilesTag,
+            targetReconciliationRequired:
+              JSON.stringify([...currentTargets].sort()) !== JSON.stringify([...proposedTargetFiles].sort()),
+            scopeDigest,
+            hasUnreviewedSavedReport: Boolean(unreviewedSavedReport),
+            unreviewedReport: unreviewedSavedReport,
+            latestReview: reviews[0] ?? null,
+            latestReport: reports[0] ?? null,
+            currentLayoutCheck,
+            layoutCheck,
+            missingRequirementIds: reqCtx.missingRequirementIds,
+            contextOverflow: reqCtx.overflow,
+            commandBudget,
+            requiresExplicitGrant: !unreviewedSavedReport && currentAttempt >= 2,
+            recommendedAction: unreviewedSavedReport
+              ? 'Review the saved unreviewed report before spending credits on a new worker call.'
+              : !reqCtx.valid
+                ? 'Restore missing canonical brief requirement context before authorizing recovery.'
+                : !commandBudget.ok
+                  ? commandBudget.reason
+                  : currentLayoutCheck && !currentLayoutCheck.ok
+                    ? currentLayoutCheck.recommendedAction
+                    : currentAttempt >= 2
+                      ? `Approve target reconciliation if changed, confirm one potentially billable attempt (${currentAttempt + 1}), then click Resume separately.`
+                      : 'Resume normally once connections are ready.'
+          },
+          origin
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/v1/task/recovery/authorize') {
+        const body = await this.readJsonBody(req);
+        const bearer = String(req.headers.authorization ?? '');
+        if (!bearer) {
+          this.writeJson(res, 401, { ok: false, code: 'AUTHENTICATION_REQUIRED', message: 'Authentication required.' }, origin);
+          return;
+        }
+        if (body.userConfirmedBillableAttempt !== true) {
+          this.writeJson(res, 400, { ok: false, code: 'EXPLICIT_CONSENT_REQUIRED', message: 'Explicit user consent for one potentially billable attempt is required.' }, origin);
+          return;
+        }
+        const projectId = String(body.projectId ?? '').trim();
+        const taskId = String(body.taskId ?? '').trim();
+        const briefRevision = Number(body.briefRevision ?? 0);
+        const expectedVersion = Number(body.expectedVersion ?? 0);
+        const lastReviewedAttempt = Number(body.lastReviewedAttempt ?? -1);
+        const scopeDigest = String(body.scopeDigest ?? '').trim();
+        const proposedTargetFiles = Array.isArray(body.proposedTargetFiles)
+          ? (body.proposedTargetFiles as unknown[]).map((f) => String(f ?? '').trim()).filter(Boolean)
+          : [];
+        if (!projectId || !taskId || briefRevision < 1 || expectedVersion < 1 || lastReviewedAttempt < 0 || scopeDigest.length < 16) {
+          this.writeJson(res, 400, { ok: false, code: 'INVALID_REQUEST', message: 'Missing authoritative recovery metadata (projectId, taskId, expectedVersion, briefRevision, lastReviewedAttempt, scopeDigest).' }, origin);
+          return;
+        }
+        const headers = {
+          apikey: this.publishableKey,
+          Authorization: bearer,
+          'Content-Type': 'application/json'
+        };
+        if (body.approveTargetReconciliation === true && proposedTargetFiles.length > 0) {
+          const reconRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/reconcile_task_recovery_targets`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              p_project_id: projectId,
+              p_task_id: taskId,
+              p_expected_version: expectedVersion,
+              p_brief_revision: briefRevision,
+              p_target_files: proposedTargetFiles
+            })
+          });
+          const reconData = (await reconRes.json().catch(() => ({}))) as Record<string, unknown>;
+          if (!reconRes.ok) {
+            const isMissing = reconRes.status === 404 || /does not exist|schema cache/i.test(String(reconData.message ?? ''));
+            this.writeJson(
+              res,
+              isMissing ? 503 : 409,
+              {
+                ok: false,
+                code: isMissing ? 'RECOVERY_MIGRATION_REQUIRED' : 'TARGET_RECONCILIATION_FAILED',
+                message: String(reconData.message ?? 'Target reconciliation failed.')
+              },
+              origin
+            );
+            return;
+          }
+        }
+
+        const idemKey =
+          String(body.idempotencyKey ?? '').trim() ||
+          `recovery:${taskId}:r${briefRevision}:a${lastReviewedAttempt + 1}:${scopeDigest.slice(0, 12)}`;
+        const grantRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/issue_task_recovery_grant`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            p_project_id: projectId,
+            p_task_id: taskId,
+            p_brief_revision: briefRevision,
+            p_last_reviewed_attempt: lastReviewedAttempt,
+            p_scope_digest: scopeDigest,
+            p_reason: String(body.reason ?? 'User-authorized recovery attempt after preflight'),
+            p_idempotency_key: idemKey,
+            p_proposed_target_files: proposedTargetFiles.length > 0 ? proposedTargetFiles : null,
+            p_ttl_seconds: Number(body.ttlSeconds ?? 900)
+          })
+        });
+        const grantData = (await grantRes.json().catch(() => ({}))) as Record<string, unknown>;
+        if (!grantRes.ok) {
+          const isMissing = grantRes.status === 404 || /does not exist|schema cache/i.test(String(grantData.message ?? ''));
+          this.writeJson(
+            res,
+            isMissing ? 503 : 409,
+            {
+              ok: false,
+              code: isMissing ? 'RECOVERY_MIGRATION_REQUIRED' : 'RECOVERY_GRANT_REJECTED',
+              message: String(grantData.message ?? 'Recovery authorization rejected.')
+            },
+            origin
+          );
+          return;
+        }
+        this.writeJson(res, 200, { ok: true, grant: grantData, requiresManualResume: true }, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/v1/task/recovery/cancel') {
+        const body = await this.readJsonBody(req);
+        const bearer = String(req.headers.authorization ?? '');
+        const grantId = String(body.grantId ?? '').trim();
+        if (!bearer || !grantId) {
+          this.writeJson(res, 400, { ok: false, code: 'INVALID_REQUEST', message: 'Authorization and grantId are required.' }, origin);
+          return;
+        }
+        const cancelRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/cancel_task_recovery_grant`, {
+          method: 'POST',
+          headers: {
+            apikey: this.publishableKey,
+            Authorization: bearer,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ p_grant_id: grantId })
+        });
+        const cancelData = (await cancelRes.json().catch(() => ({}))) as Record<string, unknown>;
+        if (!cancelRes.ok) {
+          this.writeJson(res, 409, { ok: false, code: 'RECOVERY_CANCEL_FAILED', message: String(cancelData.message ?? 'Could not cancel recovery grant.') }, origin);
+          return;
+        }
+        this.writeJson(res, 200, { ok: true, grant: cancelData }, origin);
         return;
       }
 

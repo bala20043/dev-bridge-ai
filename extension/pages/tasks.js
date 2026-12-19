@@ -70,19 +70,28 @@
       ],
       footerButtons: [
         el('button', { type: 'button', className: 'btn btn-outline', onClick: closeModal }, 'Close'),
-        task.status === 'Failed'
+        task.status === 'Failed' || task.status === 'Blocked'
           ? el(
               'button',
               {
                 type: 'button',
                 className: 'btn btn-secondary',
                 onClick: async () => {
-                  await DevBridge.TaskService.retryFailedTask(task.id);
+                  const res = await DevBridge.TaskService.retryFailedTask(task.id);
+                  if (!res || res.ok === false) {
+                    if (res && res.code === 'RECOVERY_AUTHORIZATION_REQUIRED' && typeof DevBridge.TaskService.openRecoveryModal === 'function') {
+                      closeModal();
+                      await DevBridge.TaskService.openRecoveryModal(task.id, DevBridge.UI);
+                      return;
+                    }
+                    toast((res && res.message) || `Retry refused for ${task.id}.`, 'error');
+                    return;
+                  }
                   closeModal();
-                  toast(`Task ${task.id} queued for retry (demo UI).`);
+                  toast(`Task ${task.id} queued for retry.`);
                 }
               },
-              'Retry Failed Task'
+              'Retry / Recover Task'
             )
           : null,
         el(
@@ -114,7 +123,7 @@
       status: statusFilter,
       projectId: projectFilter
     });
-    const failedTasks = s.tasks.filter((t) => t.status === 'Failed');
+    const failedTasks = s.tasks.filter((t) => t.status === 'Failed' || t.status === 'Blocked');
 
     const statusCounts = el(
       'div',

@@ -172,35 +172,111 @@
     async preflightTaskRecovery(taskId, options) {
       const s = DevBridge.State.get();
       const task = s.tasks.find((t) => t.id === taskId);
-      if (!task) return { ok: false, code: 'TASK_NOT_FOUND' };
+      if (!task) return { ok: false, code: 'TASK_NOT_FOUND', message: 'Task not found.' };
       const attemptNumber = Math.max(0, Number(task.attemptNumber ?? task.attempt_number ?? 0));
-      const briefRevision = Math.max(1, Number(task.briefRevision ?? task.brief_revision ?? 1));
-      const targetFiles =
+      const parentProject = Array.isArray(s.projects) ? s.projects.find((p) => p.id === task.projectId) : null;
+      const rawRev =
+        task.briefRevision !== undefined && task.briefRevision !== null
+          ? task.briefRevision
+          : task.brief_revision !== undefined && task.brief_revision !== null
+            ? task.brief_revision
+            : parentProject && parentProject.briefRevision !== undefined && parentProject.briefRevision !== null
+              ? parentProject.briefRevision
+              : null;
+      const rawTargets =
         options && Array.isArray(options.proposedTargetFiles) && options.proposedTargetFiles.length > 0
           ? options.proposedTargetFiles
-          : Array.isArray(task.targetFiles || task.target_files)
-            ? task.targetFiles || task.target_files
-            : [];
+          : Array.isArray(task.targetFiles)
+            ? task.targetFiles
+            : Array.isArray(task.target_files)
+              ? task.target_files
+              : null;
+
+      // Signed-in recovery uses the paired local bridge preflight for authoritative DB + workspace checks.
+      if (isSignedIn() && !(options && options.localOnly)) {
+        const session = await DevBridge.AuthService.ensureValidSession();
+        if (!session.ok) {
+          return { ok: false, code: session.code || 'SESSION_EXPIRED', message: 'Please sign in again before running recovery preflight.' };
+        }
+        const pairing =
+          DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getActivePairing === 'function'
+            ? DevBridge.ConnectionService.getActivePairing()
+            : null;
+        if (!pairing || !pairing.pairingToken || (pairing.userId && pairing.userId !== session.userId)) {
+          return {
+            ok: false,
+            code: 'BRIDGE_PAIRING_REQUIRED',
+            message: 'Pair with the DevBridge Local Bridge for the signed-in account before running recovery preflight.'
+          };
+        }
+        const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
+        const nonce = `rec-pre-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        try {
+          const res = await global.fetch(`${bridgeUrl}/v1/task/recovery/preflight`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${session.accessToken}`,
+              'X-DevBridge-Pairing': pairing.pairingToken,
+              'X-DevBridge-Nonce': nonce,
+              'X-DevBridge-Timestamp': String(Date.now()),
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              userId: session.userId,
+              projectId: task.projectId,
+              taskId: task.id,
+              workspacePath: (parentProject && parentProject.workspacePath) || undefined,
+              proposedTargetFiles: options && Array.isArray(options.proposedTargetFiles) ? options.proposedTargetFiles : undefined
+            })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok) {
+            return {
+              ok: false,
+              code: data.code || 'PREFLIGHT_FAILED',
+              message: data.message || 'Recovery preflight failed.'
+            };
+          }
+          return data;
+        } catch (err) {
+          return {
+            ok: false,
+            code: 'NETWORK_ERROR',
+            message: err instanceof Error ? err.message : 'Network error calling local bridge recovery preflight.'
+          };
+        }
+      }
+
+      if (rawRev === null || !Array.isArray(rawTargets)) {
+        return {
+          ok: false,
+          code: 'TASK_METADATA_INCOMPLETE',
+          message: 'Task is missing authoritative briefRevision or targetFiles; sync from server before recovery.'
+        };
+      }
+      const briefRevision = Math.max(1, Number(rawRev));
       const scopeDigest = await this.computeRecoveryScopeDigest({
         projectId: task.projectId,
         taskId: task.id,
         briefRevision,
         lastReviewedAttempt: attemptNumber,
-        targetFiles
+        targetFiles: rawTargets
       });
-      const requiresExplicitGrant = attemptNumber >= 2;
       return {
         ok: true,
         noCharge: true,
         projectId: task.projectId,
         taskId: task.id,
+        taskVersion: Number(task.version || 1),
         currentStatus: task.status,
         currentAttempt: attemptNumber,
         nextAuthorizedAttempt: attemptNumber + 1,
         briefRevision,
-        targetFiles,
+        currentTargetFiles: rawTargets,
+        proposedTargetFiles: rawTargets,
+        targetFiles: rawTargets,
         scopeDigest,
-        requiresExplicitGrant
+        requiresExplicitGrant: attemptNumber >= 2
       };
     },
 
@@ -213,8 +289,30 @@
           message: 'Sign in before authorizing a recovery attempt.'
         };
       }
-      const preflight = await this.preflightTaskRecovery(taskId, options);
+      if (!options || options.userConfirmedBillableAttempt !== true) {
+        return {
+          ok: false,
+          code: 'EXPLICIT_CONSENT_REQUIRED',
+          message: 'Explicit confirmation for one potentially billable attempt is required.'
+        };
+      }
+      const session = await DevBridge.AuthService.ensureValidSession();
+      if (!session.ok) {
+        return { ok: false, code: session.code || 'SESSION_EXPIRED', message: 'Session expired. Please sign in again.' };
+      }
+      const s = DevBridge.State.get();
+      const task = s.tasks.find((t) => t.id === taskId);
+      if (!task) return { ok: false, code: 'TASK_NOT_FOUND', message: 'Task not found.' };
+      const preflight = options.preflight || (await this.preflightTaskRecovery(taskId, options));
       if (!preflight.ok) return preflight;
+      if (preflight.hasUnreviewedSavedReport) {
+        return {
+          ok: false,
+          code: 'UNREVIEWED_REPORT_EXISTS',
+          preflight,
+          message: 'A saved report is awaiting review. Review it before authorizing another billable attempt.'
+        };
+      }
       if (!preflight.scopeDigest || preflight.scopeDigest.length < 16) {
         return {
           ok: false,
@@ -222,48 +320,63 @@
           message: 'Could not compute SHA-256 recovery scope digest.'
         };
       }
-      const session = await DevBridge.AuthService.ensureValidSession();
-      if (!session.ok) {
-        return { ok: false, code: session.code || 'SESSION_EXPIRED' };
-      }
-      const cfg = getSupabaseConfig();
-      if (!cfg || !cfg.URL || !cfg.PUBLISHABLE_KEY) {
-        return { ok: false, code: 'CONFIG_MISSING', message: 'Supabase configuration missing.' };
-      }
-      const idemKey =
-        (options && options.idempotencyKey) ||
-        `recovery:${preflight.taskId}:r${preflight.briefRevision}:a${preflight.nextAuthorizedAttempt}:${preflight.scopeDigest.slice(0, 12)}`;
-      const res = await global.fetch(`${cfg.URL}/rest/v1/rpc/issue_task_recovery_grant`, {
-        method: 'POST',
-        headers: {
-          apikey: cfg.PUBLISHABLE_KEY,
-          Authorization: `Bearer ${session.accessToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          p_project_id: preflight.projectId,
-          p_task_id: preflight.taskId,
-          p_brief_revision: preflight.briefRevision,
-          p_last_reviewed_attempt: preflight.currentAttempt,
-          p_scope_digest: preflight.scopeDigest,
-          p_reason: (options && options.reason) || 'User-authorized recovery attempt after preflight',
-          p_idempotency_key: idemKey,
-          p_proposed_target_files: preflight.targetFiles,
-          p_ttl_seconds: (options && options.ttlSeconds) || 900
-        })
-      });
-      const text = await res.text();
-      let data = {};
-      try {
-        data = text ? JSON.parse(text) : {};
-      } catch {
-        data = { message: text };
-      }
-      if (!res.ok) {
+
+      const pairing =
+        DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getActivePairing === 'function'
+          ? DevBridge.ConnectionService.getActivePairing()
+          : null;
+      if (!pairing || !pairing.pairingToken || (pairing.userId && pairing.userId !== session.userId)) {
         return {
           ok: false,
-          code: 'RECOVERY_GRANT_REJECTED',
-          message: (data && data.message) || 'Recovery authorization rejected.'
+          code: 'BRIDGE_PAIRING_REQUIRED',
+          message: 'Pair with the DevBridge Local Bridge for the signed-in account before authorizing recovery.'
+        };
+      }
+      const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
+      const idemKey =
+        options.idempotencyKey ||
+        `recovery:${preflight.taskId}:r${preflight.briefRevision}:a${preflight.nextAuthorizedAttempt}:${preflight.scopeDigest.slice(0, 12)}`;
+      const nonce = `rec-auth-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      let res;
+      let data = {};
+      try {
+        res = await global.fetch(`${bridgeUrl}/v1/task/recovery/authorize`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${session.accessToken}`,
+            'X-DevBridge-Pairing': pairing.pairingToken,
+            'X-DevBridge-Nonce': nonce,
+            'X-DevBridge-Timestamp': String(Date.now()),
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            projectId: preflight.projectId,
+            taskId: preflight.taskId,
+            expectedVersion: preflight.taskVersion || Number(task.version || 1),
+            briefRevision: preflight.briefRevision,
+            lastReviewedAttempt: preflight.currentAttempt,
+            scopeDigest: preflight.scopeDigest,
+            proposedTargetFiles: preflight.proposedTargetFiles || preflight.targetFiles,
+            approveTargetReconciliation: Boolean(options.approveTargetReconciliation),
+            userConfirmedBillableAttempt: true,
+            reason: options.reason || 'User-authorized recovery attempt after preflight',
+            idempotencyKey: idemKey,
+            ttlSeconds: options.ttlSeconds || 900
+          })
+        });
+        data = await res.json().catch(() => ({}));
+      } catch (err) {
+        return {
+          ok: false,
+          code: 'NETWORK_ERROR',
+          message: err instanceof Error ? err.message : 'Network error authorizing recovery via local bridge.'
+        };
+      }
+      if (!res.ok || !data.ok) {
+        return {
+          ok: false,
+          code: data.code || 'RECOVERY_GRANT_REJECTED',
+          message: data.message || 'Recovery authorization rejected.'
         };
       }
       await DevBridge.State.update((draft) => {
@@ -273,11 +386,166 @@
           category: 'Task Recovery',
           tone: 'info',
           actor: 'User',
-          message: `Authorized single recovery attempt ${preflight.nextAuthorizedAttempt} for ${taskId} (scope ${preflight.scopeDigest.slice(0, 12)}).`,
+          message: `Authorized single recovery attempt ${preflight.nextAuthorizedAttempt} for ${taskId} (scope ${preflight.scopeDigest.slice(0, 12)}). Manual Resume required.`,
           timestamp: now
         });
       });
-      return { ok: true, grant: data, preflight };
+      return { ok: true, grant: data.grant, preflight, requiresManualResume: true };
+    },
+
+    async openRecoveryModal(taskId, ui) {
+      const { el, openModal, closeModal, toast } = ui || DevBridge.UI || {};
+      const preflight = await this.preflightTaskRecovery(taskId);
+      if (!preflight || !preflight.ok) {
+        const msg = (preflight && preflight.message) || 'Could not run recovery preflight.';
+        if (toast) toast(msg, 'error');
+        return { ok: false, code: (preflight && preflight.code) || 'PREFLIGHT_FAILED', message: msg };
+      }
+
+      if (!openModal || !el) {
+        return { ok: true, preflight };
+      }
+
+      let consentBillable = false;
+      let approveReconcile = !preflight.targetReconciliationRequired;
+      const latestRev = preflight.latestReview || null;
+      const latestRep = preflight.latestReport || null;
+      const curTargets = Array.isArray(preflight.currentTargetFiles) ? preflight.currentTargetFiles : [];
+      const propTargets = Array.isArray(preflight.proposedTargetFiles) ? preflight.proposedTargetFiles : [];
+      const actualPaths =
+        preflight.currentLayoutCheck && Array.isArray(preflight.currentLayoutCheck.actualPaths)
+          ? preflight.currentLayoutCheck.actualPaths
+          : [];
+      const cmdBad = Boolean(preflight.commandBudget && preflight.commandBudget.ok === false);
+      const missingReqs = Array.isArray(preflight.missingRequirementIds) ? preflight.missingRequirementIds : [];
+      const blockedByPreflight =
+        preflight.hasUnreviewedSavedReport || cmdBad || missingReqs.length > 0;
+
+      const btnAuthorize = el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-primary',
+          disabled: blockedByPreflight || !consentBillable || (preflight.targetReconciliationRequired && !approveReconcile),
+          onClick: async () => {
+            btnAuthorize.disabled = true;
+            const authRes = await DevBridge.TaskService.authorizeTaskRecovery(taskId, {
+              preflight,
+              approveTargetReconciliation: approveReconcile,
+              userConfirmedBillableAttempt: consentBillable,
+              reason: 'User-confirmed recovery attempt after preflight review'
+            });
+            if (!authRes || !authRes.ok) {
+              btnAuthorize.disabled = false;
+              toast((authRes && authRes.message) || 'Recovery authorization rejected.', 'error');
+              return;
+            }
+            closeModal();
+            toast(
+              `Authorized single recovery attempt ${preflight.nextAuthorizedAttempt}. Click Resume separately to start.`,
+              'success'
+            );
+          }
+        },
+        `Authorize Attempt ${preflight.nextAuthorizedAttempt}`
+      );
+
+      const syncBtn = () => {
+        btnAuthorize.disabled =
+          blockedByPreflight ||
+          !consentBillable ||
+          (Boolean(preflight.targetReconciliationRequired) && !approveReconcile);
+      };
+
+      const bodyChildren = [
+        el('p', {
+          className: 'text-sm text-secondary',
+          text: `Task ${taskId} · Status: ${preflight.currentStatus} · Attempt ${preflight.currentAttempt} · Brief rev ${preflight.briefRevision} (No charge, zero workers run during preflight.)`
+        }),
+        preflight.hasUnreviewedSavedReport
+          ? el('div', { className: 'banner banner-warning', role: 'alert' }, [
+              el('strong', { text: 'Saved unreviewed report found' }),
+              el('p', {
+                className: 'text-sm',
+                text: 'A saved report is awaiting review. Reuse and review it first before authorizing any new billable attempt.'
+              })
+            ])
+          : null,
+        latestRev
+          ? el('div', { className: 'detail-block' }, [
+              el('div', { className: 'detail-label', text: `Latest Review (${latestRev.review_decision || 'REVIEWED'})` }),
+              el('p', { className: 'text-sm', text: latestRev.review_summary || 'No summary.' })
+            ])
+          : null,
+        latestRep
+          ? el('div', { className: 'detail-block' }, [
+              el('div', { className: 'detail-label', text: `Saved Report (Attempt ${latestRep.attempt_number || 1})` }),
+              el('p', { className: 'text-sm', text: latestRep.test_results || latestRep.implementation_summary || 'Recorded.' })
+            ])
+          : null,
+        el('div', { className: 'detail-block' }, [
+          el('div', { className: 'detail-label', text: 'Expected vs Actual Target Paths' }),
+          el('p', { className: 'text-sm', text: `Current target_files: ${curTargets.join(', ') || '(none)'}` }),
+          actualPaths.length
+            ? el('p', { className: 'text-sm', text: `Detected workspace paths: ${actualPaths.join(', ')}` })
+            : null,
+          preflight.targetReconciliationRequired
+            ? el('p', {
+                className: 'text-sm',
+                text: `Proposed reconciled targets: ${propTargets.join(', ')} (${preflight.devbridgeFilesTag || ''})`
+              })
+            : null
+        ]),
+        cmdBad
+          ? el('div', { className: 'banner banner-error', role: 'alert' }, [
+              el('strong', { text: 'Task Prompt Exceeds Windows Command-Line Limit' }),
+              el('p', { className: 'text-sm', text: preflight.commandBudget.reason })
+            ])
+          : null,
+        missingReqs.length > 0
+          ? el('div', { className: 'banner banner-error', role: 'alert' }, [
+              el('strong', { text: 'Missing Canonical Brief Context' }),
+              el('p', { className: 'text-sm', text: `Missing requirement IDs: ${missingReqs.slice(0, 10).join(', ')}` })
+            ])
+          : null,
+        preflight.targetReconciliationRequired
+          ? el('label', { className: 'checkbox-row' }, [
+              el('input', {
+                type: 'checkbox',
+                onChange: (e) => {
+                  approveReconcile = Boolean(e.target.checked);
+                  syncBtn();
+                }
+              }),
+              el('span', { className: 'text-sm', text: 'Approve updating task target_files and [devbridge:files=...] tag to the reconciled paths above.' })
+            ])
+          : null,
+        !blockedByPreflight
+          ? el('label', { className: 'checkbox-row' }, [
+              el('input', {
+                type: 'checkbox',
+                onChange: (e) => {
+                  consentBillable = Boolean(e.target.checked);
+                  syncBtn();
+                }
+              }),
+              el('span', {
+                className: 'text-sm',
+                text: `I consent to authorizing exactly one potentially billable correction attempt (attempt ${preflight.nextAuthorizedAttempt}). Resume must be clicked separately.`
+              })
+            ])
+          : null
+      ].filter(Boolean);
+
+      openModal({
+        title: `Recovery Preflight — ${taskId}`,
+        body: el('div', { className: 'stack-sm' }, bodyChildren),
+        footerButtons: [
+          el('button', { type: 'button', className: 'btn btn-outline', onClick: closeModal }, 'Cancel'),
+          btnAuthorize
+        ]
+      });
+      return { ok: true, preflight };
     },
 
     async retryFailedTask(taskId) {

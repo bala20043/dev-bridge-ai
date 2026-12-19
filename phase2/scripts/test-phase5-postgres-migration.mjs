@@ -770,88 +770,171 @@ assert.ok(Number(tick2.elapsed_seconds) >= 3, `Two consecutive 1.5s ticks accumu
 console.log('PASS STEP 5: Bounded server heartbeat (incl. Case F 300s cap & 1.5s fractional preservation) verified.');
 
 // ============================================================================
-// STEP 5b: Task Recovery Grant Authorization, RLS, Single-Use Consume & Rollback
+// STEP 5b: Task Recovery Grant Authorization, Expiry, Reconciliation, Atomic Claim & Rollback
 // ============================================================================
 const pRecId = (
   await pg.query(`SELECT id FROM public.create_project_safe('rec-grant-key', 'Recovery Gate', 'Single-use recovery test', '["Feat 1"]'::jsonb, 'C:/Work/RecGate')`)
 ).rows[0].id;
 const tRecId = (
   await pg.query(
-    `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision)
-     VALUES ('TR1', $1, $2, 'Foundation', 'Build server', '["Server runs"]'::jsonb, 'BLOCKED', 'tr1-idem-k', 2, 1) RETURNING id`,
+    `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision, target_files)
+     VALUES ('TR1', $1, $2, 'Foundation', 'Build server', '["Server runs","[devbridge:files=package.json,backend/src/**,database/**]"]'::jsonb, 'BLOCKED', 'tr1-idem-k', 2, 2, '["package.json","backend/src/**","database/**"]'::jsonb) RETURNING id`,
     [pRecId, USER_A]
   )
 ).rows[0].id;
 
+// Version-checked target reconciliation rejects data/**, unsafe paths, and wrong version; updates both target_files & tag
+await expectSqlError(
+  () => pg.query(`SELECT * FROM public.reconcile_task_recovery_targets($1, $2, 1, 2, '["package.json","data/**"]'::jsonb)`, [pRecId, tRecId]),
+  /RUNTIME_DATA_TARGET_FORBIDDEN/,
+  'reconcile_task_recovery_targets rejects runtime data/**'
+);
+await expectSqlError(
+  () => pg.query(`SELECT * FROM public.reconcile_task_recovery_targets($1, $2, 1, 2, '["../secret.env"]'::jsonb)`, [pRecId, tRecId]),
+  /UNSAFE_TARGET_PATH/,
+  'reconcile_task_recovery_targets rejects traversal path'
+);
+await expectSqlError(
+  () => pg.query(`SELECT * FROM public.reconcile_task_recovery_targets($1, $2, 999, 2, '["package.json","src/**"]'::jsonb)`, [pRecId, tRecId]),
+  /TASK_VERSION_CONFLICT/,
+  'reconcile_task_recovery_targets enforces optimistic version'
+);
+const reconciledTask = (
+  await pg.query(
+    `SELECT * FROM public.reconcile_task_recovery_targets($1, $2, 1, 2, '["package.json","scripts/build.js","src/**","backend/src/**","test/**"]'::jsonb)`,
+    [pRecId, tRecId]
+  )
+).rows[0];
+assert.equal(reconciledTask.status, 'BLOCKED', 'Reconciliation keeps BLOCKED status intact');
+assert.equal(Number(reconciledTask.attempt_number), 2, 'Reconciliation does not reset attempt_number');
+assert.ok(
+  reconciledTask.acceptance_criteria.includes('[devbridge:files=package.json,scripts/build.js,src/**,backend/src/**,test/**]'),
+  'Reconciliation updates [devbridge:files=...] tag'
+);
+assert.ok(
+  reconciledTask.acceptance_criteria.includes('Server runs'),
+  'Reconciliation preserves non-file acceptance criteria'
+);
+
 const scopeDigest = 'a'.repeat(64);
-// Issue valid grant for attempt 2 -> 3
+// Issue valid grant for rev 2, attempt 2 -> 3
 const gRow = (
   await pg.query(
-    `SELECT * FROM public.issue_task_recovery_grant($1, $2, 1, 2, $3, 'Reconciled target scope', 'rec-idem-1', '["package.json","src/**"]'::jsonb, 900)`,
+    `SELECT * FROM public.issue_task_recovery_grant($1, $2, 2, 2, $3, 'Reconciled target scope', 'rec-idem-1', '["package.json","scripts/build.js","src/**","backend/src/**","test/**"]'::jsonb, 900)`,
     [pRecId, tRecId, scopeDigest]
   )
 ).rows[0];
 assert.equal(gRow.status, 'AUTHORIZED');
 assert.equal(Number(gRow.authorized_attempt), 3);
 
-// Idempotent replay with same key returns same grant
-const gReplay = (
+// Expiry cleanup: expired AUTHORIZED row must reject replay of same key AND allow fresh key
+await pg.query(`UPDATE public.task_recovery_grants SET expires_at = now() - interval '1 second' WHERE id = $1`, [gRow.id]);
+await expectSqlError(
+  () => pg.query(`SELECT * FROM public.issue_task_recovery_grant($1, $2, 2, 2, $3, 'Replay expired', 'rec-idem-1')`, [pRecId, tRecId, scopeDigest]),
+  /RECOVERY_GRANT_EXPIRED/,
+  'replaying expired idempotency key raises RECOVERY_GRANT_EXPIRED'
+);
+const gFreshAfterExp = (
   await pg.query(
-    `SELECT * FROM public.issue_task_recovery_grant($1, $2, 1, 2, $3, 'Reconciled target scope', 'rec-idem-1', '["package.json","src/**"]'::jsonb, 900)`,
+    `SELECT * FROM public.issue_task_recovery_grant($1, $2, 2, 2, $3, 'Fresh consent after expiry', 'rec-fresh-after-exp', '["package.json","src/**"]'::jsonb, 900)`,
     [pRecId, tRecId, scopeDigest]
   )
 ).rows[0];
-assert.equal(gReplay.id, gRow.id);
+assert.equal(gFreshAfterExp.status, 'AUTHORIZED', 'Fresh key succeeds after transactional expiry cleanup');
+
+// Cancel grant frees unique slot for re-issuance
+const gCancelled = (
+  await pg.query(`SELECT * FROM public.cancel_task_recovery_grant($1)`, [gFreshAfterExp.id])
+).rows[0];
+assert.equal(gCancelled.status, 'CANCELLED');
+
+// Issue active grant for atomic claim tests
+const gActive = (
+  await pg.query(
+    `SELECT * FROM public.issue_task_recovery_grant($1, $2, 2, 2, $3, 'Active for atomic claim', 'rec-active-atomic', '["package.json","src/**"]'::jsonb, 900)`,
+    [pRecId, tRecId, scopeDigest]
+  )
+).rows[0];
+assert.equal(gActive.status, 'AUTHORIZED');
+
+// Idempotent replay with active key returns same grant
+const gReplay = (
+  await pg.query(
+    `SELECT * FROM public.issue_task_recovery_grant($1, $2, 2, 2, $3, 'Active for atomic claim', 'rec-active-atomic', '["package.json","src/**"]'::jsonb, 900)`,
+    [pRecId, tRecId, scopeDigest]
+  )
+).rows[0];
+assert.equal(gReplay.id, gActive.id);
 
 // Duplicate active grant with different idempotency key is rejected
 await expectSqlError(
   () =>
     pg.query(
-      `SELECT * FROM public.issue_task_recovery_grant($1, $2, 1, 2, $3, 'Duplicate grant', 'rec-idem-2')`,
+      `SELECT * FROM public.issue_task_recovery_grant($1, $2, 2, 2, $3, 'Duplicate grant', 'rec-idem-2')`,
       [pRecId, tRecId, scopeDigest]
     ),
   /RECOVERY_GRANT_ALREADY_ACTIVE/,
   'duplicate active recovery grant rejection'
 );
 
-// Cross-account user B cannot consume user A's grant
+// Cross-account user B cannot consume or claim user A's grant
 await setAuthUser(USER_B);
 await expectSqlError(
   () =>
     pg.query(
-      `SELECT * FROM public.consume_task_recovery_grant($1, $2, 1, 2, 3, $3, 'exec-b')`,
-      [pRecId, tRecId, scopeDigest]
+      `SELECT * FROM public.claim_task_with_recovery_grant($1, $2, $3, 2, 2, 3, $4, 'exec-b', 'sess-b', 900)`,
+      [pRecId, tRecId, Number(reconciledTask.version), scopeDigest]
     ),
-  /RECOVERY_GRANT_NOT_FOUND_OR_REPLAYED_OR_MISMATCH/,
-  'cross-account recovery grant consume rejection'
+  /TASK_NOT_FOUND_OR_UNAUTHORIZED/,
+  'cross-account atomic claim rejection'
 );
 
-// Switch back to USER_A: wrong scope digest rejected; valid consume succeeds once; replay rejected
 await setAuthUser(USER_A);
+// Rejected atomic claim (wrong expected_version) MUST NOT burn the recovery grant!
 await expectSqlError(
   () =>
     pg.query(
-      `SELECT * FROM public.consume_task_recovery_grant($1, $2, 1, 2, 3, $3, 'exec-bad-digest')`,
-      [pRecId, tRecId, 'b'.repeat(64)]
-    ),
-  /RECOVERY_GRANT_NOT_FOUND_OR_REPLAYED_OR_MISMATCH/,
-  'wrong scope digest consume rejection'
-);
-const gConsumed = (
-  await pg.query(
-    `SELECT * FROM public.consume_task_recovery_grant($1, $2, 1, 2, 3, $3, 'exec-a-1')`,
-    [pRecId, tRecId, scopeDigest]
-  )
-).rows[0];
-assert.equal(gConsumed.status, 'CONSUMED');
-await expectSqlError(
-  () =>
-    pg.query(
-      `SELECT * FROM public.consume_task_recovery_grant($1, $2, 1, 2, 3, $3, 'exec-a-replay')`,
+      `SELECT * FROM public.claim_task_with_recovery_grant($1, $2, 999, 2, 2, 3, $3, 'exec-bad-ver', 'sess-bad', 900)`,
       [pRecId, tRecId, scopeDigest]
     ),
+  /TASK_CLAIM_CONFLICT/,
+  'stale version atomic claim rejection'
+);
+const stillAuthAfterBadClaim = (
+  await pg.query(`SELECT status FROM public.task_recovery_grants WHERE id = $1`, [gActive.id])
+).rows[0];
+assert.equal(stillAuthAfterBadClaim.status, 'AUTHORIZED', 'Rejected atomic claim must NOT burn the recovery grant');
+
+// Wrong scope digest rejected without burning grant
+await expectSqlError(
+  () =>
+    pg.query(
+      `SELECT * FROM public.claim_task_with_recovery_grant($1, $2, $3, 2, 2, 3, $4, 'exec-bad-digest', 'sess-bad', 900)`,
+      [pRecId, tRecId, Number(reconciledTask.version), 'b'.repeat(64)]
+    ),
   /RECOVERY_GRANT_NOT_FOUND_OR_REPLAYED_OR_MISMATCH/,
-  'spent recovery grant replay rejection'
+  'wrong scope digest atomic claim rejection'
+);
+
+// Valid atomic claim succeeds ONCE (BLOCKED -> READY -> CLAIMED + grant CONSUMED in one tx)
+const atomicRes = (
+  await pg.query(
+    `SELECT public.claim_task_with_recovery_grant($1, $2, $3, 2, 2, 3, $4, 'exec-a-1', 'sess-a-1', 900) AS res`,
+    [pRecId, tRecId, Number(reconciledTask.version), scopeDigest]
+  )
+).rows[0].res;
+assert.equal(atomicRes.grant.status, 'CONSUMED');
+assert.equal(atomicRes.task.status, 'CLAIMED');
+
+// Replay / concurrent tab second claim rejected immediately
+await expectSqlError(
+  () =>
+    pg.query(
+      `SELECT * FROM public.claim_task_with_recovery_grant($1, $2, $3, 2, 2, 3, $4, 'exec-a-replay', 'sess-replay', 900)`,
+      [pRecId, tRecId, Number(reconciledTask.version), scopeDigest]
+    ),
+  /TASK_CLAIM_CONFLICT|INVALID_TASK_STATUS_FOR_CLAIM|RECOVERY_GRANT_NOT_FOUND/,
+  'replayed/concurrent atomic claim rejection'
 );
 
 // Test clean rollback of 20261219150000_phase5_task_recovery_grant.sql
@@ -860,9 +943,9 @@ const recRollbackSql = fs.readFileSync(
   'utf8'
 );
 await pg.exec(recRollbackSql);
-const recFnGone = (await pg.query(`SELECT COUNT(*)::int AS c FROM pg_proc WHERE proname = 'consume_task_recovery_grant'`)).rows[0].c;
-assert.equal(recFnGone, 0, 'Task recovery grant RPC dropped cleanly on rollback');
-console.log('PASS STEP 5b: Task recovery grant migration, RLS, idempotency, single-use consume, and rollback verified.');
+const recFnGone = (await pg.query(`SELECT COUNT(*)::int AS c FROM pg_proc WHERE proname IN ('consume_task_recovery_grant','claim_task_with_recovery_grant','reconcile_task_recovery_targets','cancel_task_recovery_grant')`)).rows[0].c;
+assert.equal(recFnGone, 0, 'All task recovery grant RPCs dropped cleanly on rollback');
+console.log('PASS STEP 5b: Task recovery grant expiry, cancellation, reconciliation, atomic claim, RLS, and rollback verified.');
 
 // ============================================================================
 // STEP 6: Rollback Verification (Restoring 20261205190000 Trigger & Preservation)
