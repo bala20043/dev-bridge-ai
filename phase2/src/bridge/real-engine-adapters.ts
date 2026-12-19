@@ -20,6 +20,8 @@ import {
   collectWorkspaceDependencyClosure,
   computeWorkspaceSourceFingerprint,
   parseProjectBrief,
+  reconcileBackendTargetLayout,
+  resolveSafeTargetPatterns,
   scanDemoPaymentSafety,
   verifyInRealBrowser,
   verifyManifestCompleteness,
@@ -618,6 +620,138 @@ export function buildCompactWorkspaceManifest(workspacePath: string, limit = 25)
   return results;
 }
 
+export interface WorkerRequirementContextResult {
+  valid: boolean;
+  missingRequirementIds: string[];
+  assignedRequirementIds: string[];
+  assignedRequirements: Array<{
+    id: string;
+    sourceText: string;
+    section: string;
+    category: string;
+    verificationMethod: string;
+    isConstraint: boolean;
+  }>;
+  constraints: string[];
+  acceptanceCriteria: string[];
+  verificationMethod: string | null;
+  targetFiles: string[];
+  dependsOn: string[];
+  briefRevision: number | null;
+  briefHash: string | null;
+  summaryBlock: string;
+}
+
+/**
+ * Resolves and validates complete assigned requirement context for a worker task.
+ * Ensures every assigned requirement ID maps to its canonical brief entry so
+ * requirement-linked tasks never execute with missing mandatory context.
+ */
+export function buildWorkerRequirementContext(
+  task: Record<string, unknown>,
+  briefSpec?: ProjectBriefSpec | null,
+  maxContextChars = 12_000
+): WorkerRequirementContextResult {
+  const assignedRequirementIds = Array.isArray(task.requirement_ids)
+    ? Array.from(new Set(task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)))
+    : [];
+  const acceptanceCriteria = Array.isArray(task.acceptance_criteria)
+    ? task.acceptance_criteria.map((c) => String(c ?? '').trim()).filter(Boolean)
+    : [];
+  const targetFiles = Array.isArray(task.target_files)
+    ? task.target_files.map((f) => String(f ?? '').trim()).filter(Boolean)
+    : [];
+  const dependsOn = Array.isArray(task.depends_on)
+    ? task.depends_on.map((d) => String(d ?? '').trim()).filter(Boolean)
+    : [];
+  const verificationMethod =
+    typeof task.verification_method === 'string' && task.verification_method.trim()
+      ? task.verification_method.trim()
+      : null;
+
+  const reqById = new Map((briefSpec?.requirements ?? []).map((r) => [r.id, r]));
+  const missingRequirementIds: string[] = [];
+  const assignedRequirements: WorkerRequirementContextResult['assignedRequirements'] = [];
+  for (const rid of assignedRequirementIds) {
+    const found = reqById.get(rid);
+    if (!found) {
+      missingRequirementIds.push(rid);
+      continue;
+    }
+    assignedRequirements.push({
+      id: found.id,
+      sourceText: found.sourceText,
+      section: found.section,
+      category: found.category,
+      verificationMethod: found.verificationMethod,
+      isConstraint: found.isConstraint
+    });
+  }
+
+  const constraints = Array.isArray(briefSpec?.constraints)
+    ? briefSpec.constraints.map((c) => String(c ?? '').trim()).filter(Boolean)
+    : [];
+  const briefRevision = briefSpec ? Number(briefSpec.revision ?? 1) : null;
+  const briefHash = briefSpec?.hash ? String(briefSpec.hash) : null;
+
+  const lines: string[] = [];
+  if (briefRevision !== null || briefHash) {
+    lines.push(
+      `Brief: rev ${briefRevision ?? 1}${briefHash ? `, hash ${briefHash.slice(0, 16)}` : ''}.`
+    );
+  }
+  if (targetFiles.length > 0) {
+    lines.push(`Target files: ${targetFiles.join(', ')}.`);
+  }
+  if (dependsOn.length > 0) {
+    lines.push(`Dependencies: ${dependsOn.join(', ')}.`);
+  }
+  if (verificationMethod) {
+    lines.push(`Verification method: ${verificationMethod}.`);
+  }
+  if (acceptanceCriteria.length > 0) {
+    lines.push(`Acceptance criteria: ${acceptanceCriteria.slice(0, 20).join(' | ')}.`);
+  }
+  if (constraints.length > 0) {
+    lines.push(`Mandatory constraints: ${constraints.slice(0, 12).join(' | ')}.`);
+  }
+  if (assignedRequirementIds.length > 0) {
+    // Always preserve every assigned requirement ID verbatim, then append bounded requirement text.
+    lines.push(`Assigned requirement IDs (${assignedRequirementIds.length}): ${assignedRequirementIds.join(', ')}.`);
+    let usedChars = lines.join('\n').length;
+    const detailLines: string[] = [];
+    for (const req of assignedRequirements) {
+      const compact = `- [${req.id}] (${req.section}/${req.category}) ${req.sourceText}`;
+      const snippet = compact.length > 260 ? `${compact.slice(0, 257)}...` : compact;
+      if (usedChars + snippet.length + 1 > maxContextChars) {
+        const remaining = assignedRequirements.length - detailLines.length;
+        detailLines.push(`- ... (${remaining} additional assigned requirement(s) listed by ID above; inspect registered brief/store if needed).`);
+        break;
+      }
+      detailLines.push(snippet);
+      usedChars += snippet.length + 1;
+    }
+    if (detailLines.length > 0) {
+      lines.push(`Assigned requirements:\n${detailLines.join('\n')}`);
+    }
+  }
+
+  return {
+    valid: missingRequirementIds.length === 0 && (assignedRequirementIds.length === 0 || Boolean(briefSpec)),
+    missingRequirementIds,
+    assignedRequirementIds,
+    assignedRequirements,
+    constraints,
+    acceptanceCriteria,
+    verificationMethod,
+    targetFiles,
+    dependsOn,
+    briefRevision,
+    briefHash,
+    summaryBlock: lines.join('\n')
+  };
+}
+
 export function buildAntigravityWorkerPrompt(params: {
   title: string;
   instructions: string;
@@ -633,6 +767,7 @@ export function buildAntigravityWorkerPrompt(params: {
   partialSummaryHint?: string;
   divideRecommended?: boolean;
   stepTimeoutMs?: number | null;
+  requirementContext?: WorkerRequirementContextResult | null;
 }): string {
   const hasExisting = params.existingFiles.length > 0;
   const manifest = params.compactManifest?.length ? params.compactManifest : params.existingFiles;
@@ -648,12 +783,12 @@ export function buildAntigravityWorkerPrompt(params: {
       : '';
 
   const correctionsList = Array.isArray(params.requestedCorrections)
-    ? params.requestedCorrections.map((c) => c.trim()).filter(Boolean).slice(0, 5)
+    ? params.requestedCorrections.map((c) => c.trim()).filter(Boolean).slice(0, 10)
     : [];
   const reviewHint =
     params.attemptNumber > 1 && (params.reviewSummary || correctionsList.length > 0)
       ? [
-          params.reviewSummary ? `Prior review: ${String(params.reviewSummary).slice(0, 240)}` : '',
+          params.reviewSummary ? `Prior review: ${String(params.reviewSummary).slice(0, 400)}` : '',
           correctionsList.length ? `Required fixes: ${correctionsList.join('; ')}` : ''
         ]
           .filter(Boolean)
@@ -680,12 +815,15 @@ export function buildAntigravityWorkerPrompt(params: {
       : 'Complete and test early once requirements pass.';
 
   const precheckHint = params.verificationFailureHint
-    ? `Pre-check failure: ${params.verificationFailureHint.slice(0, 240)}`
+    ? `Pre-check failure: ${params.verificationFailureHint.slice(0, 320)}`
     : '';
+
+  const reqBlock = params.requirementContext?.summaryBlock ?? '';
 
   return [
     `Task: ${params.title}.`,
     `Instructions: ${params.instructions}`,
+    reqBlock,
     retryOrExistingGuidance,
     partialHint,
     reviewHint,
@@ -695,7 +833,7 @@ export function buildAntigravityWorkerPrompt(params: {
     'Reply ONLY with JSON (single-line or multiline): {"summary":"...","modifiedFiles":["relative/path"],"commandsExecuted":["..."],"testResults":"...","passedTests":<int>,"failedTests":<int>}.'
   ]
     .filter(Boolean)
-    .join(' ');
+    .join('\n');
 }
 
 function extractBalancedJsonObjects(text: string): string[] {
@@ -1386,28 +1524,36 @@ export function runDeterministicWorkspaceVerification(
   const resolvedRoot = fs.realpathSync(workspacePath);
   const discovered = discoverAllAuthorizedWorkspaceFiles(resolvedRoot);
   const effectiveFiles = discovered.allFiles.length > 0 ? discovered.allFiles : existingFiles;
-  const existingSet = new Set(effectiveFiles.map((f) => f.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()));
   const requiredTargets = Array.isArray(taskMeta?.targetFiles)
-    ? taskMeta.targetFiles.map((f) => String(f ?? '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()).filter(Boolean)
+    ? taskMeta.targetFiles.map((f) => String(f ?? '').replace(/\\/g, '/').replace(/^\.\//, '')).filter(Boolean)
     : [];
-  const missingTarget = requiredTargets.find((target) => !existingSet.has(target));
-  if (missingTarget) {
-    return {
-      verified: false,
-      failureHint: `Required target file "${missingTarget}" does not exist yet in workspace.`
-    };
-  }
-
-  for (const relTarget of requiredTargets) {
-    const absTarget = path.resolve(resolvedRoot, relTarget);
-    if (!fs.existsSync(absTarget)) {
-      return { verified: false, failureHint: `Target file "${relTarget}" is missing.` };
-    }
-    const content = fs.readFileSync(absTarget, 'utf8').trim();
-    if (!content) {
+  const targetRes =
+    requiredTargets.length > 0
+      ? resolveSafeTargetPatterns(resolvedRoot, requiredTargets, effectiveFiles)
+      : null;
+  if (targetRes) {
+    if (targetRes.rejectedUnsafePaths.length > 0) {
       return {
         verified: false,
-        failureHint: `Required target file "${relTarget}" is empty (0 non-whitespace bytes).`
+        failureHint: `Unsafe target path(s) rejected (traversal or external symlink): ${targetRes.rejectedUnsafePaths.join(', ')}`
+      };
+    }
+    if (targetRes.missingLiteralFiles.length > 0) {
+      return {
+        verified: false,
+        failureHint: `Required target file "${targetRes.missingLiteralFiles[0]}" does not exist yet in workspace.`
+      };
+    }
+    if (targetRes.emptyLiteralFiles.length > 0) {
+      return {
+        verified: false,
+        failureHint: `Required target file "${targetRes.emptyLiteralFiles[0]}" is empty (0 non-whitespace bytes).`
+      };
+    }
+    if (targetRes.unmatchedPatterns.length > 0) {
+      return {
+        verified: false,
+        failureHint: `Wildcard target pattern(s) matched no workspace files: ${targetRes.unmatchedPatterns.join(', ')}.`
       };
     }
   }
@@ -1435,21 +1581,15 @@ export function runDeterministicWorkspaceVerification(
   }
 
   if (requiresBackendVerification) {
-    const serverTargets = requiredTargets.filter(
-      (t) =>
-        /(?:server|api|app|db|store|backend)/i.test(t) &&
-        !TEST_FILE_PATTERN_RE.test(t)
-    );
-    const substantiveTarget =
-      serverTargets.length === 0 ||
-      serverTargets.every((t) => isSubstantiveBackendFile(path.resolve(resolvedRoot, t)));
-    if (!substantiveTarget) {
+    const layoutCheck = reconcileBackendTargetLayout(resolvedRoot, requiredTargets, effectiveFiles);
+    if (!layoutCheck.ok) {
       return {
         verified: false,
-        failureHint: `Backend target file (${serverTargets.join(', ')}) lacks runnable server/API/persistence implementation.`
+        failureHint: layoutCheck.reason
       };
     }
-    if (!testsExerciseBackendTargets(resolvedRoot, testFiles, requiredTargets)) {
+    const resolvedForTests = targetRes && targetRes.expandedFiles.length > 0 ? targetRes.expandedFiles : requiredTargets;
+    if (!testsExerciseBackendTargets(resolvedRoot, testFiles, resolvedForTests)) {
       return {
         verified: false,
         failureHint: `Existing tests (${testFiles.join(', ')}) do not exercise backend targets or HTTP/persistence endpoints (${requiredTargets.join(', ')}).`
@@ -2129,17 +2269,24 @@ function isEcommerceStoreBackendContext(
   task: Record<string, unknown>,
   briefSpec?: ProjectBriefSpec
 ): boolean {
+  // Stage-aware scoping: only inspect requirements owned by THIS task (never project-wide future modules).
+  const taskReqIds = new Set(
+    Array.isArray(task.requirement_ids) ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean) : []
+  );
+  const ownedReqTexts =
+    taskReqIds.size > 0
+      ? (briefSpec?.requirements ?? []).filter((r) => taskReqIds.has(r.id)).map((r) => r.sourceText)
+      : [];
   const combined = [
     String(task.title ?? ''),
     String(task.instructions ?? ''),
-    String(briefSpec?.description ?? ''),
-    ...(briefSpec?.requirements.map((r) => r.sourceText) ?? [])
+    ...ownedReqTexts
   ].join(' ');
   const mentionsEcommerce =
     /\b(?:\/api\/products|\/api\/cart|\/api\/orders|products?\b.*\bcart\b.*\border|e-?commerce|storefront)\b/i.test(
       combined
     );
-  const serverFile = ['server.mjs', 'server.js', 'src/server.mjs', 'src/server.js']
+  const serverFile = ['server.mjs', 'server.js', 'src/server.mjs', 'src/server.js', 'backend/src/server.mjs', 'backend/src/server.js']
     .map((f) => path.join(workspacePath, f))
     .find((p) => fs.existsSync(p));
   if (!mentionsEcommerce || !serverFile) return false;
@@ -2156,17 +2303,13 @@ function validateBackendTargetAndTests(
   targetFiles: readonly string[],
   testFiles: readonly string[]
 ): { ok: boolean; reason: string } {
-  const backendTargets = targetFiles.filter(
-    (t) =>
-      /(?:server|api|app|db|store|backend)/i.test(t) &&
-      !/(?:^|\/)[^/]+\.(?:test|spec)\./i.test(t)
-  );
-  for (const bt of backendTargets) {
-    if (!isSubstantiveBackendFile(path.join(workspacePath, bt))) {
-      return { ok: false, reason: `Backend target ${bt} is empty or lacks runnable HTTP/DB handler logic.` };
-    }
+  const layoutCheck = reconcileBackendTargetLayout(workspacePath, targetFiles);
+  if (!layoutCheck.ok) {
+    return { ok: false, reason: layoutCheck.reason };
   }
-  if (!testsExerciseBackendTargets(workspacePath, testFiles, targetFiles)) {
+  const resolved = resolveSafeTargetPatterns(workspacePath, targetFiles);
+  const expandedTargets = resolved.expandedFiles.length > 0 ? resolved.expandedFiles : targetFiles;
+  if (!testsExerciseBackendTargets(workspacePath, testFiles, expandedTargets)) {
     return { ok: false, reason: 'Workspace tests do not exercise backend endpoints or persistence targets.' };
   }
   return { ok: true, reason: 'ok' };
@@ -2786,6 +2929,7 @@ async function runAntigravityCliStep(params: {
   taskId?: string;
   workspacePath: string;
   task: Record<string, unknown>;
+  briefSpec?: ProjectBriefSpec | null;
   attemptNumber: number;
   timeoutMs: number | null;
   verificationFailureHint?: string;
@@ -2810,6 +2954,13 @@ async function runAntigravityCliStep(params: {
 }> {
   const title = String(params.task.title ?? 'Implement task');
   const instructions = String(params.task.instructions ?? 'Implement and test in workspace.');
+  const requirementContext = buildWorkerRequirementContext(params.task, params.briefSpec);
+  if (!requirementContext.valid) {
+    throw new DevBridgeDomainError(
+      'MISSING_REQUIREMENT_CONTEXT',
+      `Worker task "${params.taskId ?? title}" cannot start with missing requirement context: ${requirementContext.missingRequirementIds.join(', ')}`
+    );
+  }
   const beforeSnapshot = snapshotWorkspaceState(params.workspacePath);
   const existingFiles = listWorkspaceFilesSummary(params.workspacePath);
   const compactManifest = buildCompactWorkspaceManifest(params.workspacePath);
@@ -2833,7 +2984,8 @@ async function runAntigravityCliStep(params: {
     changedFilesHint: params.changedFilesHint,
     partialSummaryHint: params.partialSummaryHint,
     divideRecommended: params.divideRecommended,
-    stepTimeoutMs: params.timeoutMs
+    stepTimeoutMs: params.timeoutMs,
+    requirementContext
   });
 
   const printTimeoutSec = computeWorkerPrintTimeoutSeconds(params.timeoutMs);
@@ -3608,6 +3760,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                 taskId: String(task.id ?? localTaskId),
                 workspacePath: canonicalWorkspace,
                 task,
+                briefSpec: resolvedBrief,
                 attemptNumber,
                 timeoutMs: effectiveWorkerTimeoutMs,
                 verificationFailureHint: precheck.failureHint,
@@ -3638,6 +3791,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                   taskId: String(task.id ?? localTaskId),
                   workspacePath: canonicalWorkspace,
                   task,
+                  briefSpec: resolvedBrief,
                   attemptNumber,
                   timeoutMs: effectiveWorkerTimeoutMs,
                   verificationFailureHint: precheck.failureHint,

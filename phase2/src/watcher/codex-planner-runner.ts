@@ -171,6 +171,7 @@ export class CodexPlannerRunner {
             `1) get_project(project_id="${event.project_id}")`,
             `2) submit_plan(project_id="${event.project_id}", title, summary, steps, acceptance_criteria, requirement_ids, idempotency_key="${planKey}")`,
             `3) create_task(project_id="${event.project_id}", plan_id=<returned>, title, instructions, acceptance_criteria, requirement_ids, verification_method, artifacts, target_files, depends_on, priority="HIGH", initial_status="READY", idempotency_key="${taskKey}" plus concise independent subtasks when modules are disjoint).`,
+            'DECOMPOSITION RULES: Never lump 100+ requirements into a single foundation task. Separate database infrastructure, authentication, API foundation, security, and unrelated feature modules into manageable dependency-aware tasks (aim for ~10-25 requirements per task on large briefs). Agree on ONE consistent workspace directory structure in target_files (inspect existing workspace layout first; prefer concrete paths over broad wildcards when possible).',
             'Every task MUST specify requirement_ids, concrete acceptance_criteria, verification_method, artifacts/target_files, and exact test commands. Preserve constraints (e.g. demo payment safety). No shell tools. Reply ONLY with 1-line JSON.'
           ]
             .filter(Boolean)

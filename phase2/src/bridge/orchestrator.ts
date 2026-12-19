@@ -715,7 +715,8 @@ export class EngineOrchestrator {
     userId: string,
     projectId: string,
     reason?: string,
-    taskId?: string | null
+    taskId?: string | null,
+    extraMetadata?: Record<string, unknown>
   ): Promise<void> {
     await this.rest(
       accessToken,
@@ -734,7 +735,8 @@ export class EngineOrchestrator {
           summary: reason.trim().slice(0, 500),
           metadata: {
             taskId: taskId || null,
-            errorMessage: reason.trim().slice(0, 500)
+            errorMessage: reason.trim().slice(0, 500),
+            ...(extraMetadata ?? {})
           }
         }
       }).catch(() => {});
@@ -1344,6 +1346,13 @@ export class EngineOrchestrator {
     const nextAttempt = Number(task.attempt_number ?? 0) + 1;
     const nonTimeoutAttempt = nextAttempt - contCount;
     if (nonTimeoutAttempt > this.maxCorrectionAttempts) {
+      const affectedRequirements = Array.isArray(task.requirement_ids)
+        ? task.requirement_ids.map(String).filter(Boolean)
+        : [];
+      const expectedPaths = Array.isArray(task.target_files)
+        ? task.target_files.map(String).filter(Boolean)
+        : [];
+      const blockReason = `Task "${String(task.title ?? taskId)}" reached the correction limit (${this.maxCorrectionAttempts}) and was paused for review.`;
       await this.patchTaskChecked(
         params.accessToken,
         params.userId,
@@ -1351,6 +1360,21 @@ export class EngineOrchestrator {
         Number(task.version ?? 1),
         { status: 'BLOCKED' },
         'READY->BLOCKED(maxAttempts)'
+      );
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        blockReason,
+        taskId,
+        {
+          reasonCode: 'MAX_CORRECTION_ATTEMPTS_REACHED',
+          maxCorrectionAttempts: this.maxCorrectionAttempts,
+          affectedRequirements: affectedRequirements.slice(0, 50),
+          expectedPaths: expectedPaths.slice(0, 30),
+          recommendedAction:
+            'Inspect the latest review feedback and workspace files, resolve target path or requirement gaps, then click Resume.'
+        }
       );
       return {
         ranWorker: false,

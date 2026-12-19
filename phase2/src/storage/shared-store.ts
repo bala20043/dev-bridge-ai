@@ -89,6 +89,103 @@ export function getCommStorePaths(
   };
 }
 
+const KNOWN_RECORD_KEYS: Record<string, Set<string>> = {
+  projects: new Set([
+    'project_id', 'project_name', 'project_description', 'requirements',
+    'approved_workspace_ref', 'project_status', 'raw_features', 'instructions',
+    'languages', 'project_types', 'target_duration_minutes', 'brief_revision',
+    'brief_hash', 'brief_spec', 'created_at', 'updated_at'
+  ]),
+  plans: new Set([
+    'plan_id', 'project_id', 'version', 'title', 'summary', 'steps',
+    'acceptance_criteria', 'requirement_ids', 'validation_summary',
+    'created_by_role', 'idempotency_key', 'created_at'
+  ]),
+  tasks: new Set([
+    'task_id', 'project_id', 'plan_id', 'title', 'instructions',
+    'acceptance_criteria', 'requirement_ids', 'verification_method',
+    'artifacts', 'target_files', 'depends_on', 'brief_revision',
+    'assigned_role', 'created_by_role', 'status', 'priority',
+    'requires_review', 'created_at', 'updated_at', 'attempt_number',
+    'claim_owner', 'claim_session_id', 'claim_expiry', 'idempotency_key',
+    'related_report_id', 'latest_review_id', 'status_history'
+  ]),
+  reports: new Set([
+    'report_id', 'project_id', 'task_id', 'attempt_number',
+    'submitted_by_role', 'idempotency_key', 'implementation_summary',
+    'modified_files', 'commands_executed', 'test_results', 'passed_tests',
+    'failed_tests', 'known_issues', 'completion_status', 'evidence',
+    'verification_run_id', 'source_fingerprint', 'submitted_at'
+  ]),
+  reviews: new Set([
+    'review_id', 'project_id', 'task_id', 'report_id', 'reviewed_by_role',
+    'idempotency_key', 'review_summary', 'review_decision',
+    'requested_corrections', 'reviewed_at'
+  ]),
+  events: new Set([
+    'event_id', 'event_type', 'project_id', 'task_id', 'actor_role',
+    'summary', 'created_at'
+  ])
+};
+
+function tryMigrateStoreFile<T>(
+  primaryPath: string,
+  backupPath: string,
+  schema: ZodType<T>,
+  entityName: string
+): { migrated: true; data: T; backupFile: string } | { migrated: false } {
+  const knownKeys = KNOWN_RECORD_KEYS[entityName];
+  if (!knownKeys) return { migrated: false };
+  const candidatePath = fs.existsSync(primaryPath) ? primaryPath : fs.existsSync(backupPath) ? backupPath : null;
+  if (!candidatePath) return { migrated: false };
+
+  let rawText: string;
+  let parsed: unknown;
+  try {
+    rawText = fs.readFileSync(candidatePath, 'utf8');
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { migrated: false };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { migrated: false };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  const listKey = entityName;
+  const rawRecords = Array.isArray(obj[listKey]) ? (obj[listKey] as unknown[]) : null;
+  if (!rawRecords) return { migrated: false };
+
+  const migratedRecords = rawRecords.map((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const cleaned: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(item as Record<string, unknown>)) {
+      if (knownKeys.has(k)) cleaned[k] = v;
+    }
+    return cleaned;
+  });
+
+  const normalizedPayload: Record<string, unknown> = {
+    schema_version: 1,
+    [listKey]: migratedRecords
+  };
+  const validated = schema.safeParse(normalizedPayload);
+  if (!validated.success) {
+    return { migrated: false };
+  }
+
+  // Always preserve an untouched timestamped backup BEFORE writing migrated data.
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const preMigrateBackup = path.join(
+    path.dirname(backupPath),
+    `${entityName}.pre-migrate.${stamp}.bak.json`
+  );
+  fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+  fs.writeFileSync(preMigrateBackup, rawText, 'utf8');
+  writeJsonAtomicWithBackup(primaryPath, backupPath, validated.data);
+  return { migrated: true, data: validated.data, backupFile: preMigrateBackup };
+}
+
 function readEntityFile<T>(
   primaryPath: string,
   backupPath: string,
@@ -102,11 +199,17 @@ function readEntityFile<T>(
   if (res.status === 'missing') {
     return { existed: false };
   }
+  if (res.status === 'corrupted') {
+    const migrated = tryMigrateStoreFile(primaryPath, backupPath, schema, entityName);
+    if (migrated.migrated) {
+      return { existed: true, data: migrated.data };
+    }
+  }
   throw new DevBridgeDomainError(
     res.status === 'corrupted' ? 'CORRUPTED_STORE' : 'STORE_IO_ERROR',
     sanitizeDiagnosticMessage(
       res.status === 'corrupted'
-        ? `Corrupted ${entityName} store: ${res.reason}`
+        ? `Corrupted ${entityName} store: ${res.reason}. Original file preserved; inspect backups directory before retrying.`
         : `Failed reading ${entityName}: ${res.message}`
     )
   );

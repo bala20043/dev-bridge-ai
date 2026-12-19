@@ -133,6 +133,19 @@
         continue;
       }
 
+      // Skip formatting dividers, code fences, and punctuation-only fragments.
+      if (/^(?:[-=_*~`]{3,}|```.*)$/.test(trimmed) || !/[A-Za-z0-9]/.test(trimmed)) {
+        flush();
+        continue;
+      }
+
+      const boldHeadingMatch = /^(?:\*\*|__)([A-Za-z0-9 &/+_(),.:—–-]{2,96}?)(?:\*\*|__)\s*:?\s*$/.exec(trimmed);
+      if (boldHeadingMatch) {
+        flush();
+        currentSection = boldHeadingMatch[1].replace(/:\s*$/, '').trim() || currentSection;
+        continue;
+      }
+
       const headingMatch = SECTION_HEADING_RE.exec(trimmed);
       if (headingMatch && !BULLET_PREFIX_RE.test(trimmed)) {
         flush();

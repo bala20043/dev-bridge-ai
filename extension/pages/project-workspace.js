@@ -371,6 +371,30 @@
         : null
     ];
 
+    const blockingMeta =
+      project.lastBlockingMetadata && typeof project.lastBlockingMetadata === 'object'
+        ? project.lastBlockingMetadata
+        : null;
+    const blockingSummaryParts = [];
+    if (effectiveError) blockingSummaryParts.push(effectiveError);
+    if (blockingMeta) {
+      if (Array.isArray(blockingMeta.affectedRequirements) && blockingMeta.affectedRequirements.length > 0) {
+        const shown = blockingMeta.affectedRequirements.slice(0, 8).join(', ');
+        const extra = blockingMeta.affectedRequirements.length > 8 ? ` (+${blockingMeta.affectedRequirements.length - 8} more)` : '';
+        blockingSummaryParts.push(`Affected requirements: ${shown}${extra}.`);
+      }
+      if (Array.isArray(blockingMeta.expectedPaths) && blockingMeta.expectedPaths.length > 0) {
+        blockingSummaryParts.push(`Expected paths: ${blockingMeta.expectedPaths.slice(0, 8).join(', ')}.`);
+      }
+      if (Array.isArray(blockingMeta.actualPaths) && blockingMeta.actualPaths.length > 0) {
+        blockingSummaryParts.push(`Actual paths: ${blockingMeta.actualPaths.slice(0, 8).join(', ')}.`);
+      }
+      if (blockingMeta.recommendedAction) {
+        blockingSummaryParts.push(`Recommended action: ${String(blockingMeta.recommendedAction)}`);
+      }
+    }
+    const blockingBannerMessage = blockingSummaryParts.join(' ');
+
     const phaseNotice =
       effectiveError
         ? banner(
@@ -380,7 +404,7 @@
             /disconnected|offline|authentication/i.test(effectiveError)
               ? 'Execution Paused — Connection Required'
               : 'Execution Blocked',
-            effectiveError,
+            blockingBannerMessage || effectiveError,
             /disconnected|offline|authentication/i.test(effectiveError) ? connActions : null,
             effectiveTechDetails
           )
