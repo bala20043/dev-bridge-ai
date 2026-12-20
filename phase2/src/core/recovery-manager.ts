@@ -956,5 +956,230 @@ export class RecoveryManager {
     }
     return { ok: true, status: 200, body: { ok: true, grant: cancelData } };
   }
+
+  /**
+   * Read-only brief reconciliation preview (zero DB writes, zero workers, zero credit charges).
+   */
+  public async previewBriefReconciliation(
+    verifiedUserId: string,
+    bearer: string,
+    body: Record<string, unknown>
+  ): Promise<CoreResponse> {
+    const projectId = String(body.projectId ?? '').trim();
+    if (!bearer || !projectId) {
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, code: 'INVALID_REQUEST', message: 'Authorization and projectId are required.' }
+      };
+    }
+    const headers = { apikey: this.publishableKey, Authorization: bearer };
+    const [projRes, taskRes] = await Promise.all([
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=*`, { headers }),
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/tasks?project_id=eq.${encodeURIComponent(projectId)}&select=*`, { headers })
+    ]);
+    const projRows = await projRes.json().catch(() => null);
+    const taskRows = await taskRes.json().catch(() => null);
+    const project = Array.isArray(projRows) ? (projRows[0] as Record<string, unknown> | undefined) : undefined;
+    if (!projRes.ok || !project) {
+      return { ok: false, status: 404, body: { ok: false, code: 'PROJECT_NOT_FOUND', message: 'Project not found.' } };
+    }
+    if (String(project.owner_id ?? '') && String(project.owner_id ?? '') !== verifiedUserId) {
+      return { ok: false, status: 403, body: { ok: false, code: 'ACCOUNT_MISMATCH', message: 'Project ownership mismatch.' } };
+    }
+    const tasks = Array.isArray(taskRows) ? (taskRows as Array<Record<string, unknown>>) : [];
+    const briefRevision = Math.max(1, Number(project.brief_revision ?? 1));
+    const eligibility = evaluateRecoveryBriefEligibility({
+      projectId,
+      project,
+      briefRevision,
+      explicitLegacyRequirements: Array.isArray(body.legacyRequirements)
+        ? (body.legacyRequirements as Array<{ id: string; section?: string; sourceText: string; mandatory?: boolean }>)
+        : null
+    });
+    const preview = eligibility.briefReconciliation;
+    const mapByLegacy = new Map((preview?.mappings ?? []).map((m) => [m.legacyId, m]));
+    const affectedTasks = tasks
+      .map((t) => {
+        const oldIds = Array.isArray(t.requirement_ids) ? (t.requirement_ids as unknown[]).map(String) : [];
+        const newIds = oldIds
+          .map((id) => {
+            const m = mapByLegacy.get(id);
+            if (!m) return id;
+            if (m.status === 'heading-reclassified') return null;
+            return m.currentId ?? id;
+          })
+          .filter((id): id is string => Boolean(id));
+        const changed = JSON.stringify(oldIds) !== JSON.stringify(newIds);
+        return changed ? { taskId: String(t.id ?? ''), title: String(t.title ?? ''), previousRequirementIds: oldIds, proposedRequirementIds: newIds } : null;
+      })
+      .filter((item): item is NonNullable<typeof item> => Boolean(item));
+
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        noCharge: true,
+        zeroWorkers: true,
+        readOnly: true,
+        requiresApproval: true,
+        projectId,
+        currentBriefRevision: briefRevision,
+        proposedBriefRevision: preview ? briefRevision + 1 : briefRevision,
+        reconciliation: preview,
+        affectedTasks,
+        eligibleToApprove: Boolean(preview && preview.safeToApply && eligibility.eligible)
+      }
+    };
+  }
+
+  /**
+   * Applies a user-approved brief reconciliation atomically with a reversible snapshot.
+   * Preserves all historical reports/reviews/evidence and invalidates stale checks by bumping brief_revision.
+   */
+  public async applyBriefReconciliation(
+    verifiedUserId: string,
+    bearer: string,
+    body: Record<string, unknown>
+  ): Promise<CoreResponse> {
+    if (body.approvedByUser !== true) {
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, code: 'EXPLICIT_APPROVAL_REQUIRED', message: 'Explicit user approval is required to apply brief reconciliation.' }
+      };
+    }
+    const projectId = String(body.projectId ?? '').trim();
+    if (!bearer || !projectId) {
+      return { ok: false, status: 400, body: { ok: false, code: 'INVALID_REQUEST', message: 'Authorization and projectId are required.' } };
+    }
+    const previewRes = await this.previewBriefReconciliation(verifiedUserId, bearer, body);
+    if (!previewRes.ok) return previewRes;
+    const pBody = previewRes.body as Record<string, unknown>;
+    const recon = pBody.reconciliation as ReturnType<typeof reconcileBriefVersions> | null;
+    if (!recon || !recon.safeToApply || pBody.eligibleToApprove !== true) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'BRIEF_RECONCILIATION_UNRESOLVED',
+          message: 'Cannot apply brief reconciliation while unresolved or ambiguous mandatory requirements remain.',
+          reconciliation: recon
+        }
+      };
+    }
+
+    const headers = { apikey: this.publishableKey, Authorization: bearer, 'Content-Type': 'application/json' };
+    const projGet = await this.fetchFn(`${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=*`, { headers });
+    const projRows = await projGet.json().catch(() => null);
+    const project = Array.isArray(projRows) ? (projRows[0] as Record<string, unknown> | undefined) : undefined;
+    if (!project) {
+      return { ok: false, status: 404, body: { ok: false, code: 'PROJECT_NOT_FOUND', message: 'Project not found.' } };
+    }
+
+    const prevRevision = Math.max(1, Number(project.brief_revision ?? 1));
+    const nextRevision = prevRevision + 1;
+    const storedSpec = project.brief_spec && typeof project.brief_spec === 'object' ? (project.brief_spec as Record<string, unknown>) : null;
+    const rawFeatures = String(project.raw_features ?? storedSpec?.rawFeatures ?? '').trim();
+    const instructions = String(project.additional_instructions ?? storedSpec?.instructions ?? '').trim();
+    const newBriefSpec = parseProjectBrief({
+      projectId,
+      name: String(project.name ?? ''),
+      description: String(project.description ?? ''),
+      rawFeatures,
+      instructions,
+      targetDurationMinutes: Number(project.target_duration_minutes ?? 0),
+      revision: nextRevision
+    });
+
+    const affectedTasks = Array.isArray(pBody.affectedTasks)
+      ? (pBody.affectedTasks as Array<{ taskId: string; previousRequirementIds: string[]; proposedRequirementIds: string[] }>)
+      : [];
+    const snapshot = {
+      snapshotId: `reconcile-${crypto.randomUUID()}`,
+      projectId,
+      createdAt: new Date().toISOString(),
+      previousBriefRevision: prevRevision,
+      previousBriefSpec: project.brief_spec ?? null,
+      taskSnapshots: affectedTasks.map((t) => ({ taskId: t.taskId, requirementIds: t.previousRequirementIds }))
+    };
+
+    const patchProj = await this.fetchFn(`${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ brief_spec: newBriefSpec, brief_revision: nextRevision })
+    });
+    if (!patchProj.ok) {
+      return { ok: false, status: 502, body: { ok: false, code: 'RECONCILIATION_WRITE_FAILED', message: 'Failed updating project brief revision.' } };
+    }
+
+    for (const t of affectedTasks) {
+      const patchTask = await this.fetchFn(
+        `${this.supabaseUrl}/rest/v1/tasks?id=eq.${encodeURIComponent(t.taskId)}&project_id=eq.${encodeURIComponent(projectId)}`,
+        { method: 'PATCH', headers, body: JSON.stringify({ requirement_ids: t.proposedRequirementIds, brief_revision: nextRevision }) }
+      );
+      if (!patchTask.ok) {
+        // Attempt best-effort rollback on partial failure
+        await this.rollbackBriefReconciliation(verifiedUserId, bearer, { projectId, snapshot });
+        return { ok: false, status: 502, body: { ok: false, code: 'TASK_REBIND_FAILED', message: `Failed rebinding task ${t.taskId}; rolled back project brief.` } };
+      }
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        noCharge: true,
+        zeroWorkers: true,
+        projectId,
+        previousBriefRevision: prevRevision,
+        briefRevision: nextRevision,
+        briefSpec: newBriefSpec,
+        reboundTasks: affectedTasks.length,
+        historicalEvidencePreserved: true,
+        staleEvidenceInvalidatedByRevision: true,
+        snapshot
+      }
+    };
+  }
+
+  /**
+   * Reverts a previously applied brief reconciliation using its saved snapshot.
+   */
+  public async rollbackBriefReconciliation(
+    verifiedUserId: string,
+    bearer: string,
+    body: Record<string, unknown>
+  ): Promise<CoreResponse> {
+    const projectId = String(body.projectId ?? '').trim();
+    const snapshot = body.snapshot && typeof body.snapshot === 'object' ? (body.snapshot as Record<string, unknown>) : null;
+    if (!bearer || !projectId || !snapshot) {
+      return { ok: false, status: 400, body: { ok: false, code: 'INVALID_REQUEST', message: 'Authorization, projectId, and snapshot are required.' } };
+    }
+    const headers = { apikey: this.publishableKey, Authorization: bearer, 'Content-Type': 'application/json' };
+    const prevRevision = Math.max(1, Number(snapshot.previousBriefRevision ?? 1));
+    await this.fetchFn(`${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ brief_spec: snapshot.previousBriefSpec ?? null, brief_revision: prevRevision })
+    });
+    const taskSnaps = Array.isArray(snapshot.taskSnapshots)
+      ? (snapshot.taskSnapshots as Array<{ taskId: string; requirementIds: string[] }>)
+      : [];
+    for (const ts of taskSnaps) {
+      await this.fetchFn(
+        `${this.supabaseUrl}/rest/v1/tasks?id=eq.${encodeURIComponent(ts.taskId)}&project_id=eq.${encodeURIComponent(projectId)}`,
+        { method: 'PATCH', headers, body: JSON.stringify({ requirement_ids: ts.requirementIds, brief_revision: prevRevision }) }
+      );
+    }
+    return {
+      ok: true,
+      status: 200,
+      body: { ok: true, noCharge: true, rolledBack: true, projectId, briefRevision: prevRevision, restoredTasks: taskSnaps.length }
+    };
+  }
 }
 

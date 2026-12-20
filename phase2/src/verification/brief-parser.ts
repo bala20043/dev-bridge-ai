@@ -16,6 +16,15 @@ export type VerificationMethod =
   | 'artifact_and_command'
   | 'deterministic_or_review';
 
+export type RequirementKind =
+  | 'functional'
+  | 'technical'
+  | 'acceptance'
+  | 'environmental'
+  | 'security'
+  | 'optional'
+  | 'structural-heading';
+
 export interface ParsedRequirement {
   id: string;
   title: string;
@@ -26,6 +35,8 @@ export interface ParsedRequirement {
   isConstraint: boolean;
   category: RequirementCategory;
   verificationMethod: VerificationMethod;
+  /** Explicit classification separating functional/technical/acceptance from environmental/security policies & headings. */
+  requirementKind?: RequirementKind;
 }
 
 export interface ProjectBriefInput {
@@ -353,6 +364,7 @@ export function parseProjectBrief(input: ProjectBriefInput): ProjectBriefSpec {
   const seenIdCounts = new Map<string, number>();
   const requirements: ParsedRequirement[] = parsedEntries.map((entry) => {
     const cls = classifyRequirement(entry.text, entry.section, projectWideClientOnly);
+    const requirementKind = classifyRequirementKind(entry.text, entry.section, cls);
     return {
       id: buildContentStableReqId(entry.section, entry.text, seenIdCounts),
       title: summarizeTitle(entry.text),
@@ -362,7 +374,8 @@ export function parseProjectBrief(input: ProjectBriefInput): ProjectBriefSpec {
       optional: cls.optional,
       isConstraint: cls.isConstraint,
       category: cls.category,
-      verificationMethod: cls.verificationMethod
+      verificationMethod: cls.verificationMethod,
+      requirementKind
     };
   });
 
@@ -623,6 +636,31 @@ export const WORKSPACE_BOUNDARY_CONSTRAINT_RE =
 
 export const EXTERNAL_POLICY_CONSTRAINT_RE =
   /\b(?:devbridge supabase|do not deploy publicly|never deploy publicly)\b/i;
+
+const ACCEPTANCE_SIGNAL_RE =
+  /\b(?:acceptance criteria|given\b.+\bwhen\b.+\bthen\b|must pass|verify that|ensure that|assert that|returning json|returns http)\b/i;
+
+export function classifyRequirementKind(
+  text: string,
+  section: string,
+  cls: { optional: boolean; isConstraint: boolean; category: RequirementCategory }
+): RequirementKind {
+  if (isStructuralHeadingText(text)) return 'structural-heading';
+  if (cls.optional) return 'optional';
+  if (WORKSPACE_BOUNDARY_CONSTRAINT_RE.test(text) || EXTERNAL_POLICY_CONSTRAINT_RE.test(text)) {
+    return 'environmental';
+  }
+  if (cls.category === 'security' || /\b(?:payment credential|card|cvv|cvc|secret|api key|auth token|rbac|permission|sanitize|parameterized quer)/i.test(text)) {
+    return 'security';
+  }
+  if (/acceptance/i.test(section) || ACCEPTANCE_SIGNAL_RE.test(text)) {
+    return 'acceptance';
+  }
+  if (cls.category === 'backend' || cls.category === 'tests' || cls.category === 'delivery') {
+    return 'technical';
+  }
+  return 'functional';
+}
 
 export interface UnsupportedMandatoryCheck {
   requirementId: string;

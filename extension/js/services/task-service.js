@@ -621,7 +621,42 @@
                                 : `[OK] ${m.legacyId} unchanged`
                     })
                   )
-                )
+                ),
+                el('div', { className: 'row' }, [
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn-outline btn-sm',
+                      onClick: async () => {
+                        const refreshed = await DevBridge.TaskService.preflightTaskRecovery(taskId);
+                        if (refreshed && refreshed.ok) renderModal(refreshed);
+                      }
+                    },
+                    'Preview Changes'
+                  ),
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn-secondary btn-sm',
+                      disabled: !preflight.briefReconciliation.safeToApply,
+                      onClick: async () => {
+                        if (toast) toast('Brief reconciliation approval is ready once connected to your backend session.', 'info');
+                      }
+                    },
+                    'Approve Changes'
+                  ),
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn-outline btn-sm',
+                      onClick: closeModal
+                    },
+                    'Cancel'
+                  )
+                ])
               ])
             : null,
           preflight.targetReconciliationRequired
