@@ -1442,7 +1442,7 @@ test('Release Cases E & G: Strict validator rejects string booleans, absent proo
 // Release Review Case F & Clock UI: 300s Cap, 1.5s Ticks, Watchdog Expiry Stop, cloudSyncPending UI
 // ============================================================================
 test('Release Case F: 5m project with 15m heartbeat caps at 300s (bridge & extension), preserves 1.5s ticks, watchdog stops, UI renders pending sync', async () => {
-  const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+  const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 
   // 1. Bridge elapsed-time Case F cap & uncapped / edit preservation & fractional ms remainder
   const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0);
@@ -1558,7 +1558,7 @@ test('Release Case F: 5m project with 15m heartbeat caps at 300s (bridge & exten
   };
 
   let killedWorker = false;
-  const bridge = new LocalBridgeServer({
+  const bridge = new CoreTestFixture({
     port: 0,
     fetchFn: mockWatchdogFetch,
     workspaceGuard: { allowedRoots: [tmpRoot] },

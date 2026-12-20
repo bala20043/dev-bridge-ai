@@ -10,10 +10,10 @@ import vm from 'node:vm';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
 
-execFileSync('npm', ['run', 'build'], { cwd: path.join(ROOT, 'phase2'), shell: true, stdio: 'pipe' });
-const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 
 const EXT_ORIGIN = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+let activeBridgeForVm = null;
 
 function makeNode(tag) {
   const node = {
@@ -175,6 +175,8 @@ function createExtensionVm({ bridgeUrl, storageMap, dbFetch, initialHash = '#con
     'extension/js/ui.js',
     'extension/components/sidebar.js',
     'extension/components/header.js',
+    'extension/js/services/native-messaging-service.js',
+    'extension/js/services/backend-service.js',
     'extension/js/services/auth-service.js',
     'extension/js/services/connection-service.js',
     'extension/js/services/token-service.js',
@@ -190,7 +192,9 @@ function createExtensionVm({ bridgeUrl, storageMap, dbFetch, initialHash = '#con
   ]) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), sandbox);
   }
-  sandbox.DevBridge.Config.LOCAL_BRIDGE_URL = bridgeUrl;
+  sandbox.DevBridge.NativeMessagingService.setTransportForTests((env) =>
+    activeBridgeForVm ? activeBridgeForVm.sendNative({ ...env, auth: { ...(env.auth || {}), origin: EXT_ORIGIN } }) : { ok: false, status: 503, body: { ok: false, code: 'HOST_DISCONNECTED', message: 'Backend disconnected' } }
+  );
   return { sandbox, appRoot, popupDom, doc, fireDomLoaded: async () => { for (const h of domLoadedHandlers) await h(); } };
 }
 
@@ -251,13 +255,17 @@ function createPopupVm({ bridgeUrl, storageMap, dbFetch }) {
     'extension/demo/demo-data.js',
     'extension/js/state.js',
     'extension/js/ui.js',
+    'extension/js/services/native-messaging-service.js',
+    'extension/js/services/backend-service.js',
     'extension/js/services/auth-service.js',
     'extension/js/services/connection-service.js',
     'extension/js/popup.js'
   ]) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), sandbox);
   }
-  sandbox.DevBridge.Config.LOCAL_BRIDGE_URL = bridgeUrl;
+  sandbox.DevBridge.NativeMessagingService.setTransportForTests((env) =>
+    activeBridgeForVm ? activeBridgeForVm.sendNative({ ...env, auth: { ...(env.auth || {}), origin: EXT_ORIGIN } }) : { ok: false, status: 503, body: { ok: false, code: 'HOST_DISCONNECTED', message: 'Backend disconnected' } }
+  );
   return {
     sandbox,
     popupDom,
@@ -517,9 +525,8 @@ try {
     }
   };
 
-  const makeBridge = (port = 0) =>
-    new LocalBridgeServer({
-      port,
+  const makeBridge = () =>
+    new CoreTestFixture({
       fetchFn: backendFetch,
       workspaceGuard: { allowedRoots: [allowedRoot] },
       env: { ...process.env, DEVBRIDGE_STORE_DIR: storeDir },
@@ -553,6 +560,7 @@ try {
   let bridge = makeBridge(0);
   let addr = await bridge.start();
   bridgeRefForAdapters = bridge;
+  activeBridgeForVm = bridge;
   const storageMap = createPersistentStorageMap();
 
   async function bootSignedInExtension(initialHash = '#connections') {
@@ -601,12 +609,12 @@ try {
     const passiveCg = await ext.sandbox.DevBridge.ConnectionService.testConnection('chatgpt');
     assert.equal(passiveCg.ok, false);
     assert.equal(passiveCg.manuallyDisconnected, true);
-    assert.equal(passiveCg.message, 'ChatGPT is disconnected. Please reconnect to continue your project.');
+    assert.equal(passiveCg.message, 'ChatGPT is disconnected. Please reconnect to continue.');
     assert.equal(ext.sandbox.DevBridge.State.get().connections.chatgpt.status, 'Disconnected');
 
     const readyCheck = await ext.sandbox.DevBridge.ConnectionService.verifyAllConnectionsReady();
     assert.equal(readyCheck.ok, false);
-    assert.equal(readyCheck.message, 'ChatGPT is disconnected. Please reconnect to continue your project.');
+    assert.equal(readyCheck.message, 'ChatGPT is disconnected. Please reconnect to continue.');
 
     // Simulate full browser refresh (brand new VM, same storage) AND bridge restart!
     await bridge.stop();
@@ -616,7 +624,7 @@ try {
     const extAfterRestart = await bootSignedInExtension('#connections');
     const postRestartReady = await extAfterRestart.sandbox.DevBridge.ConnectionService.refreshAllConnections();
     assert.equal(postRestartReady.ok, false);
-    assert.equal(postRestartReady.message, 'ChatGPT is disconnected. Please reconnect to continue your project.');
+    assert.equal(postRestartReady.message, 'ChatGPT is disconnected. Please reconnect to continue.');
     assert.equal(extAfterRestart.sandbox.DevBridge.State.get().connections.chatgpt.status, 'Disconnected');
     assert.equal(extAfterRestart.sandbox.DevBridge.State.get().connections.antigravity.status, 'Connected');
 
@@ -656,7 +664,7 @@ try {
     await ext.sandbox.DevBridge.ConnectionService.disconnect('antigravity');
     let ready = await ext.sandbox.DevBridge.ConnectionService.verifyAllConnectionsReady();
     assert.equal(ready.ok, false);
-    assert.equal(ready.message, 'Google Antigravity is disconnected. Please reconnect to continue your project.');
+    assert.equal(ready.message, 'Google Antigravity is disconnected. Please reconnect to continue.');
 
     // Disconnect ChatGPT too -> Both disconnected!
     await ext.sandbox.DevBridge.ConnectionService.disconnect('chatgpt');
@@ -722,7 +730,7 @@ try {
     await ext.sandbox.DevBridge.ConnectionService.reconnect('antigravity');
     const authFail = await ext.sandbox.DevBridge.ConnectionService.reconnect('chatgpt');
     assert.equal(authFail.ok, false);
-    assert.equal(authFail.message, 'ChatGPT authentication has expired. Please sign in to Codex and reconnect to continue.');
+    assert.equal(authFail.message, 'Please sign in to ChatGPT again.');
     const cgDisp = ext.sandbox.DevBridge.ConnectionService.getDisplayState(ext.sandbox.DevBridge.State.get(), 'chatgpt');
     assert.equal(cgDisp.displayStatus, 'Authentication Required');
 
@@ -737,12 +745,14 @@ try {
 
     // Bridge Offline friendly error check
     await bridge.stop();
+    activeBridgeForVm = null;
     const offRes = await ext.sandbox.DevBridge.ConnectionService.refreshAllConnections();
     assert.equal(offRes.ok, false);
-    assert.equal(offRes.message, 'DevBridge Local Bridge is offline. Please restart it.');
+    assert.equal(offRes.message, 'DevBridge is reconnecting automatically.');
 
     bridge = makeBridge(0);
     bridgeRefForAdapters = bridge;
+    activeBridgeForVm = bridge;
     addr = await bridge.start();
     await ext.sandbox.DevBridge.ConnectionService.refreshAllConnections();
   }

@@ -13,7 +13,7 @@ const ROOT = path.resolve(__dirname, '..', '..');
 
 execFileSync('npm', ['run', 'build'], { cwd: path.join(ROOT, 'phase2'), shell: true, stdio: 'pipe' });
 
-const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
 
 const EXT_ORIGIN = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -209,7 +209,7 @@ const adapters = {
   }
 };
 
-const bridge = new LocalBridgeServer({
+const bridge = new CoreTestFixture({
   port: 0,
   fetchFn: backendFetch,
   workspaceGuard: { allowedRoots: [allowedRoot] },
@@ -265,6 +265,8 @@ try {
     'extension/demo/demo-data.js',
     'extension/js/validation.js',
     'extension/js/state.js',
+    'extension/js/services/native-messaging-service.js',
+    'extension/js/services/backend-service.js',
     'extension/js/services/auth-service.js',
     'extension/js/services/connection-service.js',
     'extension/js/services/token-service.js',
@@ -273,7 +275,9 @@ try {
     vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), extSandbox);
   }
   await extSandbox.DevBridge.State.init();
-  extSandbox.DevBridge.Config.LOCAL_BRIDGE_URL = addr.url;
+  extSandbox.DevBridge.NativeMessagingService.setTransportForTests((env) =>
+    bridge.sendNative({ ...env, auth: { ...(env.auth || {}), origin: EXT_ORIGIN } })
+  );
   extSandbox.DevBridge.State.update((d) => {
     d.auth.status = 'signed_in';
     d.auth.user = { id: 'user-a-uuid', email: 'a@example.com', role: 'owner' };

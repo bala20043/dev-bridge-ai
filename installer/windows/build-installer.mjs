@@ -11,6 +11,7 @@ const EXT_DIR = path.join(REPO_ROOT, 'extension');
 const INSTALLER_DIR = path.join(REPO_ROOT, 'installer');
 const DIST_DIR = path.join(INSTALLER_DIR, 'dist');
 const PAYLOAD_DIR = path.join(DIST_DIR, 'payload');
+const PAYLOAD_ZIP = path.join(DIST_DIR, 'DevBridgePayload.zip');
 const CSC_PATH = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
 
 const require = createRequire(path.join(PHASE2_DIR, 'package.json'));
@@ -31,13 +32,14 @@ async function main() {
     throw new Error(`Windows .NET C# compiler not found at ${CSC_PATH}`);
   }
 
-  console.log('1) Cleaning installer/dist...');
+  console.log('1) Cleaning installer/dist and phase2/dist...');
   fs.rmSync(DIST_DIR, { recursive: true, force: true });
+  fs.rmSync(path.join(PHASE2_DIR, 'dist'), { recursive: true, force: true });
   fs.mkdirSync(path.join(PAYLOAD_DIR, 'backend'), { recursive: true });
   fs.mkdirSync(path.join(PAYLOAD_DIR, 'runtime'), { recursive: true });
   fs.mkdirSync(path.join(PAYLOAD_DIR, 'manifests'), { recursive: true });
 
-  console.log('2) Building TypeScript (phase2)...');
+  console.log('2) Clean TypeScript build (phase2)...');
   execFileSync('npx', ['tsc'], {
     cwd: PHASE2_DIR,
     stdio: 'inherit',
@@ -93,7 +95,14 @@ async function main() {
     { stdio: 'inherit' }
   );
 
-  console.log('6) Compiling graphical DevBridge-AI-Setup.exe...');
+  console.log('6) Creating embedded payload archive...');
+  const psZipScript = [
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem;',
+    `[System.IO.Compression.ZipFile]::CreateFromDirectory('${PAYLOAD_DIR.replace(/'/g, "''")}', '${PAYLOAD_ZIP.replace(/'/g, "''")}', [System.IO.Compression.CompressionLevel]::Optimal, $false)`
+  ].join(' ');
+  execFileSync('powershell.exe', ['-NoProfile', '-Command', psZipScript], { stdio: 'inherit' });
+
+  console.log('7) Compiling SELF-CONTAINED graphical DevBridge-AI-Setup.exe...');
   const setupExeOut = path.join(DIST_DIR, 'DevBridge-AI-Setup.exe');
   execFileSync(
     CSC_PATH,
@@ -103,6 +112,9 @@ async function main() {
       '/optimize+',
       '/r:System.Windows.Forms.dll',
       '/r:System.Drawing.dll',
+      '/r:System.IO.Compression.dll',
+      '/r:System.IO.Compression.FileSystem.dll',
+      `/resource:${PAYLOAD_ZIP},DevBridgePayload.zip`,
       `/out:${setupExeOut}`,
       path.join(__dirname, 'DevBridgeSetup.cs')
     ],
@@ -110,8 +122,8 @@ async function main() {
   );
 
   const setupSizeMb = (fs.statSync(setupExeOut).size / (1024 * 1024)).toFixed(2);
-  console.log(`Built DevBridge-AI-Setup.exe (${setupSizeMb} MB, unsigned) and payload cleanly!`);
-  console.log(`  Installer: ${setupExeOut}`);
+  console.log(`Built SELF-CONTAINED DevBridge-AI-Setup.exe (${setupSizeMb} MB, unsigned)!`);
+  console.log(`  Installer (no external payload needed): ${setupExeOut}`);
   console.log(`  Host stub: ${hostStubOut}`);
 }
 
@@ -119,4 +131,3 @@ main().catch((err) => {
   console.error(err);
   process.exit(1);
 });
-

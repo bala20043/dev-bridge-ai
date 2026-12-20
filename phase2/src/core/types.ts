@@ -51,6 +51,12 @@ export interface ProviderVerificationResult {
   provider: ProviderName;
   connected: boolean;
   manuallyDisconnected?: boolean;
+  installed?: boolean;
+  mcpInstalled?: boolean;
+  mcpReachable?: boolean;
+  authStatus?: 'verified' | 'unverified' | 'missing';
+  authVerified?: boolean;
+  executionReady?: boolean;
   status: string;
   version: string;
   error: string;

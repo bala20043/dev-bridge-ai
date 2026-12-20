@@ -1079,7 +1079,7 @@ const runAsAuthC = (fn) => {
   return next;
 };
 
-const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
 
 const pgPostgrestFetch = async (url, init = {}) => {
@@ -1422,7 +1422,7 @@ const simulatedAdapters = {
   }
 };
 
-const bridgeE2E = new LocalBridgeServer({
+const bridgeE2E = new CoreTestFixture({
   port: 0,
   storeDir: bridgeStoreE2E,
   supabaseUrl: 'http://supabase.e2e.local',
@@ -1494,7 +1494,11 @@ try {
     crypto: globalThis.crypto,
     TextEncoder: globalThis.TextEncoder,
     DevBridge: {
-      Config: { LOCAL_BRIDGE_URL: startedE2E.url, SUPABASE: { URL: 'http://supabase.e2e.local', PUBLISHABLE_KEY: 'pub-e2e' }, PIPELINE_STAGES: [] },
+      Config: { NATIVE_HOST_NAME: 'com.devbridge.ai.host', SUPABASE: { URL: 'http://supabase.e2e.local', PUBLISHABLE_KEY: 'pub-e2e' }, PIPELINE_STAGES: [] },
+      BackendService: {
+        taskRecoveryPreflight: (token, params) => bridgeE2E.dispatch('task.recovery.preflight', params, { transport: 'native-messaging', accessToken: token, origin: EXT_ORIGIN }),
+        taskRecoveryAuthorize: (token, params) => bridgeE2E.dispatch('task.recovery.authorize', params, { transport: 'native-messaging', accessToken: token, origin: EXT_ORIGIN })
+      },
       State: { get: () => extStateE2E, update: async (fn) => { fn(extStateE2E); return extStateE2E; } },
       AuthService: { ensureValidSession: async () => ({ ok: true, userId: USER_C, accessToken: 'tok-c', email: 'e2e-rec@example.com' }) },
       ConnectionService: { getActivePairing: () => ({ pairingToken: verE2E.pairingToken, userId: USER_C }) },
@@ -1700,7 +1704,7 @@ const adapters5d = {
   }
 };
 
-const bridge5d = new LocalBridgeServer({
+const bridge5d = new CoreTestFixture({
   port: 0,
   storeDir: store5d,
   supabaseUrl: 'http://supabase.5d.local',

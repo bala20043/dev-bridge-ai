@@ -13,7 +13,7 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const tscBin = path.join(ROOT, 'phase2', 'node_modules', 'typescript', 'bin', 'tsc');
 execFileSync(process.execPath, [tscBin], { cwd: path.join(ROOT, 'phase2'), stdio: 'pipe' });
 
-const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 const { EngineOrchestrator, selectRunnableTaskBatch } = await import(
   '../dist/src/bridge/orchestrator.js'
 );
@@ -351,7 +351,7 @@ const parallelAwareAdapters = {
   }
 };
 
-const bridge = new LocalBridgeServer({
+const bridge = new CoreTestFixture({
   port: 0,
   fetchFn: backendFetch,
   workspaceGuard: { allowedRoots: [allowedRoot] },
@@ -410,6 +410,8 @@ try {
     'extension/demo/demo-data.js',
     'extension/js/validation.js',
     'extension/js/state.js',
+    'extension/js/services/native-messaging-service.js',
+    'extension/js/services/backend-service.js',
     'extension/js/services/auth-service.js',
     'extension/js/services/connection-service.js',
     'extension/js/services/token-service.js',
@@ -418,7 +420,9 @@ try {
     vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), sandbox);
   }
   await sandbox.DevBridge.State.init();
-  sandbox.DevBridge.Config.LOCAL_BRIDGE_URL = addr.url;
+  sandbox.DevBridge.NativeMessagingService.setTransportForTests((env) =>
+    bridge.sendNative({ ...env, auth: { ...(env.auth || {}), origin: EXT_ORIGIN } })
+  );
   await sandbox.DevBridge.State.update((d) => {
     d.auth.status = 'signed_in';
     d.auth.user = { id: 'user-a', email: 'a@example.com' };

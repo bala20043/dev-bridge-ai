@@ -102,10 +102,15 @@
   }
 
   function getFriendlyProviderError(provider, status, err) {
+    const sLower = String(status || '').toLowerCase();
+    if (sLower.includes('unverified')) {
+      const label = provider === 'chatgpt' ? 'ChatGPT' : 'Google Antigravity';
+      return `${label} is installed, but authentication could not be verified offline. Open ${label} to confirm sign-in, then select Check Again.`;
+    }
     if (isAuthExpiredError(status, err)) {
       return provider === 'chatgpt'
         ? 'Please sign in to ChatGPT again.'
-        : 'Google Antigravity authentication has expired. Please sign in again and reconnect.';
+        : 'Please sign in to Google Antigravity and reconnect to continue.';
     }
     return provider === 'chatgpt'
       ? 'ChatGPT is disconnected. Please reconnect to continue.'
@@ -117,6 +122,7 @@
     const raw = rawStatus || 'Unknown';
     if (raw === 'Checking...' || raw === 'Checking') return 'Checking';
     if (raw === 'Auth Required' || raw === 'Authentication Required') return 'Authentication Required';
+    if (raw === 'Auth Unverified') return 'Auth Unverified';
     if (raw === 'Not Connected' || raw === 'Disconnected') return 'Disconnected';
     return raw;
   }

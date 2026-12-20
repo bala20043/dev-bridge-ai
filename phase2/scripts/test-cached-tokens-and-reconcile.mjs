@@ -12,7 +12,7 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const tscBin = path.join(ROOT, 'phase2', 'node_modules', 'typescript', 'bin', 'tsc');
 execFileSync(process.execPath, [tscBin], { cwd: path.join(ROOT, 'phase2'), stdio: 'pipe' });
 
-const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
 const { createRealEngineAdapters } = await import('../dist/src/bridge/real-engine-adapters.js');
 const { normalizeProviderTokenTelemetry, normalizeTelemetryForDebitRpc } = await import(
@@ -630,7 +630,7 @@ console.log(JSON.stringify({
     });
 
     const backendFetch = createStrictSqlFetch(db);
-    const bridge = new LocalBridgeServer({
+    const bridge = new CoreTestFixture({
       port: 0,
       allowedOrigins: [EXT_ORIGIN],
       workspaceGuard: { allowedRoots: [allowedRoot] },

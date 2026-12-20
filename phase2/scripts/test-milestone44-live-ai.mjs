@@ -12,7 +12,7 @@ const ROOT = path.resolve(__dirname, '..', '..');
 
 execFileSync('npm', ['run', 'build'], { cwd: path.join(ROOT, 'phase2'), shell: true, stdio: 'pipe' });
 
-const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 const { createRealEngineAdapters } = await import('../dist/src/bridge/real-engine-adapters.js');
 const { resolveCodexExecutable } = await import('../dist/src/watcher/codex-exec-helper.js');
 
@@ -209,7 +209,7 @@ const realAdapters = createRealEngineAdapters({
   }
 });
 
-const bridge = new LocalBridgeServer({
+const bridge = new CoreTestFixture({
   port: 0,
   fetchFn: backendFetch,
   workspaceGuard: { allowedRoots: [allowedRoot] },

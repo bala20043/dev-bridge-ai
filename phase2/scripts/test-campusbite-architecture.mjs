@@ -24,7 +24,7 @@ const {
   runDeterministicWorkspaceVerification,
   validateWorkerCommandBudgetForTask
 } = await import('../dist/src/bridge/real-engine-adapters.js');
-const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 
 const {
   selectRunnableTaskBatch,
@@ -768,7 +768,7 @@ try {
     }
     return new Response('[]', { status: 200 });
   };
-  const bridge = new LocalBridgeServer({
+  const bridge = new CoreTestFixture({
     port: 0,
     storeDir: bridgeStoreDir,
     supabaseUrl: 'http://supabase.local',
@@ -1106,7 +1106,7 @@ try {
     }
     return new Response('[]', { status: 200 });
   };
-  const bridge10c = new LocalBridgeServer({
+  const bridge10c = new CoreTestFixture({
     port: 0,
     storeDir: store10c,
     supabaseUrl: 'http://supabase.local',
@@ -1184,8 +1184,26 @@ try {
       TextEncoder: globalThis.TextEncoder,
       DevBridge: {
         Config: {
-          LOCAL_BRIDGE_URL: started10c.url,
+          NATIVE_HOST_NAME: 'com.devbridge.ai.host',
           SUPABASE: { URL: 'http://supabase.local', PUBLISHABLE_KEY: 'pub-local' }
+        },
+        BackendService: {
+          taskRecoveryPreflight: async (token, params) => {
+            const res = await bridge10c.dispatch('task.recovery.preflight', params, {
+              transport: 'native-messaging',
+              accessToken: token,
+              origin: EXT_ORIGIN
+            });
+            return res;
+          },
+          taskRecoveryAuthorize: async (token, params) => {
+            const res = await bridge10c.dispatch('task.recovery.authorize', params, {
+              transport: 'native-messaging',
+              accessToken: token,
+              origin: EXT_ORIGIN
+            });
+            return res;
+          }
         },
         State: {
           get: () => extState,

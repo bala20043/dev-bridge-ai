@@ -47,8 +47,18 @@ import {
 } from './orchestrator.js';
 import { validateAndAuthorizeWorkspacePath, type WorkspaceGuardOptions } from './workspace-guard.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const MCP_SERVER_ENTRY = path.resolve(__dirname, '..', 'mcp', 'antigravity-server.js');
+import { resolveRuntimePaths } from '../runtime/runtime-paths.js';
+
+function getMcpServerConfig(env: Record<string, string | undefined> = process.env): {
+  command: string;
+  entry: string;
+} {
+  const paths = resolveRuntimePaths({ env });
+  return {
+    command: paths.nodeExecutable,
+    entry: paths.antigravityMcpEntry
+  };
+}
 
 export interface RealEngineAdapterOptions {
   storeDir: string;
@@ -3965,9 +3975,10 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         resolvedBrief
       );
 
+      const mcpCfg = getMcpServerConfig(env);
       const transport = new StdioClientTransport({
-        command: process.execPath,
-        args: [MCP_SERVER_ENTRY],
+        command: mcpCfg.command,
+        args: [mcpCfg.entry],
         env: { ...process.env, DEVBRIDGE_STORE_DIR: options.storeDir } as Record<string, string>,
         stderr: 'pipe'
       });

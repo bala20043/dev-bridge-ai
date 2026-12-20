@@ -12,7 +12,7 @@ const ROOT = path.resolve(__dirname, '..', '..');
 
 execFileSync('npm', ['run', 'build'], { cwd: path.join(ROOT, 'phase2'), shell: true, stdio: 'pipe' });
 
-const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 
 const EXT_ORIGIN = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-m43-'));
@@ -111,7 +111,7 @@ const backendFetch = async (url, init = {}) => {
   return new Response(JSON.stringify([]), { status: 200 });
 };
 
-const bridge = new LocalBridgeServer({
+const bridge = new CoreTestFixture({
   port: 0,
   fetchFn: backendFetch,
   workspaceGuard: { allowedRoots: [allowedRoot] },
@@ -165,6 +165,8 @@ try {
     'extension/demo/demo-data.js',
     'extension/js/validation.js',
     'extension/js/state.js',
+    'extension/js/services/native-messaging-service.js',
+    'extension/js/services/backend-service.js',
     'extension/js/services/auth-service.js',
     'extension/js/services/connection-service.js',
     'extension/js/services/project-service.js'
@@ -172,7 +174,9 @@ try {
     vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), extSandbox);
   }
   await extSandbox.DevBridge.State.init();
-  extSandbox.DevBridge.Config.LOCAL_BRIDGE_URL = addr.url;
+  extSandbox.DevBridge.NativeMessagingService.setTransportForTests((env) =>
+    bridge.sendNative({ ...env, auth: { ...(env.auth || {}), origin: EXT_ORIGIN } })
+  );
   extSandbox.DevBridge.State.update((d) => {
     d.auth.status = 'signed_in';
     d.auth.user = { id: 'user-a-uuid', email: 'a@example.com', role: 'owner' };
@@ -186,7 +190,8 @@ try {
 
   await extSandbox.DevBridge.ConnectionService.testConnection('antigravity');
   await extSandbox.DevBridge.ConnectionService.authorizeWorkspace('proj-m43-1', validWorkspace, true);
-  const pairing = extSandbox.DevBridge.ConnectionService.getActivePairing();
+  const chalP = await (await extFetch(`${addr.url}/v1/pairing/challenge`, { method: 'POST', headers: { Authorization: 'Bearer jwt-user-a' } })).json();
+  const pairing = await (await extFetch(`${addr.url}/v1/pairing/verify`, { method: 'POST', headers: { Authorization: 'Bearer jwt-user-a', 'Content-Type': 'application/json' }, body: JSON.stringify({ challengeId: chalP.challengeId, nonce: chalP.nonce }) })).json();
 
   // 1. Budget auto-pause MUST kill actual running AI worker process
   let workerKilled = false;

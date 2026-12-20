@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.IO.Compression;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
@@ -11,14 +13,17 @@ using Microsoft.Win32;
 namespace DevBridgeSetup
 {
     /// <summary>
-    /// Graphical per-user Windows Installer / Repair / Upgrade / Uninstall utility
+    /// Self-contained graphical per-user Windows Installer / Repair / Upgrade / Uninstall utility
     /// for DevBridge AI Unified Backend (Native Messaging host com.devbridge.ai.host).
+    /// Embeds the entire payload (bundled Node runtime, backend bundles, native host stub,
+    /// extension, manifest template) inside this single EXE — no external payload folder needed!
     /// Unsigned build — requires no administrator privileges (installs under HKCU &amp; %LOCALAPPDATA%).
     /// </summary>
     internal static class Program
     {
         public const string HostName = "com.devbridge.ai.host";
         public const string AppVersion = "0.2.2";
+        public const string EmbeddedPayloadResource = "DevBridgePayload.zip";
         public const string EdgeRegistryKey = @"Software\Microsoft\Edge\NativeMessagingHosts\" + HostName;
         private static readonly Regex ExtensionIdRegex = new Regex("^[a-p]{32}$", RegexOptions.IgnoreCase);
 
@@ -43,8 +48,13 @@ namespace DevBridgeSetup
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Programs",
                 "DevBridge AI");
-            public string PayloadDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "payload");
+            public string PayloadDir = ""; // Optional override; defaults to embedded resource
             public string ExtensionId = "";
+            public string CodexConfigPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".codex",
+                "config.toml");
+            public bool ConfigureCodexMcp = false;
             public bool NoRegistry = false;
             public bool Silent = false;
         }
@@ -58,6 +68,8 @@ namespace DevBridgeSetup
                     o.Silent = true;
                 else if (raw.Equals("/no-registry", StringComparison.OrdinalIgnoreCase) || raw.Equals("--no-registry", StringComparison.OrdinalIgnoreCase))
                     o.NoRegistry = true;
+                else if (raw.Equals("/configure-codex", StringComparison.OrdinalIgnoreCase))
+                    o.ConfigureCodexMcp = true;
                 else if (raw.StartsWith("/mode=", StringComparison.OrdinalIgnoreCase))
                     o.Mode = raw.Substring(6).Trim().ToLowerInvariant();
                 else if (raw.StartsWith("/install-dir=", StringComparison.OrdinalIgnoreCase))
@@ -66,8 +78,16 @@ namespace DevBridgeSetup
                     o.PayloadDir = raw.Substring(13).Trim().Trim('"');
                 else if (raw.StartsWith("/ext-id=", StringComparison.OrdinalIgnoreCase))
                     o.ExtensionId = raw.Substring(8).Trim().ToLowerInvariant();
+                else if (raw.StartsWith("/codex-config=", StringComparison.OrdinalIgnoreCase))
+                    o.CodexConfigPath = raw.Substring(14).Trim().Trim('"');
             }
             return o;
+        }
+
+        internal static bool HasEmbeddedPayload()
+        {
+            var asm = Assembly.GetExecutingAssembly();
+            return asm.GetManifestResourceInfo(EmbeddedPayloadResource) != null;
         }
 
         internal static bool IsValidExtensionId(string id)
@@ -76,6 +96,11 @@ namespace DevBridgeSetup
         }
 
         internal static string EscapeJsonString(string s)
+        {
+            return (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
+        }
+
+        internal static string EscapeTomlString(string s)
         {
             return (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
         }
@@ -93,6 +118,7 @@ namespace DevBridgeSetup
             string edgeExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft", "Edge", "Application", "msedge.exe");
             bool edgeFound = File.Exists(edgeExe) || File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft", "Edge", "Application", "msedge.exe"));
             lines.Add(edgeFound ? "Microsoft Edge: Detected" : "Microsoft Edge: Not detected in standard path");
+            lines.Add(HasEmbeddedPayload() ? "Installer payload: Self-contained (embedded)" : "Installer payload: External directory mode");
             return lines;
         }
 
@@ -125,6 +151,84 @@ namespace DevBridgeSetup
                    "}\r\n";
         }
 
+        /// <summary>
+        /// Safely updates ONLY [mcp_servers.devbridge_chatgpt] in Codex config.toml,
+        /// preserving all unrelated sections and comments verbatim.
+        /// </summary>
+        internal static void UpdateCodexMcpConfig(string configPath, string nodeExe, string chatgptServerMjs, Action<string> log)
+        {
+            string sectionText =
+                "[mcp_servers.devbridge_chatgpt]\r\n" +
+                "command = \"" + EscapeTomlString(nodeExe) + "\"\r\n" +
+                "args = [\"" + EscapeTomlString(chatgptServerMjs) + "\"]\r\n" +
+                "startup_timeout_sec = 30\r\n";
+
+            string dir = Path.GetDirectoryName(configPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            if (!File.Exists(configPath))
+            {
+                File.WriteAllText(configPath, sectionText, new UTF8Encoding(false));
+                log("Created Codex MCP config with devbridge_chatgpt pointing to installed server.");
+                return;
+            }
+
+            string existing = File.ReadAllText(configPath, Encoding.UTF8);
+            // Backup existing config before modifying
+            string backupPath = configPath + ".devbridge-bak";
+            File.Copy(configPath, backupPath, overwrite: true);
+
+            var sectionRegex = new Regex(@"\[mcp_servers\.devbridge_chatgpt\][\s\S]*?(?=\r?\n\[|\z)", RegexOptions.Multiline);
+            string updated;
+            if (sectionRegex.IsMatch(existing))
+            {
+                updated = sectionRegex.Replace(existing, sectionText.TrimEnd('\r', '\n'));
+                log("Updated [mcp_servers.devbridge_chatgpt] in Codex config (backup saved to config.toml.devbridge-bak).");
+            }
+            else
+            {
+                string sep = existing.EndsWith("\n") ? "\r\n" : "\r\n\r\n";
+                updated = existing + sep + sectionText;
+                log("Added [mcp_servers.devbridge_chatgpt] to Codex config (unrelated settings preserved).");
+            }
+            File.WriteAllText(configPath, updated, new UTF8Encoding(false));
+        }
+
+        private static void ExtractEmbeddedPayload(string destDir, Action<string> log)
+        {
+            var asm = Assembly.GetExecutingAssembly();
+            using (var stream = asm.GetManifestResourceStream(EmbeddedPayloadResource))
+            {
+                if (stream == null)
+                {
+                    throw new InvalidOperationException("Embedded installer payload resource is missing.");
+                }
+                log("Extracting embedded DevBridge AI runtime payload...");
+                Directory.CreateDirectory(destDir);
+                using (var archive = new ZipArchive(stream, ZipArchiveMode.Read))
+                {
+                    foreach (var entry in archive.Entries)
+                    {
+                        if (string.IsNullOrEmpty(entry.Name))
+                        {
+                            string dirTarget = Path.Combine(destDir, entry.FullName.Replace('/', Path.DirectorySeparatorChar));
+                            Directory.CreateDirectory(dirTarget);
+                            continue;
+                        }
+                        string targetPath = Path.GetFullPath(Path.Combine(destDir, entry.FullName.Replace('/', Path.DirectorySeparatorChar)));
+                        string fullDest = Path.GetFullPath(destDir);
+                        if (!targetPath.StartsWith(fullDest, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new InvalidOperationException("Refusing unsafe zip entry path: " + entry.FullName);
+                        }
+                        string parent = Path.GetDirectoryName(targetPath);
+                        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                        entry.ExtractToFile(targetPath, overwrite: true);
+                    }
+                }
+            }
+        }
+
         internal static void PerformInstallOrRepair(CliOptions opts, Action<string> log)
         {
             if (!IsValidExtensionId(opts.ExtensionId))
@@ -132,9 +236,15 @@ namespace DevBridgeSetup
                 throw new InvalidOperationException(
                     "Please enter a valid 32-character Microsoft Edge extension ID (letters a-p only).");
             }
-            if (!Directory.Exists(opts.PayloadDir))
+
+            bool useExternal = !string.IsNullOrWhiteSpace(opts.PayloadDir);
+            if (useExternal && !Directory.Exists(opts.PayloadDir))
             {
                 throw new DirectoryNotFoundException("Installer payload directory not found: " + opts.PayloadDir);
+            }
+            if (!useExternal && !HasEmbeddedPayload())
+            {
+                throw new InvalidOperationException("No embedded payload or /payload-dir specified.");
             }
 
             bool isUpgrade = File.Exists(Path.Combine(opts.InstallDir, "devbridge-native-host.exe"));
@@ -151,12 +261,19 @@ namespace DevBridgeSetup
             try
             {
                 Directory.CreateDirectory(opts.InstallDir);
-                CopyDirectory(opts.PayloadDir, opts.InstallDir);
+                if (useExternal)
+                {
+                    CopyDirectory(opts.PayloadDir, opts.InstallDir);
+                }
+                else
+                {
+                    ExtractEmbeddedPayload(opts.InstallDir, log);
+                }
 
                 string hostExe = Path.Combine(opts.InstallDir, "devbridge-native-host.exe");
                 if (!File.Exists(hostExe))
                 {
-                    throw new FileNotFoundException("Missing native host executable after copy: " + hostExe);
+                    throw new FileNotFoundException("Missing native host executable after install: " + hostExe);
                 }
 
                 string manifestDir = Path.Combine(opts.InstallDir, "manifests");
@@ -170,10 +287,18 @@ namespace DevBridgeSetup
                               "  \"version\": \"" + AppVersion + "\",\r\n" +
                               "  \"extensionId\": \"" + opts.ExtensionId + "\",\r\n" +
                               "  \"hostName\": \"" + HostName + "\",\r\n" +
+                              "  \"selfContained\": " + (!useExternal ? "true" : "false") + ",\r\n" +
                               "  \"installedAt\": \"" + DateTime.UtcNow.ToString("o") + "\",\r\n" +
                               "  \"signed\": false\r\n" +
                               "}\r\n";
                 File.WriteAllText(metaPath, meta, new UTF8Encoding(false));
+
+                if (opts.ConfigureCodexMcp)
+                {
+                    string nodeExe = Path.Combine(opts.InstallDir, "runtime", "node.exe");
+                    string chatgptMjs = Path.Combine(opts.InstallDir, "backend", "chatgpt-server.mjs");
+                    UpdateCodexMcpConfig(opts.CodexConfigPath, nodeExe, chatgptMjs, log);
+                }
 
                 if (!opts.NoRegistry)
                 {
@@ -236,13 +361,22 @@ namespace DevBridgeSetup
 
         internal static bool RunHealthCheck(CliOptions opts, Action<string> log)
         {
-            string hostExe = Path.Combine(opts.InstallDir, "devbridge-native-host.exe");
-            string manifestPath = Path.Combine(opts.InstallDir, "manifests", HostName + ".json");
-            string backendBundle = Path.Combine(opts.InstallDir, "backend", "native-host.mjs");
-            if (!File.Exists(hostExe)) throw new FileNotFoundException("Health check failed: missing devbridge-native-host.exe");
-            if (!File.Exists(manifestPath)) throw new FileNotFoundException("Health check failed: missing host manifest JSON");
-            if (!File.Exists(backendBundle)) throw new FileNotFoundException("Health check failed: missing backend/native-host.mjs");
+            string[] required = new[]
+            {
+                Path.Combine(opts.InstallDir, "devbridge-native-host.exe"),
+                Path.Combine(opts.InstallDir, "runtime", "node.exe"),
+                Path.Combine(opts.InstallDir, "backend", "native-host.mjs"),
+                Path.Combine(opts.InstallDir, "backend", "chatgpt-server.mjs"),
+                Path.Combine(opts.InstallDir, "backend", "antigravity-server.mjs"),
+                Path.Combine(opts.InstallDir, "extension", "manifest.json"),
+                Path.Combine(opts.InstallDir, "manifests", HostName + ".json")
+            };
+            foreach (var f in required)
+            {
+                if (!File.Exists(f)) throw new FileNotFoundException("Health check failed: missing " + f);
+            }
 
+            string manifestPath = Path.Combine(opts.InstallDir, "manifests", HostName + ".json");
             string manifestText = File.ReadAllText(manifestPath, Encoding.UTF8);
             if (!manifestText.Contains(HostName) || !manifestText.Contains("chrome-extension://"))
             {
@@ -257,7 +391,7 @@ namespace DevBridgeSetup
                         throw new InvalidOperationException("Health check failed: HKCU NativeMessagingHosts registry entry invalid.");
                 }
             }
-            log("Health check passed: native host exe, backend bundle, and manifest verified.");
+            log("Health check passed: native host exe, bundled Node runtime, all 3 backend bundles, extension, and manifest verified.");
             return true;
         }
 
@@ -300,6 +434,7 @@ namespace DevBridgeSetup
         private readonly Program.CliOptions _opts;
         private readonly TextBox _extIdBox;
         private readonly TextBox _dirBox;
+        private readonly CheckBox _codexCheckBox;
         private readonly TextBox _logBox;
         private readonly Button _installBtn;
         private readonly Button _repairBtn;
@@ -308,8 +443,8 @@ namespace DevBridgeSetup
         public SetupForm(Program.CliOptions opts)
         {
             _opts = opts;
-            Text = "DevBridge AI Setup (Unified Backend v" + Program.AppVersion + ")";
-            Size = new Size(640, 500);
+            Text = "DevBridge AI Setup (Self-Contained v" + Program.AppVersion + ")";
+            Size = new Size(650, 535);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -320,19 +455,19 @@ namespace DevBridgeSetup
                 Text = "DevBridge AI — Unified Backend Setup",
                 Font = new Font("Segoe UI", 14f, FontStyle.Bold),
                 Location = new Point(20, 16),
-                Size = new Size(580, 30)
+                Size = new Size(590, 30)
             };
             var sub = new Label
             {
-                Text = "Installs the automatic Microsoft Edge Native Messaging backend per user.\r\nNo administrator rights, PowerShell commands, or localhost servers required.",
+                Text = "Self-contained per-user installer for Microsoft Edge Native Messaging.\r\nNo administrator rights, PowerShell commands, or localhost servers required.",
                 Location = new Point(20, 48),
-                Size = new Size(580, 38),
+                Size = new Size(590, 38),
                 ForeColor = Color.DimGray
             };
 
             var dirLabel = new Label { Text = "Install Folder (per-user):", Location = new Point(20, 96), Size = new Size(200, 20) };
-            _dirBox = new TextBox { Text = _opts.InstallDir, Location = new Point(20, 118), Size = new Size(495, 24) };
-            var browseBtn = new Button { Text = "Browse...", Location = new Point(522, 117), Size = new Size(80, 26) };
+            _dirBox = new TextBox { Text = _opts.InstallDir, Location = new Point(20, 118), Size = new Size(505, 24) };
+            var browseBtn = new Button { Text = "Browse...", Location = new Point(532, 117), Size = new Size(80, 26) };
             browseBtn.Click += (s, e) =>
             {
                 using (var dlg = new FolderBrowserDialog { SelectedPath = _dirBox.Text })
@@ -341,13 +476,21 @@ namespace DevBridgeSetup
                 }
             };
 
-            var extLabel = new Label { Text = "Microsoft Edge Extension ID (32 letters a-p, from edge://extensions):", Location = new Point(20, 152), Size = new Size(560, 20) };
-            _extIdBox = new TextBox { Text = _opts.ExtensionId, Location = new Point(20, 174), Size = new Size(582, 24) };
+            var extLabel = new Label { Text = "Microsoft Edge Extension ID (32 letters a-p, from edge://extensions):", Location = new Point(20, 152), Size = new Size(570, 20) };
+            _extIdBox = new TextBox { Text = _opts.ExtensionId, Location = new Point(20, 174), Size = new Size(592, 24) };
 
-            _installBtn = new Button { Text = "Install / Upgrade", Location = new Point(20, 212), Size = new Size(140, 32), BackColor = Color.FromArgb(37, 99, 235), ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
-            _repairBtn = new Button { Text = "Repair Setup", Location = new Point(170, 212), Size = new Size(120, 32) };
-            _uninstallBtn = new Button { Text = "Uninstall", Location = new Point(300, 212), Size = new Size(110, 32) };
-            var closeBtn = new Button { Text = "Close", Location = new Point(512, 212), Size = new Size(90, 32) };
+            _codexCheckBox = new CheckBox
+            {
+                Text = "Also configure Codex MCP (~/.codex/config.toml) to use this installed server (preserves other settings)",
+                Checked = _opts.ConfigureCodexMcp,
+                Location = new Point(20, 206),
+                Size = new Size(595, 24)
+            };
+
+            _installBtn = new Button { Text = "Install / Upgrade", Location = new Point(20, 240), Size = new Size(140, 32), BackColor = Color.FromArgb(37, 99, 235), ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
+            _repairBtn = new Button { Text = "Repair Setup", Location = new Point(170, 240), Size = new Size(120, 32) };
+            _uninstallBtn = new Button { Text = "Uninstall", Location = new Point(300, 240), Size = new Size(110, 32) };
+            var closeBtn = new Button { Text = "Close", Location = new Point(522, 240), Size = new Size(90, 32) };
 
             _installBtn.Click += (s, e) => RunAction("install");
             _repairBtn.Click += (s, e) => RunAction("repair");
@@ -359,8 +502,8 @@ namespace DevBridgeSetup
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
-                Location = new Point(20, 258),
-                Size = new Size(582, 162),
+                Location = new Point(20, 286),
+                Size = new Size(592, 165),
                 Font = new Font("Consolas", 8.5f),
                 BackColor = Color.WhiteSmoke
             };
@@ -368,13 +511,13 @@ namespace DevBridgeSetup
             var footer = new Label
             {
                 Text = "Unsigned local build (no code-signing certificate applied). Preserves all user workspaces, projects, and MCP configs.",
-                Location = new Point(20, 428),
-                Size = new Size(582, 22),
+                Location = new Point(20, 460),
+                Size = new Size(592, 22),
                 ForeColor = Color.Gray,
                 Font = new Font("Segoe UI", 8f)
             };
 
-            Controls.AddRange(new Control[] { title, sub, dirLabel, _dirBox, browseBtn, extLabel, _extIdBox, _installBtn, _repairBtn, _uninstallBtn, closeBtn, _logBox, footer });
+            Controls.AddRange(new Control[] { title, sub, dirLabel, _dirBox, browseBtn, extLabel, _extIdBox, _codexCheckBox, _installBtn, _repairBtn, _uninstallBtn, closeBtn, _logBox, footer });
 
             AppendLog("Environment detection:");
             foreach (var line in Program.DetectProviders()) AppendLog("  • " + line);
@@ -389,6 +532,7 @@ namespace DevBridgeSetup
         {
             _opts.InstallDir = _dirBox.Text.Trim();
             _opts.ExtensionId = _extIdBox.Text.Trim().ToLowerInvariant();
+            _opts.ConfigureCodexMcp = _codexCheckBox.Checked;
             _opts.Mode = mode;
             _installBtn.Enabled = _repairBtn.Enabled = _uninstallBtn.Enabled = false;
             try
@@ -416,4 +560,3 @@ namespace DevBridgeSetup
         }
     }
 }
-

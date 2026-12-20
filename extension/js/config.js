@@ -121,6 +121,7 @@
       'Temporarily Unavailable': 'warning',
       'Authentication Required': 'warning',
       'Auth Required': 'warning',
+      'Auth Unverified': 'warning',
       'IDE Not Detected': 'warning',
       'Preview Connected (Demo)': 'warning',
       'Draft': 'neutral',

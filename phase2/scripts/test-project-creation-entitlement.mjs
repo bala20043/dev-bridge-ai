@@ -11,7 +11,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
 
 execFileSync('npm', ['run', 'build'], { cwd: path.join(ROOT, 'phase2'), shell: true, stdio: 'pipe' });
-const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 
 function makeNode(tag) {
   const node = {
@@ -365,6 +365,8 @@ function createExtensionHarness(options = {}) {
     'extension/js/ui.js',
     'extension/components/sidebar.js',
     'extension/components/header.js',
+    'extension/js/services/native-messaging-service.js',
+    'extension/js/services/backend-service.js',
     'extension/js/services/auth-service.js',
     'extension/js/services/connection-service.js',
     'extension/js/services/token-service.js',
@@ -380,6 +382,51 @@ function createExtensionHarness(options = {}) {
   ]) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), sandbox);
   }
+
+  sandbox.DevBridge.NativeMessagingService.setTransportForTests(async (envelope) => {
+    if (!bridgeOnline) {
+      return {
+        ok: false,
+        status: 503,
+        body: { ok: false, code: 'SETUP_REQUIRED', message: 'DevBridge setup is incomplete. Select Repair Setup to continue.' }
+      };
+    }
+    const action = envelope.action;
+    const params = envelope.params || {};
+    if (action === 'health.get') {
+      return { ok: true, status: 200, body: { ok: true, noHttpPort: true } };
+    }
+    if (action === 'connections.verify') {
+      if (testConnDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, testConnDelayMs));
+      }
+      const p = params.provider;
+      const ok = p === 'chatgpt' ? chatgptOk : antigravityOk;
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          ok,
+          provider: p,
+          connected: ok,
+          status: ok ? 'Connected' : 'Disconnected',
+          version: 'mock-0.2.2',
+          error: ok ? '' : `${p} disconnected`,
+          checks: { backendHealthy: true }
+        }
+      };
+    }
+    if (action === 'workspace.validate') {
+      return { ok: true, status: 200, body: { ok: true, valid: true, canonicalPath: params.workspacePath, created: false } };
+    }
+    if (action === 'workspace.authorize') {
+      return { ok: true, status: 200, body: { ok: true, projectId: params.projectId, authorizedPath: params.workspacePath } };
+    }
+    if (action === 'project.lifecycle') {
+      return { ok: true, status: 200, body: { ok: true } };
+    }
+    return { ok: true, status: 200, body: { ok: true } };
+  });
 
   return {
     sandbox,
@@ -688,7 +735,7 @@ for (const errKind of ['expired', 'server_500']) {
 
   h.sandbox.DevBridge.Router.navigate('connections');
   const connTxt = extractText(h.appRoot);
-  assert.ok(connTxt.includes('Refresh All Connections'));
+  assert.ok(connTxt.includes('Check Again'));
   assert.ok(connTxt.includes('Unknown'));
   assert.ok(!connTxt.includes('Connected'), 'Connections must never show previous account Connected badge');
 
@@ -759,7 +806,7 @@ for (const errKind of ['expired', 'server_500']) {
   };
 
   let failProvider = 'chatgpt';
-  const bridge = new LocalBridgeServer({
+  const bridge = new CoreTestFixture({
     port: 0,
     fetchFn: stubFetch,
     workspaceGuard: { allowedRoots: [allowedRoot] },

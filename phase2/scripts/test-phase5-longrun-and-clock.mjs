@@ -18,7 +18,7 @@ const {
   isProjectBudgetExceeded
 } = await import('../dist/src/bridge/elapsed-time.js');
 const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
-const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 const { parseProjectBrief } = await import('../dist/src/verification/index.js');
 
 // ============================================================================
@@ -211,7 +211,7 @@ const { parseProjectBrief } = await import('../dist/src/verification/index.js');
     return jsonRes(200, []);
   };
 
-  let bridge = new LocalBridgeServer({
+  let bridge = new CoreTestFixture({
     port: 0,
     fetchFn: mockFetch,
     allowedOrigins: [EXT_ORIGIN],
@@ -341,7 +341,7 @@ const { parseProjectBrief } = await import('../dist/src/verification/index.js');
     // 3. Manual disconnect persists across bridge restart and refuses start
     await bridgeFetch('/v1/connections/disconnect', 'POST', { provider: 'chatgpt' });
     await bridge.stop();
-    bridge = new LocalBridgeServer({
+    bridge = new CoreTestFixture({
       port: 0,
       fetchFn: mockFetch,
       allowedOrigins: [EXT_ORIGIN],

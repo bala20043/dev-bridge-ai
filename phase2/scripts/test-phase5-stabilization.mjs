@@ -17,7 +17,7 @@ const { verifyInRealBrowser, findLocalChromiumExecutable } = await import(
 );
 const codexHelper = await import('../dist/src/watcher/codex-exec-helper.js');
 const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
-const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 const {
   CodexPlannerRunner
 } = await import('../dist/src/watcher/codex-planner-runner.js');
@@ -467,7 +467,7 @@ test('SECTION 2b: LocalBridgeServer rejects "Not logged in" Codex fake binary an
 
   const prevCodex = process.env.CODEX_CLI_PATH;
   process.env.CODEX_CLI_PATH = fakeCodexJs;
-  const bridge = new LocalBridgeServer({
+  const bridge = new CoreTestFixture({
     port: 0,
     storeDir,
     env: { ...process.env, CODEX_CLI_PATH: fakeCodexJs },
@@ -585,11 +585,30 @@ test('SECTION 3: Disconnect never fakes stop confirmation on 503/timeout; persis
     'extension/js/storage.js',
     'extension/demo/demo-data.js',
     'extension/js/state.js',
+    'extension/js/services/native-messaging-service.js',
+    'extension/js/services/backend-service.js',
     'extension/js/services/auth-service.js',
     'extension/js/services/connection-service.js'
   ]) {
     vm.runInContext(fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8'), sandbox);
   }
+  sandbox.DevBridge.NativeMessagingService.setTransportForTests(async (envelope) => {
+    if (envelope.action === 'connections.disconnect') {
+      disconnectCalls += 1;
+      if (mode === '503') {
+        return { ok: false, status: 503, body: { ok: false, code: 'DISCONNECT_STOP_UNCONFIRMED', stopConfirmed: false } };
+      }
+      if (mode === 'timeout') {
+        throw new Error('Request timed out');
+      }
+      pausedOnBridge = true;
+      return { ok: true, status: 200, body: { ok: true, stopConfirmed: true, pausedProjects: ['proj-1'] } };
+    }
+    if (envelope.action === 'health.get') {
+      return { ok: true, status: 200, body: { ok: true, noHttpPort: true } };
+    }
+    return { ok: true, status: 200, body: { ok: true } };
+  });
   await sandbox.DevBridge.State.init();
   await sandbox.DevBridge.State.update((d) => {
     d.auth.status = 'signed_in';

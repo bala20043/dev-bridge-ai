@@ -12,7 +12,7 @@ const ROOT = path.resolve(__dirname, '..', '..');
 
 execFileSync('npm', ['run', 'build'], { cwd: path.join(ROOT, 'phase2'), shell: true, stdio: 'pipe' });
 
-const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
+const { CoreTestFixture } = await import('./lib/core-test-fixture.mjs');
 
 const EXT_ORIGIN = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-conn-live-'));
@@ -33,7 +33,7 @@ const backendFetch = async (url, init = {}) => {
   return new Response('{}', { status: 200 });
 };
 
-const bridge = new LocalBridgeServer({
+const bridge = new CoreTestFixture({
   port: 0,
   fetchFn: backendFetch,
   env: { ...process.env, DEVBRIDGE_STORE_DIR: storeDir }
@@ -41,7 +41,7 @@ const bridge = new LocalBridgeServer({
 const addr = await bridge.start();
 
 // Second bridge simulating paired bridge when Codex is NOT authenticated
-const unauthBridge = new LocalBridgeServer({
+const unauthBridge = new CoreTestFixture({
   port: 0,
   fetchFn: backendFetch,
   env: { ...process.env, DEVBRIDGE_STORE_DIR: storeDir },

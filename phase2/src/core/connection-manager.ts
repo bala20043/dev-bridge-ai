@@ -4,9 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { fileURLToPath } from 'node:url';
 import { SERVICE_VERSION } from '../common/config.js';
 import { tryResolveAntigravityExecutable } from '../bridge/real-engine-adapters.js';
+import { checkCodexMcpConfig, resolveRuntimePaths } from '../runtime/runtime-paths.js';
 import {
   evaluateCodexLoginStatus,
   tryResolveCodexExecutable
@@ -19,15 +19,12 @@ import type {
   UserConnectionPreferences
 } from './types.js';
 
-const __coreDirname = path.dirname(fileURLToPath(import.meta.url));
-const PHASE2_DIST_ROOT = path.resolve(__coreDirname, '..');
-const PHASE2_PROJECT_ROOT = path.resolve(__coreDirname, '..', '..', '..');
-
 export interface ExecutionReadinessResult {
   ok: boolean;
   missingProviders: ProviderName[];
   manuallyDisconnectedProviders: ProviderName[];
   authExpiredProviders: ProviderName[];
+  authUnverifiedProviders: ProviderName[];
   message: string;
   technicalDetails: string;
   checks: {
@@ -108,25 +105,39 @@ export class ConnectionManager {
     const missingProviders: ProviderName[] = [];
     const manuallyDisconnectedProviders: ProviderName[] = [];
     const authExpiredProviders: ProviderName[] = [];
+    const authUnverifiedProviders: ProviderName[] = [];
     const techParts: string[] = [];
 
     const classifyProvider = (key: ProviderName, res: ProviderVerificationResult) => {
-      if (res.ok && res.connected && !res.manuallyDisconnected) return;
+      if (res.ok && res.connected && res.executionReady !== false && !res.manuallyDisconnected) {
+        return;
+      }
       missingProviders.push(key);
       if (res.manuallyDisconnected) {
         manuallyDisconnectedProviders.push(key);
       }
       const statusLower = String(res.status ?? '').toLowerCase();
       const errLower = String(res.error ?? '').toLowerCase();
-      if (
-        !res.manuallyDisconnected &&
-        (statusLower.includes('auth') ||
+      const effectiveAuth =
+        res.authStatus ??
+        (typeof res.checks?.authStatus === 'string'
+          ? (res.checks.authStatus as 'verified' | 'unverified' | 'missing')
+          : undefined);
+
+      if (!res.manuallyDisconnected) {
+        if (effectiveAuth === 'unverified' || statusLower.includes('unverified')) {
+          authUnverifiedProviders.push(key);
+        } else if (
+          effectiveAuth === 'missing' ||
+          statusLower.includes('auth') ||
           errLower.includes('logged in') ||
           errLower.includes('authenticated') ||
           errLower.includes('expired') ||
-          errLower.includes('codex login'))
-      ) {
-        authExpiredProviders.push(key);
+          errLower.includes('sign in') ||
+          errLower.includes('codex login')
+        ) {
+          authExpiredProviders.push(key);
+        }
       }
       const rawTech = res.technicalDetails || res.error || res.status || 'Disconnected';
       techParts.push(`${key === 'chatgpt' ? 'ChatGPT / Codex' : 'Google Antigravity'}: ${rawTech}`);
@@ -140,20 +151,25 @@ export class ConnectionManager {
     const agDown = missingProviders.includes('antigravity');
     const cgAuth = authExpiredProviders.includes('chatgpt');
     const agAuth = authExpiredProviders.includes('antigravity');
+    const agUnverified = authUnverifiedProviders.includes('antigravity');
+    const cgUnverified = authUnverifiedProviders.includes('chatgpt');
 
     if (cgAuth && agAuth) {
       message =
-        'ChatGPT and Google Antigravity authentication has expired. Please sign in again and reconnect to continue.';
+        'ChatGPT and Google Antigravity authentication is missing or expired. Please sign in to both apps and reconnect to continue.';
     } else if (cgAuth && agDown) {
       message =
-        'ChatGPT authentication has expired and Google Antigravity is disconnected. Please sign in again and reconnect to continue.';
+        'ChatGPT authentication is missing or expired and Google Antigravity is not ready. Please sign in and reconnect to continue.';
     } else if (agAuth && cgDown) {
       message =
-        'Google Antigravity authentication has expired and ChatGPT is disconnected. Please sign in again and reconnect to continue.';
+        'Google Antigravity authentication is missing and ChatGPT is not ready. Please sign in and reconnect to continue.';
     } else if (cgAuth) {
       message = 'ChatGPT authentication has expired. Please sign in to Codex and reconnect to continue.';
     } else if (agAuth) {
-      message = 'Google Antigravity authentication has expired. Please sign in again and reconnect to continue.';
+      message = 'Please sign in to Google Antigravity and reconnect to continue.';
+    } else if (cgUnverified || agUnverified) {
+      message =
+        'One or more AI providers are installed, but authentication could not be verified offline. Open the AI app to confirm sign-in, then select Check Again.';
     } else if (cgDown && agDown) {
       message = 'Both AI applications are disconnected. Please reconnect them to continue.';
     } else if (cgDown) {
@@ -167,6 +183,7 @@ export class ConnectionManager {
       missingProviders,
       manuallyDisconnectedProviders,
       authExpiredProviders,
+      authUnverifiedProviders,
       message,
       technicalDetails: techParts.join(' | '),
       checks: { chatgpt, antigravity }
@@ -189,6 +206,7 @@ export class ConnectionManager {
         provider,
         connected: false,
         manuallyDisconnected: true,
+        executionReady: false,
         status: 'Disconnected',
         version: 'Paused by user',
         error: `${label} is disconnected. Please reconnect to continue your project.`,
@@ -212,6 +230,7 @@ export class ConnectionManager {
         cached &&
         cached.result.ok &&
         cached.result.connected &&
+        cached.result.executionReady !== false &&
         Date.now() - cached.checkedAtMs <= options.maxLiveCacheMs
       ) {
         return cached.result;
@@ -224,28 +243,43 @@ export class ConnectionManager {
 
     const statusLower = String(res.status ?? '').toLowerCase();
     const errLower = String(res.error ?? '').toLowerCase();
+    const effectiveAuth =
+      res.authStatus ??
+      (typeof res.checks?.authStatus === 'string'
+        ? (res.checks.authStatus as 'verified' | 'unverified' | 'missing')
+        : undefined);
+    const isUnverified = effectiveAuth === 'unverified' || statusLower.includes('unverified');
     const isAuthIssue =
       !res.connected &&
-      (statusLower.includes('auth') ||
+      !isUnverified &&
+      (effectiveAuth === 'missing' ||
+        statusLower.includes('auth') ||
         errLower.includes('logged in') ||
         errLower.includes('authenticated') ||
         errLower.includes('expired') ||
+        errLower.includes('sign in') ||
         errLower.includes('codex login'));
 
     const label = provider === 'chatgpt' ? 'ChatGPT' : 'Google Antigravity';
     const rawDetail = res.technicalDetails || res.error || '';
     const friendlyError =
-      res.ok && res.connected
+      res.ok && res.connected && res.executionReady !== false
         ? ''
-        : isAuthIssue
-          ? provider === 'chatgpt'
-            ? 'ChatGPT authentication has expired. Please sign in to Codex and reconnect to continue.'
-            : 'Google Antigravity authentication has expired. Please sign in again and reconnect to continue.'
-          : `${label} is disconnected. Please reconnect to continue your project.`;
+        : isUnverified
+          ? `${label} is installed, but authentication could not be verified offline. Open ${label} to confirm you are signed in, then select Check Again.`
+          : isAuthIssue
+            ? provider === 'chatgpt'
+              ? 'ChatGPT authentication has expired. Please sign in to Codex and reconnect to continue.'
+              : 'Please sign in to Google Antigravity and reconnect to continue.'
+            : `${label} is disconnected. Please reconnect to continue your project.`;
 
     const formatted: ProviderVerificationResult = {
       ...res,
       manuallyDisconnected: false,
+      executionReady:
+        res.executionReady !== undefined
+          ? res.executionReady
+          : Boolean(res.ok && res.connected),
       error: friendlyError,
       technicalDetails: rawDetail,
       checks: {
@@ -253,7 +287,12 @@ export class ConnectionManager {
         manualConnectionEnabled: true
       }
     };
-    if (formatted.ok && formatted.connected && !this.verifyProviderOverride) {
+    if (
+      formatted.ok &&
+      formatted.connected &&
+      formatted.executionReady !== false &&
+      !this.verifyProviderOverride
+    ) {
       this.liveProviderCache.set(cacheKey, { checkedAtMs: Date.now(), result: formatted });
     } else {
       this.liveProviderCache.delete(cacheKey);
@@ -264,6 +303,8 @@ export class ConnectionManager {
       payload: {
         provider,
         connected: formatted.connected,
+        executionReady: formatted.executionReady,
+        authStatus: formatted.authStatus ?? null,
         manuallyDisconnected: false,
         status: formatted.status
       }
@@ -272,10 +313,11 @@ export class ConnectionManager {
   }
 
   private async pingMcpRoleServer(
+    nodeExecutable: string,
     serverEntry: string
   ): Promise<{ reachable: boolean; version: string; error: string }> {
     const transport = new StdioClientTransport({
-      command: process.execPath,
+      command: nodeExecutable,
       args: [serverEntry],
       env: { ...this.env } as Record<string, string>,
       stderr: 'pipe'
@@ -310,6 +352,9 @@ export class ConnectionManager {
     provider: ProviderName,
     userId: string
   ): Promise<ProviderVerificationResult> {
+    const runtimePaths = resolveRuntimePaths({ env: this.env });
+    const homeDir = this.env.USERPROFILE || this.env.HOME || os.homedir();
+
     if (provider === 'chatgpt') {
       let codexExe = '';
       let codexInstalled = false;
@@ -357,93 +402,123 @@ export class ConnectionManager {
         authReason = loginEval.reason;
       }
 
-      const codexConfigPath = path.join(os.homedir(), '.codex', 'config.toml');
-      const configHasMcp =
-        fs.existsSync(codexConfigPath) &&
-        /\[mcp_servers\.devbridge_chatgpt\]/.test(fs.readFileSync(codexConfigPath, 'utf8'));
-      const chatgptBundlePath = path.join(
-        PHASE2_PROJECT_ROOT,
-        'plugins',
-        'chatgpt',
-        'server',
-        'devbridge-chatgpt.mjs'
-      );
-      const legacyChatgptBundlePath = path.join(
-        PHASE2_PROJECT_ROOT,
-        'plugins',
-        'chatgpt-automation',
-        'server',
-        'devbridge-chatgpt.mjs'
-      );
-      const chatgptDistEntry = path.join(PHASE2_DIST_ROOT, 'mcp', 'chatgpt-server.js');
-      const hasServerBundle =
-        fs.existsSync(chatgptBundlePath) ||
-        fs.existsSync(legacyChatgptBundlePath) ||
-        fs.existsSync(chatgptDistEntry);
-      const mcpInstalled = configHasMcp && hasServerBundle;
+      // Authoritative MCP server discovery supporting BOTH installed and dev layouts
+      const expectedChatgptPaths =
+        runtimePaths.layout === 'installed'
+          ? [runtimePaths.chatgptMcpEntry]
+          : [runtimePaths.chatgptMcpEntry, ...runtimePaths.pluginChatgptBundles];
+      const codexConfigCheck = checkCodexMcpConfig({
+        env: this.env,
+        expectedServerPaths: expectedChatgptPaths
+      });
+      const mcpBundlePresent =
+        runtimePaths.chatgptMcpExists ||
+        runtimePaths.pluginChatgptBundles.some((p) => fs.existsSync(p));
+      const mcpInstalled = mcpBundlePresent && codexConfigCheck.status === 'ok';
+
       let mcpReachable = false;
+      let mcpVersion = SERVICE_VERSION;
       let pingError = '';
-      if (mcpInstalled && fs.existsSync(chatgptDistEntry)) {
-        const ping = await this.pingMcpRoleServer(chatgptDistEntry);
+      if (runtimePaths.chatgptMcpExists) {
+        const ping = await this.pingMcpRoleServer(
+          runtimePaths.nodeExecutable,
+          runtimePaths.chatgptMcpEntry
+        );
         mcpReachable = ping.reachable;
+        mcpVersion = ping.version;
         pingError = ping.error;
       } else {
-        mcpReachable = mcpInstalled;
+        pingError = `ChatGPT MCP server entry not found at ${runtimePaths.chatgptMcpEntry}`;
       }
 
-      const connected = codexInstalled && codexAuthenticated && mcpInstalled && mcpReachable;
+      const authStatus: 'verified' | 'unverified' | 'missing' = codexAuthenticated
+        ? 'verified'
+        : 'missing';
+      const executionReady =
+        codexInstalled && codexAuthenticated && mcpInstalled && mcpReachable;
+      const connected = executionReady;
+
+      const status = connected
+        ? 'Connected'
+        : !codexInstalled
+          ? 'Setup Required'
+          : !codexAuthenticated
+            ? 'Auth Required'
+            : !mcpInstalled
+              ? 'Setup Required'
+              : 'Disconnected';
+
       const error = !codexInstalled
-        ? 'Codex CLI (codex.exe) was not found. Install OpenAI Codex or set CODEX_CLI_PATH.'
+        ? 'Codex CLI was not found. Install OpenAI Codex or set CODEX_CLI_PATH.'
         : !codexAuthenticated
           ? `Codex CLI is not authenticated (${authDetail}). Run: codex login`
-          : !mcpInstalled
-            ? 'devbridge_chatgpt MCP v0.2.2 is missing from ~/.codex/config.toml or plugin build.'
-            : !mcpReachable
-              ? `ChatGPT MCP v${SERVICE_VERSION} ping failed: ${pingError || 'no response'}`
-              : '';
+          : codexConfigCheck.status === 'missing_config' || codexConfigCheck.status === 'missing_section'
+            ? 'devbridge_chatgpt MCP server is missing from ~/.codex/config.toml. Run Repair Setup to configure it.'
+            : codexConfigCheck.status === 'missing_target'
+              ? `Codex MCP config points to a missing server (${codexConfigCheck.configuredServerPath}). Run Repair Setup.`
+              : codexConfigCheck.status === 'mismatch'
+                ? `Codex MCP config points to a different server (${codexConfigCheck.configuredServerPath}) instead of ${runtimePaths.chatgptMcpEntry}. Run Repair Setup.`
+                : !mcpBundlePresent
+                  ? `ChatGPT MCP server bundle missing (${runtimePaths.chatgptMcpEntry}).`
+                  : !mcpReachable
+                    ? `ChatGPT MCP v${mcpVersion} ping failed: ${pingError || 'no response'}`
+                    : '';
 
       return {
         ok: connected,
         provider: 'chatgpt',
         connected,
-        status: connected
-          ? 'Connected'
-          : !codexAuthenticated && codexInstalled
-            ? 'Auth Required'
-            : 'Disconnected',
-        version: `${codexVersion} · MCP v${SERVICE_VERSION}`,
+        installed: codexInstalled,
+        mcpInstalled,
+        mcpReachable,
+        authStatus,
+        authVerified: codexAuthenticated,
+        executionReady,
+        status,
+        version: `${codexVersion} · MCP v${mcpVersion}`,
         error,
+        technicalDetails: error,
         checks: {
           backendHealthy: true,
+          runtimeLayout: runtimePaths.layout,
           codexInstalled,
           codexSource,
           codexAuthenticated,
+          authStatus,
+          authVerified: codexAuthenticated,
           authReason,
           mcpInstalled,
-          mcpReachable
+          mcpReachable,
+          codexMcpConfigStatus: codexConfigCheck.status,
+          executionReady
         }
       };
     }
 
-    // Antigravity verification: distinguish IDE/CLI installation, MCP availability, and auth state
-    const agServerEntry = path.join(PHASE2_DIST_ROOT, 'mcp', 'antigravity-server.js');
-    const mcpInstalled = fs.existsSync(agServerEntry);
+    // Antigravity verification: strictly separate installation, MCP reachability, auth status, and execution readiness!
+    const mcpInstalled = runtimePaths.antigravityMcpExists;
     let mcpReachable = false;
     let mcpVersion = SERVICE_VERSION;
     let pingError = '';
 
     if (mcpInstalled) {
-      const ping = await this.pingMcpRoleServer(agServerEntry);
+      const ping = await this.pingMcpRoleServer(
+        runtimePaths.nodeExecutable,
+        runtimePaths.antigravityMcpEntry
+      );
       mcpReachable = ping.reachable;
       mcpVersion = ping.version;
       pingError = ping.error;
+    } else {
+      pingError = `Antigravity MCP server entry not found at ${runtimePaths.antigravityMcpEntry}`;
     }
 
-    const geminiRoot = path.join(os.homedir(), '.gemini');
+    const geminiRoot = path.join(homeDir, '.gemini');
     const agHomeDir = path.join(geminiRoot, 'antigravity');
-    const agyLookup = tryResolveAntigravityExecutable();
+    const agyLookup = tryResolveAntigravityExecutable(this.env.DEVBRIDGE_AGY_PATH);
     const cliInstalled = Boolean(agyLookup.found && agyLookup.path && fs.existsSync(agyLookup.path));
     const ideDetected = fs.existsSync(agHomeDir);
+    const installed = cliInstalled && ideDetected;
     const hasNonEmptyFile = (filePath: string) => {
       try {
         return fs.existsSync(filePath) && fs.statSync(filePath).size > 2;
@@ -454,39 +529,67 @@ export class ConnectionManager {
     const authArtifactDetected =
       hasNonEmptyFile(path.join(geminiRoot, 'oauth_creds.json')) ||
       hasNonEmptyFile(path.join(agHomeDir, 'auth.json'));
+
+    // Never fabricate verified auth or report Connected when auth is missing/unverified!
     const authStatus: 'verified' | 'unverified' | 'missing' =
-      !ideDetected && !cliInstalled ? 'missing' : authArtifactDetected ? 'unverified' : 'missing';
+      !ideDetected && !cliInstalled
+        ? 'missing'
+        : authArtifactDetected
+          ? 'unverified'
+          : 'missing';
+    const authVerified = false;
+    const executionReady = false;
+    const connected = false;
     const authorizedWorkspaces = Object.keys(this.stateManager.readUserWorkspaces(userId)).length;
-    const connected = mcpInstalled && mcpReachable && ideDetected && cliInstalled;
+
+    const status = !mcpInstalled || !mcpReachable
+      ? 'Disconnected'
+      : !installed
+        ? 'Setup Required'
+        : authStatus === 'missing'
+          ? 'Auth Required'
+          : 'Auth Unverified';
+
     const error = !mcpInstalled
-      ? 'Antigravity MCP server build missing (phase2/dist/src/mcp/antigravity-server.js). Run: npm run build'
+      ? `Antigravity MCP server missing at ${runtimePaths.antigravityMcpEntry}.`
       : !mcpReachable
         ? `Antigravity MCP v${mcpVersion} ping failed: ${pingError || 'no response'}`
         : !cliInstalled
           ? 'Antigravity CLI (agy) was not found in ~/.gemini/bin or DEVBRIDGE_AGY_PATH.'
           : !ideDetected
             ? 'Google Antigravity IDE directory (~/.gemini/antigravity) was not detected on this device.'
-            : '';
+            : authStatus === 'missing'
+              ? 'Google Antigravity authentication artifact is missing. Please sign in to Google Antigravity.'
+              : 'Google Antigravity is installed, but authentication could not be verified offline without starting a live AI request.';
 
     return {
-      ok: connected,
+      ok: false,
       provider: 'antigravity',
       connected,
-      status: connected ? 'Connected' : mcpReachable ? 'IDE Not Detected' : 'Disconnected',
+      installed,
+      mcpInstalled,
+      mcpReachable,
+      authStatus,
+      authVerified,
+      executionReady,
+      status,
       version: `Antigravity MCP v${mcpVersion}`,
       error,
+      technicalDetails: error,
       checks: {
         backendHealthy: true,
+        runtimeLayout: runtimePaths.layout,
         mcpInstalled,
         mcpAvailable: mcpInstalled && mcpReachable,
         mcpReachable,
         cliInstalled,
         ideDetected,
+        installed,
         authStatus,
-        authVerified: false,
+        authVerified,
+        executionReady,
         authorizedWorkspaces: String(authorizedWorkspaces)
       }
     };
   }
 }
-
