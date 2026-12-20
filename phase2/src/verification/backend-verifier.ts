@@ -32,6 +32,23 @@ export interface BackendVerificationConfig {
   startupTimeoutMs?: number;
 }
 
+export interface ProbedRouteResult {
+  method: string;
+  path: string;
+  statusCode: number;
+  contentType: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface SqliteSchemaSummary {
+  tables: string[];
+  foreignKeyTables: string[];
+  uniqueConstraintTables: string[];
+  integrityOk: boolean;
+  persistedAcrossRestart: boolean;
+}
+
 export interface BackendVerificationResult {
   passed: boolean;
   executionMode: 'http-integration';
@@ -39,6 +56,8 @@ export interface BackendVerificationResult {
   checks: BackendCheckItem[];
   failedChecks: string[];
   diagnostics: string[];
+  routeResults?: ProbedRouteResult[];
+  sqliteSchema?: SqliteSchemaSummary | null;
 }
 
 async function allocateFreePort(): Promise<number> {
@@ -535,12 +554,94 @@ export interface FoundationVerificationOptions {
   env?: Record<string, string>;
   /** When true, strictly verifies real SQLite integrity, schema, and sentinel persistence across restart. */
   requireSqliteProbe?: boolean;
+  /** Optional assigned requirements used to extract explicit routes and schema tables to probe. */
+  assignedRequirements?: ReadonlyArray<{ id: string; text: string }>;
+  /** Optional explicit HTTP routes to probe beyond healthPath. */
+  extraRoutes?: ReadonlyArray<{ method: string; path: string; expectJson?: boolean }>;
+}
+
+export interface ExtractedRouteExpectation {
+  method: string;
+  path: string;
+  expectJson: boolean;
+}
+
+export function extractHttpRoutesFromRequirement(text: string): ExtractedRouteExpectation[] {
+  const routes: ExtractedRouteExpectation[] = [];
+  const seen = new Set<string>();
+  const expectJson = /\bjson\b/i.test(text);
+  const re = /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[A-Za-z0-9_./:-]+)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const method = match[1].toUpperCase();
+    const rawPath = match[2].replace(/[.,;:)>\]]+$/g, '');
+    if (!rawPath || rawPath === '/') continue;
+    const key = `${method} ${rawPath}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    routes.push({ method, path: rawPath, expectJson });
+  }
+  return routes;
+}
+
+export interface ExtractedSchemaExpectations {
+  tables: string[];
+  requiresForeignKeys: boolean;
+  requiresUnique: boolean;
+  requiresPersistence: boolean;
+}
+
+const SCHEMA_STOP_WORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'for', 'with', 'without', 'in', 'on', 'of', 'to', 'by', 'from',
+  'table', 'tables', 'schema', 'schemas', 'sqlite', 'database', 'db', 'sql', 'foreign', 'key',
+  'keys', 'fk', 'fks', 'unique', 'uniqueness', 'constraint', 'constraints', 'index', 'indexes',
+  'indices', 'relationship', 'relationships', 'relation', 'relations', 'returning', 'json',
+  'persists', 'persist', 'persistence', 'restart', 'restarts', 'across', 'enabled', 'enable',
+  'using', 'that', 'which', 'all', 'each', 'required', 'real', 'data', 'records', 'rows'
+]);
+
+export function extractRequestedSchemaExpectations(text: string): ExtractedSchemaExpectations {
+  const tables = new Set<string>();
+  const lower = String(text ?? '');
+
+  // Pattern 1: "tables for sessions and users" / "table for users, sessions with foreign keys"
+  const forRegex = /\btables?\s+for\s+([A-Za-z0-9_,\s-]+?)(?:\s+(?:with|using|that|which|having|and\s+foreign|and\s+unique|in\b|on\b|returning)\b|[.;]|$)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = forRegex.exec(lower)) !== null) {
+    for (const token of m[1].split(/[\s,]+/)) {
+      const cleaned = token.toLowerCase().replace(/[^a-z0-9_]/g, '');
+      if (cleaned.length >= 2 && !SCHEMA_STOP_WORDS.has(cleaned)) {
+        tables.add(cleaned);
+      }
+    }
+  }
+
+  // Pattern 2: "CREATE TABLE users" / "tables: users, sessions"
+  const createOrColonRegex = /\b(?:create\s+table(?:\s+if\s+not\s+exists)?|tables\s*:)\s+([A-Za-z0-9_,\s`-]+)/gi;
+  while ((m = createOrColonRegex.exec(lower)) !== null) {
+    const chunk = m[1].split(/\s+(?:with|using|that|having|returning)\b|[.;(]/i)[0];
+    for (const token of chunk.split(/[\s,]+/)) {
+      const cleaned = token.toLowerCase().replace(/[^a-z0-9_]/g, '');
+      if (cleaned.length >= 2 && !SCHEMA_STOP_WORDS.has(cleaned)) {
+        tables.add(cleaned);
+      }
+    }
+  }
+
+  return {
+    tables: Array.from(tables),
+    requiresForeignKeys: /\bforeign[\s_-]?keys?\b|\bFK\b/i.test(lower),
+    requiresUnique: /\bunique(?:ness)?\b/i.test(lower),
+    requiresPersistence: /\b(?:persist|persists|persisted|persistence|survive|restart)\b/i.test(lower)
+  };
 }
 
 interface SqliteIntegrityResult {
   ok: boolean;
   reason: string;
   tables: string[];
+  foreignKeyTables: string[];
+  uniqueConstraintTables: string[];
   sentinelMatch?: boolean;
 }
 
@@ -561,13 +662,15 @@ function inspectSqliteDatabase(
   options: { writeSentinel?: { id: string; value: string }; expectSentinel?: { id: string; value: string }; cleanupSentinel?: boolean } = {}
 ): SqliteIntegrityResult {
   if (!existsSync(dbPath)) {
-    return { ok: false, reason: `SQLite DB file does not exist at ${dbPath}.`, tables: [] };
+    return { ok: false, reason: `SQLite DB file does not exist at ${dbPath}.`, tables: [], foreignKeyTables: [], uniqueConstraintTables: [] };
   }
   if (!hasSqliteMagicHeader(dbPath)) {
     return {
       ok: false,
       reason: 'Database file is not a valid SQLite format 3 database (plain text or truncated/corrupt file rejected).',
-      tables: []
+      tables: [],
+      foreignKeyTables: [],
+      uniqueConstraintTables: []
     };
   }
   let db: DatabaseSync | null = null;
@@ -579,7 +682,9 @@ function inspectSqliteDatabase(
       return {
         ok: false,
         reason: `SQLite PRAGMA integrity_check failed: ${integrityVal || 'no result'}.`,
-        tables: []
+        tables: [],
+        foreignKeyTables: [],
+        uniqueConstraintTables: []
       };
     }
 
@@ -589,6 +694,19 @@ function inspectSqliteDatabase(
       )
       .all() as Array<{ name: string }>;
     const tables = tableRows.map((r) => String(r.name));
+
+    const foreignKeyTables: string[] = [];
+    const uniqueConstraintTables: string[] = [];
+    for (const tbl of tables) {
+      const safeTbl = tbl.replace(/"/g, '""');
+      const fks = db.prepare(`PRAGMA foreign_key_list("${safeTbl}");`).all() as Array<Record<string, unknown>>;
+      if (fks.length > 0) foreignKeyTables.push(tbl);
+
+      const indexes = db.prepare(`PRAGMA index_list("${safeTbl}");`).all() as Array<{ unique?: number }>;
+      const cols = db.prepare(`PRAGMA table_info("${safeTbl}");`).all() as Array<{ pk?: number }>;
+      const hasUnique = indexes.some((idx) => Number(idx.unique) === 1) || cols.some((c) => Number(c.pk) > 0);
+      if (hasUnique) uniqueConstraintTables.push(tbl);
+    }
 
     if (options.writeSentinel) {
       db.exec(
@@ -609,6 +727,8 @@ function inspectSqliteDatabase(
           ok: false,
           reason: 'Database lost restart probe table (recreated or wiped on server restart).',
           tables,
+          foreignKeyTables,
+          uniqueConstraintTables,
           sentinelMatch: false
         };
       }
@@ -621,6 +741,8 @@ function inspectSqliteDatabase(
           ok: false,
           reason: 'Controlled restart probe record was lost or mutated across server restart.',
           tables,
+          foreignKeyTables,
+          uniqueConstraintTables,
           sentinelMatch: false
         };
       }
@@ -629,12 +751,14 @@ function inspectSqliteDatabase(
       }
     }
 
-    return { ok: true, reason: 'SQLite integrity verified.', tables, sentinelMatch };
+    return { ok: true, reason: 'SQLite integrity verified.', tables, foreignKeyTables, uniqueConstraintTables, sentinelMatch };
   } catch (err) {
     return {
       ok: false,
       reason: `SQLite verification error: ${err instanceof Error ? err.message : String(err)}`,
-      tables: []
+      tables: [],
+      foreignKeyTables: [],
+      uniqueConstraintTables: []
     };
   } finally {
     try {
@@ -724,6 +848,28 @@ export async function verifyBackendFoundation(
 
   let session1: { proc: ChildProcessWithoutNullStreams; logs: string[] } | null = null;
   let session2: { proc: ChildProcessWithoutNullStreams; logs: string[] } | null = null;
+  const routeResults: ProbedRouteResult[] = [];
+  let sqliteSchema: SqliteSchemaSummary | null = null;
+
+  const routesToProbe: ExtractedRouteExpectation[] = [];
+  const seenProbeRoutes = new Set<string>();
+  const addProbeRoute = (method: string, routePath: string, expectJson: boolean) => {
+    const m = method.toUpperCase();
+    const p = routePath.trim();
+    if (!p || p === healthPath) return;
+    const key = `${m} ${p}`;
+    if (seenProbeRoutes.has(key)) return;
+    seenProbeRoutes.add(key);
+    routesToProbe.push({ method: m, path: p, expectJson });
+  };
+  for (const r of options.extraRoutes ?? []) {
+    addProbeRoute(r.method, r.path, r.expectJson !== false);
+  }
+  for (const req of options.assignedRequirements ?? []) {
+    for (const extracted of extractHttpRoutesFromRequirement(req.text)) {
+      addProbeRoute(extracted.method, extracted.path, extracted.expectJson);
+    }
+  }
 
   try {
     session1 = await startIsolatedServer(cfg, port);
@@ -749,6 +895,52 @@ export async function verifyBackendFoundation(
         ? `GET ${healthPath} returned HTTP ${healthRes.status} JSON.`
         : `GET ${healthPath} failed JSON check (status=${healthRes.status}, contentType=${healthRes.contentType}).`
     });
+    routeResults.push({
+      method: 'GET',
+      path: healthPath,
+      statusCode: healthRes.status,
+      contentType: healthRes.contentType,
+      passed: healthIsJson,
+      detail: healthIsJson
+        ? `GET ${healthPath} returned HTTP ${healthRes.status} JSON.`
+        : `GET ${healthPath} failed JSON check (status=${healthRes.status}, contentType=${healthRes.contentType}).`
+    });
+
+    // 1b. Probe explicitly assigned HTTP routes (e.g. GET /api/orders)
+    for (const probe of routesToProbe) {
+      if (probe.method !== 'GET') {
+        routeResults.push({
+          method: probe.method,
+          path: probe.path,
+          statusCode: 0,
+          contentType: '',
+          passed: false,
+          detail: `UNVERIFIED: Automatic probe does not safely execute mutating method ${probe.method} ${probe.path} without explicit fixture payload.`
+        });
+        continue;
+      }
+      const res = await fetchJsonSafe(`${baseUrl}${probe.path}`);
+      const jsonOk = !probe.expectJson || (res.contentType.toLowerCase().includes('application/json') && res.json !== null && !/<!doctype html|<html/i.test(res.text));
+      const routeOk = res.ok && jsonOk;
+      const detail = routeOk
+        ? `GET ${probe.path} returned HTTP ${res.status}${probe.expectJson ? ' JSON' : ''}.`
+        : `GET ${probe.path} failed (status=${res.status}, contentType=${res.contentType || 'none'}).`;
+      routeResults.push({
+        method: probe.method,
+        path: probe.path,
+        statusCode: res.status,
+        contentType: res.contentType,
+        passed: routeOk,
+        detail
+      });
+      checks.push({
+        checkId: `route:${probe.method}:${probe.path}`,
+        passed: routeOk,
+        statusCode: res.status,
+        contentType: res.contentType,
+        detail
+      });
+    }
 
     // 2. Consistent JSON 404 error response on unknown /api route
     const errRes = await fetchJsonSafe(`${baseUrl}/api/__devbridge_nonexistent_route__`);
@@ -811,6 +1003,13 @@ export async function verifyBackendFoundation(
     // 5. Real SQLite persistence readback AFTER process restart (rejects plain text, corrupt, empty, wiped DBs!)
     if (tempDbPath) {
       if (!preDb || !preDb.ok) {
+        sqliteSchema = {
+          tables: [],
+          foreignKeyTables: [],
+          uniqueConstraintTables: [],
+          integrityOk: false,
+          persistedAcrossRestart: false
+        };
         checks.push({
           checkId: 'sqlite_db_persisted_restart',
           passed: false,
@@ -822,11 +1021,18 @@ export async function verifyBackendFoundation(
           cleanupSentinel: true
         });
         const persistedOk = postDb.ok && postDb.tables.length > 0 && postDb.sentinelMatch === true;
+        sqliteSchema = {
+          tables: postDb.tables,
+          foreignKeyTables: postDb.foreignKeyTables,
+          uniqueConstraintTables: postDb.uniqueConstraintTables,
+          integrityOk: postDb.ok,
+          persistedAcrossRestart: persistedOk
+        };
         checks.push({
           checkId: 'sqlite_db_persisted_restart',
           passed: persistedOk,
           detail: persistedOk
-            ? `Real SQLite DB verified post-restart (integrity=ok, tables=${postDb.tables.length}, sentinel row preserved).`
+            ? `Real SQLite DB verified post-restart (integrity=ok, tables=${postDb.tables.length}, fkTables=${postDb.foreignKeyTables.length}, sentinel row preserved).`
             : postDb.reason || 'SQLite database lost tables or sentinel row across restart.'
         });
       }
@@ -858,7 +1064,9 @@ export async function verifyBackendFoundation(
     command: `${cfg.serverCommand} ${entry.file}`,
     checks,
     failedChecks,
-    diagnostics
+    diagnostics,
+    routeResults,
+    sqliteSchema
   };
 }
 

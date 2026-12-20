@@ -475,10 +475,11 @@ export function verifyManifestCompleteness(
 export interface BriefReconciliationMapping {
   legacyId: string;
   currentId: string | null;
-  status: 'exact-id-match' | 'remapped-by-text' | 'heading-reclassified' | 'missing-in-current';
+  status: 'exact-id-match' | 'remapped-by-text' | 'ambiguous-match' | 'heading-reclassified' | 'missing-in-current';
   legacySection: string;
   currentSection?: string;
   sourceText: string;
+  candidateCurrentIds?: string[];
 }
 
 export interface BriefReconciliationPreview {
@@ -490,6 +491,7 @@ export interface BriefReconciliationPreview {
   addedRequirementIds: string[];
   missingMandatoryLegacyIds: string[];
   reclassifiedHeadingLegacyIds: string[];
+  ambiguousLegacyIds: string[];
 }
 
 function normalizeMatchText(raw: string): string {
@@ -524,6 +526,7 @@ export function reconcileBriefVersions(
   const mappings: BriefReconciliationMapping[] = [];
   const missingMandatoryLegacyIds: string[] = [];
   const reclassifiedHeadingLegacyIds: string[] = [];
+  const ambiguousLegacyIds: string[] = [];
 
   for (const legacy of legacyRequirements) {
     const legacySection = String(legacy.section ?? '');
@@ -541,16 +544,30 @@ export function reconcileBriefVersions(
       continue;
     }
 
-    const candidates = currentByText.get(normalizeMatchText(legacy.sourceText)) ?? [];
-    const unused = candidates.find((c) => !matchedCurrentIds.has(c.id));
-    if (unused) {
-      matchedCurrentIds.add(unused.id);
+    const candidates = (currentByText.get(normalizeMatchText(legacy.sourceText)) ?? []).filter(
+      (c) => !matchedCurrentIds.has(c.id)
+    );
+    if (candidates.length > 1) {
+      ambiguousLegacyIds.push(legacy.id);
       mappings.push({
         legacyId: legacy.id,
-        currentId: unused.id,
+        currentId: null,
+        status: 'ambiguous-match',
+        legacySection,
+        sourceText: legacy.sourceText,
+        candidateCurrentIds: candidates.map((c) => c.id)
+      });
+      continue;
+    }
+    if (candidates.length === 1) {
+      const matched = candidates[0];
+      matchedCurrentIds.add(matched.id);
+      mappings.push({
+        legacyId: legacy.id,
+        currentId: matched.id,
         status: 'remapped-by-text',
         legacySection,
-        currentSection: unused.section,
+        currentSection: matched.section,
         sourceText: legacy.sourceText
       });
       continue;
@@ -588,10 +605,11 @@ export function reconcileBriefVersions(
     readOnly: true,
     requiresApproval: true,
     briefHash: currentBrief.hash,
-    safeToApply: missingMandatoryLegacyIds.length === 0,
+    safeToApply: missingMandatoryLegacyIds.length === 0 && ambiguousLegacyIds.length === 0,
     mappings,
     addedRequirementIds,
     missingMandatoryLegacyIds,
-    reclassifiedHeadingLegacyIds
+    reclassifiedHeadingLegacyIds,
+    ambiguousLegacyIds
   };
 }

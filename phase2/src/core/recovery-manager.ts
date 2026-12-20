@@ -5,6 +5,7 @@ import { validateWorkerCommandBudgetForTask } from '../bridge/real-engine-adapte
 import {
   parseProjectBrief,
   reconcileBackendTargetLayout,
+  reconcileBriefVersions,
   suggestReconciledTargetFiles,
   validateProposedTargetFiles
 } from '../verification/index.js';
@@ -289,6 +290,38 @@ export class RecoveryManager {
       lastReviewedAttempt: currentAttempt,
       targetFiles: proposedTargetFiles
     });
+
+    // Read-only brief reconciliation preview (old persisted brief IDs -> current parser IDs).
+    // Never mutates persisted bindings, never retries, never debits credits.
+    const explicitLegacyReqs = Array.isArray(body.legacyRequirements)
+      ? (body.legacyRequirements as Array<{ id: string; section?: string; sourceText: string; mandatory?: boolean }>)
+      : null;
+    const storedSpecReqs =
+      project.brief_spec &&
+      typeof project.brief_spec === 'object' &&
+      Array.isArray((project.brief_spec as { requirements?: unknown }).requirements)
+        ? ((project.brief_spec as { requirements: Array<{ id: string; section?: string; sourceText: string; mandatory?: boolean }> }).requirements)
+        : null;
+    const freshCurrentSpec = parseProjectBrief({
+      projectId,
+      name: String(project.name ?? ''),
+      description: String(project.description ?? ''),
+      rawFeatures: String(project.raw_features ?? ''),
+      featuresList: Array.isArray(project.requirements)
+        ? (project.requirements as unknown[]).map(String)
+        : [],
+      instructions: String(project.additional_instructions ?? ''),
+      targetDurationMinutes: Number(project.target_duration_minutes ?? 0),
+      revision: briefRevision
+    });
+    const legacySourceReqs = explicitLegacyReqs ?? storedSpecReqs;
+    const briefReconciliation =
+      legacySourceReqs &&
+      legacySourceReqs.length > 0 &&
+      (Boolean(explicitLegacyReqs) ||
+        legacySourceReqs.some((r) => !freshCurrentSpec.requirements.some((cr) => cr.id === r.id)))
+        ? reconcileBriefVersions(legacySourceReqs, freshCurrentSpec)
+        : null;
     const devbridgeFilesTag = `[devbridge:files=${proposedTargetFiles.join(',')}]`;
     const normCurrent = currentTargets.map((f) => f.replace(/\\/g, '/')).filter(Boolean);
     const normProposed = proposedTargetFiles.map((f) => f.replace(/\\/g, '/')).filter(Boolean);
@@ -322,13 +355,18 @@ export class RecoveryManager {
         currentLayoutCheck,
         layoutCheck,
         missingRequirementIds: reqCtx.missingRequirementIds,
+        briefReconciliation,
         contextOverflow: reqCtx.overflow,
         commandBudget,
         requiresExplicitGrant: !unreviewedSavedReport && currentAttempt >= 2,
         recommendedAction: unreviewedSavedReport
           ? 'Review the saved unreviewed report before spending credits on a new worker call.'
-          : !reqCtx.valid
-            ? 'Restore missing canonical brief requirement context before authorizing recovery.'
+          : briefReconciliation &&
+              (briefReconciliation.missingMandatoryLegacyIds.length > 0 ||
+                briefReconciliation.ambiguousLegacyIds.length > 0)
+            ? 'Review the read-only brief reconciliation preview; unresolved or ambiguous requirements require explicit approval before changing bindings.'
+            : !reqCtx.valid
+              ? 'Restore missing canonical brief requirement context before authorizing recovery.'
             : !commandBudget.ok
               ? commandBudget.reason
               : targetReconciliationRequired

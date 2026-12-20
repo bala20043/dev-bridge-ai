@@ -323,9 +323,111 @@ test('9. Production runWorker path executes foundation verifier without commerce
     const deployCheck = checks.find((c) => c.requirementId === deployReq.id);
 
     assert.equal(healthCheck?.passed, true, `Health foundation check should pass: ${healthCheck?.diagnostics}`);
-    assert.equal(boundaryCheck?.passed, true, `Clean workspace containment audit should pass: ${boundaryCheck?.diagnostics}`);
+    assert.equal(boundaryCheck?.passed, false, 'Self-reported modifiedFiles without independent audit must remain UNVERIFIED');
+    assert.match(boundaryCheck?.diagnostics ?? '', /UNVERIFIED:/);
     assert.equal(deployCheck?.passed, false, 'External deployment policy must remain UNVERIFIED without external audit proof');
     assert.match(deployCheck?.diagnostics ?? '', /UNVERIFIED:/);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(storeDir, { recursive: true, force: true });
+  }
+});
+
+test('9b. Per-requirement schema/FK, route probing, and positive/negative workspace containment controls', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-per-req-'));
+  const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-per-req-store-'));
+  try {
+    fs.mkdirSync(path.join(ws, 'server', 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, 'server', 'src', 'app.js'),
+      [
+        'import http from "node:http";',
+        'import { DatabaseSync } from "node:sqlite";',
+        'export function createApp() {',
+        '  const dbPath = process.env.DB_PATH;',
+        '  if (dbPath) {',
+        '    const db = new DatabaseSync(dbPath);',
+        '    db.exec("PRAGMA foreign_keys = ON;");',
+        '    db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL);");',
+        '    db.exec("CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id));");',
+        '    db.close();',
+        '  }',
+        '  return http.createServer((req, res) => {',
+        '    if (req.url === "/api/health") {',
+        '      res.writeHead(200, { "Content-Type": "application/json" });',
+        '      res.end(JSON.stringify({ ok: true }));',
+        '      return;',
+        '    }',
+        '    res.writeHead(404, { "Content-Type": "application/json" });',
+        '    res.end(JSON.stringify({ error: "Not found" }));',
+        '  });',
+        '}'
+      ].join('\n'),
+      'utf8'
+    );
+
+    const brief = parseProjectBrief({
+      projectId: 'cc-per-req',
+      name: 'Generic App',
+      description: 'Per-requirement verification test',
+      rawFeatures: [
+        'MODULE 7 — Backend and Database',
+        '- Implement GET /api/health returning JSON.',
+        '- Create SQLite tables for sessions and users with foreign keys.',
+        '- Implement GET /api/orders returning JSON.',
+        'BUSINESS RULES',
+        '- Do not modify DevBridge AI itself.'
+      ].join('\n'),
+      featuresList: [],
+      instructions: '',
+      targetDurationMinutes: 60,
+      revision: 1
+    });
+
+    const healthReq = brief.requirements.find((r) => r.sourceText.includes('/api/health'));
+    const schemaReq = brief.requirements.find((r) => r.sourceText.includes('sessions and users'));
+    const ordersReq = brief.requirements.find((r) => r.sourceText.includes('/api/orders'));
+    const boundaryReq = brief.requirements.find((r) => r.sourceText.includes('DevBridge AI'));
+    assert.ok(healthReq && schemaReq && ordersReq && boundaryReq);
+
+    const adapters = createRealEngineAdapters({
+      storeDir,
+      workspaceGuard: { allowedRoots: [ws] },
+      executeWorkspaceStep: async () => ({
+        summary: 'Implemented users+sessions FK schema and /api/health.',
+        passedTests: 1,
+        failedTests: 0,
+        testResults: 'ok',
+        modifiedFiles: ['server/src/app.js'],
+        workspaceContainmentAudit: { verified: true, source: 'sandbox-fs-monitor' },
+        commandsExecuted: []
+      })
+    });
+
+    const res = await adapters.runWorker({
+      userId: 'user-cc-per-req',
+      projectId: 'cc-per-req',
+      workspacePath: ws,
+      workspaceApproved: true,
+      briefSpec: brief,
+      task: {
+        id: 'task-per-req-1',
+        task_key: 'T-PR-1',
+        title: 'Backend foundation',
+        brief_hash: brief.hash,
+        brief_revision: 1,
+        target_files: ['server/src/app.js'],
+        requirement_ids: brief.mandatoryIds,
+        verification_method: 'http_api_and_db_restart'
+      },
+      attemptNumber: 1
+    });
+
+    const checks = res.evidence.requirementChecks;
+    assert.equal(checks.find((c) => c.requirementId === healthReq.id)?.passed, true, 'Health check must pass');
+    assert.equal(checks.find((c) => c.requirementId === schemaReq.id)?.passed, true, 'Real sessions+users+FK schema must pass');
+    assert.equal(checks.find((c) => c.requirementId === ordersReq.id)?.passed, false, 'Missing GET /api/orders route returning 404 must fail');
+    assert.equal(checks.find((c) => c.requirementId === boundaryReq.id)?.passed, true, 'Independent containment audit + contained files must pass');
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
     fs.rmSync(storeDir, { recursive: true, force: true });
@@ -368,6 +470,23 @@ test('10. Brief compatibility reconciliation maps legacy v1 requirement IDs read
   );
   assert.equal(missingPreview.safeToApply, false);
   assert.deepEqual(missingPreview.missingMandatoryLegacyIds, ['REQ-dropped']);
+
+  // Confirm duplicate/ambiguous matches are rejected with safeToApply=false
+  const dupBrief = {
+    ...newBrief,
+    requirements: [
+      { ...newBrief.requirements[0], id: 'REQ-dup-1' },
+      { ...newBrief.requirements[0], id: 'REQ-dup-2' }
+    ]
+  };
+  const ambPreview = reconcileBriefVersions(
+    [{ id: 'REQ-2a1aef28', section: 'features', sourceText: 'Implement GET /api/health returning JSON.', mandatory: true }],
+    dupBrief
+  );
+  assert.equal(ambPreview.safeToApply, false);
+  assert.deepEqual(ambPreview.ambiguousLegacyIds, ['REQ-2a1aef28']);
+  assert.equal(ambPreview.mappings[0].status, 'ambiguous-match');
+  assert.deepEqual(ambPreview.mappings[0].candidateCurrentIds, ['REQ-dup-1', 'REQ-dup-2']);
 });
 
 test('11. CHANGES_REQUIRED with 7 passing tests blocks verification-only recovery inside runWorker', async () => {

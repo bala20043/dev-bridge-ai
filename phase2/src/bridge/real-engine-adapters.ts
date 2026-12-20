@@ -21,6 +21,8 @@ import {
   collectWorkspaceDependencyClosure,
   computeWorkspaceSourceFingerprint,
   discoverBackendEntrypoint,
+  extractHttpRoutesFromRequirement,
+  extractRequestedSchemaExpectations,
   parseProjectBrief,
   reconcileBackendTargetLayout,
   resolveSafeTargetPatterns,
@@ -2786,17 +2788,24 @@ async function runRuntimeTaskVerification(params: {
   } else if (taskNeedsBackend) {
     const discoveredEntry = discoverBackendEntrypoint(params.workspacePath);
     if (discoveredEntry) {
+      const assignedBackendReqs = reqIds
+        .map((rid) => params.briefSpec?.requirements.find((r) => r.id === rid))
+        .filter((r): r is NonNullable<typeof r> => Boolean(r && !r.isConstraint && (r.category === 'backend' || verMethod === 'http_api_and_db_restart')))
+        .map((r) => ({ id: r.id, text: r.sourceText }));
       foundationVerifiedResult = await verifyBackendFoundation({
         workspaceDir: params.workspacePath,
         entrypoint: discoveredEntry,
-        requireSqliteProbe: true
+        requireSqliteProbe: true,
+        assignedRequirements: assignedBackendReqs
       }).catch((err) => ({
         passed: false,
         executionMode: 'http-integration' as const,
         command: `node ${discoveredEntry.file}`,
         checks: [],
         failedChecks: ['server_startup'],
-        diagnostics: [err instanceof Error ? err.message : String(err)]
+        diagnostics: [err instanceof Error ? err.message : String(err)],
+        routeResults: [],
+        sqliteSchema: null
       }));
       executedCommands.push(foundationVerifiedResult.command);
       for (const ch of foundationVerifiedResult.checks) {
@@ -3186,15 +3195,106 @@ async function runRuntimeTaskVerification(params: {
       } else if (foundationVerifiedResult) {
         cmdUsed = foundationVerifiedResult.command;
         const suiteOk = testFiles.length === 0 ? true : allSuitesRanAndPassed;
-        reqPassed = foundationVerifiedResult.passed && suiteOk;
-        matchedTestIds = foundationVerifiedResult.checks
-          .filter((c) => c.passed)
-          .map((c) => `http-foundation::${c.checkId}`);
-        missingCapabilities = [...foundationVerifiedResult.failedChecks];
-        if (!suiteOk) missingCapabilities.push('workspace-unit-tests-failed');
-        diagnostics = reqPassed
-          ? `Isolated backend foundation + real SQLite restart persistence passed (${foundationVerifiedResult.checks.length} checks).`
-          : `Backend foundation verification failed: ${missingCapabilities.join(', ')}`;
+        const routeExpectations = extractHttpRoutesFromRequirement(reqText);
+        const schemaExpectations = extractRequestedSchemaExpectations(reqText);
+        const hasHealthMention = /\/api\/health\b/i.test(reqText);
+        const hasSchemaIntent =
+          schemaExpectations.tables.length > 0 ||
+          schemaExpectations.requiresForeignKeys ||
+          schemaExpectations.requiresUnique ||
+          /\b(?:sqlite|table|tables|schema|database)\b/i.test(reqText);
+
+        const reqSpecificMatched: string[] = [];
+        const reqSpecificMissing: string[] = [];
+        const reqSpecificDetails: string[] = [];
+        let evaluatedSpecific = false;
+
+        // 1. Per-route HTTP verification (never inherit /api/health pass for /api/orders!)
+        if (routeExpectations.length > 0 || hasHealthMention) {
+          evaluatedSpecific = true;
+          const routes = foundationVerifiedResult.routeResults ?? [];
+          for (const exp of routeExpectations) {
+            const match = routes.find((rr) => rr.method === exp.method && rr.path === exp.path);
+            if (!match) {
+              reqSpecificMissing.push(`route-unprobed:${exp.method}:${exp.path}`);
+              reqSpecificDetails.push(`UNVERIFIED: Route ${exp.method} ${exp.path} was not probed.`);
+            } else if (!match.passed) {
+              reqSpecificMissing.push(`route:${exp.method}:${exp.path}`);
+              reqSpecificDetails.push(match.detail);
+            } else {
+              reqSpecificMatched.push(`http-foundation::route:${exp.method}:${exp.path}`);
+              reqSpecificDetails.push(match.detail);
+            }
+          }
+          if (routeExpectations.length === 0 && hasHealthMention) {
+            const h = foundationVerifiedResult.checks.find((c) => c.checkId === 'api_health_json');
+            if (h && h.passed) {
+              reqSpecificMatched.push('http-foundation::api_health_json');
+              reqSpecificDetails.push(h.detail);
+            } else {
+              reqSpecificMissing.push('api_health_json');
+              reqSpecificDetails.push(h?.detail ?? 'GET /api/health verification failed.');
+            }
+          }
+        }
+
+        // 2. Per-requirement SQLite schema, table, FK, uniqueness & restart persistence checks
+        if (hasSchemaIntent) {
+          evaluatedSpecific = true;
+          const schema = foundationVerifiedResult.sqliteSchema;
+          if (!schema || !schema.integrityOk) {
+            reqSpecificMissing.push('sqlite_integrity_and_schema');
+            reqSpecificDetails.push('SQLite database integrity verification failed or DB not initialized.');
+          } else {
+            const lowerTables = new Set(schema.tables.map((t) => t.toLowerCase()));
+            for (const tbl of schemaExpectations.tables) {
+              if (!lowerTables.has(tbl.toLowerCase())) {
+                reqSpecificMissing.push(`missing-table:${tbl}`);
+                reqSpecificDetails.push(`Required SQLite table "${tbl}" not found (found: ${schema.tables.join(', ') || 'none'}).`);
+              } else {
+                reqSpecificMatched.push(`sqlite::table:${tbl}`);
+              }
+            }
+            if (schemaExpectations.tables.length === 0 && schema.tables.length === 0) {
+              reqSpecificMissing.push('sqlite_empty_schema');
+              reqSpecificDetails.push('SQLite database contains zero application tables.');
+            }
+            if (schemaExpectations.requiresForeignKeys && schema.foreignKeyTables.length === 0) {
+              reqSpecificMissing.push('missing-foreign-keys');
+              reqSpecificDetails.push('Required foreign key relationships not found in SQLite PRAGMA foreign_key_list.');
+            } else if (schemaExpectations.requiresForeignKeys) {
+              reqSpecificMatched.push('sqlite::foreign-keys');
+            }
+            if (schemaExpectations.requiresUnique && schema.uniqueConstraintTables.length === 0) {
+              reqSpecificMissing.push('missing-unique-constraints');
+              reqSpecificDetails.push('Required unique constraints not found in SQLite schema.');
+            } else if (schemaExpectations.requiresUnique) {
+              reqSpecificMatched.push('sqlite::unique-constraints');
+            }
+            if (schemaExpectations.requiresPersistence && !schema.persistedAcrossRestart) {
+              reqSpecificMissing.push('sqlite_db_persisted_restart');
+              reqSpecificDetails.push('SQLite database failed post-restart sentinel persistence check.');
+            } else if (schemaExpectations.requiresPersistence) {
+              reqSpecificMatched.push('sqlite::restart-persistence');
+            }
+          }
+        }
+
+        if (!suiteOk) reqSpecificMissing.push('workspace-unit-tests-failed');
+
+        if (!evaluatedSpecific) {
+          reqPassed = false;
+          matchedTestIds = [];
+          missingCapabilities = ['backend-requirement-unverified'];
+          diagnostics = 'UNVERIFIED: No route-specific or schema-specific evidence matched this backend requirement.';
+        } else {
+          reqPassed = reqSpecificMissing.length === 0 && suiteOk;
+          matchedTestIds = reqSpecificMatched;
+          missingCapabilities = reqSpecificMissing;
+          diagnostics = reqPassed
+            ? reqSpecificDetails.join(' | ') || 'Requirement-specific backend verification passed.'
+            : reqSpecificDetails.join(' | ') || `Backend requirement failed: ${reqSpecificMissing.join(', ')}`;
+        }
       } else {
         const metaCheck = validateBackendTargetAndTests(params.workspacePath, targetFiles, testFiles);
         reqPassed = false; // Without real HTTP integration runner, cannot certify backend HTTP+DB persistence
@@ -3250,15 +3350,32 @@ async function runRuntimeTaskVerification(params: {
         missingCapabilities = ['policy-audit-unverified'];
         diagnostics =
           'UNVERIFIED: External environment policy constraint (deployment/Supabase) requires external audit evidence not available inside the local workspace.';
-      } else if ((isWorkspaceBoundaryConstraint || isSecretConstraint) && sourceFiles.length > 0) {
+      } else if (isWorkspaceBoundaryConstraint) {
+        const auditRecord = (params.workRes as { workspaceContainmentAudit?: { verified?: boolean; source?: string } }).workspaceContainmentAudit;
+        const hasIndependentAudit = Boolean(auditRecord && auditRecord.verified === true);
+        if (hasIndependentAudit && modified.length > 0 && escapedPaths.length === 0) {
+          reqPassed = true;
+          matchedTestIds = ['static-check::workspace-containment-audit'];
+          outputsForReq = [
+            `Independent workspace containment audit (${auditRecord?.source || 'enforced-sandbox'}): ${modified.length} modified file(s) verified strictly within authorized root.`
+          ];
+          diagnostics =
+            'Verified via independent workspace containment audit evidence (zero escaping paths).';
+        } else {
+          reqPassed = false;
+          missingCapabilities = ['policy-audit-unverified'];
+          diagnostics =
+            modified.length === 0
+              ? 'UNVERIFIED: Empty self-reported modifiedFiles does not establish workspace confinement; independent containment audit evidence is required.'
+              : 'UNVERIFIED: Self-reported modifiedFiles alone does not establish workspace confinement; independent containment audit evidence is required.';
+        }
+      } else if (isSecretConstraint && sourceFiles.length > 0) {
         reqPassed = true;
-        matchedTestIds = ['static-check::workspace-containment-audit'];
+        matchedTestIds = ['static-check::secret-scan'];
         outputsForReq = [
-          `Workspace containment audit: ${modified.length} modified file(s) verified strictly within authorized root.`,
-          ...(isSecretConstraint ? [`Secret scan: 0 hardcoded secret patterns across ${sourceFiles.length} source file(s).`] : [])
+          `Secret scan: 0 hardcoded secret patterns across ${sourceFiles.length} source file(s).`
         ];
-        diagnostics =
-          'Verified via workspace containment and static policy audit (no escaping paths or detected secrets).';
+        diagnostics = 'Verified via static secret-pattern scan across workspace source files.';
       } else {
         reqPassed = false;
         missingCapabilities = ['policy-audit-unverified'];

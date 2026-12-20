@@ -18,8 +18,10 @@ import {
   evaluateProjectVerification,
   parseProjectBrief,
   reconcileBackendTargetLayout,
+  reconcileBriefVersions,
   targetPatternsOverlap,
   validatePlanAgainstBrief,
+  type BriefReconciliationPreview,
   type ProjectBriefSpec,
   type ProjectVerificationSummary,
   type StructuredPlanTaskInput
@@ -514,6 +516,7 @@ export interface TaskRecoveryPreflightResult {
   latestReviewDecision: string | null;
   layoutCheck: ReturnType<typeof reconcileBackendTargetLayout> | null;
   missingRequirementIds: string[];
+  briefReconciliation?: BriefReconciliationPreview | null;
   requiresExplicitGrant: boolean;
   recommendedAction: string;
 }
@@ -845,6 +848,7 @@ export class EngineOrchestrator {
     projectId: string;
     task: Record<string, unknown>;
     briefSpec?: ProjectBriefSpec | null;
+    legacyRequirements?: ReadonlyArray<{ id: string; section?: string; sourceText: string; mandatory?: boolean }>;
     workspacePath?: string | null;
     proposedTargetFiles?: readonly string[];
   }): Promise<TaskRecoveryPreflightResult> {
@@ -892,6 +896,17 @@ export class EngineOrchestrator {
     const missingRequirementIds =
       params.briefSpec ? reqIds.filter((id) => !knownReqIds.has(id)) : reqIds.length > 0 ? reqIds : [];
 
+    // Read-only brief compatibility reconciliation preview (zero DB mutation, zero debit, zero retry)
+    const legacyCandidate = Array.isArray(params.legacyRequirements)
+      ? params.legacyRequirements
+      : Array.isArray(params.task.legacy_requirements)
+        ? (params.task.legacy_requirements as Array<{ id: string; section?: string; sourceText: string; mandatory?: boolean }>)
+        : null;
+    const briefReconciliation =
+      params.briefSpec && legacyCandidate && legacyCandidate.length > 0
+        ? reconcileBriefVersions(legacyCandidate, params.briefSpec)
+        : null;
+
     const layoutCheck =
       params.workspacePath && targetFiles.length > 0
         ? reconcileBackendTargetLayout(params.workspacePath, targetFiles)
@@ -906,15 +921,23 @@ export class EngineOrchestrator {
       targetFiles
     });
 
+    const hasUnresolvedReconciliation = Boolean(
+      briefReconciliation &&
+        (briefReconciliation.missingMandatoryLegacyIds.length > 0 ||
+          briefReconciliation.ambiguousLegacyIds.length > 0)
+    );
+
     const recommendedAction = hasUnreviewedSavedReport
       ? 'Review the saved unreviewed report without spending credits on a new worker call.'
-      : missingRequirementIds.length > 0
-        ? 'Restore canonical brief context before authorizing any recovery attempt.'
-        : layoutCheck && !layoutCheck.ok
-          ? layoutCheck.recommendedAction
-          : requiresExplicitGrant
-            ? `Authorize exactly one recovery attempt (attempt ${currentAttempt + 1}) bound to scope digest ${scopeDigest.slice(0, 12)}.`
-            : 'Resume normally once connections are ready.';
+      : hasUnresolvedReconciliation
+        ? 'Review read-only brief reconciliation preview; unresolved or ambiguous requirements require explicit approval before changing bindings.'
+        : missingRequirementIds.length > 0
+          ? 'Restore canonical brief context before authorizing any recovery attempt.'
+          : layoutCheck && !layoutCheck.ok
+            ? layoutCheck.recommendedAction
+            : requiresExplicitGrant
+              ? `Authorize exactly one recovery attempt (attempt ${currentAttempt + 1}) bound to scope digest ${scopeDigest.slice(0, 12)}.`
+              : 'Resume normally once connections are ready.';
 
     return {
       projectId: params.projectId,
@@ -929,6 +952,7 @@ export class EngineOrchestrator {
       latestReviewDecision,
       layoutCheck,
       missingRequirementIds,
+      briefReconciliation,
       requiresExplicitGrant,
       recommendedAction
     };

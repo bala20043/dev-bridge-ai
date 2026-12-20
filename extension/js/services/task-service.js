@@ -558,6 +558,37 @@
                 el('p', { className: 'text-sm', text: `Missing requirement IDs: ${missingReqs.slice(0, 10).join(', ')}` })
               ])
             : null,
+          preflight.briefReconciliation && Array.isArray(preflight.briefReconciliation.mappings)
+            ? el('div', { className: 'detail-block stack-xs' }, [
+                el('div', {
+                  className: 'detail-label',
+                  text: `Brief Reconciliation Preview (Read-Only · ${preflight.briefReconciliation.safeToApply ? 'Ready for explicit approval' : 'Manual review required'})`
+                }),
+                el('p', {
+                  className: 'text-sm',
+                  text: 'Original requirement bindings are preserved. No records, retries, or credits are changed during preflight.'
+                }),
+                el(
+                  'ul',
+                  {},
+                  preflight.briefReconciliation.mappings.slice(0, 20).map((m) =>
+                    el('li', {
+                      className: 'text-sm',
+                      text:
+                        m.status === 'remapped-by-text'
+                          ? `[MAP] ${m.legacyId} -> ${m.currentId} (${m.sourceText})`
+                          : m.status === 'heading-reclassified'
+                            ? `[HEADING] ${m.legacyId} reclassified as section metadata (${m.sourceText})`
+                            : m.status === 'ambiguous-match'
+                              ? `[AMBIGUOUS] ${m.legacyId} matched multiple candidates (${(m.candidateCurrentIds || []).join(', ')})`
+                              : m.status === 'missing-in-current'
+                                ? `[UNRESOLVED] ${m.legacyId} missing in current brief (${m.sourceText})`
+                                : `[OK] ${m.legacyId} unchanged`
+                    })
+                  )
+                )
+              ])
+            : null,
           preflight.targetReconciliationRequired
             ? el('label', { className: 'checkbox-row' }, [
                 el('input', {
