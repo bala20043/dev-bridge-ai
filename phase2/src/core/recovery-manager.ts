@@ -1138,7 +1138,18 @@ export class RecoveryManager {
         status: rpcRes.status >= 400 ? rpcRes.status : 409,
         body: {
           ok: false,
-          code: String(rpcData.code ?? (/ROLLED_BACK/i.test(String(rpcData.message ?? '')) ? 'IDEMPOTENCY_KEY_ROLLED_BACK' : 'RECONCILIATION_TX_FAILED')),
+          code: String(
+            rpcData.code ??
+              (/IDEMPOTENCY_PAYLOAD_MISMATCH/i.test(String(rpcData.message ?? ''))
+                ? 'IDEMPOTENCY_PAYLOAD_MISMATCH'
+                : /STALE_RECONCILIATION_REPLAY/i.test(String(rpcData.message ?? ''))
+                  ? 'STALE_RECONCILIATION_REPLAY'
+                  : /ROLLED_BACK/i.test(String(rpcData.message ?? ''))
+                    ? 'IDEMPOTENCY_KEY_ROLLED_BACK'
+                    : /DUPLICATE_TASK_MAPPING/i.test(String(rpcData.message ?? ''))
+                      ? 'DUPLICATE_TASK_MAPPING'
+                      : 'RECONCILIATION_TX_FAILED')
+          ),
           message: String(rpcData.message ?? 'Transactional brief reconciliation failed; no partial changes were saved.')
         }
       };
@@ -1155,25 +1166,25 @@ export class RecoveryManager {
       };
     }
 
-    // Authoritative readback from projects table so UI never reports stale revision/hash.
-    const verifyRes = await this.fetchFn(
-      `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=brief_revision,brief_hash`,
-      { headers }
-    );
-    const verifyRows = await verifyRes.json().catch(() => null);
-    const verifiedProj = Array.isArray(verifyRows) ? (verifyRows[0] as Record<string, unknown> | undefined) : undefined;
-    const authoritativeRevision = Number(verifiedProj?.brief_revision ?? rpcData.briefRevision ?? nextRevision);
-    const authoritativeHash = String(verifiedProj?.brief_hash ?? rpcData.briefHash ?? newBriefSpec.hash);
-    if (authoritativeRevision !== Number(rpcData.briefRevision ?? nextRevision)) {
-      return {
-        ok: false,
-        status: 409,
-        body: {
-          ok: false,
-          code: 'AUTHORITATIVE_REVISION_MISMATCH',
-          message: `Database readback mismatch: expected brief_revision ${rpcData.briefRevision ?? nextRevision}, observed ${authoritativeRevision}.`
-        }
-      };
+    const expectedHash = newBriefSpec.hash.toLowerCase();
+    const expectedRevision = nextRevision;
+
+    // Strict fail-closed authoritative confirmation readback (NO optimistic fallbacks!).
+    const confirm = await this.confirmAuthoritativeReconciliationState({
+      verifiedUserId,
+      projectId,
+      headers,
+      expectedRevision,
+      expectedHash,
+      expectedTasks: affectedTasks.map((t) => ({
+        taskId: t.taskId,
+        requirementIds: t.proposedRequirementIds
+      })),
+      originalIdempotencyKey: idempotencyKey,
+      operation: 'apply'
+    });
+    if (!confirm.ok) {
+      return confirm.response;
     }
 
     return {
@@ -1183,12 +1194,13 @@ export class RecoveryManager {
         ok: true,
         noCharge: true,
         zeroWorkers: true,
+        confirmed: true,
         projectId,
         snapshotId: rpcData.snapshotId ?? null,
         idempotentReplay: Boolean(rpcData.idempotentReplay),
         previousBriefRevision: Number(rpcData.previousBriefRevision ?? prevRevision),
-        briefRevision: authoritativeRevision,
-        briefHash: authoritativeHash,
+        briefRevision: confirm.briefRevision,
+        briefHash: confirm.briefHash,
         briefSpec: newBriefSpec,
         reboundTasks: affectedTasks.length,
         invalidatedGrantIds: Array.isArray(rpcData.invalidatedGrantIds) ? rpcData.invalidatedGrantIds : [],
@@ -1200,11 +1212,245 @@ export class RecoveryManager {
   }
 
   /**
+   * Strict fail-closed authoritative readback for both apply and rollback.
+   * Zero optimistic fallbacks: rejects HTTP errors, empty/invalid JSON, empty/multiple rows,
+   * ownership mismatches, invalid SHA-256 hashes, mismatched hashes, mismatched revisions,
+   * and stale/missing/unexpected task requirement mappings.
+   */
+  private async confirmAuthoritativeReconciliationState(params: {
+    verifiedUserId: string;
+    projectId: string;
+    headers: Record<string, string>;
+    expectedRevision: number;
+    expectedHash: string;
+    expectedTasks: ReadonlyArray<{ taskId: string; requirementIds: readonly string[] }>;
+    originalIdempotencyKey?: string;
+    operation: 'apply' | 'rollback';
+  }): Promise<
+    | { ok: true; briefRevision: number; briefHash: string }
+    | { ok: false; response: CoreResponse }
+  > {
+    const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+    const pendingMsg =
+      'Changes may have been saved, but DevBridge could not confirm the database result. Check status before retrying.';
+
+    const fetchWithBoundedRetry = async (url: string): Promise<{ ok: true; rows: unknown[] } | { ok: false; status: number; code: string; detail: string }> => {
+      const maxAttempts = 3;
+      let lastStatus = 503;
+      let lastCode = 'AUTHORITATIVE_READBACK_FAILED';
+      let lastDetail = 'Confirmation readback failed.';
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          let res: Response;
+          try {
+            res = await this.fetchFn(url, { headers: params.headers, signal: controller.signal });
+          } finally {
+            clearTimeout(timer);
+          }
+          if (!res.ok) {
+            lastStatus = res.status;
+            lastCode = 'AUTHORITATIVE_READBACK_FAILED';
+            lastDetail = `Authoritative readback returned HTTP ${res.status}.`;
+            if ((res.status === 429 || res.status === 503 || res.status === 500) && attempt < maxAttempts) {
+              await new Promise((r) => setTimeout(r, 80 * attempt));
+              continue;
+            }
+            return { ok: false, status: lastStatus, code: lastCode, detail: lastDetail };
+          }
+          const rawText = await res.text();
+          if (!rawText || !rawText.trim()) {
+            return { ok: false, status: 502, code: 'AUTHORITATIVE_READBACK_INVALID', detail: 'Empty authoritative readback response.' };
+          }
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            return { ok: false, status: 502, code: 'AUTHORITATIVE_READBACK_INVALID', detail: 'Invalid JSON in authoritative readback response.' };
+          }
+          if (!Array.isArray(parsed)) {
+            return { ok: false, status: 502, code: 'AUTHORITATIVE_READBACK_INVALID', detail: 'Authoritative readback did not return a JSON array.' };
+          }
+          return { ok: true, rows: parsed };
+        } catch (err) {
+          lastStatus = 503;
+          lastCode = 'AUTHORITATIVE_READBACK_FAILED';
+          lastDetail = err instanceof Error ? err.message : String(err);
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 80 * attempt));
+            continue;
+          }
+        }
+      }
+      return { ok: false, status: lastStatus, code: lastCode, detail: lastDetail };
+    };
+
+    const failPending = (code: string, detail: string, status = 503): { ok: false; response: CoreResponse } => ({
+      ok: false,
+      response: {
+        ok: false,
+        status,
+        body: {
+          ok: false,
+          code: code === 'AUTHORITATIVE_READBACK_FAILED' || code === 'AUTHORITATIVE_READBACK_INVALID' ? 'RECONCILIATION_CONFIRMATION_PENDING' : code,
+          readbackCode: code,
+          confirmationPending: true,
+          noCharge: true,
+          zeroWorkers: true,
+          requiresManualResume: true,
+          ...(params.originalIdempotencyKey ? { originalIdempotencyKey: params.originalIdempotencyKey } : {}),
+          message: pendingMsg,
+          technicalDetails: detail
+        }
+      }
+    });
+
+    const projRead = await fetchWithBoundedRetry(
+      `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&select=id,owner_id,brief_revision,brief_hash,brief_spec`
+    );
+    if (!projRead.ok) {
+      return failPending(projRead.code, projRead.detail, projRead.status >= 400 ? projRead.status : 503);
+    }
+    if (projRead.rows.length === 0) {
+      return failPending('AUTHORITATIVE_READBACK_INVALID', 'No matching project row found during confirmation readback.', 502);
+    }
+    if (projRead.rows.length > 1) {
+      return failPending('AUTHORITATIVE_READBACK_INVALID', 'Multiple project rows returned during confirmation readback.', 502);
+    }
+
+    const row = projRead.rows[0] as Record<string, unknown>;
+    if (String(row.id ?? '') !== params.projectId) {
+      return failPending('AUTHORITATIVE_READBACK_INVALID', 'Returned project ID did not match requested project.', 502);
+    }
+    if (row.owner_id !== undefined && String(row.owner_id ?? '') !== params.verifiedUserId) {
+      return {
+        ok: false,
+        response: {
+          ok: false,
+          status: 403,
+          body: { ok: false, code: 'ACCOUNT_MISMATCH', message: 'Project ownership mismatch during confirmation readback.' }
+        }
+      };
+    }
+
+    const rawRev = row.brief_revision;
+    if (typeof rawRev !== 'number' || !Number.isInteger(rawRev) || rawRev < 1) {
+      return failPending('AUTHORITATIVE_READBACK_INVALID', 'Missing or invalid positive integer brief_revision in confirmation readback.', 502);
+    }
+    if (rawRev !== params.expectedRevision) {
+      return {
+        ok: false,
+        response: {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            code: 'AUTHORITATIVE_REVISION_MISMATCH',
+            confirmationPending: false,
+            message: `Database confirmation failed: expected brief_revision ${params.expectedRevision}, observed ${rawRev}.`
+          }
+        }
+      };
+    }
+
+    const rawHash = typeof row.brief_hash === 'string' ? row.brief_hash.trim().toLowerCase() : '';
+    if (!SHA256_HEX_RE.test(rawHash)) {
+      return failPending('AUTHORITATIVE_READBACK_INVALID', 'Missing or malformed SHA-256 brief_hash in confirmation readback.', 502);
+    }
+    if (rawHash !== params.expectedHash.toLowerCase()) {
+      return {
+        ok: false,
+        response: {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            code: 'AUTHORITATIVE_HASH_MISMATCH',
+            confirmationPending: false,
+            message: `Database confirmation failed: stored brief_hash does not match the approved canonical brief hash.`
+          }
+        }
+      };
+    }
+
+    const storedSpec = row.brief_spec && typeof row.brief_spec === 'object' ? (row.brief_spec as Record<string, unknown>) : null;
+    if (storedSpec && typeof storedSpec.hash === 'string' && storedSpec.hash.trim().toLowerCase() !== params.expectedHash.toLowerCase()) {
+      return {
+        ok: false,
+        response: {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            code: 'AUTHORITATIVE_HASH_MISMATCH',
+            confirmationPending: false,
+            message: 'Database confirmation failed: stored brief_spec.hash does not match the approved canonical brief hash.'
+          }
+        }
+      };
+    }
+
+    // Validate affected tasks when provided
+    if (params.expectedTasks.length > 0) {
+      const taskRead = await fetchWithBoundedRetry(
+        `${this.supabaseUrl}/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&select=id,owner_id,project_id,brief_revision,requirement_ids`
+      );
+      if (!taskRead.ok) {
+        return failPending(taskRead.code, taskRead.detail, taskRead.status >= 400 ? taskRead.status : 503);
+      }
+      const dbTasksById = new Map(
+        taskRead.rows.map((t) => {
+          const rec = t as Record<string, unknown>;
+          return [String(rec.id ?? ''), rec] as const;
+        })
+      );
+      const normIds = (arr: unknown): string =>
+        Array.isArray(arr) ? [...new Set(arr.map((x) => String(x ?? '').trim()).filter(Boolean))].sort().join(',') : '';
+      for (const expTask of params.expectedTasks) {
+        const dbTask = dbTasksById.get(expTask.taskId);
+        if (!dbTask) {
+          return {
+            ok: false,
+            response: {
+              ok: false,
+              status: 409,
+              body: { ok: false, code: 'AUTHORITATIVE_READBACK_INVALID', message: `Expected task ${expTask.taskId} missing after ${params.operation}.` }
+            }
+          };
+        }
+        if (Number(dbTask.brief_revision ?? 0) !== params.expectedRevision) {
+          return {
+            ok: false,
+            response: {
+              ok: false,
+              status: 409,
+              body: { ok: false, code: 'AUTHORITATIVE_REVISION_MISMATCH', message: `Task ${expTask.taskId} revision (${dbTask.brief_revision}) does not match expected revision ${params.expectedRevision}.` }
+            }
+          };
+        }
+        if (normIds(dbTask.requirement_ids) !== normIds(expTask.requirementIds)) {
+          return {
+            ok: false,
+            response: {
+              ok: false,
+              status: 409,
+              body: { ok: false, code: 'AUTHORITATIVE_READBACK_INVALID', message: `Task ${expTask.taskId} requirement_ids do not match approved mapping.` }
+            }
+          };
+        }
+      }
+    }
+
+    return { ok: true, briefRevision: rawRev, briefHash: rawHash };
+  }
+
+  /**
    * Reverts a previously applied brief reconciliation via the authoritative server-side
    * transactional RPC. Never trusts a client-supplied snapshot object.
    */
   public async rollbackBriefReconciliation(
-    _verifiedUserId: string,
+    verifiedUserId: string,
     bearer: string,
     body: Record<string, unknown>
   ): Promise<CoreResponse> {
@@ -1233,23 +1479,58 @@ export class RecoveryManager {
         status: rpcRes.status >= 400 ? rpcRes.status : 409,
         body: {
           ok: false,
-          code: String(rpcData.code ?? 'RECONCILIATION_ROLLBACK_FAILED'),
+          code: String(
+            rpcData.code ??
+              (/INTERVENING_TASK_MODIFICATION/i.test(String(rpcData.message ?? ''))
+                ? 'INTERVENING_TASK_MODIFICATION'
+                : 'RECONCILIATION_ROLLBACK_FAILED')
+          ),
           message: String(rpcData.message ?? 'Transactional rollback failed.')
         }
       };
     }
+
+    const expectedRev = Number(rpcData.briefRevision ?? 0);
+    const expectedHash = typeof rpcData.briefHash === 'string' ? rpcData.briefHash.trim().toLowerCase() : '';
+    if (!Number.isInteger(expectedRev) || expectedRev < 1 || !/^[0-9a-f]{64}$/.test(expectedHash)) {
+      return {
+        ok: false,
+        status: 503,
+        body: {
+          ok: false,
+          code: 'RECONCILIATION_CONFIRMATION_PENDING',
+          confirmationPending: true,
+          message: 'Changes may have been saved, but DevBridge could not confirm the database result. Check status before retrying.'
+        }
+      };
+    }
+
+    const confirm = await this.confirmAuthoritativeReconciliationState({
+      verifiedUserId,
+      projectId,
+      headers,
+      expectedRevision: expectedRev,
+      expectedHash,
+      expectedTasks: [],
+      operation: 'rollback'
+    });
+    if (!confirm.ok) {
+      return confirm.response;
+    }
+
     return {
       ok: true,
       status: 200,
       body: {
         ok: true,
         noCharge: true,
+        confirmed: true,
         rolledBack: true,
         snapshotId: rpcData.snapshotId ?? snapshotId,
         idempotentReplay: Boolean(rpcData.idempotentReplay),
         projectId,
-        briefRevision: Number(rpcData.briefRevision ?? 1),
-        briefHash: rpcData.briefHash ?? null,
+        briefRevision: confirm.briefRevision,
+        briefHash: confirm.briefHash,
         restoredTasks: Number(rpcData.restoredTasks ?? 0)
       }
     };

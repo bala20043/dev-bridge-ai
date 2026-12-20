@@ -7,6 +7,108 @@ export type PolicyEnforcementLevel =
   | 'post-exec-integrity-audit'
   | 'unavailable';
 
+export type TrustedEnforcementLevel =
+  | 'OS_SANDBOX_ENFORCED'
+  | 'POST_EXEC_INTEGRITY_AUDIT'
+  | 'UNSUPPORTED'
+  | 'VIOLATION'
+  | 'UNVERIFIED';
+
+export interface ExecutionPolicyEvidence {
+  policyVersion: '1.0';
+  enforcementMechanism: string;
+  enforcementLevel: TrustedEnforcementLevel;
+  executionId: string;
+  projectId: string;
+  taskId: string;
+  attemptNumber: number;
+  briefRevision: number;
+  briefHash: string;
+  authorizedWorkspaceId: string;
+  protectedRootIds: string[];
+  isolationInitResult: 'ok' | 'unsupported' | 'failed';
+  processTreeEnforcementResult: 'ok' | 'unsupported' | 'failed';
+  startedAt: string;
+  endedAt: string;
+  postExecAudit: ExecutionPolicyAuditResult | null;
+  violationCount: number;
+  violationDetails: string[];
+  cleanupConfirmed: boolean;
+  evidenceProducerIdentity: 'devbridge-backend-policy-engine/1.0';
+}
+
+export interface WindowsIsolationCapability {
+  platform: string;
+  osSandboxAvailable: boolean;
+  postExecIntegrityAuditAvailable: boolean;
+  enforcementLevel: TrustedEnforcementLevel;
+  reason: string;
+}
+
+export function probeWindowsIsolationCapability(): WindowsIsolationCapability {
+  const isWin = process.platform === 'win32';
+  // Same-user Node processes on Windows 11 Home cannot enforce kernel-level mandatory write prevention
+  // against arbitrary child processes/CLIs without an elevated AppContainer or separate OS user sandbox.
+  return {
+    platform: process.platform,
+    osSandboxAvailable: false,
+    postExecIntegrityAuditAvailable: true,
+    enforcementLevel: 'POST_EXEC_INTEGRITY_AUDIT',
+    reason: isWin
+      ? 'Windows 11 user-level processes share the same user token; independent SHA-256 post-execution integrity auditing is available, but kernel-level preventive write isolation (OS_SANDBOX_ENFORCED) for arbitrary AI CLIs is unsupported without an elevated AppContainer or separate OS user sandbox.'
+      : 'Independent SHA-256 post-execution integrity auditing is available; preventive OS sandbox is not configured.'
+  };
+}
+
+/**
+ * Validates trusted backend-produced execution policy evidence bound strictly to the exact
+ * execution attempt, task, workspace, brief revision, and brief hash.
+ * Never accepts worker self-attestation or evidence from another attempt/workspace/revision.
+ */
+export function validateTrustedPolicyEvidence(
+  candidate: unknown,
+  expected: {
+    projectId: string;
+    taskId: string;
+    attemptNumber: number;
+    briefRevision: number;
+    briefHash: string;
+    authorizedWorkspaceId: string;
+    requirePreventiveSandbox?: boolean;
+  }
+): { valid: boolean; reason: string; level: TrustedEnforcementLevel } {
+  if (!candidate || typeof candidate !== 'object') {
+    return { valid: false, reason: 'Missing execution policy evidence.', level: 'UNVERIFIED' };
+  }
+  const ev = candidate as Partial<ExecutionPolicyEvidence>;
+  if (ev.evidenceProducerIdentity !== 'devbridge-backend-policy-engine/1.0') {
+    return { valid: false, reason: 'Untrusted evidence producer identity rejected.', level: 'UNVERIFIED' };
+  }
+  if (ev.projectId !== expected.projectId || ev.taskId !== expected.taskId) {
+    return { valid: false, reason: 'Policy evidence does not match project/task identity.', level: 'UNVERIFIED' };
+  }
+  if (ev.attemptNumber !== expected.attemptNumber || ev.briefRevision !== expected.briefRevision) {
+    return { valid: false, reason: 'Policy evidence does not match current attempt or brief revision.', level: 'UNVERIFIED' };
+  }
+  if (!ev.briefHash || ev.briefHash.toLowerCase() !== expected.briefHash.toLowerCase()) {
+    return { valid: false, reason: 'Policy evidence brief hash mismatch.', level: 'UNVERIFIED' };
+  }
+  if (ev.authorizedWorkspaceId !== expected.authorizedWorkspaceId) {
+    return { valid: false, reason: 'Policy evidence workspace mismatch.', level: 'UNVERIFIED' };
+  }
+  if (ev.isolationInitResult === 'failed' || ev.violationCount && ev.violationCount > 0 || ev.enforcementLevel === 'VIOLATION') {
+    return { valid: false, reason: 'Policy evidence recorded isolation failure or violation.', level: 'VIOLATION' };
+  }
+  if (expected.requirePreventiveSandbox && ev.enforcementLevel !== 'OS_SANDBOX_ENFORCED') {
+    return {
+      valid: false,
+      reason: 'UNSUPPORTED_MANDATORY_CHECK: Preventive OS sandbox enforcement (OS_SANDBOX_ENFORCED) is required; post-execution integrity audit alone cannot prove no unauthorized writes occurred.',
+      level: ev.enforcementLevel ?? 'UNSUPPORTED'
+    };
+  }
+  return { valid: true, reason: 'Policy evidence validated.', level: ev.enforcementLevel ?? 'UNVERIFIED' };
+}
+
 export interface ProtectedPathSnapshot {
   capturedAt: string;
   authorizedWorkspaceRoot: string;

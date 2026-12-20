@@ -679,8 +679,23 @@
                           return;
                         }
                         if (!applyRes || applyRes.ok === false || (applyRes.body && applyRes.body.ok === false)) {
-                          const msg = (applyRes && applyRes.body && applyRes.body.message) || (applyRes && applyRes.message) || 'Brief reconciliation rejected by backend.';
-                          if (toast) toast(msg, 'error');
+                          const code = (applyRes && applyRes.body && applyRes.body.code) || '';
+                          const isPending =
+                            code === 'RECONCILIATION_CONFIRMATION_PENDING' ||
+                            Boolean(applyRes && applyRes.body && applyRes.body.confirmationPending);
+                          const msg = isPending
+                            ? 'Changes may have been saved, but DevBridge could not confirm the database result. Check status before retrying.'
+                            : (applyRes && applyRes.body && applyRes.body.message) || (applyRes && applyRes.message) || 'Brief reconciliation rejected by backend.';
+                          if (toast) toast(msg, isPending ? 'warning' : 'error');
+                          return;
+                        }
+                        if (!applyRes.body || applyRes.body.confirmed !== true) {
+                          if (toast) {
+                            toast(
+                              'Changes may have been saved, but DevBridge could not confirm the database result. Check status before retrying.',
+                              'warning'
+                            );
+                          }
                           return;
                         }
                         const confirmedRev = applyRes && applyRes.body && applyRes.body.briefRevision;
