@@ -629,6 +629,17 @@
                       type: 'button',
                       className: 'btn btn-outline btn-sm',
                       onClick: async () => {
+                        const token =
+                          (DevBridge.State.get().auth && DevBridge.State.get().auth.accessToken) ||
+                          (typeof DevBridge.AuthService?.getSession === 'function' && (await DevBridge.AuthService.getSession())?.accessToken) ||
+                          '';
+                        if (DevBridge.BackendService && typeof DevBridge.BackendService.briefReconcilePreview === 'function') {
+                          const prev = await DevBridge.BackendService.briefReconcilePreview(token, { projectId: preflight.projectId }).catch(() => null);
+                          if (prev && prev.ok && prev.body && prev.body.reconciliation) {
+                            renderModal({ ...preflight, briefReconciliation: prev.body.reconciliation });
+                            return;
+                          }
+                        }
                         const refreshed = await DevBridge.TaskService.preflightTaskRecovery(taskId);
                         if (refreshed && refreshed.ok) renderModal(refreshed);
                       }
@@ -642,7 +653,38 @@
                       className: 'btn btn-secondary btn-sm',
                       disabled: !preflight.briefReconciliation.safeToApply,
                       onClick: async () => {
-                        if (toast) toast('Brief reconciliation approval is ready once connected to your backend session.', 'info');
+                        const svc = DevBridge.BackendService;
+                        if (!svc || typeof svc.briefReconcileApply !== 'function') {
+                          if (toast) toast('Backend service unavailable for brief reconciliation.', 'error');
+                          return;
+                        }
+                        const authState = DevBridge.State.get().auth || {};
+                        const token =
+                          authState.accessToken ||
+                          (typeof DevBridge.AuthService?.getSession === 'function' && (await DevBridge.AuthService.getSession())?.accessToken) ||
+                          '';
+                        const idemKey = `reconcile:${preflight.projectId}:r${preflight.briefRevision || 1}:${(preflight.briefReconciliation.briefHash || '').slice(0, 12)}`;
+                        let applyRes;
+                        try {
+                          applyRes = await svc.briefReconcileApply(token, {
+                            projectId: preflight.projectId,
+                            expectedBriefRevision: preflight.briefRevision || 1,
+                            briefHash: preflight.briefReconciliation.briefHash,
+                            idempotencyKey: idemKey,
+                            approvedByUser: true
+                          });
+                        } catch (err) {
+                          if (toast) toast(err instanceof Error ? err.message : 'Brief reconciliation failed.', 'error');
+                          return;
+                        }
+                        if (!applyRes || applyRes.ok === false || (applyRes.body && applyRes.body.ok === false)) {
+                          const msg = (applyRes && applyRes.body && applyRes.body.message) || (applyRes && applyRes.message) || 'Brief reconciliation rejected by backend.';
+                          if (toast) toast(msg, 'error');
+                          return;
+                        }
+                        if (toast) toast('Brief reconciliation applied atomically. Review preflight before resuming.', 'success');
+                        const refreshed = await DevBridge.TaskService.preflightTaskRecovery(taskId);
+                        if (refreshed && refreshed.ok) renderModal(refreshed);
                       }
                     },
                     'Approve Changes'

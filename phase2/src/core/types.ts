@@ -133,7 +133,10 @@ export const ALLOWED_CORE_ACTIONS = [
   'recovery.run',
   'task.recovery.preflight',
   'task.recovery.authorize',
-  'task.recovery.cancel'
+  'task.recovery.cancel',
+  'brief.reconcile.preview',
+  'brief.reconcile.apply',
+  'brief.reconcile.rollback'
 ] as const;
 
 export type CoreAction = (typeof ALLOWED_CORE_ACTIONS)[number];

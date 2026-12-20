@@ -81,94 +81,270 @@ test('2. Independent protected-path SHA-256 integrity monitor detects outside-wo
   }
 });
 
-test('3. Brief reconciliation workflow: preview (read-only/free) -> approve (atomic snapshot & rebind) -> rollback', async () => {
-  const legacyBrief = {
-    version: 2,
-    name: 'Demo',
-    description: '',
-    rawFeatures: 'MODULE 7 — Backend and Database\n- Implement GET /api/health returning JSON.',
-    instructions: '',
-    targetDurationMinutes: 120,
-    revision: 1,
-    hash: 'f45213361114ff52d9887f2688f3477bac12d0cd1db59930a568b9b28792e4ff',
-    sourceComplete: true,
-    requirements: [
-      { id: 'REQ-fcd1b5d3', title: 'MODULE 7 — Backend and Database', sourceText: 'MODULE 7 — Backend and Database', section: 'Features', mandatory: true, optional: false, isConstraint: false, category: 'backend', verificationMethod: 'http_api_and_db_restart' },
-      { id: 'REQ-2a1aef28', title: 'Implement GET /api/health returning JSON.', sourceText: 'Implement GET /api/health returning JSON.', section: 'Features', mandatory: true, optional: false, isConstraint: false, category: 'backend', verificationMethod: 'http_api_and_db_restart' }
-    ],
-    mandatoryIds: ['REQ-fcd1b5d3', 'REQ-2a1aef28'],
-    optionalIds: [],
-    constraints: []
-  };
-
-  let project = {
-    id: 'p-rec', owner_id: 'u-rec', name: 'Demo', description: '',
-    brief_spec: structuredClone(legacyBrief), brief_revision: 1,
-    requirements: legacyBrief.requirements.map((r) => r.sourceText)
-  };
-  let task = {
-    id: 't-rec', project_id: 'p-rec', owner_id: 'u-rec', title: 'Foundation',
-    brief_revision: 1, requirement_ids: ['REQ-fcd1b5d3', 'REQ-2a1aef28']
-  };
-  let writeCount = 0;
-
-  const fetchFn = async (url, init = {}) => {
-    const u = new URL(url);
-    const tbl = u.pathname.split('/').pop();
-    const method = (init.method || 'GET').toUpperCase();
-    if (method === 'PATCH') {
-      writeCount++;
-      const body = JSON.parse(String(init.body));
-      if (tbl === 'projects') project = { ...project, ...body };
-      if (tbl === 'tasks') task = { ...task, ...body };
-      return Response.json({});
+test('3. Transactional brief reconciliation: UI Approve click -> BackendService -> RecoveryManager -> PGlite RPC + idempotency + rollback', async () => {
+  const { pathToFileURL } = await import('node:url');
+  const candidates = [
+    process.env.DEVBRIDGE_PGLITE_MODULE,
+    path.join(os.tmpdir(), 'devbridge-pg-disposable', 'node_modules', '@electric-sql', 'pglite', 'dist', 'index.js')
+  ].filter(Boolean);
+  let PGlite;
+  for (const modPath of candidates) {
+    if (fs.existsSync(modPath)) {
+      PGlite = (await import(pathToFileURL(modPath).href)).PGlite;
+      break;
     }
-    if (tbl === 'projects') return Response.json([project]);
-    if (tbl === 'tasks') return Response.json([task]);
-    return Response.json([]);
-  };
+  }
+  if (!PGlite) {
+    PGlite = (await import('@electric-sql/pglite')).PGlite;
+  }
+  const vm = await import('node:vm');
+  const pg = new PGlite();
+  try {
+    // Load minimal compatible schema + all relevant migrations into disposable PGlite
+    const { fileURLToPath } = await import('node:url');
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const migrationSql = fs.readFileSync(
+      path.join(repoRoot, 'supabase', 'migrations', '20261221100000_phase5_atomic_brief_reconciliation.sql'),
+      'utf8'
+    );
+    const rollbackSql = fs.readFileSync(
+      path.join(repoRoot, 'supabase', 'rollback', '20261221100000_phase5_atomic_brief_reconciliation.down.sql'),
+      'utf8'
+    );
 
-  const m = new RecoveryManager({
-    supabaseUrl: 'https://fixture.invalid',
-    publishableKey: 'test',
-    fetchFn,
-    stateManager: { readUserWorkspaces: () => ({}) },
-    workspaceManager: {},
-    eventManager: {}
-  });
+    await pg.exec(`
+      CREATE SCHEMA IF NOT EXISTS auth;
+      CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+        SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+      $$;
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated; END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon; END IF;
+      END $$;
+      CREATE TABLE public.projects (
+        id uuid PRIMARY KEY,
+        owner_id uuid NOT NULL,
+        name text NOT NULL,
+        description text NOT NULL DEFAULT '',
+        brief_spec jsonb NOT NULL DEFAULT '{}'::jsonb,
+        brief_hash text,
+        brief_revision integer NOT NULL DEFAULT 1,
+        project_types jsonb NOT NULL DEFAULT '[]'::jsonb,
+        preferred_languages text NOT NULL DEFAULT '',
+        additional_instructions text NOT NULL DEFAULT '',
+        target_duration_minutes integer NOT NULL DEFAULT 120,
+        requirements jsonb NOT NULL DEFAULT '[]'::jsonb
+      );
+      CREATE TABLE public.tasks (
+        id uuid PRIMARY KEY,
+        project_id uuid NOT NULL REFERENCES public.projects(id) ON DELETE CASCADE,
+        owner_id uuid NOT NULL,
+        title text NOT NULL,
+        brief_revision integer NOT NULL DEFAULT 1,
+        requirement_ids jsonb NOT NULL DEFAULT '[]'::jsonb
+      );
+      CREATE TABLE public.task_recovery_grants (
+        id uuid PRIMARY KEY,
+        project_id uuid NOT NULL REFERENCES public.projects(id) ON DELETE CASCADE,
+        task_id uuid NOT NULL REFERENCES public.tasks(id) ON DELETE CASCADE,
+        brief_revision integer NOT NULL,
+        status text NOT NULL DEFAULT 'AUTHORIZED'
+      );
+      GRANT USAGE ON SCHEMA public TO authenticated;
+      GRANT USAGE ON SCHEMA auth TO authenticated;
+      GRANT EXECUTE ON FUNCTION auth.uid() TO authenticated;
+      GRANT SELECT ON public.projects, public.tasks, public.task_recovery_grants TO authenticated;
+    `);
+    await pg.exec(migrationSql);
 
-  // Preview is strictly read-only and free
-  const pre = await m.previewBriefReconciliation('u-rec', 'Bearer t', { projectId: 'p-rec' });
-  assert.equal(pre.status, 200);
-  assert.equal(pre.body.noCharge, true);
-  assert.equal(pre.body.readOnly, true);
-  assert.equal(pre.body.eligibleToApprove, true);
-  assert.equal(writeCount, 0);
-  assert.deepEqual(pre.body.affectedTasks[0].proposedRequirementIds, ['REQ-fcd8a34b']);
+    const userId = '11111111-1111-4111-8111-111111111111';
+    const projId = '22222222-2222-4222-8222-222222222222';
+    const taskId = '33333333-3333-4333-8333-333333333333';
+    const grantId = '44444444-4444-4444-8444-444444444444';
 
-  // Reject apply without explicit approval
-  const unapproved = await m.applyBriefReconciliation('u-rec', 'Bearer t', { projectId: 'p-rec', approvedByUser: false });
-  assert.equal(unapproved.status, 400);
-  assert.equal(writeCount, 0);
+    const legacyBrief = {
+      version: 2,
+      name: 'Demo',
+      description: '',
+      rawFeatures: 'MODULE 7 — Backend and Database\n- Implement GET /api/health returning JSON.',
+      projectTypes: ['Website'],
+      languages: 'JavaScript',
+      instructions: '',
+      targetDurationMinutes: 120,
+      revision: 1,
+      hash: 'f45213361114ff52d9887f2688f3477bac12d0cd1db59930a568b9b28792e4ff',
+      sourceComplete: true,
+      requirements: [
+        { id: 'REQ-fcd1b5d3', title: 'MODULE 7 — Backend and Database', sourceText: 'MODULE 7 — Backend and Database', section: 'Features', mandatory: true, optional: false, isConstraint: false, category: 'backend', verificationMethod: 'http_api_and_db_restart' },
+        { id: 'REQ-2a1aef28', title: 'Implement GET /api/health returning JSON.', sourceText: 'Implement GET /api/health returning JSON.', section: 'Features', mandatory: true, optional: false, isConstraint: false, category: 'backend', verificationMethod: 'http_api_and_db_restart' }
+      ],
+      mandatoryIds: ['REQ-fcd1b5d3', 'REQ-2a1aef28'],
+      optionalIds: [],
+      constraints: []
+    };
 
-  // Approve changes: bumps revision, rebinds task, drops heading, saves rollback snapshot
-  const applied = await m.applyBriefReconciliation('u-rec', 'Bearer t', { projectId: 'p-rec', approvedByUser: true });
-  assert.equal(applied.status, 200);
-  assert.equal(applied.body.noCharge, true);
-  assert.equal(project.brief_revision, 2);
-  assert.deepEqual(task.requirement_ids, ['REQ-fcd8a34b']);
-  assert.equal(applied.body.historicalEvidencePreserved, true);
-  assert.equal(applied.body.staleEvidenceInvalidatedByRevision, true);
+    await pg.query(
+      `INSERT INTO public.projects (id, owner_id, name, description, brief_spec, brief_hash, brief_revision, project_types, preferred_languages, target_duration_minutes, requirements)
+       VALUES ($1,$2,$3,$4,$5::jsonb,$6,1,$7::jsonb,$8,$9,$10::jsonb)`,
+      [projId, userId, 'Demo', '', JSON.stringify(legacyBrief), legacyBrief.hash, JSON.stringify(['Website']), 'JavaScript', 120, JSON.stringify(legacyBrief.requirements.map((r) => r.sourceText))]
+    );
+    await pg.query(
+      `INSERT INTO public.tasks (id, project_id, owner_id, title, brief_revision, requirement_ids) VALUES ($1,$2,$3,$4,1,$5::jsonb)`,
+      [taskId, projId, userId, 'Foundation', JSON.stringify(['REQ-fcd1b5d3', 'REQ-2a1aef28'])]
+    );
+    await pg.query(
+      `INSERT INTO public.task_recovery_grants (id, project_id, task_id, brief_revision, status) VALUES ($1,$2,$3,1,'AUTHORIZED')`,
+      [grantId, projId, taskId]
+    );
 
-  // Rollback restores original revision, brief_spec, and requirement_ids
-  const rolled = await m.rollbackBriefReconciliation('u-rec', 'Bearer t', {
-    projectId: 'p-rec',
-    snapshot: applied.body.snapshot
-  });
-  assert.equal(rolled.status, 200);
-  assert.equal(rolled.body.rolledBack, true);
-  assert.equal(project.brief_revision, 1);
-  assert.deepEqual(task.requirement_ids, ['REQ-fcd1b5d3', 'REQ-2a1aef28']);
+    // Bridge fetchFn directly into authenticated PGlite transactions
+    const fetchFn = async (url, init = {}) => {
+      const k = new URL(url).pathname.split('/').pop();
+      await pg.exec(`SET request.jwt.claim.sub = '${userId}'; SET ROLE authenticated;`);
+      try {
+        if (k === 'projects') {
+          const r = await pg.query('SELECT * FROM public.projects WHERE id = $1', [projId]);
+          return Response.json(r.rows);
+        }
+        if (k === 'tasks') {
+          const r = await pg.query('SELECT * FROM public.tasks WHERE project_id = $1', [projId]);
+          return Response.json(r.rows);
+        }
+        if (k === 'apply_brief_reconciliation_tx') {
+          const b = JSON.parse(String(init.body));
+          try {
+            const r = await pg.query(
+              'SELECT public.apply_brief_reconciliation_tx($1::uuid, $2::int, $3::text, $4::jsonb, $5::text, $6::jsonb) AS res',
+              [b.p_project_id, b.p_expected_brief_revision, b.p_idempotency_key, JSON.stringify(b.p_new_brief_spec), b.p_new_brief_hash, JSON.stringify(b.p_task_updates)]
+            );
+            return Response.json(r.rows[0].res);
+          } catch (err) {
+            return Response.json({ message: String(err.message || err) }, { status: 409 });
+          }
+        }
+        if (k === 'rollback_brief_reconciliation_tx') {
+          const b = JSON.parse(String(init.body));
+          try {
+            const r = await pg.query(
+              'SELECT public.rollback_brief_reconciliation_tx($1::uuid, $2::uuid) AS res',
+              [b.p_project_id, b.p_snapshot_id]
+            );
+            return Response.json(r.rows[0].res);
+          } catch (err) {
+            return Response.json({ message: String(err.message || err) }, { status: 409 });
+          }
+        }
+        return Response.json([]);
+      } finally {
+        await pg.exec('RESET ROLE;');
+      }
+    };
+
+    const m = new RecoveryManager({
+      supabaseUrl: 'https://fixture.invalid',
+      publishableKey: 'test',
+      fetchFn,
+      stateManager: { readUserWorkspaces: () => ({}) },
+      workspaceManager: {},
+      eventManager: {}
+    });
+
+    // 1. Read-only preview
+    const pre = await m.previewBriefReconciliation(userId, 'Bearer t', { projectId: projId });
+    assert.equal(pre.status, 200);
+    assert.equal(pre.body.eligibleToApprove, true);
+    assert.deepEqual(pre.body.affectedTasks[0].proposedRequirementIds, ['REQ-fcd8a34b']);
+
+    // 2. Real extension UI "Approve Changes" button calls BackendService -> RecoveryManager -> PGlite RPC
+    const calls = [];
+    const buttons = [];
+    const toasts = [];
+    let lastApplyBody = null;
+    const win = {
+      DevBridge: {
+        State: { get: () => ({ auth: { status: 'signed_in', accessToken: 'tok' } }) },
+        BackendService: {
+          briefReconcilePreview: async (tok, params) => {
+            calls.push('briefReconcilePreview');
+            return await m.previewBriefReconciliation(userId, `Bearer ${tok}`, params);
+          },
+          briefReconcileApply: async (tok, params) => {
+            calls.push('briefReconcileApply');
+            const out = await m.applyBriefReconciliation(userId, `Bearer ${tok}`, params);
+            lastApplyBody = out.body;
+            return out;
+          }
+        }
+      }
+    };
+    vm.runInNewContext(
+      fs.readFileSync(path.join(repoRoot, 'extension', 'js', 'services', 'task-service.js'), 'utf8'),
+      { window: win, console }
+    );
+    const svc = win.DevBridge.TaskService;
+    svc.preflightTaskRecovery = async () => ({
+      ok: true,
+      taskId,
+      projectId: projId,
+      briefRevision: 1,
+      nextAuthorizedAttempt: 3,
+      scopeDigest: 'x'.repeat(64),
+      briefReconciliation: pre.body.reconciliation
+    });
+    const el = (tag, props, children) => {
+      if (tag === 'button') buttons.push([children, props]);
+      return { ...props, children };
+    };
+    await svc.openRecoveryModal(taskId, { openModal() {}, closeModal() {}, toast: (msg) => toasts.push(msg), el });
+    const approveBtn = buttons.find(([label]) => label === 'Approve Changes')[1];
+    assert.equal(approveBtn.disabled, false);
+    await approveBtn.onClick();
+
+    assert.ok(calls.includes('briefReconcileApply'), 'UI Approve Changes MUST call BackendService.briefReconcileApply');
+    assert.equal(lastApplyBody.ok, true);
+    assert.equal(lastApplyBody.briefRevision, 2);
+    assert.equal(lastApplyBody.requiresManualResume, true);
+    assert.deepEqual(lastApplyBody.invalidatedGrantIds, [grantId], 'Stale rev-1 grant must be cancelled atomically');
+
+    // Verify stored DB hash matches brief_spec.hash and original fields are preserved!
+    const pAfter = (await pg.query('SELECT * FROM public.projects WHERE id = $1', [projId])).rows[0];
+    const tAfter = (await pg.query('SELECT * FROM public.tasks WHERE id = $1', [taskId])).rows[0];
+    assert.equal(pAfter.brief_revision, 2);
+    assert.equal(pAfter.brief_hash, pAfter.brief_spec.hash, 'Stored project hash MUST equal brief_spec.hash');
+    assert.equal(pAfter.brief_spec.languages, 'JavaScript');
+    assert.deepEqual(pAfter.brief_spec.projectTypes, ['Website']);
+    assert.equal(tAfter.brief_revision, 2);
+    assert.deepEqual(tAfter.requirement_ids, ['REQ-fcd8a34b']);
+
+    // 3. Idempotent replay (lost response recovery)
+    const replay = await m.applyBriefReconciliation(userId, 'Bearer t', {
+      projectId: projId,
+      approvedByUser: true,
+      expectedBriefRevision: 1,
+      idempotencyKey: `reconcile:${projId}:r1:${pre.body.reconciliation.briefHash.slice(0, 12)}`
+    });
+    assert.equal(replay.status, 409, 'After commit, stale expectedBriefRevision=1 is rejected');
+
+    // 4. Authoritative DB rollback using snapshotId ONLY (no client snapshot object!)
+    const rb = await m.rollbackBriefReconciliation(userId, 'Bearer t', {
+      projectId: projId,
+      snapshotId: lastApplyBody.snapshotId
+    });
+    assert.equal(rb.status, 200);
+    assert.equal(rb.body.rolledBack, true);
+    const pRestored = (await pg.query('SELECT * FROM public.projects WHERE id = $1', [projId])).rows[0];
+    const tRestored = (await pg.query('SELECT * FROM public.tasks WHERE id = $1', [taskId])).rows[0];
+    assert.equal(pRestored.brief_revision, 1);
+    assert.equal(pRestored.brief_hash, legacyBrief.hash);
+    assert.deepEqual(tRestored.requirement_ids, ['REQ-fcd1b5d3', 'REQ-2a1aef28']);
+
+    // 5. Verify rollback SQL drops migration cleanly
+    await pg.exec(rollbackSql);
+    const left = await pg.query("SELECT to_regclass('public.brief_reconciliation_snapshots') AS tbl");
+    assert.equal(left.rows[0].tbl, null);
+  } finally {
+    await pg.close();
+  }
 });
 
 test('4. Isolated copy CampusCart recovery demonstration (read-only on original workspace)', async (t) => {

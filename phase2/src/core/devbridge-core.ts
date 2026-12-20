@@ -446,6 +446,18 @@ export class DevBridgeCore {
         return await this.recoveryManager.cancelTaskRecovery(bearer, params);
       }
 
+      if (typedAction === 'brief.reconcile.preview') {
+        return await this.recoveryManager.previewBriefReconciliation(verified.userId, bearer, params);
+      }
+
+      if (typedAction === 'brief.reconcile.apply') {
+        return await this.recoveryManager.applyBriefReconciliation(verified.userId, bearer, params);
+      }
+
+      if (typedAction === 'brief.reconcile.rollback') {
+        return await this.recoveryManager.rollbackBriefReconciliation(verified.userId, bearer, params);
+      }
+
       return {
         ok: false,
         status: 404,

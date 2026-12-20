@@ -78,7 +78,10 @@
     recoveryRun: (token, projectId) => call('recovery.run', { projectId }, token),
     taskRecoveryPreflight: (token, params) => call('task.recovery.preflight', params, token),
     taskRecoveryAuthorize: (token, params) => call('task.recovery.authorize', params, token),
-    taskRecoveryCancel: (token, grantId) => call('task.recovery.cancel', { grantId }, token)
+    taskRecoveryCancel: (token, grantId) => call('task.recovery.cancel', { grantId }, token),
+    briefReconcilePreview: (token, params) => call('brief.reconcile.preview', params, token),
+    briefReconcileApply: (token, params) => call('brief.reconcile.apply', params, token),
+    briefReconcileRollback: (token, params) => call('brief.reconcile.rollback', params, token)
   };
 })(window);
 

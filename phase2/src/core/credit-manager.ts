@@ -26,7 +26,10 @@ export const ZERO_CHARGE_OPERATIONS = new Set<string>([
   'project.legacy_audit',
   'recovery.run',
   'task.recovery.preflight',
-  'task.recovery.cancel'
+  'task.recovery.cancel',
+  'brief.reconcile.preview',
+  'brief.reconcile.apply',
+  'brief.reconcile.rollback'
 ]);
 
 export class CreditManager {

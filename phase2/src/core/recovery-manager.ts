@@ -1080,51 +1080,68 @@ export class RecoveryManager {
     }
 
     const prevRevision = Math.max(1, Number(project.brief_revision ?? 1));
+    if (body.expectedBriefRevision !== undefined && Number(body.expectedBriefRevision) !== prevRevision) {
+      return {
+        ok: false,
+        status: 409,
+        body: { ok: false, code: 'STALE_BRIEF_REVISION', message: `Stale briefRevision: expected ${prevRevision}, got ${body.expectedBriefRevision}.` }
+      };
+    }
     const nextRevision = prevRevision + 1;
     const storedSpec = project.brief_spec && typeof project.brief_spec === 'object' ? (project.brief_spec as Record<string, unknown>) : null;
     const rawFeatures = String(project.raw_features ?? storedSpec?.rawFeatures ?? '').trim();
     const instructions = String(project.additional_instructions ?? storedSpec?.instructions ?? '').trim();
+    const projectTypes = Array.isArray(project.project_types)
+      ? (project.project_types as unknown[]).map(String).filter(Boolean)
+      : Array.isArray(storedSpec?.projectTypes)
+        ? (storedSpec.projectTypes as unknown[]).map(String).filter(Boolean)
+        : [];
+    const languages = String(project.preferred_languages ?? storedSpec?.languages ?? '').trim();
     const newBriefSpec = parseProjectBrief({
       projectId,
-      name: String(project.name ?? ''),
-      description: String(project.description ?? ''),
+      name: String(project.name ?? storedSpec?.name ?? ''),
+      description: String(project.description ?? storedSpec?.description ?? ''),
       rawFeatures,
+      projectTypes,
+      languages,
       instructions,
-      targetDurationMinutes: Number(project.target_duration_minutes ?? 0),
+      targetDurationMinutes: Number(project.target_duration_minutes ?? storedSpec?.targetDurationMinutes ?? 0),
       revision: nextRevision
     });
 
     const affectedTasks = Array.isArray(pBody.affectedTasks)
       ? (pBody.affectedTasks as Array<{ taskId: string; previousRequirementIds: string[]; proposedRequirementIds: string[] }>)
       : [];
-    const snapshot = {
-      snapshotId: `reconcile-${crypto.randomUUID()}`,
-      projectId,
-      createdAt: new Date().toISOString(),
-      previousBriefRevision: prevRevision,
-      previousBriefSpec: project.brief_spec ?? null,
-      taskSnapshots: affectedTasks.map((t) => ({ taskId: t.taskId, requirementIds: t.previousRequirementIds }))
-    };
+    const idempotencyKey =
+      String(body.idempotencyKey ?? '').trim() ||
+      `reconcile:${projectId}:r${prevRevision}:${newBriefSpec.hash.slice(0, 12)}`;
 
-    const patchProj = await this.fetchFn(`${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}`, {
-      method: 'PATCH',
+    const rpcRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/apply_brief_reconciliation_tx`, {
+      method: 'POST',
       headers,
-      body: JSON.stringify({ brief_spec: newBriefSpec, brief_revision: nextRevision })
+      body: JSON.stringify({
+        p_project_id: projectId,
+        p_expected_brief_revision: prevRevision,
+        p_idempotency_key: idempotencyKey,
+        p_new_brief_spec: newBriefSpec,
+        p_new_brief_hash: newBriefSpec.hash,
+        p_task_updates: affectedTasks.map((t) => ({
+          taskId: t.taskId,
+          newRequirementIds: t.proposedRequirementIds
+        }))
+      })
     });
-    if (!patchProj.ok) {
-      return { ok: false, status: 502, body: { ok: false, code: 'RECONCILIATION_WRITE_FAILED', message: 'Failed updating project brief revision.' } };
-    }
-
-    for (const t of affectedTasks) {
-      const patchTask = await this.fetchFn(
-        `${this.supabaseUrl}/rest/v1/tasks?id=eq.${encodeURIComponent(t.taskId)}&project_id=eq.${encodeURIComponent(projectId)}`,
-        { method: 'PATCH', headers, body: JSON.stringify({ requirement_ids: t.proposedRequirementIds, brief_revision: nextRevision }) }
-      );
-      if (!patchTask.ok) {
-        // Attempt best-effort rollback on partial failure
-        await this.rollbackBriefReconciliation(verifiedUserId, bearer, { projectId, snapshot });
-        return { ok: false, status: 502, body: { ok: false, code: 'TASK_REBIND_FAILED', message: `Failed rebinding task ${t.taskId}; rolled back project brief.` } };
-      }
+    const rpcData = (await rpcRes.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!rpcRes.ok) {
+      return {
+        ok: false,
+        status: rpcRes.status >= 400 ? rpcRes.status : 409,
+        body: {
+          ok: false,
+          code: String(rpcData.code ?? 'RECONCILIATION_TX_FAILED'),
+          message: String(rpcData.message ?? 'Transactional brief reconciliation failed; no partial changes were saved.')
+        }
+      };
     }
 
     return {
@@ -1135,50 +1152,74 @@ export class RecoveryManager {
         noCharge: true,
         zeroWorkers: true,
         projectId,
-        previousBriefRevision: prevRevision,
-        briefRevision: nextRevision,
+        snapshotId: rpcData.snapshotId ?? null,
+        idempotentReplay: Boolean(rpcData.idempotentReplay),
+        previousBriefRevision: Number(rpcData.previousBriefRevision ?? prevRevision),
+        briefRevision: Number(rpcData.briefRevision ?? nextRevision),
+        briefHash: String(rpcData.briefHash ?? newBriefSpec.hash),
         briefSpec: newBriefSpec,
         reboundTasks: affectedTasks.length,
+        invalidatedGrantIds: Array.isArray(rpcData.invalidatedGrantIds) ? rpcData.invalidatedGrantIds : [],
         historicalEvidencePreserved: true,
         staleEvidenceInvalidatedByRevision: true,
-        snapshot
+        requiresManualResume: true
       }
     };
   }
 
   /**
-   * Reverts a previously applied brief reconciliation using its saved snapshot.
+   * Reverts a previously applied brief reconciliation via the authoritative server-side
+   * transactional RPC. Never trusts a client-supplied snapshot object.
    */
   public async rollbackBriefReconciliation(
-    verifiedUserId: string,
+    _verifiedUserId: string,
     bearer: string,
     body: Record<string, unknown>
   ): Promise<CoreResponse> {
     const projectId = String(body.projectId ?? '').trim();
-    const snapshot = body.snapshot && typeof body.snapshot === 'object' ? (body.snapshot as Record<string, unknown>) : null;
-    if (!bearer || !projectId || !snapshot) {
-      return { ok: false, status: 400, body: { ok: false, code: 'INVALID_REQUEST', message: 'Authorization, projectId, and snapshot are required.' } };
+    const snapshotId = String(body.snapshotId ?? '').trim();
+    if (!bearer || !projectId || !snapshotId) {
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, code: 'INVALID_REQUEST', message: 'Authorization, projectId, and authoritative snapshotId are required.' }
+      };
     }
     const headers = { apikey: this.publishableKey, Authorization: bearer, 'Content-Type': 'application/json' };
-    const prevRevision = Math.max(1, Number(snapshot.previousBriefRevision ?? 1));
-    await this.fetchFn(`${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}`, {
-      method: 'PATCH',
+    const rpcRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/rollback_brief_reconciliation_tx`, {
+      method: 'POST',
       headers,
-      body: JSON.stringify({ brief_spec: snapshot.previousBriefSpec ?? null, brief_revision: prevRevision })
+      body: JSON.stringify({
+        p_project_id: projectId,
+        p_snapshot_id: snapshotId
+      })
     });
-    const taskSnaps = Array.isArray(snapshot.taskSnapshots)
-      ? (snapshot.taskSnapshots as Array<{ taskId: string; requirementIds: string[] }>)
-      : [];
-    for (const ts of taskSnaps) {
-      await this.fetchFn(
-        `${this.supabaseUrl}/rest/v1/tasks?id=eq.${encodeURIComponent(ts.taskId)}&project_id=eq.${encodeURIComponent(projectId)}`,
-        { method: 'PATCH', headers, body: JSON.stringify({ requirement_ids: ts.requirementIds, brief_revision: prevRevision }) }
-      );
+    const rpcData = (await rpcRes.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!rpcRes.ok) {
+      return {
+        ok: false,
+        status: rpcRes.status >= 400 ? rpcRes.status : 409,
+        body: {
+          ok: false,
+          code: String(rpcData.code ?? 'RECONCILIATION_ROLLBACK_FAILED'),
+          message: String(rpcData.message ?? 'Transactional rollback failed.')
+        }
+      };
     }
     return {
       ok: true,
       status: 200,
-      body: { ok: true, noCharge: true, rolledBack: true, projectId, briefRevision: prevRevision, restoredTasks: taskSnaps.length }
+      body: {
+        ok: true,
+        noCharge: true,
+        rolledBack: true,
+        snapshotId: rpcData.snapshotId ?? snapshotId,
+        idempotentReplay: Boolean(rpcData.idempotentReplay),
+        projectId,
+        briefRevision: Number(rpcData.briefRevision ?? 1),
+        briefHash: rpcData.briefHash ?? null,
+        restoredTasks: Number(rpcData.restoredTasks ?? 0)
+      }
     };
   }
 }
