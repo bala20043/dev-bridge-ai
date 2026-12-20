@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { buildRecoveryScopeDigest } from '../bridge/orchestrator.js';
 import { validateWorkerCommandBudgetForTask } from '../bridge/real-engine-adapters.js';
 import {
+  detectUnsupportedMandatoryChecks,
   parseProjectBrief,
   reconcileBackendTargetLayout,
   reconcileBriefVersions,
@@ -89,7 +90,7 @@ export function evaluateRecoveryBriefEligibility(params: {
     Boolean(
       legacySourceReqs &&
         legacySourceReqs.length > 0 &&
-        projectRawFeatures &&
+        effectiveRawFeatures &&
         legacySourceReqs.some((r) => !freshCurrentSpec.requirements.some((cr) => cr.id === r.id))
     );
 
@@ -407,6 +408,7 @@ export class RecoveryManager {
       explicitLegacyRequirements: explicitLegacyReqs
     });
     const briefReconciliation = briefEligibility.briefReconciliation;
+    const unsupportedMandatoryChecks = detectUnsupportedMandatoryChecks(task, briefSpec);
     const devbridgeFilesTag = `[devbridge:files=${proposedTargetFiles.join(',')}]`;
     const normCurrent = currentTargets.map((f) => f.replace(/\\/g, '/')).filter(Boolean);
     const normProposed = proposedTargetFiles.map((f) => f.replace(/\\/g, '/')).filter(Boolean);
@@ -441,17 +443,21 @@ export class RecoveryManager {
         layoutCheck,
         missingRequirementIds: reqCtx.missingRequirementIds,
         briefReconciliation,
+        unsupportedMandatoryChecks,
+        blockedByUnsupportedChecks: unsupportedMandatoryChecks.length > 0,
         contextOverflow: reqCtx.overflow,
         commandBudget,
-        requiresExplicitGrant: !unreviewedSavedReport && currentAttempt >= 2,
+        requiresExplicitGrant: !unreviewedSavedReport && unsupportedMandatoryChecks.length === 0 && currentAttempt >= 2,
         recommendedAction: unreviewedSavedReport
           ? 'Review the saved unreviewed report before spending credits on a new worker call.'
-          : briefReconciliation &&
-              (briefReconciliation.missingMandatoryLegacyIds.length > 0 ||
-                briefReconciliation.ambiguousLegacyIds.length > 0)
-            ? 'Review the read-only brief reconciliation preview; unresolved or ambiguous requirements require explicit approval before changing bindings.'
-            : !reqCtx.valid
-              ? 'Restore missing canonical brief requirement context before authorizing recovery.'
+          : unsupportedMandatoryChecks.length > 0
+            ? `Recovery blocked: ${unsupportedMandatoryChecks.length} mandatory requirement(s) cannot be independently verified right now (${unsupportedMandatoryChecks.map((u) => u.requirementId).join(', ')}). Task remains blocked with no billable attempt authorized.`
+            : briefReconciliation &&
+                (briefReconciliation.missingMandatoryLegacyIds.length > 0 ||
+                  briefReconciliation.ambiguousLegacyIds.length > 0)
+              ? 'Review the read-only brief reconciliation preview; unresolved or ambiguous requirements require explicit approval before changing bindings.'
+              : !reqCtx.valid
+                ? 'Restore missing canonical brief requirement context before authorizing recovery.'
             : !commandBudget.ok
               ? commandBudget.reason
               : targetReconciliationRequired
@@ -635,6 +641,25 @@ export class RecoveryManager {
           code: authBriefEligibility.code ?? 'BRIEF_RECONCILIATION_UNRESOLVED',
           message: authBriefEligibility.message ?? 'Recovery blocked by unresolved brief reconciliation.',
           briefReconciliation: authBriefEligibility.briefReconciliation
+        }
+      };
+    }
+
+    // Re-evaluate unsupported mandatory checks at authorization time before issuing any grant or charge.
+    const unsupportedBriefSpec =
+      authProj.brief_spec && typeof authProj.brief_spec === 'object'
+        ? (authProj.brief_spec as ReturnType<typeof parseProjectBrief>)
+        : null;
+    const authUnsupported = detectUnsupportedMandatoryChecks(authTask, unsupportedBriefSpec);
+    if (authUnsupported.length > 0) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'UNSUPPORTED_MANDATORY_CHECK',
+          message: `Cannot authorize billable recovery: ${authUnsupported.length} mandatory requirement(s) cannot be independently verified (${authUnsupported.map((u) => u.requirementId).join(', ')}).`,
+          unsupportedMandatoryChecks: authUnsupported
         }
       };
     }

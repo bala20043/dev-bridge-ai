@@ -15,6 +15,7 @@ import {
 import { normalizeTelemetryForDebitRpc } from './token-telemetry.js';
 import {
   computeWorkspaceSourceFingerprint,
+  detectUnsupportedMandatoryChecks,
   evaluateProjectVerification,
   parseProjectBrief,
   reconcileBackendTargetLayout,
@@ -24,7 +25,8 @@ import {
   type BriefReconciliationPreview,
   type ProjectBriefSpec,
   type ProjectVerificationSummary,
-  type StructuredPlanTaskInput
+  type StructuredPlanTaskInput,
+  type UnsupportedMandatoryCheck
 } from '../verification/index.js';
 import { summarizeDeduplicatedTests } from '../verification/test-identity.js';
 import { validateWorkerCommandBudgetForTask } from './real-engine-adapters.js';
@@ -517,6 +519,7 @@ export interface TaskRecoveryPreflightResult {
   layoutCheck: ReturnType<typeof reconcileBackendTargetLayout> | null;
   missingRequirementIds: string[];
   briefReconciliation?: BriefReconciliationPreview | null;
+  unsupportedMandatoryChecks?: UnsupportedMandatoryCheck[];
   requiresExplicitGrant: boolean;
   recommendedAction: string;
 }
@@ -906,6 +909,7 @@ export class EngineOrchestrator {
       params.briefSpec && legacyCandidate && legacyCandidate.length > 0
         ? reconcileBriefVersions(legacyCandidate, params.briefSpec)
         : null;
+    const unsupportedMandatoryChecks = detectUnsupportedMandatoryChecks(params.task, params.briefSpec);
 
     const layoutCheck =
       params.workspacePath && targetFiles.length > 0
@@ -929,7 +933,9 @@ export class EngineOrchestrator {
 
     const recommendedAction = hasUnreviewedSavedReport
       ? 'Review the saved unreviewed report without spending credits on a new worker call.'
-      : hasUnresolvedReconciliation
+      : unsupportedMandatoryChecks.length > 0
+        ? `Recovery blocked: ${unsupportedMandatoryChecks.length} mandatory requirement(s) cannot be independently verified (${unsupportedMandatoryChecks.map((u) => u.requirementId).join(', ')}).`
+        : hasUnresolvedReconciliation
         ? 'Review read-only brief reconciliation preview; unresolved or ambiguous requirements require explicit approval before changing bindings.'
         : missingRequirementIds.length > 0
           ? 'Restore canonical brief context before authorizing any recovery attempt.'
@@ -953,6 +959,7 @@ export class EngineOrchestrator {
       layoutCheck,
       missingRequirementIds,
       briefReconciliation,
+      unsupportedMandatoryChecks,
       requiresExplicitGrant,
       recommendedAction
     };
@@ -982,6 +989,14 @@ export class EngineOrchestrator {
         code: 'UNREVIEWED_REPORT_EXISTS',
         preflight,
         message: 'A saved report is awaiting review; recover and review it before authorizing a new billable attempt.'
+      };
+    }
+    if (preflight.unsupportedMandatoryChecks && preflight.unsupportedMandatoryChecks.length > 0) {
+      return {
+        ok: false,
+        code: 'UNSUPPORTED_MANDATORY_CHECK',
+        preflight,
+        message: `Cannot authorize billable recovery: ${preflight.unsupportedMandatoryChecks.length} mandatory requirement(s) cannot be independently verified (${preflight.unsupportedMandatoryChecks.map((u) => u.requirementId).join(', ')}).`
       };
     }
     if (preflight.missingRequirementIds.length > 0) {

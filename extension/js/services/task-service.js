@@ -426,12 +426,16 @@
               (Array.isArray(preflight.briefReconciliation.ambiguousLegacyIds) &&
                 preflight.briefReconciliation.ambiguousLegacyIds.length > 0))
         );
+        const unsupportedChecks = Array.isArray(preflight.unsupportedMandatoryChecks)
+          ? preflight.unsupportedMandatoryChecks
+          : [];
         const blockedByPreflight =
           preflight.hasUnreviewedSavedReport ||
           cmdBad ||
           missingReqs.length > 0 ||
           unresolvedLayout ||
-          unresolvedBriefReconciliation;
+          unresolvedBriefReconciliation ||
+          unsupportedChecks.length > 0;
 
         const targetInput = el('textarea', {
           rows: 3,
@@ -568,6 +572,25 @@
             ? el('div', { className: 'banner banner-error', role: 'alert' }, [
                 el('strong', { text: 'Missing Canonical Brief Context' }),
                 el('p', { className: 'text-sm', text: `Missing requirement IDs: ${missingReqs.slice(0, 10).join(', ')}` })
+              ])
+            : null,
+          unsupportedChecks.length > 0
+            ? el('div', { className: 'banner banner-error', role: 'alert' }, [
+                el('strong', { text: `Unverifiable Mandatory Check(s) (${unsupportedChecks.length})` }),
+                el('p', {
+                  className: 'text-sm',
+                  text: 'Billable recovery is blocked because no independent verification mechanism exists for these mandatory requirement(s). Saved reports and diagnostics remain accessible at zero cost.'
+                }),
+                el(
+                  'ul',
+                  { className: 'stack-xs' },
+                  unsupportedChecks.map((u) =>
+                    el('li', {
+                      className: 'text-sm',
+                      text: `[${u.requirementId}] ${u.sourceText} — ${u.reason}`
+                    })
+                  )
+                )
               ])
             : null,
           preflight.briefReconciliation && Array.isArray(preflight.briefReconciliation.mappings)

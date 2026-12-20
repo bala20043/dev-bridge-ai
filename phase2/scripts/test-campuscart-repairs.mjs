@@ -596,6 +596,149 @@ test('10b. RecoveryManager blocks grant issuance on unresolved/drifted brief rec
   }
 });
 
+test('10c. Legacy brief without raw_features detects ID drift & unsupported mandatory checks block billing pre-grant', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-rec-readiness-'));
+  try {
+    fs.writeFileSync(path.join(ws, 'server.js'), 'import http from "node:http"; http.createServer((req, res) => { res.end("{}"); }).listen(0);\n', 'utf8');
+
+    // A. Legacy saved brief with NO top-level raw_features (only brief_spec.rawFeatures)
+    const legacyBrief = {
+      version: 2,
+      name: 'Demo',
+      description: '',
+      rawFeatures: 'MODULE 7 — Backend and Database\n- Implement GET /api/health returning JSON.',
+      instructions: '',
+      targetDurationMinutes: 120,
+      revision: 1,
+      hash: 'f45213361114ff52d9887f2688f3477bac12d0cd1db59930a568b9b28792e4ff',
+      sourceComplete: true,
+      requirements: [
+        { id: 'REQ-fcd1b5d3', title: 'MODULE 7 — Backend and Database', sourceText: 'MODULE 7 — Backend and Database', section: 'Features', mandatory: true, optional: false, isConstraint: false, category: 'backend', verificationMethod: 'http_api_and_db_restart' },
+        { id: 'REQ-2a1aef28', title: 'Implement GET /api/health returning JSON.', sourceText: 'Implement GET /api/health returning JSON.', section: 'Features', mandatory: true, optional: false, isConstraint: false, category: 'backend', verificationMethod: 'http_api_and_db_restart' }
+      ],
+      mandatoryIds: ['REQ-fcd1b5d3', 'REQ-2a1aef28'],
+      optionalIds: [],
+      constraints: []
+    };
+    const boundaryBrief = parseProjectBrief({
+      name: 'Demo',
+      description: '',
+      rawFeatures: 'Implement GET /api/health returning JSON.\n- Do not modify DevBridge AI itself.',
+      revision: 1,
+      targetDurationMinutes: 120
+    });
+    const controlBrief = parseProjectBrief({
+      name: 'Demo',
+      description: '',
+      rawFeatures: 'Implement GET /api/health returning JSON.',
+      revision: 1,
+      targetDurationMinutes: 120
+    });
+
+    const runScenario = async (brief, taskOverride = {}) => {
+      let txCalls = 0;
+      const project = {
+        id: 'p', owner_id: 'u', name: 'Demo', status: 'PAUSED',
+        approved_workspace_ref: ws, brief_spec: brief, brief_revision: 1,
+        requirements: brief.requirements.map((r) => r.sourceText)
+      };
+      const task = {
+        id: 't', project_id: 'p', owner_id: 'u', status: 'BLOCKED', title: 'Demo',
+        instructions: brief.rawFeatures, version: 5, attempt_number: 2,
+        brief_revision: 1, target_files: ['server.js'], requirement_ids: brief.mandatoryIds,
+        ...taskOverride
+      };
+      const m = new RecoveryManager({
+        supabaseUrl: 'https://fixture.invalid',
+        publishableKey: 'test',
+        fetchFn: async (url, init) => {
+          const k = new URL(url).pathname.split('/').pop();
+          if (k === 'authorize_task_recovery_tx') {
+            txCalls++;
+            const b = JSON.parse(init.body);
+            return Response.json({ grant: { id: 'g', status: 'AUTHORIZED', authorized_attempt: 3, scope_digest: b.p_scope_digest }, task });
+          }
+          const rows = { projects: [project], tasks: [task], reports: [], reviews: [{ id: 'r', report_id: 'rep', review_decision: 'CHANGES_REQUIRED' }], task_recovery_grants: [] };
+          return Response.json(rows[k]);
+        },
+        stateManager: { readUserWorkspaces: () => ({ p: { workspacePath: ws } }) },
+        workspaceManager: { verifyAuthorizedRecoveryWorkspace: () => ({ ok: true, canonicalPath: ws }) },
+        eventManager: {}
+      });
+      const pre = await m.preflightTaskRecovery('u', 'Bearer test', { projectId: 'p', taskId: 't' });
+      const auth = await m.authorizeTaskRecovery('u', 'Bearer test', {
+        projectId: 'p', taskId: 't', briefRevision: 1, expectedVersion: 5,
+        lastReviewedAttempt: 2, scopeDigest: pre.body.scopeDigest,
+        userConfirmedBillableAttempt: true, proposedTargetFiles: ['server.js']
+      });
+      return { pre, auth, txCalls };
+    };
+
+    // Legacy scenario produces remap preview REQ-2a1aef28 -> REQ-fcd8a34b and heading reclassification
+    const legacy = await runScenario(legacyBrief);
+    assert.equal(legacy.pre.status, 200);
+    assert.ok(legacy.pre.body.briefReconciliation?.mappings?.some((r) => r.legacyId === 'REQ-2a1aef28' && r.currentId === 'REQ-fcd8a34b'));
+    assert.ok(legacy.pre.body.briefReconciliation?.reclassifiedHeadingLegacyIds?.includes('REQ-fcd1b5d3'));
+
+    // Boundary scenario blocks grant issuance with 0 RPC calls and never recommends paid attempt 3
+    const boundary = await runScenario(boundaryBrief);
+    assert.equal(boundary.pre.status, 200);
+    assert.equal(boundary.pre.body.blockedByUnsupportedChecks, true);
+    assert.equal(boundary.pre.body.requiresExplicitGrant, false);
+    assert.doesNotMatch(boundary.pre.body.recommendedAction, /Confirm one potentially billable attempt/i);
+    assert.equal(boundary.auth.status, 409);
+    assert.equal(boundary.auth.body.code, 'UNSUPPORTED_MANDATORY_CHECK');
+    assert.equal(boundary.txCalls, 0);
+
+    // Control scenario succeeds cleanly
+    const control = await runScenario(controlBrief);
+    assert.equal(control.pre.status, 200);
+    assert.equal(control.auth.status, 200);
+    assert.equal(control.txCalls, 1);
+
+    // Drift after consent: supported preflight -> unsupported requirement added before authorize
+    let currentProj = {
+      id: 'p', owner_id: 'u', name: 'Demo', status: 'PAUSED',
+      approved_workspace_ref: ws, brief_spec: controlBrief, brief_revision: 1,
+      requirements: controlBrief.requirements.map((r) => r.sourceText)
+    };
+    let currentTask = {
+      id: 't', project_id: 'p', owner_id: 'u', status: 'BLOCKED', title: 'Demo',
+      instructions: controlBrief.rawFeatures, version: 5, attempt_number: 2,
+      brief_revision: 1, target_files: ['server.js'], requirement_ids: controlBrief.mandatoryIds
+    };
+    let driftTx = 0;
+    const dm = new RecoveryManager({
+      supabaseUrl: 'https://fixture.invalid',
+      publishableKey: 'test',
+      fetchFn: async (url, init) => {
+        const k = new URL(url).pathname.split('/').pop();
+        if (k === 'authorize_task_recovery_tx') { driftTx++; return Response.json({ grant: { id: 'g' }, task: currentTask }); }
+        const rows = { projects: [currentProj], tasks: [currentTask], reports: [], reviews: [{ id: 'r', report_id: 'rep', review_decision: 'CHANGES_REQUIRED' }], task_recovery_grants: [] };
+        return Response.json(rows[k]);
+      },
+      stateManager: { readUserWorkspaces: () => ({ p: { workspacePath: ws } }) },
+      workspaceManager: { verifyAuthorizedRecoveryWorkspace: () => ({ ok: true, canonicalPath: ws }) },
+      eventManager: {}
+    });
+    const dPre = await dm.preflightTaskRecovery('u', 'Bearer test', { projectId: 'p', taskId: 't' });
+    assert.equal(dPre.body.blockedByUnsupportedChecks, false);
+    // Simulate drift before authorize
+    currentProj = { ...currentProj, brief_spec: boundaryBrief, requirements: boundaryBrief.requirements.map((r) => r.sourceText) };
+    currentTask = { ...currentTask, requirement_ids: boundaryBrief.mandatoryIds };
+    const dAuth = await dm.authorizeTaskRecovery('u', 'Bearer test', {
+      projectId: 'p', taskId: 't', briefRevision: 1, expectedVersion: 5,
+      lastReviewedAttempt: 2, scopeDigest: dPre.body.scopeDigest,
+      userConfirmedBillableAttempt: true, proposedTargetFiles: ['server.js']
+    });
+    assert.equal(dAuth.status, 409);
+    assert.equal(dAuth.body.code, 'UNSUPPORTED_MANDATORY_CHECK');
+    assert.equal(driftTx, 0);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
 test('10. Brief compatibility reconciliation maps legacy v1 requirement IDs read-only without dropping mandatory items', () => {
   const newBrief = parseProjectBrief({
     projectId: 'cc-compat',

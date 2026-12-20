@@ -613,3 +613,57 @@ export function reconcileBriefVersions(
     ambiguousLegacyIds
   };
 }
+
+export const WORKSPACE_BOUNDARY_CONSTRAINT_RE =
+  /\b(?:do not modify devbridge|never modify devbridge|unrelated project folders?)\b/i;
+
+export const EXTERNAL_POLICY_CONSTRAINT_RE =
+  /\b(?:devbridge supabase|do not deploy publicly|never deploy publicly)\b/i;
+
+export interface UnsupportedMandatoryCheck {
+  requirementId: string;
+  sourceText: string;
+  kind: 'workspace-containment-unverified' | 'external-policy-unverified';
+  reason: string;
+}
+
+/**
+ * Shared eligibility check detecting mandatory task requirements that the local
+ * unified backend cannot independently verify right now. Prevents issuing new
+ * billable recovery grants or worker claims for unverifiable checks.
+ */
+export function detectUnsupportedMandatoryChecks(
+  task: Record<string, unknown>,
+  briefSpec?: ProjectBriefSpec | null
+): UnsupportedMandatoryCheck[] {
+  if (!briefSpec || !Array.isArray(briefSpec.requirements)) return [];
+  const reqIds = Array.isArray(task.requirement_ids)
+    ? (task.requirement_ids as unknown[]).map((id) => String(id ?? '').trim()).filter(Boolean)
+    : [];
+  if (reqIds.length === 0) return [];
+  const byId = new Map(briefSpec.requirements.map((r) => [r.id, r]));
+  const unsupported: UnsupportedMandatoryCheck[] = [];
+  for (const rid of reqIds) {
+    const req = byId.get(rid);
+    if (!req || req.mandatory === false) continue;
+    const text = String(req.sourceText ?? '');
+    if (EXTERNAL_POLICY_CONSTRAINT_RE.test(text)) {
+      unsupported.push({
+        requirementId: rid,
+        sourceText: text,
+        kind: 'external-policy-unverified',
+        reason:
+          'UNVERIFIED: External environment policy constraint (deployment/Supabase) cannot be independently verified inside the local workspace. Task remains blocked to prevent unnecessary charges.'
+      });
+    } else if (WORKSPACE_BOUNDARY_CONSTRAINT_RE.test(text)) {
+      unsupported.push({
+        requirementId: rid,
+        sourceText: text,
+        kind: 'workspace-containment-unverified',
+        reason:
+          'UNVERIFIED: No independently enforced OS/sandbox containment audit mechanism is available to certify this mandatory boundary requirement. Worker self-attestation is rejected, so a billable attempt is blocked.'
+      });
+    }
+  }
+  return unsupported;
+}
