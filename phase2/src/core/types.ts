@@ -95,6 +95,8 @@ export interface DevBridgeCoreOptions {
     provider: ProviderName,
     userId: string
   ) => Promise<ProviderVerificationResult>;
+  browseFolderOverride?: () => string | null;
+  antigravityAuthTimeoutMs?: number;
 }
 
 /**

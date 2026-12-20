@@ -77,13 +77,15 @@ export class DevBridgeCore {
     this.workspaceManager = new WorkspaceManager(
       workspaceGuard,
       this.stateManager,
-      this.eventManager
+      this.eventManager,
+      options.browseFolderOverride
     );
     this.connectionManager = new ConnectionManager({
       stateManager: this.stateManager,
       eventManager: this.eventManager,
       env: baseEnv,
-      verifyProviderOverride: options.verifyProviderOverride
+      verifyProviderOverride: options.verifyProviderOverride,
+      antigravityAuthTimeoutMs: options.antigravityAuthTimeoutMs
     });
     this.processManager = new ProcessManager(this.stateManager, this.logger);
     this.scheduler = new Scheduler(baseEnv);

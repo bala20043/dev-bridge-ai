@@ -13,15 +13,18 @@ export class WorkspaceManager {
   public readonly workspaceGuard: WorkspaceGuardOptions;
   private readonly stateManager: StateManager;
   private readonly eventManager: EventManager;
+  private readonly browseFolderOverride?: () => string | null;
 
   public constructor(
     workspaceGuard: WorkspaceGuardOptions,
     stateManager: StateManager,
-    eventManager: EventManager
+    eventManager: EventManager,
+    browseFolderOverride?: () => string | null
   ) {
     this.workspaceGuard = workspaceGuard;
     this.stateManager = stateManager;
     this.eventManager = eventManager;
+    this.browseFolderOverride = browseFolderOverride;
   }
 
   public validateWorkspace(params: {
@@ -53,24 +56,29 @@ export class WorkspaceManager {
         'Explicit user approval (approvedByUser=true) is required.'
       );
     }
-    if (process.platform !== 'win32') {
-      throw new DevBridgeDomainError(
-        'BROWSE_UNSUPPORTED',
-        'Native folder picker is only supported on Windows hosts; enter an absolute path.'
-      );
+    let chosen = '';
+    if (this.browseFolderOverride) {
+      chosen = String(this.browseFolderOverride() ?? '').trim();
+    } else {
+      if (process.platform !== 'win32') {
+        throw new DevBridgeDomainError(
+          'BROWSE_UNSUPPORTED',
+          'Native folder picker is only supported on Windows hosts; enter an absolute path.'
+        );
+      }
+      const psScript = [
+        'Add-Type -AssemblyName System.Windows.Forms;',
+        '$d = New-Object System.Windows.Forms.FolderBrowserDialog;',
+        "$d.Description = 'Select DevBridge Project Workspace Folder';",
+        '$d.ShowNewFolderButton = $true;',
+        'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }'
+      ].join(' ');
+      chosen = execFileSync('powershell.exe', ['-NoProfile', '-STA', '-Command', psScript], {
+        encoding: 'utf8',
+        timeout: 120_000,
+        windowsHide: false
+      }).trim();
     }
-    const psScript = [
-      'Add-Type -AssemblyName System.Windows.Forms;',
-      '$d = New-Object System.Windows.Forms.FolderBrowserDialog;',
-      "$d.Description = 'Select DevBridge Project Workspace Folder';",
-      '$d.ShowNewFolderButton = $true;',
-      'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }'
-    ].join(' ');
-    const chosen = execFileSync('powershell.exe', ['-NoProfile', '-STA', '-Command', psScript], {
-      encoding: 'utf8',
-      timeout: 120_000,
-      windowsHide: false
-    }).trim();
     if (!chosen) {
       return { ok: false, status: 200, body: { ok: false, cancelled: true } };
     }

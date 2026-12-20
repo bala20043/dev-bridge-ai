@@ -33,10 +33,93 @@ export interface ExecutionReadinessResult {
   };
 }
 
+export interface AntigravityAuthEvaluation {
+  authStatus: 'verified' | 'unverified' | 'missing';
+  authVerified: boolean;
+  reason: string;
+  detail: string;
+}
+
+const UNSUPPORTED_FLAG_RE =
+  /unknown (?:flag|option|command)|unrecognized (?:flag|option|argument)|invalid (?:flag|option)|flag provided but not defined|no such command/i;
+const SIGNED_OUT_TEXT_RE =
+  /\b(?:not signed in|not logged in|signed out|logged out|unauthenticated|authentication required|please sign in)\b/i;
+
+/**
+ * Evaluates non-interactive `agy login --status` exit code and output.
+ * Per official Google Antigravity CLI reference (`agy login --help`):
+ *   - Exit code 0: signed in (verified) unless output explicitly contradicts it.
+ *   - Exit code 1: signed out (missing) unless output reports an unsupported flag.
+ *   - Timeout, spawn failure, unsupported flag, or other exit codes: unverified.
+ */
+export function evaluateAntigravityLoginStatus(
+  exitCode: number | null,
+  stdout: string | null | undefined,
+  stderr: string | null | undefined,
+  error?: { code?: string; message?: string } | null
+): AntigravityAuthEvaluation {
+  if (error?.code === 'ETIMEDOUT') {
+    return {
+      authStatus: 'unverified',
+      authVerified: false,
+      reason: 'AUTH_CHECK_TIMEOUT',
+      detail: 'Antigravity authentication check timed out before completing.'
+    };
+  }
+  if (error) {
+    return {
+      authStatus: 'unverified',
+      authVerified: false,
+      reason: 'AUTH_CHECK_FAILED',
+      detail: `Antigravity authentication check failed: ${error.message || error.code || 'unknown error'}`
+    };
+  }
+  const combined = `${String(stdout ?? '')}\n${String(stderr ?? '')}`.trim();
+  if (UNSUPPORTED_FLAG_RE.test(combined)) {
+    return {
+      authStatus: 'unverified',
+      authVerified: false,
+      reason: 'AUTH_STATUS_UNSUPPORTED',
+      detail: 'Installed Antigravity CLI does not support "agy login --status". Upgrade Google Antigravity CLI to enable automatic sign-in verification.'
+    };
+  }
+  if (exitCode === 0) {
+    if (SIGNED_OUT_TEXT_RE.test(combined)) {
+      return {
+        authStatus: 'missing',
+        authVerified: false,
+        reason: 'CONTRADICTORY_SIGNED_OUT_TEXT',
+        detail: 'Antigravity CLI reported signed-out status despite exit code 0.'
+      };
+    }
+    return {
+      authStatus: 'verified',
+      authVerified: true,
+      reason: 'AUTHENTICATED',
+      detail: combined || 'Signed in (verified via agy login --status).'
+    };
+  }
+  if (exitCode === 1) {
+    return {
+      authStatus: 'missing',
+      authVerified: false,
+      reason: 'NOT_SIGNED_IN',
+      detail: combined || 'Not signed in to Google Antigravity.'
+    };
+  }
+  return {
+    authStatus: 'unverified',
+    authVerified: false,
+    reason: 'INCONCLUSIVE_EXIT_CODE',
+    detail: combined || `Antigravity authentication check exited with code ${String(exitCode)}.`
+  };
+}
+
 export class ConnectionManager {
   private readonly stateManager: StateManager;
   private readonly eventManager: EventManager;
   private readonly env: Record<string, string | undefined>;
+  private readonly antigravityAuthTimeoutMs: number;
   private readonly verifyProviderOverride?: (
     provider: ProviderName,
     userId: string
@@ -50,6 +133,7 @@ export class ConnectionManager {
     stateManager: StateManager;
     eventManager: EventManager;
     env: Record<string, string | undefined>;
+    antigravityAuthTimeoutMs?: number;
     verifyProviderOverride?: (
       provider: ProviderName,
       userId: string
@@ -58,6 +142,7 @@ export class ConnectionManager {
     this.stateManager = options.stateManager;
     this.eventManager = options.eventManager;
     this.env = options.env;
+    this.antigravityAuthTimeoutMs = Math.max(200, options.antigravityAuthTimeoutMs ?? 8000);
     this.verifyProviderOverride = options.verifyProviderOverride;
   }
 
@@ -375,10 +460,12 @@ export class ConnectionManager {
 
       const spawnCli = (exe: string, args: string[]) => {
         if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe)) {
-          return spawnSync(process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', exe, ...args], {
+          const quotedCmd = [`"${exe}"`, ...args.map((a) => (/\s/.test(a) ? `"${a}"` : a))].join(' ');
+          return spawnSync(process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', `"${quotedCmd}"`], {
             encoding: 'utf8',
             timeout: 8000,
-            windowsHide: true
+            windowsHide: true,
+            windowsVerbatimArguments: true
           });
         }
         return spawnSync(exe, args, {
@@ -516,54 +603,81 @@ export class ConnectionManager {
     const geminiRoot = path.join(homeDir, '.gemini');
     const agHomeDir = path.join(geminiRoot, 'antigravity');
     const agyLookup = tryResolveAntigravityExecutable(this.env.DEVBRIDGE_AGY_PATH);
-    const cliInstalled = Boolean(agyLookup.found && agyLookup.path && fs.existsSync(agyLookup.path));
+    const agyExe = agyLookup.path ?? '';
+    const cliInstalled = Boolean(agyLookup.found && agyExe && fs.existsSync(agyExe));
     const ideDetected = fs.existsSync(agHomeDir);
     const installed = cliInstalled && ideDetected;
-    const hasNonEmptyFile = (filePath: string) => {
-      try {
-        return fs.existsSync(filePath) && fs.statSync(filePath).size > 2;
-      } catch {
-        return false;
-      }
-    };
-    const authArtifactDetected =
-      hasNonEmptyFile(path.join(geminiRoot, 'oauth_creds.json')) ||
-      hasNonEmptyFile(path.join(agHomeDir, 'auth.json'));
 
-    // Never fabricate verified auth or report Connected when auth is missing/unverified!
-    const authStatus: 'verified' | 'unverified' | 'missing' =
-      !ideDetected && !cliInstalled
-        ? 'missing'
-        : authArtifactDetected
-          ? 'unverified'
-          : 'missing';
-    const authVerified = false;
-    const executionReady = false;
-    const connected = false;
+    let authEval: AntigravityAuthEvaluation;
+    if (!cliInstalled) {
+      authEval = {
+        authStatus: 'missing',
+        authVerified: false,
+        reason: 'CLI_MISSING',
+        detail: 'Antigravity CLI (agy) was not found in ~/.gemini/bin or DEVBRIDGE_AGY_PATH.'
+      };
+    } else {
+      const envForCli = { ...process.env, ...this.env } as NodeJS.ProcessEnv;
+      const statusRes =
+        process.platform === 'win32' && /\.(cmd|bat)$/i.test(agyExe)
+          ? spawnSync(
+              process.env.COMSPEC || 'cmd.exe',
+              ['/d', '/s', '/c', `""${agyExe}" login --status"`],
+              {
+                encoding: 'utf8',
+                timeout: this.antigravityAuthTimeoutMs,
+                windowsHide: true,
+                windowsVerbatimArguments: true,
+                env: envForCli
+              }
+            )
+          : spawnSync(agyExe, ['login', '--status'], {
+              encoding: 'utf8',
+              timeout: this.antigravityAuthTimeoutMs,
+              windowsHide: true,
+              env: envForCli
+            });
+      authEval = evaluateAntigravityLoginStatus(
+        statusRes.status,
+        statusRes.stdout,
+        statusRes.stderr,
+        statusRes.error as { code?: string; message?: string } | undefined
+      );
+    }
+
+    const authStatus = authEval.authStatus;
+    const authVerified = authEval.authVerified;
+    const executionReady =
+      installed && mcpInstalled && mcpReachable && authStatus === 'verified' && authVerified;
+    const connected = executionReady;
     const authorizedWorkspaces = Object.keys(this.stateManager.readUserWorkspaces(userId)).length;
 
-    const status = !mcpInstalled || !mcpReachable
-      ? 'Disconnected'
-      : !installed
-        ? 'Setup Required'
-        : authStatus === 'missing'
-          ? 'Auth Required'
-          : 'Auth Unverified';
+    const status = connected
+      ? 'Connected'
+      : !mcpInstalled || !mcpReachable
+        ? 'Disconnected'
+        : !installed
+          ? 'Setup Required'
+          : authStatus === 'missing'
+            ? 'Auth Required'
+            : 'Auth Unverified';
 
-    const error = !mcpInstalled
-      ? `Antigravity MCP server missing at ${runtimePaths.antigravityMcpEntry}.`
-      : !mcpReachable
-        ? `Antigravity MCP v${mcpVersion} ping failed: ${pingError || 'no response'}`
-        : !cliInstalled
-          ? 'Antigravity CLI (agy) was not found in ~/.gemini/bin or DEVBRIDGE_AGY_PATH.'
-          : !ideDetected
-            ? 'Google Antigravity IDE directory (~/.gemini/antigravity) was not detected on this device.'
-            : authStatus === 'missing'
-              ? 'Google Antigravity authentication artifact is missing. Please sign in to Google Antigravity.'
-              : 'Google Antigravity is installed, but authentication could not be verified offline without starting a live AI request.';
+    const error = connected
+      ? ''
+      : !mcpInstalled
+        ? `Antigravity MCP server missing at ${runtimePaths.antigravityMcpEntry}.`
+        : !mcpReachable
+          ? `Antigravity MCP v${mcpVersion} ping failed: ${pingError || 'no response'}`
+          : !cliInstalled
+            ? 'Antigravity CLI (agy) was not found in ~/.gemini/bin or DEVBRIDGE_AGY_PATH.'
+            : !ideDetected
+              ? 'Google Antigravity IDE directory (~/.gemini/antigravity) was not detected on this device.'
+              : authStatus === 'missing'
+                ? 'Please sign in to Google Antigravity and reconnect to continue.'
+                : authEval.detail;
 
     return {
-      ok: false,
+      ok: connected,
       provider: 'antigravity',
       connected,
       installed,
@@ -575,7 +689,7 @@ export class ConnectionManager {
       status,
       version: `Antigravity MCP v${mcpVersion}`,
       error,
-      technicalDetails: error,
+      technicalDetails: connected ? '' : authEval.detail || error,
       checks: {
         backendHealthy: true,
         runtimeLayout: runtimePaths.layout,
@@ -587,6 +701,7 @@ export class ConnectionManager {
         installed,
         authStatus,
         authVerified,
+        authReason: authEval.reason,
         executionReady,
         authorizedWorkspaces: String(authorizedWorkspaces)
       }
