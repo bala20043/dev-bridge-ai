@@ -324,15 +324,44 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 120,
     'utf8'
   );
 
-  // Verify buildCodexSpawnSpec unwraps npm .cmd shim safely & falls back to cmd.exe for non-JS .cmd
+  // Verify buildCodexSpawnSpec unwraps npm .cmd shims safely for BOTH Windows (\) and POSIX (/) separators
   const jsSpec = codexHelper.buildCodexSpawnSpec(standinCmd, ['exec', 'hello world'], { platform: 'win32' });
   assert.equal(jsSpec.via, 'node_shim');
   assert.equal(jsSpec.args[0], standinJs);
 
-  const traversalCmd = path.join(fakeNpmDir, 'bad-traversal.cmd');
-  fs.writeFileSync(traversalCmd, '"%_prog%" "%dp0%\\..\\outside.js" %*\r\n', 'utf8');
-  const travSpec = codexHelper.buildCodexSpawnSpec(traversalCmd, ['exec'], { platform: 'win32' });
-  assert.equal(travSpec.via, 'cmd_exe', 'Traversal shim target MUST NOT unwrap to node_shim');
+  const posixSlashCmd = path.join(fakeNpmDir, 'codex-posix-slash.cmd');
+  fs.writeFileSync(
+    posixSlashCmd,
+    '@ECHO off\r\n"%_prog%" "%dp0%/node_modules/@openai/codex/bin/codex.js" %*\r\n',
+    'utf8'
+  );
+  const posixSlashSpec = codexHelper.buildCodexSpawnSpec(posixSlashCmd, ['exec', 'hello world'], { platform: 'win32' });
+  assert.equal(posixSlashSpec.via, 'node_shim');
+  assert.equal(posixSlashSpec.args[0], standinJs);
+
+  const traversalWinCmd = path.join(fakeNpmDir, 'bad-traversal-win.cmd');
+  fs.writeFileSync(traversalWinCmd, '"%_prog%" "%dp0%\\..\\outside.js" %*\r\n', 'utf8');
+  assert.equal(
+    codexHelper.buildCodexSpawnSpec(traversalWinCmd, ['exec'], { platform: 'win32' }).via,
+    'cmd_exe',
+    'Windows traversal shim target MUST NOT unwrap to node_shim'
+  );
+
+  const traversalPosixCmd = path.join(fakeNpmDir, 'bad-traversal-posix.cmd');
+  fs.writeFileSync(traversalPosixCmd, '"%_prog%" "%dp0%/../outside.js" %*\r\n', 'utf8');
+  assert.equal(
+    codexHelper.buildCodexSpawnSpec(traversalPosixCmd, ['exec'], { platform: 'win32' }).via,
+    'cmd_exe',
+    'POSIX traversal shim target MUST NOT unwrap to node_shim'
+  );
+
+  const driveOverrideCmd = path.join(fakeNpmDir, 'bad-drive.cmd');
+  fs.writeFileSync(driveOverrideCmd, '"%_prog%" "%dp0%\\C:\\outside.js" %*\r\n', 'utf8');
+  assert.equal(
+    codexHelper.buildCodexSpawnSpec(driveOverrideCmd, ['exec'], { platform: 'win32' }).via,
+    'cmd_exe',
+    'Drive-letter shim target MUST NOT unwrap to node_shim'
+  );
 
   try {
     if (process.platform === 'win32') {

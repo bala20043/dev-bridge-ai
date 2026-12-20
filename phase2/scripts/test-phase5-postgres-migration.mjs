@@ -2547,8 +2547,205 @@ try {
 }
 console.log('PASS STEP 5f: Plan-debit evidence binding blocks duplicate requests while allowing linked brief-revision replanning.');
 
+// ============================================================================
+// STEP 5g: Immutable Plan Billing Binding, FK Deletion Safety & Defense-in-Depth
+// ============================================================================
+await pg.exec('BEGIN;');
+try {
+  await pg.exec('SET LOCAL ROLE authenticated;');
+  await pg.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [USER_A]);
+
+  const p5gId = (
+    await pg.query(
+      `SELECT id FROM public.create_project_safe('s5g-immut-key', 'Immutable Plan Binding', 'Block reassignment duplicate debit', '["Plan"]'::jsonb, 'C:/Work/ImmutPlan')`
+    )
+  ).rows[0].id;
+  await pg.query(`UPDATE public.projects SET status = 'RUNNING', target_duration_minutes = 60 WHERE id = $1`, [p5gId]);
+
+  const bal5g = async () =>
+    Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [USER_A])).rows[0].balance);
+  const start5g = await bal5g();
+
+  const makeReq5g = async (key) => {
+    const id = (
+      await pg.query(
+        `INSERT INTO public.planning_requests (project_id, owner_id, request_key, status, idempotency_key) VALUES ($1,$2,$3,'PENDING',$3) RETURNING id`,
+        [p5gId, USER_A, key]
+      )
+    ).rows[0].id;
+    await pg.query(`UPDATE public.planning_requests SET status = 'IN_PROGRESS' WHERE id = $1`, [id]);
+    await pg.query(`UPDATE public.planning_requests SET status = 'COMPLETED' WHERE id = $1`, [id]);
+    return id;
+  };
+  const bill5g = async (key) =>
+    (await pg.query(`SELECT public.debit_project_credits_safe($1,NULL,'plan',$2,0,0,0) AS receipt`, [p5gId, key])).rows[0].receipt;
+
+  // 1) Exact QA reproduction: A completed -> plan linked to A -> charge 500 -> B completed -> try reassign -> try charge B
+  const reqA = await makeReq5g('s5g-req-a');
+  const planA = (
+    await pg.query(
+      `INSERT INTO public.plans (project_id, owner_id, plan_key, title, summary, planning_request_id, brief_revision, idempotency_key)
+       VALUES ($1,$2,'plan-a','Plan A','First plan',$3,1,'s5g-plan-a') RETURNING id`,
+      [p5gId, USER_A, reqA]
+    )
+  ).rows[0].id;
+  await bill5g(`debit:plan:${reqA}`);
+  assert.equal(await bal5g(), start5g - 500, 'Charging plan A costs exactly 500');
+
+  const reqB = await makeReq5g('s5g-req-b');
+
+  // Reassigning A -> B MUST fail
+  await pg.exec('SAVEPOINT sp_reassign;');
+  await expectSqlError(
+    () => pg.query(`UPDATE public.plans SET planning_request_id = $2 WHERE id = $1`, [planA, reqB]),
+    /PLAN_REQUEST_BINDING_IMMUTABLE/,
+    'reassign bound plan from A to B'
+  );
+  await pg.exec('ROLLBACK TO SAVEPOINT sp_reassign;');
+
+  // Detaching A -> NULL MUST fail
+  await pg.exec('SAVEPOINT sp_detach;');
+  await expectSqlError(
+    () => pg.query(`UPDATE public.plans SET planning_request_id = NULL WHERE id = $1`, [planA]),
+    /PLAN_REQUEST_BINDING_IMMUTABLE/,
+    'detach bound plan to NULL'
+  );
+  await pg.exec('ROLLBACK TO SAVEPOINT sp_detach;');
+
+  // Mutating brief_revision on existing plan MUST fail
+  await pg.exec('SAVEPOINT sp_rev_mut;');
+  await expectSqlError(
+    () => pg.query(`UPDATE public.plans SET brief_revision = 2 WHERE id = $1`, [planA]),
+    /PLAN_BRIEF_REVISION_IMMUTABLE/,
+    'mutate brief_revision on existing plan'
+  );
+  await pg.exec('ROLLBACK TO SAVEPOINT sp_rev_mut;');
+
+  // Charging B without a second plan MUST fail & leave balance at start - 500 (96700)
+  await pg.exec('SAVEPOINT sp_bill_b;');
+  await expectSqlError(
+    () => bill5g(`debit:plan:${reqB}`),
+    /DUPLICATE_PLAN_DEBIT_BLOCKED/,
+    'charge B without second plan'
+  );
+  await pg.exec('ROLLBACK TO SAVEPOINT sp_bill_b;');
+  assert.equal(await bal5g(), start5g - 500, 'Balance MUST remain at start - 500 after blocked reassignment');
+
+  // 2) Defense-in-depth: even if privileged trigger bypass mutated planning_request_id A -> B,
+  //    global count invariant STILL blocks charging B!
+  await pg.exec('SAVEPOINT sp_def_depth;');
+  await pg.exec('RESET ROLE;');
+  await pg.exec('ALTER TABLE public.plans DISABLE TRIGGER trg_plans_billing_binding_immutable;');
+  await pg.query(`UPDATE public.plans SET planning_request_id = $2 WHERE id = $1`, [planA, reqB]);
+  await pg.exec('ALTER TABLE public.plans ENABLE TRIGGER trg_plans_billing_binding_immutable;');
+  await pg.exec('SET LOCAL ROLE authenticated;');
+  await pg.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [USER_A]);
+  await expectSqlError(
+    () => bill5g(`debit:plan:${reqB}`),
+    /DUPLICATE_PLAN_DEBIT_BLOCKED/,
+    'defense-in-depth blocks charging B even after privileged reassignment'
+  );
+  await pg.exec('ROLLBACK TO SAVEPOINT sp_def_depth;');
+  await pg.exec('SET LOCAL ROLE authenticated;');
+  await pg.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [USER_A]);
+
+  // 3) Historical unlinked plan protection: cannot bind to NEW request after unlinked debit,
+  //    CAN one-time backfill to its OWN already-billed request!
+  const p5gHistId = (
+    await pg.query(
+      `SELECT id FROM public.create_project_safe('s5g-hist-key', 'Historical Unlinked Plan', 'Protect unlinked backfill', '["Plan"]'::jsonb, 'C:/Work/HistPlan')`
+    )
+  ).rows[0].id;
+  await pg.query(`UPDATE public.projects SET status = 'RUNNING', target_duration_minutes = 60 WHERE id = $1`, [p5gHistId]);
+  const makeHistReq = async (key) => {
+    const id = (
+      await pg.query(
+        `INSERT INTO public.planning_requests (project_id, owner_id, request_key, status, idempotency_key) VALUES ($1,$2,$3,'PENDING',$3) RETURNING id`,
+        [p5gHistId, USER_A, key]
+      )
+    ).rows[0].id;
+    await pg.query(`UPDATE public.planning_requests SET status = 'IN_PROGRESS' WHERE id = $1`, [id]);
+    await pg.query(`UPDATE public.planning_requests SET status = 'COMPLETED' WHERE id = $1`, [id]);
+    return id;
+  };
+  const hReq1 = await makeHistReq('s5g-h1');
+  const hReq2 = await makeHistReq('s5g-h2');
+  const hPlan = (
+    await pg.query(
+      `INSERT INTO public.plans (project_id, owner_id, plan_key, title, summary, idempotency_key)
+       VALUES ($1,$2,'hplan','Historical','Unlinked','s5g-hplan') RETURNING id`,
+      [p5gHistId, USER_A]
+    )
+  ).rows[0].id;
+  await pg.query(`SELECT public.debit_project_credits_safe($1,NULL,'plan',$2,0,0,0)`, [p5gHistId, `debit:plan:${hReq1}`]);
+  // Trying to bind unlinked historical plan to NEW request hReq2 MUST fail
+  await pg.exec('SAVEPOINT sp_hbind_bad;');
+  await expectSqlError(
+    () => pg.query(`UPDATE public.plans SET planning_request_id = $2 WHERE id = $1`, [hPlan, hReq2]),
+    /PLAN_REQUEST_BINDING_IMMUTABLE/,
+    'bind billed historical unlinked plan to new request'
+  );
+  await pg.exec('ROLLBACK TO SAVEPOINT sp_hbind_bad;');
+  // One-time backfill to its OWN already-billed key hReq1 succeeds
+  await pg.query(`UPDATE public.plans SET planning_request_id = $2 WHERE id = $1`, [hPlan, hReq1]);
+  assert.equal(
+    (await pg.query(`SELECT planning_request_id FROM public.plans WHERE id = $1`, [hPlan])).rows[0].planning_request_id,
+    hReq1
+  );
+
+  // 4) Standalone deletion of bound planning_request or billed plan MUST fail;
+  //    legitimate rev-2 replan still works; cascading project deletion succeeds cleanly!
+  await pg.exec('SAVEPOINT sp_del_req;');
+  await pg.exec('RESET ROLE;');
+  await expectSqlError(
+    () => pg.query(`DELETE FROM public.planning_requests WHERE id = $1`, [reqA]),
+    /PLANNING_REQUEST_BOUND_TO_PLAN/,
+    'standalone delete of bound planning request'
+  );
+  await pg.exec('ROLLBACK TO SAVEPOINT sp_del_req;');
+
+  await pg.exec('SAVEPOINT sp_del_plan;');
+  await pg.exec('RESET ROLE;');
+  await expectSqlError(
+    () => pg.query(`DELETE FROM public.plans WHERE id = $1`, [planA]),
+    /BILLED_PLAN_IMMUTABLE/,
+    'standalone delete of billed plan'
+  );
+  await pg.exec('ROLLBACK TO SAVEPOINT sp_del_plan;');
+
+  await pg.exec('SET LOCAL ROLE authenticated;');
+  await pg.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [USER_A]);
+  await pg.query(
+    `INSERT INTO public.plans (project_id, owner_id, plan_key, title, summary, planning_request_id, brief_revision, idempotency_key)
+     VALUES ($1,$2,'plan-b-rev2','Plan B Rev 2','Legitimate rev-2 replan',$3,2,'s5g-plan-b-rev2')`,
+    [p5gId, USER_A, reqB]
+  );
+  await bill5g(`debit:plan:${reqB}`);
+  assert.equal(await bal5g(), start5g - 1500, '3 distinct legitimate plans (planA, hPlan, planB rev-2) charge exactly 1500 total');
+
+  // Cascading project deletion succeeds cleanly (no FK conflict)
+  await pg.exec('RESET ROLE;');
+  await pg.query(`DELETE FROM public.projects WHERE id = $1`, [p5gId]);
+} finally {
+  await pg.exec('ROLLBACK;');
+}
+console.log('PASS STEP 5g: Immutable plan billing binding, brief revision guard, FK delete safety, and defense-in-depth verified.');
+
 await pg.exec('RESET ROLE;');
 await pg.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [USER_A]);
+
+// Test clean rollback of 20261220150000_phase5_immutable_plan_billing_binding.sql
+const immutPlanRollbackSql = fs.readFileSync(
+  path.resolve(MIGRATIONS_DIR, '..', 'rollback', '20261220150000_phase5_immutable_plan_billing_binding.down.sql'),
+  'utf8'
+);
+await pg.exec(immutPlanRollbackSql);
+const immutTrgGone = (
+  await pg.query(
+    `SELECT COUNT(*)::int AS c FROM pg_trigger WHERE tgname IN ('trg_plans_billing_binding_immutable','trg_plans_prevent_billed_delete','trg_planning_requests_prevent_bound_delete')`
+  )
+).rows[0].c;
+assert.equal(immutTrgGone, 0, 'All immutable plan binding triggers dropped cleanly on rollback');
 
 // Test clean rollback of 20261220140000_phase5_bind_plan_debit_evidence.sql
 const planDebitRollbackSql = fs.readFileSync(

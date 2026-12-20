@@ -302,7 +302,13 @@ function tryResolveNpmCmdJsTarget(cmdPath: string): string | null {
   for (const re of patterns) {
     const m = re.exec(content);
     if (!m?.[1]) continue;
-    const rel = m[1].replace(/\//g, path.sep);
+    const rawRel = m[1].trim();
+    // Reject Windows drive prefixes or absolute POSIX/UNC paths inside relative shim target
+    if (/^[a-zA-Z]:/.test(rawRel) || /^[\\/]/.test(rawRel)) {
+      continue;
+    }
+    // Normalize both Windows (\) and POSIX (/) separators before resolving
+    const rel = rawRel.replace(/[\\/]+/g, path.sep);
     const resolved = path.resolve(cmdDir, rel);
     const relFromDir = path.relative(cmdDir, resolved);
     if (relFromDir.startsWith('..') || path.isAbsolute(relFromDir)) {
