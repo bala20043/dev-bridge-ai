@@ -193,13 +193,16 @@ test('5. Extension UI shows pending-confirmation warning (never success toast) o
   assert.match(toasts[0].m, /Changes may have been saved, but DevBridge could not confirm/);
 });
 
-test('6. Missing brief_spec, altered content with copied hash, wrong task owner, and duplicate requirement_ids all fail closed', async () => {
-  for (const mode of ['missingSpec', 'differentContent', 'wrongTaskOwner', 'duplicateIds']) {
+test('6. Missing brief_spec, altered content with copied hash, wrong task owner, duplicate IDs, emptyRequirements, staleSpecRevision, and badRPC all fail closed', async () => {
+  for (const mode of ['missingSpec', 'differentContent', 'wrongTaskOwner', 'duplicateIds', 'emptyRequirements', 'staleSpecRevision', 'badRPC']) {
     let lastInput;
     const { m, f } = runWithConfirmReadback((tbl, fx) => {
       const b = lastInput;
       const spec = structuredClone(b.p_new_brief_spec);
+      spec.revision = 2;
       if (mode === 'differentContent') spec.rawFeatures = 'tampered content with copied hash';
+      if (mode === 'emptyRequirements') { spec.requirements = []; spec.mandatoryIds = []; }
+      if (mode === 'staleSpecRevision') spec.revision = 1;
       if (tbl === 'projects') {
         return Response.json([{
           ...fx.project,
@@ -220,6 +223,16 @@ test('6. Missing brief_spec, altered content with copied hash, wrong task owner,
     m.fetchFn = async (url, init) => {
       if (new URL(url).pathname.split('/').pop() === 'apply_brief_reconciliation_tx') {
         lastInput = JSON.parse(String(init.body));
+        if (mode === 'badRPC') {
+          return Response.json({
+            ok: false,
+            projectId: f.projId,
+            snapshotId: '44444444-4444-4444-8444-444444444444',
+            briefRevision: 2,
+            briefHash: lastInput.p_new_brief_hash,
+            status: 'APPLIED'
+          });
+        }
       }
       return origFetch(url, init);
     };

@@ -57,12 +57,15 @@ test('Payload-bound reconciliation idempotency, rollback safety, duplicate rejec
     const m20 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'migrations', '20261221100000_phase5_atomic_brief_reconciliation.sql'), 'utf8');
     const m21 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'migrations', '20261221110000_phase5_reconciliation_payload_binding.sql'), 'utf8');
     const m22 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'migrations', '20261221120000_phase5_rollback_content_guard.sql'), 'utf8');
+    const m23 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'migrations', '20261221130000_phase5_rollback_project_spec_guard.sql'), 'utf8');
+    const d23 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'rollback', '20261221130000_phase5_rollback_project_spec_guard.down.sql'), 'utf8');
     const d22 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'rollback', '20261221120000_phase5_rollback_content_guard.down.sql'), 'utf8');
     const d21 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'rollback', '20261221110000_phase5_reconciliation_payload_binding.down.sql'), 'utf8');
     const d20 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'rollback', '20261221100000_phase5_atomic_brief_reconciliation.down.sql'), 'utf8');
     await pg.exec(m20);
     await pg.exec(m21);
     await pg.exec(m22);
+    await pg.exec(m23);
 
     const uA = '11111111-1111-4111-8111-111111111111';
     const uB = '99999999-9999-4999-8999-999999999999';
@@ -158,7 +161,19 @@ test('Payload-bound reconciliation idempotency, rollback safety, duplicate rejec
     await pg.exec('RESET ROLE;');
     assert.deepEqual((await pg.query('SELECT requirement_ids FROM public.tasks WHERE id = $1', [tId])).rows[0].requirement_ids, ['REQ-changed']);
 
-    // 10. Clean rollback migrations down (22 -> 21 -> 20)
+    // 9c. Intervening edit to projects.brief_spec JSONB (same hash & revision!) MUST block rollback
+    await pg.query('UPDATE public.tasks SET requirement_ids = $1::jsonb WHERE id = $2', [JSON.stringify(['REQ-a', 'REQ-b']), tId]);
+    await pg.query("UPDATE public.projects SET brief_spec = jsonb_set(brief_spec, '{rawFeatures}', to_jsonb('User edit'::text)) WHERE id = $1", [pId]);
+    await pg.exec(`SET request.jwt.claim.sub = '${uA}'; SET ROLE authenticated;`);
+    await assert.rejects(
+      () => pg.query('SELECT public.rollback_brief_reconciliation_tx($1::uuid, $2::uuid)', [pId, r2.data.snapshotId]),
+      /INTERVENING_PROJECT_MODIFICATION/
+    );
+    await pg.exec('RESET ROLE;');
+    assert.equal((await pg.query("SELECT brief_spec->>'rawFeatures' AS rf FROM public.projects WHERE id = $1", [pId])).rows[0].rf, 'User edit');
+
+    // 10. Clean rollback migrations down (23 -> 22 -> 21 -> 20)
+    await pg.exec(d23);
     await pg.exec(d22);
     await pg.exec(d21);
     await pg.exec(d20);

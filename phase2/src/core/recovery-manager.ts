@@ -1169,6 +1169,36 @@ export class RecoveryManager {
     const expectedHash = newBriefSpec.hash.toLowerCase();
     const expectedRevision = nextRevision;
 
+    // Require a well-formed, positive RPC response (never trust HTTP 200 alone!).
+    const rpcOk =
+      rpcData &&
+      typeof rpcData === 'object' &&
+      rpcData.ok === true &&
+      typeof rpcData.snapshotId === 'string' &&
+      rpcData.snapshotId.trim().length > 0 &&
+      (rpcData.projectId === undefined || String(rpcData.projectId) === projectId) &&
+      String(rpcData.status ?? '') === 'APPLIED' &&
+      Number(rpcData.briefRevision) === expectedRevision &&
+      typeof rpcData.briefHash === 'string' &&
+      rpcData.briefHash.trim().toLowerCase() === expectedHash;
+    if (!rpcOk) {
+      return {
+        ok: false,
+        status: 502,
+        body: {
+          ok: false,
+          code: 'RECONCILIATION_CONFIRMATION_PENDING',
+          confirmationPending: true,
+          originalIdempotencyKey: idempotencyKey,
+          noCharge: true,
+          zeroWorkers: true,
+          requiresManualResume: true,
+          message: 'Changes may have been saved, but DevBridge could not confirm the database result. Check status before retrying.',
+          technicalDetails: `Malformed or negative RPC response from apply_brief_reconciliation_tx (ok=${String(rpcData?.ok)}, status=${String(rpcData?.status)}).`
+        }
+      };
+    }
+
     // Strict fail-closed authoritative confirmation readback (NO optimistic fallbacks!).
     const confirm = await this.confirmAuthoritativeReconciliationState({
       verifiedUserId,
@@ -1437,6 +1467,61 @@ export class RecoveryManager {
         }
       };
     }
+    if (typeof storedSpec.revision !== 'number' || !Number.isInteger(storedSpec.revision) || storedSpec.revision !== rawRev) {
+      return {
+        ok: false,
+        response: {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            code: 'AUTHORITATIVE_REVISION_MISMATCH',
+            confirmationPending: false,
+            message: `Database confirmation failed: stored brief_spec.revision (${String(storedSpec.revision)}) does not match projects.brief_revision (${rawRev}).`
+          }
+        }
+      };
+    }
+    // Validate stored requirements and mandatoryIds strictly match recomputed canonical brief!
+    const storedReqs = Array.isArray(storedSpec.requirements) ? storedSpec.requirements : null;
+    const storedMandIds = Array.isArray(storedSpec.mandatoryIds) ? storedSpec.mandatoryIds : null;
+    if (!storedReqs || !storedMandIds) {
+      return {
+        ok: false,
+        response: {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            code: 'AUTHORITATIVE_READBACK_INVALID',
+            confirmationPending: false,
+            message: 'Database confirmation failed: stored brief_spec missing requirements or mandatoryIds arrays.'
+          }
+        }
+      };
+    }
+    const normReqIds = (list: unknown[]) =>
+      list.map((r) => (r && typeof r === 'object' ? String((r as Record<string, unknown>).id ?? '') : String(r ?? '')).trim()).sort().join(',');
+    if (
+      params.operation === 'apply' &&
+      (storedReqs.length !== recomputedSpec.requirements.length ||
+        normReqIds(storedReqs) !== normReqIds(recomputedSpec.requirements) ||
+        normReqIds(storedMandIds) !== normReqIds(recomputedSpec.mandatoryIds))
+    ) {
+      return {
+        ok: false,
+        response: {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            code: 'AUTHORITATIVE_READBACK_INVALID',
+            confirmationPending: false,
+            message: 'Database confirmation failed: stored brief_spec requirements or mandatoryIds do not match canonical approved brief.'
+          }
+        }
+      };
+    }
 
     // Validate affected tasks when provided
     if (params.expectedTasks.length > 0) {
@@ -1578,7 +1663,15 @@ export class RecoveryManager {
 
     const expectedRev = Number(rpcData.briefRevision ?? 0);
     const expectedHash = typeof rpcData.briefHash === 'string' ? rpcData.briefHash.trim().toLowerCase() : '';
-    if (!Number.isInteger(expectedRev) || expectedRev < 1 || !/^[0-9a-f]{64}$/.test(expectedHash)) {
+    const rollbackRpcOk =
+      rpcData &&
+      typeof rpcData === 'object' &&
+      rpcData.ok === true &&
+      rpcData.rolledBack === true &&
+      Number.isInteger(expectedRev) &&
+      expectedRev >= 1 &&
+      /^[0-9a-f]{64}$/.test(expectedHash);
+    if (!rollbackRpcOk) {
       return {
         ok: false,
         status: 503,
