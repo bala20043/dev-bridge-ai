@@ -39,12 +39,28 @@ export interface ProbedRouteResult {
   contentType: string;
   passed: boolean;
   detail: string;
+  bodyJson?: unknown;
+}
+
+export interface SqliteForeignKeyDef {
+  fromTable: string;
+  fromColumn: string;
+  toTable: string;
+  toColumn: string;
+}
+
+export interface SqliteUniqueColumnSet {
+  table: string;
+  columns: string[];
+  origin: string;
 }
 
 export interface SqliteSchemaSummary {
   tables: string[];
   foreignKeyTables: string[];
   uniqueConstraintTables: string[];
+  foreignKeys: SqliteForeignKeyDef[];
+  uniqueColumnSets: SqliteUniqueColumnSet[];
   integrityOk: boolean;
   persistedAcrossRestart: boolean;
 }
@@ -564,12 +580,15 @@ export interface ExtractedRouteExpectation {
   method: string;
   path: string;
   expectJson: boolean;
+  expectedArrayKey?: string;
 }
 
 export function extractHttpRoutesFromRequirement(text: string): ExtractedRouteExpectation[] {
   const routes: ExtractedRouteExpectation[] = [];
   const seen = new Set<string>();
   const expectJson = /\bjson\b/i.test(text);
+  const arrayKeyMatch = /\b(?:containing|with|returning)\s+(?:an?|the)\s+([A-Za-z_][A-Za-z0-9_]*)\s+array\b/i.exec(text);
+  const expectedArrayKey = arrayKeyMatch ? arrayKeyMatch[1] : undefined;
   const re = /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[A-Za-z0-9_./:-]+)/gi;
   let match: RegExpExecArray | null;
   while ((match = re.exec(text)) !== null) {
@@ -579,9 +598,21 @@ export function extractHttpRoutesFromRequirement(text: string): ExtractedRouteEx
     const key = `${method} ${rawPath}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    routes.push({ method, path: rawPath, expectJson });
+    routes.push({ method, path: rawPath, expectJson, ...(expectedArrayKey ? { expectedArrayKey } : {}) });
   }
   return routes;
+}
+
+export interface ExpectedForeignKeyRelation {
+  fromTable: string;
+  fromColumn: string;
+  toTable: string;
+  toColumn: string;
+}
+
+export interface ExpectedUniqueConstraint {
+  table?: string;
+  columns: string[];
 }
 
 export interface ExtractedSchemaExpectations {
@@ -589,6 +620,71 @@ export interface ExtractedSchemaExpectations {
   requiresForeignKeys: boolean;
   requiresUnique: boolean;
   requiresPersistence: boolean;
+  expectedForeignKeys: ExpectedForeignKeyRelation[];
+  expectedUniqueColumns: ExpectedUniqueConstraint[];
+}
+
+const UNIQUE_STOP_WORDS = new Set([
+  'address', 'addresses', 'value', 'values', 'field', 'fields', 'column', 'columns',
+  'constraint', 'constraints', 'index', 'indexes', 'key', 'keys', 'per', 'across', 'in',
+  'on', 'of', 'for', 'the', 'a', 'an', 'and', 'or', 'table', 'tables', 'records', 'rows',
+  'entries', 'items', 'must', 'be', 'with', 'returning', 'json'
+]);
+
+export function extractExpectedForeignKeys(text: string): ExpectedForeignKeyRelation[] {
+  const results: ExpectedForeignKeyRelation[] = [];
+  const seen = new Set<string>();
+  const re = /\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:->|→|\bto\b)\s*([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const rel: ExpectedForeignKeyRelation = {
+      fromTable: m[1].toLowerCase(),
+      fromColumn: m[2].toLowerCase(),
+      toTable: m[3].toLowerCase(),
+      toColumn: m[4].toLowerCase()
+    };
+    const key = `${rel.fromTable}.${rel.fromColumn}->${rel.toTable}.${rel.toColumn}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      results.push(rel);
+    }
+  }
+  return results;
+}
+
+export function extractExpectedUniqueColumns(text: string, tables: readonly string[]): ExpectedUniqueConstraint[] {
+  const results: ExpectedUniqueConstraint[] = [];
+  const defaultTable = tables.length === 1 ? tables[0].toLowerCase() : undefined;
+
+  // Pattern 1: "unique (col_a, col_b)"
+  const parenRe = /\bunique\s*\(([^)]+)\)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = parenRe.exec(text)) !== null) {
+    const cols = m[1]
+      .split(/[\s,]+/)
+      .map((s) => s.toLowerCase().replace(/[^a-z0-9_]/g, ''))
+      .filter((s) => s.length >= 1 && !UNIQUE_STOP_WORDS.has(s));
+    if (cols.length > 0) {
+      results.push({ ...(defaultTable ? { table: defaultTable } : {}), columns: cols });
+    }
+  }
+
+  // Pattern 2: "unique email addresses" / "unique user_id and role"
+  if (results.length === 0) {
+    const phraseRe = /\bunique\s+(?:combination\s+of\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\s*(?:,|and)\s*[A-Za-z_][A-Za-z0-9_]*)*)/gi;
+    while ((m = phraseRe.exec(text)) !== null) {
+      const cols = m[1]
+        .split(/\s*(?:,|and)\s*/i)
+        .map((s) => s.trim().split(/\s+/)[0] ?? '')
+        .map((s) => s.toLowerCase().replace(/[^a-z0-9_]/g, ''))
+        .filter((s) => s.length >= 1 && !UNIQUE_STOP_WORDS.has(s));
+      if (cols.length > 0) {
+        results.push({ ...(defaultTable ? { table: defaultTable } : {}), columns: cols });
+      }
+    }
+  }
+
+  return results;
 }
 
 const SCHEMA_STOP_WORDS = new Set([
@@ -628,11 +724,14 @@ export function extractRequestedSchemaExpectations(text: string): ExtractedSchem
     }
   }
 
+  const tableList = Array.from(tables);
   return {
-    tables: Array.from(tables),
+    tables: tableList,
     requiresForeignKeys: /\bforeign[\s_-]?keys?\b|\bFK\b/i.test(lower),
     requiresUnique: /\bunique(?:ness)?\b/i.test(lower),
-    requiresPersistence: /\b(?:persist|persists|persisted|persistence|survive|restart)\b/i.test(lower)
+    requiresPersistence: /\b(?:persist|persists|persisted|persistence|survive|restart)\b/i.test(lower),
+    expectedForeignKeys: extractExpectedForeignKeys(text),
+    expectedUniqueColumns: extractExpectedUniqueColumns(text, tableList)
   };
 }
 
@@ -642,6 +741,8 @@ interface SqliteIntegrityResult {
   tables: string[];
   foreignKeyTables: string[];
   uniqueConstraintTables: string[];
+  foreignKeys: SqliteForeignKeyDef[];
+  uniqueColumnSets: SqliteUniqueColumnSet[];
   sentinelMatch?: boolean;
 }
 
@@ -661,16 +762,15 @@ function inspectSqliteDatabase(
   dbPath: string,
   options: { writeSentinel?: { id: string; value: string }; expectSentinel?: { id: string; value: string }; cleanupSentinel?: boolean } = {}
 ): SqliteIntegrityResult {
+  const emptySchema = { tables: [] as string[], foreignKeyTables: [] as string[], uniqueConstraintTables: [] as string[], foreignKeys: [] as SqliteForeignKeyDef[], uniqueColumnSets: [] as SqliteUniqueColumnSet[] };
   if (!existsSync(dbPath)) {
-    return { ok: false, reason: `SQLite DB file does not exist at ${dbPath}.`, tables: [], foreignKeyTables: [], uniqueConstraintTables: [] };
+    return { ok: false, reason: `SQLite DB file does not exist at ${dbPath}.`, ...emptySchema };
   }
   if (!hasSqliteMagicHeader(dbPath)) {
     return {
       ok: false,
       reason: 'Database file is not a valid SQLite format 3 database (plain text or truncated/corrupt file rejected).',
-      tables: [],
-      foreignKeyTables: [],
-      uniqueConstraintTables: []
+      ...emptySchema
     };
   }
   let db: DatabaseSync | null = null;
@@ -682,9 +782,7 @@ function inspectSqliteDatabase(
       return {
         ok: false,
         reason: `SQLite PRAGMA integrity_check failed: ${integrityVal || 'no result'}.`,
-        tables: [],
-        foreignKeyTables: [],
-        uniqueConstraintTables: []
+        ...emptySchema
       };
     }
 
@@ -697,15 +795,49 @@ function inspectSqliteDatabase(
 
     const foreignKeyTables: string[] = [];
     const uniqueConstraintTables: string[] = [];
+    const foreignKeys: SqliteForeignKeyDef[] = [];
+    const uniqueColumnSets: SqliteUniqueColumnSet[] = [];
     for (const tbl of tables) {
       const safeTbl = tbl.replace(/"/g, '""');
       const fks = db.prepare(`PRAGMA foreign_key_list("${safeTbl}");`).all() as Array<Record<string, unknown>>;
-      if (fks.length > 0) foreignKeyTables.push(tbl);
+      if (fks.length > 0) {
+        foreignKeyTables.push(tbl);
+        for (const fk of fks) {
+          foreignKeys.push({
+            fromTable: tbl.toLowerCase(),
+            fromColumn: String(fk.from ?? '').toLowerCase(),
+            toTable: String(fk.table ?? '').toLowerCase(),
+            toColumn: String(fk.to ?? '').toLowerCase()
+          });
+        }
+      }
 
-      const indexes = db.prepare(`PRAGMA index_list("${safeTbl}");`).all() as Array<{ unique?: number }>;
-      const cols = db.prepare(`PRAGMA table_info("${safeTbl}");`).all() as Array<{ pk?: number }>;
-      const hasUnique = indexes.some((idx) => Number(idx.unique) === 1) || cols.some((c) => Number(c.pk) > 0);
-      if (hasUnique) uniqueConstraintTables.push(tbl);
+      const indexes = db.prepare(`PRAGMA index_list("${safeTbl}");`).all() as Array<{ name?: string; unique?: number; origin?: string }>;
+      let tableHasUnique = false;
+      for (const idx of indexes) {
+        if (Number(idx.unique) !== 1 || !idx.name) continue;
+        const safeIdx = String(idx.name).replace(/"/g, '""');
+        const infoRows = db.prepare(`PRAGMA index_info("${safeIdx}");`).all() as Array<{ name?: string }>;
+        const idxCols = infoRows.map((r) => String(r.name ?? '').toLowerCase()).filter(Boolean);
+        if (idxCols.length > 0) {
+          tableHasUnique = true;
+          uniqueColumnSets.push({
+            table: tbl.toLowerCase(),
+            columns: idxCols,
+            origin: String(idx.origin ?? 'u')
+          });
+        }
+      }
+      const cols = db.prepare(`PRAGMA table_info("${safeTbl}");`).all() as Array<{ name?: string; pk?: number }>;
+      const pkCols = cols
+        .filter((c) => Number(c.pk) > 0 && c.name)
+        .sort((a, b) => Number(a.pk) - Number(b.pk))
+        .map((c) => String(c.name).toLowerCase());
+      if (pkCols.length > 0) {
+        tableHasUnique = true;
+        uniqueColumnSets.push({ table: tbl.toLowerCase(), columns: pkCols, origin: 'pk' });
+      }
+      if (tableHasUnique) uniqueConstraintTables.push(tbl);
     }
 
     if (options.writeSentinel) {
@@ -729,6 +861,8 @@ function inspectSqliteDatabase(
           tables,
           foreignKeyTables,
           uniqueConstraintTables,
+          foreignKeys,
+          uniqueColumnSets,
           sentinelMatch: false
         };
       }
@@ -743,6 +877,8 @@ function inspectSqliteDatabase(
           tables,
           foreignKeyTables,
           uniqueConstraintTables,
+          foreignKeys,
+          uniqueColumnSets,
           sentinelMatch: false
         };
       }
@@ -751,14 +887,12 @@ function inspectSqliteDatabase(
       }
     }
 
-    return { ok: true, reason: 'SQLite integrity verified.', tables, foreignKeyTables, uniqueConstraintTables, sentinelMatch };
+    return { ok: true, reason: 'SQLite integrity verified.', tables, foreignKeyTables, uniqueConstraintTables, foreignKeys, uniqueColumnSets, sentinelMatch };
   } catch (err) {
     return {
       ok: false,
       reason: `SQLite verification error: ${err instanceof Error ? err.message : String(err)}`,
-      tables: [],
-      foreignKeyTables: [],
-      uniqueConstraintTables: []
+      ...emptySchema
     };
   } finally {
     try {
@@ -853,21 +987,21 @@ export async function verifyBackendFoundation(
 
   const routesToProbe: ExtractedRouteExpectation[] = [];
   const seenProbeRoutes = new Set<string>();
-  const addProbeRoute = (method: string, routePath: string, expectJson: boolean) => {
+  const addProbeRoute = (method: string, routePath: string, expectJson: boolean, expectedArrayKey?: string) => {
     const m = method.toUpperCase();
     const p = routePath.trim();
     if (!p || p === healthPath) return;
     const key = `${m} ${p}`;
     if (seenProbeRoutes.has(key)) return;
     seenProbeRoutes.add(key);
-    routesToProbe.push({ method: m, path: p, expectJson });
+    routesToProbe.push({ method: m, path: p, expectJson, ...(expectedArrayKey ? { expectedArrayKey } : {}) });
   };
   for (const r of options.extraRoutes ?? []) {
     addProbeRoute(r.method, r.path, r.expectJson !== false);
   }
   for (const req of options.assignedRequirements ?? []) {
     for (const extracted of extractHttpRoutesFromRequirement(req.text)) {
-      addProbeRoute(extracted.method, extracted.path, extracted.expectJson);
+      addProbeRoute(extracted.method, extracted.path, extracted.expectJson, extracted.expectedArrayKey);
     }
   }
 
@@ -921,17 +1055,28 @@ export async function verifyBackendFoundation(
       }
       const res = await fetchJsonSafe(`${baseUrl}${probe.path}`);
       const jsonOk = !probe.expectJson || (res.contentType.toLowerCase().includes('application/json') && res.json !== null && !/<!doctype html|<html/i.test(res.text));
-      const routeOk = res.ok && jsonOk;
+      const arrayShapeOk =
+        !probe.expectedArrayKey ||
+        Boolean(
+          res.json &&
+            typeof res.json === 'object' &&
+            !Array.isArray(res.json) &&
+            Array.isArray((res.json as Record<string, unknown>)[probe.expectedArrayKey])
+        );
+      const routeOk = res.ok && jsonOk && arrayShapeOk;
       const detail = routeOk
-        ? `GET ${probe.path} returned HTTP ${res.status}${probe.expectJson ? ' JSON' : ''}.`
-        : `GET ${probe.path} failed (status=${res.status}, contentType=${res.contentType || 'none'}).`;
+        ? `GET ${probe.path} returned HTTP ${res.status}${probe.expectJson ? ' JSON' : ''}${probe.expectedArrayKey ? ` with "${probe.expectedArrayKey}" array` : ''}.`
+        : !arrayShapeOk
+          ? `GET ${probe.path} returned HTTP ${res.status} JSON, but missing required array property "${probe.expectedArrayKey}".`
+          : `GET ${probe.path} failed (status=${res.status}, contentType=${res.contentType || 'none'}).`;
       routeResults.push({
         method: probe.method,
         path: probe.path,
         statusCode: res.status,
         contentType: res.contentType,
         passed: routeOk,
-        detail
+        detail,
+        bodyJson: res.json
       });
       checks.push({
         checkId: `route:${probe.method}:${probe.path}`,
@@ -1007,6 +1152,8 @@ export async function verifyBackendFoundation(
           tables: [],
           foreignKeyTables: [],
           uniqueConstraintTables: [],
+          foreignKeys: [],
+          uniqueColumnSets: [],
           integrityOk: false,
           persistedAcrossRestart: false
         };
@@ -1025,6 +1172,8 @@ export async function verifyBackendFoundation(
           tables: postDb.tables,
           foreignKeyTables: postDb.foreignKeyTables,
           uniqueConstraintTables: postDb.uniqueConstraintTables,
+          foreignKeys: postDb.foreignKeys,
+          uniqueColumnSets: postDb.uniqueColumnSets,
           integrityOk: postDb.ok,
           persistedAcrossRestart: persistedOk
         };

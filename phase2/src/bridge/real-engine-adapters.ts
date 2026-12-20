@@ -3259,13 +3259,49 @@ async function runRuntimeTaskVerification(params: {
               reqSpecificMissing.push('sqlite_empty_schema');
               reqSpecificDetails.push('SQLite database contains zero application tables.');
             }
-            if (schemaExpectations.requiresForeignKeys && schema.foreignKeyTables.length === 0) {
+            if (schemaExpectations.expectedForeignKeys.length > 0) {
+              for (const expFk of schemaExpectations.expectedForeignKeys) {
+                const foundFk = (schema.foreignKeys ?? []).some(
+                  (fk) =>
+                    fk.fromTable === expFk.fromTable &&
+                    fk.fromColumn === expFk.fromColumn &&
+                    fk.toTable === expFk.toTable &&
+                    fk.toColumn === expFk.toColumn
+                );
+                if (!foundFk) {
+                  reqSpecificMissing.push(`missing-fk:${expFk.fromTable}.${expFk.fromColumn}->${expFk.toTable}.${expFk.toColumn}`);
+                  reqSpecificDetails.push(
+                    `Required foreign key ${expFk.fromTable}.${expFk.fromColumn} -> ${expFk.toTable}.${expFk.toColumn} not found in SQLite PRAGMA foreign_key_list.`
+                  );
+                } else {
+                  reqSpecificMatched.push(`sqlite::fk:${expFk.fromTable}.${expFk.fromColumn}->${expFk.toTable}.${expFk.toColumn}`);
+                }
+              }
+            } else if (schemaExpectations.requiresForeignKeys && schema.foreignKeyTables.length === 0) {
               reqSpecificMissing.push('missing-foreign-keys');
               reqSpecificDetails.push('Required foreign key relationships not found in SQLite PRAGMA foreign_key_list.');
             } else if (schemaExpectations.requiresForeignKeys) {
               reqSpecificMatched.push('sqlite::foreign-keys');
             }
-            if (schemaExpectations.requiresUnique && schema.uniqueConstraintTables.length === 0) {
+
+            if (schemaExpectations.expectedUniqueColumns.length > 0) {
+              for (const expUq of schemaExpectations.expectedUniqueColumns) {
+                const wantSorted = [...expUq.columns].sort().join(',');
+                const foundUq = (schema.uniqueColumnSets ?? []).some((uq) => {
+                  if (expUq.table && uq.table !== expUq.table) return false;
+                  const haveSorted = [...uq.columns].sort().join(',');
+                  return haveSorted === wantSorted;
+                });
+                if (!foundUq) {
+                  reqSpecificMissing.push(`missing-unique:${expUq.table ?? '*'}(${wantSorted})`);
+                  reqSpecificDetails.push(
+                    `Required UNIQUE constraint on ${expUq.table ? `${expUq.table}.` : ''}(${expUq.columns.join(', ')}) not found in SQLite PRAGMA index_list/index_info.`
+                  );
+                } else {
+                  reqSpecificMatched.push(`sqlite::unique:${expUq.table ?? '*'}(${wantSorted})`);
+                }
+              }
+            } else if (schemaExpectations.requiresUnique && schema.uniqueConstraintTables.length === 0) {
               reqSpecificMissing.push('missing-unique-constraints');
               reqSpecificDetails.push('Required unique constraints not found in SQLite schema.');
             } else if (schemaExpectations.requiresUnique) {
@@ -3351,24 +3387,14 @@ async function runRuntimeTaskVerification(params: {
         diagnostics =
           'UNVERIFIED: External environment policy constraint (deployment/Supabase) requires external audit evidence not available inside the local workspace.';
       } else if (isWorkspaceBoundaryConstraint) {
-        const auditRecord = (params.workRes as { workspaceContainmentAudit?: { verified?: boolean; source?: string } }).workspaceContainmentAudit;
-        const hasIndependentAudit = Boolean(auditRecord && auditRecord.verified === true);
-        if (hasIndependentAudit && modified.length > 0 && escapedPaths.length === 0) {
-          reqPassed = true;
-          matchedTestIds = ['static-check::workspace-containment-audit'];
-          outputsForReq = [
-            `Independent workspace containment audit (${auditRecord?.source || 'enforced-sandbox'}): ${modified.length} modified file(s) verified strictly within authorized root.`
-          ];
-          diagnostics =
-            'Verified via independent workspace containment audit evidence (zero escaping paths).';
-        } else {
-          reqPassed = false;
-          missingCapabilities = ['policy-audit-unverified'];
-          diagnostics =
-            modified.length === 0
-              ? 'UNVERIFIED: Empty self-reported modifiedFiles does not establish workspace confinement; independent containment audit evidence is required.'
-              : 'UNVERIFIED: Self-reported modifiedFiles alone does not establish workspace confinement; independent containment audit evidence is required.';
-        }
+        // Worker-returned flags (e.g., workspaceContainmentAudit.verified=true / source='worker-assertion')
+        // are strictly self-attestation and MUST NEVER certify workspace confinement.
+        reqPassed = false;
+        missingCapabilities = ['policy-audit-unverified'];
+        diagnostics =
+          modified.length === 0
+            ? 'UNVERIFIED: Empty self-reported modifiedFiles does not establish workspace confinement; independently enforced sandbox/OS containment audit evidence is required.'
+            : 'UNVERIFIED: Worker self-attestation is ignored; independently enforced sandbox/OS containment audit evidence is required for this attempt.';
       } else if (isSecretConstraint && sourceFiles.length > 0) {
         reqPassed = true;
         matchedTestIds = ['static-check::secret-scan'];

@@ -418,8 +418,20 @@
             preflight.layoutCheck &&
             !preflight.layoutCheck.ok
         );
+        const unresolvedBriefReconciliation = Boolean(
+          preflight.briefReconciliation &&
+            (preflight.briefReconciliation.safeToApply === false ||
+              (Array.isArray(preflight.briefReconciliation.missingMandatoryLegacyIds) &&
+                preflight.briefReconciliation.missingMandatoryLegacyIds.length > 0) ||
+              (Array.isArray(preflight.briefReconciliation.ambiguousLegacyIds) &&
+                preflight.briefReconciliation.ambiguousLegacyIds.length > 0))
+        );
         const blockedByPreflight =
-          preflight.hasUnreviewedSavedReport || cmdBad || missingReqs.length > 0 || unresolvedLayout;
+          preflight.hasUnreviewedSavedReport ||
+          cmdBad ||
+          missingReqs.length > 0 ||
+          unresolvedLayout ||
+          unresolvedBriefReconciliation;
 
         const targetInput = el('textarea', {
           rows: 3,
@@ -570,8 +582,8 @@
                 }),
                 el(
                   'ul',
-                  {},
-                  preflight.briefReconciliation.mappings.slice(0, 20).map((m) =>
+                  { className: 'stack-xs', style: 'max-height:220px;overflow-y:auto;' },
+                  preflight.briefReconciliation.mappings.map((m) =>
                     el('li', {
                       className: 'text-sm',
                       text:

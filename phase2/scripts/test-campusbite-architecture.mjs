@@ -737,7 +737,7 @@ try {
       return new Response(JSON.stringify({ id: 'u-e2e', email: 'e2e@example.com' }), { status: 200 });
     }
     if (u.includes('/rest/v1/projects?')) {
-      return new Response(JSON.stringify([{ id: 'p-e2e', owner_id: 'u-e2e', name: 'E2E', description: 'Test', requirements: ['Build server'], brief_spec: tsBrief, brief_revision: 2, approved_workspace_ref: wsMismatch }]), { status: 200 });
+      return new Response(JSON.stringify([{ id: 'p-e2e', owner_id: 'u-e2e', name: 'E2E', description: 'Test', raw_features: tsBrief.rawFeatures, requirements: ['Build server'], brief_spec: tsBrief, brief_revision: 2, approved_workspace_ref: wsMismatch }]), { status: 200 });
     }
     if (u.includes('/rest/v1/tasks?')) {
       return new Response(JSON.stringify([{ id: 't-e2e', project_id: 'p-e2e', owner_id: 'u-e2e', title: 'Foundation', instructions: 'Build server', status: 'BLOCKED', version: bridgeTaskVersion, attempt_number: 2, brief_revision: 2, target_files: bridgeTargets, requirement_ids: [tsBrief.mandatoryIds[0]] }]), { status: 200 });
@@ -1029,6 +1029,7 @@ try {
             owner_id: 'u-10c',
             name: '10c App',
             description: 'Layout mismatch app',
+            raw_features: tsBrief.rawFeatures,
             requirements: ['Build server'],
             brief_spec: tsBrief,
             brief_revision: 2,

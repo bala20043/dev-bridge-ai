@@ -18,6 +18,7 @@ const {
   verifyBackendFoundation
 } = await import('../dist/src/verification/backend-verifier.js');
 const { createRealEngineAdapters } = await import('../dist/src/bridge/real-engine-adapters.js');
+const { RecoveryManager } = await import('../dist/src/core/recovery-manager.js');
 
 function loadExtensionBriefParser() {
   const sandbox = { window: null, TextEncoder };
@@ -427,10 +428,171 @@ test('9b. Per-requirement schema/FK, route probing, and positive/negative worksp
     assert.equal(checks.find((c) => c.requirementId === healthReq.id)?.passed, true, 'Health check must pass');
     assert.equal(checks.find((c) => c.requirementId === schemaReq.id)?.passed, true, 'Real sessions+users+FK schema must pass');
     assert.equal(checks.find((c) => c.requirementId === ordersReq.id)?.passed, false, 'Missing GET /api/orders route returning 404 must fail');
-    assert.equal(checks.find((c) => c.requirementId === boundaryReq.id)?.passed, true, 'Independent containment audit + contained files must pass');
+    assert.equal(checks.find((c) => c.requirementId === boundaryReq.id)?.passed, false, 'Worker self-attested containment audit must be ignored and stay UNVERIFIED');
+    assert.match(checks.find((c) => c.requirementId === boundaryReq.id)?.diagnostics ?? '', /UNVERIFIED:/);
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
     fs.rmSync(storeDir, { recursive: true, force: true });
+  }
+});
+
+test('9c. Exact FK relations, exact unique column sets (incl. composite), and JSON array response shapes', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-exact-'));
+  const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-exact-store-'));
+  try {
+    fs.mkdirSync(path.join(ws, 'server', 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, 'server', 'src', 'app.js'),
+      [
+        'import http from "node:http";',
+        'import { DatabaseSync } from "node:sqlite";',
+        'export function createApp() {',
+        '  const dbPath = process.env.DB_PATH;',
+        '  if (dbPath) {',
+        '    const db = new DatabaseSync(dbPath);',
+        '    db.exec("PRAGMA foreign_keys = ON;");',
+        '    db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE);");',
+        '    db.exec("CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id));");',
+        '    db.exec("CREATE TABLE IF NOT EXISTS memberships (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, role TEXT NOT NULL, UNIQUE(user_id, role));");',
+        '    db.close();',
+        '  }',
+        '  return http.createServer((req, res) => {',
+        '    if (req.url === "/api/health") {',
+        '      res.writeHead(200, { "Content-Type": "application/json" });',
+        '      res.end(JSON.stringify({ ok: true }));',
+        '      return;',
+        '    }',
+        '    if (req.url === "/api/orders") {',
+        '      res.writeHead(200, { "Content-Type": "application/json" });',
+        '      res.end(JSON.stringify({ orders: [] }));',
+        '      return;',
+        '    }',
+        '    res.writeHead(404, { "Content-Type": "application/json" });',
+        '    res.end(JSON.stringify({ error: "Not found" }));',
+        '  });',
+        '}'
+      ].join('\n'),
+      'utf8'
+    );
+
+    const brief = parseProjectBrief({
+      projectId: 'cc-exact',
+      name: 'Exact Verifier Test',
+      description: 'Validates exact FK, unique columns, composite index, and orders array shape',
+      rawFeatures: [
+        'MODULE 7 — Backend and Database',
+        '- Implement GET /api/health returning JSON.',
+        '- Create SQLite tables for sessions and users with foreign keys from sessions.user_id to users.id.',
+        '- Create SQLite tables for users with unique email addresses.',
+        '- Create SQLite table for memberships with unique (user_id, role).',
+        '- Create SQLite table for memberships with unique user_id.',
+        '- Implement GET /api/orders returning JSON containing an orders array.'
+      ].join('\n'),
+      featuresList: [],
+      instructions: '',
+      targetDurationMinutes: 60,
+      revision: 1
+    });
+
+    const adapters = createRealEngineAdapters({
+      storeDir,
+      workspaceGuard: { allowedRoots: [ws] },
+      executeWorkspaceStep: async () => ({
+        summary: 'Created exact schema and orders array route.',
+        passedTests: 1,
+        failedTests: 0,
+        testResults: 'ok',
+        modifiedFiles: ['server/src/app.js'],
+        commandsExecuted: []
+      })
+    });
+
+    const res = await adapters.runWorker({
+      userId: 'u-exact',
+      projectId: 'cc-exact',
+      workspacePath: ws,
+      workspaceApproved: true,
+      briefSpec: brief,
+      task: {
+        id: 't-exact',
+        task_key: 'T-EXACT',
+        title: 'Exact schema & routes',
+        brief_hash: brief.hash,
+        brief_revision: 1,
+        target_files: ['server/src/app.js'],
+        requirement_ids: brief.mandatoryIds,
+        verification_method: 'http_api_and_db_restart'
+      },
+      attemptNumber: 1
+    });
+
+    const byText = (sub) => {
+      const r = brief.requirements.find((x) => x.sourceText.includes(sub));
+      assert.ok(r, `missing req ${sub}`);
+      return res.evidence.requirementChecks.find((c) => c.requirementId === r.id);
+    };
+
+    assert.equal(byText('/api/health')?.passed, true);
+    assert.equal(byText('sessions.user_id to users.id')?.passed, true);
+    assert.equal(byText('unique email')?.passed, true);
+    assert.equal(byText('unique (user_id, role)')?.passed, true, 'Exact composite unique index must pass');
+    assert.equal(byText('unique user_id')?.passed, false, 'Composite (user_id, role) must NOT satisfy single-column unique user_id');
+    assert.equal(byText('orders array')?.passed, true, '{ orders: [] } must satisfy orders array shape');
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(storeDir, { recursive: true, force: true });
+  }
+});
+
+test('10b. RecoveryManager blocks grant issuance on unresolved/drifted brief reconciliation with zero RPC calls', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-rec-gate-'));
+  try {
+    fs.writeFileSync(path.join(ws, 'index.js'), 'export const add = (a, b) => a + b;\n', 'utf8');
+    const text = 'Calculate addition of two numbers.';
+    const brief = parseProjectBrief({ name: 'Demo', description: '', rawFeatures: text, revision: 1, targetDurationMinutes: 120 });
+    let project = { id: 'p', owner_id: 'u', name: 'Demo', status: 'PAUSED', approved_workspace_ref: ws, brief_spec: brief, brief_revision: 1, requirements: [text] };
+    const task = { id: 't', project_id: 'p', owner_id: 'u', status: 'BLOCKED', title: 'Calc', instructions: text, version: 5, attempt_number: 2, brief_revision: 1, target_files: ['index.js'], requirement_ids: brief.mandatoryIds };
+    let txCalls = 0;
+    const fetchFn = async (url, init) => {
+      const k = new URL(url).pathname.split('/').pop();
+      if (k === 'authorize_task_recovery_tx') {
+        txCalls++;
+        const b = JSON.parse(init.body);
+        return Response.json({ grant: { id: 'g', status: 'AUTHORIZED', authorized_attempt: 3, scope_digest: b.p_scope_digest }, task });
+      }
+      const rows = { projects: [project], tasks: [task], reports: [], reviews: [{ id: 'r', report_id: 'rep', review_decision: 'CHANGES_REQUIRED' }], task_recovery_grants: [] };
+      return Response.json(rows[k]);
+    };
+    const m = new RecoveryManager({
+      supabaseUrl: 'https://fixture.invalid',
+      publishableKey: 'test',
+      fetchFn,
+      stateManager: { readUserWorkspaces: () => ({ p: { workspacePath: ws } }) },
+      workspaceManager: { verifyAuthorizedRecoveryWorkspace: () => ({ ok: true, canonicalPath: ws }) },
+      eventManager: {}
+    });
+
+    // Consistent preflight succeeds; then drift occurs before authorize -> MUST block with 0 txCalls
+    const pre = await m.preflightTaskRecovery('u', 'Bearer test', { projectId: 'p', taskId: 't' });
+    assert.equal(pre.status, 200);
+    assert.equal(txCalls, 0);
+
+    project = { ...project, requirements: ['Display current time.'] };
+    const blocked = await m.authorizeTaskRecovery('u', 'Bearer test', {
+      projectId: 'p',
+      taskId: 't',
+      briefRevision: 1,
+      expectedVersion: 5,
+      lastReviewedAttempt: 2,
+      scopeDigest: pre.body.scopeDigest,
+      userConfirmedBillableAttempt: true,
+      proposedTargetFiles: task.target_files
+    });
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.body.code, 'BRIEF_RECONCILIATION_UNRESOLVED');
+    assert.equal(txCalls, 0, 'Must NOT call authorize_task_recovery_tx when brief drifted or is unresolved');
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
   }
 });
 

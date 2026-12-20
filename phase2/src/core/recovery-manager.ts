@@ -7,8 +7,113 @@ import {
   reconcileBackendTargetLayout,
   reconcileBriefVersions,
   suggestReconciledTargetFiles,
-  validateProposedTargetFiles
+  validateProposedTargetFiles,
+  type BriefReconciliationPreview
 } from '../verification/index.js';
+
+export interface RecoveryBriefEligibilityResult {
+  briefReconciliation: BriefReconciliationPreview | null;
+  eligible: boolean;
+  code?: string;
+  message?: string;
+}
+
+/**
+ * Shared server-side eligibility check for recovery preflight and authorization.
+ * Uses stored brief_spec.rawFeatures when project.raw_features is absent so valid large
+ * briefs with one-line summaries do not false-positive, while rejecting real contradictions,
+ * unresolved mandatory IDs, and ambiguous matches before any grant/claim/worker/charge.
+ */
+export function evaluateRecoveryBriefEligibility(params: {
+  projectId: string;
+  project: Record<string, unknown>;
+  briefRevision: number;
+  explicitLegacyRequirements?: ReadonlyArray<{ id: string; section?: string; sourceText: string; mandatory?: boolean }> | null;
+}): RecoveryBriefEligibilityResult {
+  const { project, projectId, briefRevision, explicitLegacyRequirements } = params;
+  const storedSpec =
+    project.brief_spec && typeof project.brief_spec === 'object'
+      ? (project.brief_spec as Record<string, unknown>)
+      : null;
+  const storedSpecReqs =
+    storedSpec && Array.isArray(storedSpec.requirements)
+      ? (storedSpec.requirements as Array<{ id: string; section?: string; sourceText: string; mandatory?: boolean }>)
+      : null;
+  const projectRawFeatures = String(project.raw_features ?? '').trim();
+  const storedRawFeatures = String(storedSpec?.rawFeatures ?? '').trim();
+  const projectReqList = Array.isArray(project.requirements)
+    ? (project.requirements as unknown[]).map((r) => String(r ?? '').trim()).filter(Boolean)
+    : [];
+
+  // Detect real contradiction between project.requirements and storedBriefSpec when project.raw_features is missing
+  const hasStoredSpec = Boolean(storedSpecReqs && storedSpecReqs.length > 0);
+  const storedNormTexts = new Set(
+    (storedSpecReqs ?? []).map((r) => String(r.sourceText ?? '').toLowerCase().replace(/\s+/g, ' ').trim())
+  );
+  const hasContradictoryProjectReq =
+    hasStoredSpec &&
+    !projectRawFeatures &&
+    projectReqList.length > 0 &&
+    projectReqList.some((line) => !storedNormTexts.has(line.toLowerCase().replace(/\s+/g, ' ').trim()));
+
+  // Use the authoritative raw source: explicit project.raw_features when present;
+  // otherwise project.requirements when it contradicts storedSpec; otherwise storedSpec.rawFeatures.
+  const effectiveRawFeatures =
+    projectRawFeatures || (hasContradictoryProjectReq ? projectReqList.join('\n') : storedRawFeatures);
+  // Avoid duplicating lines that already appear in project.raw_features (which would create false ambiguous matches).
+  const rawLinesLower = new Set(
+    effectiveRawFeatures
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '').toLowerCase().replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+  );
+  const uniqueExtraFeatures = projectRawFeatures
+    ? projectReqList.filter((line) => !rawLinesLower.has(line.toLowerCase().replace(/\s+/g, ' ').trim()))
+    : [];
+
+  const freshCurrentSpec = parseProjectBrief({
+    projectId,
+    name: String(project.name ?? ''),
+    description: String(project.description ?? ''),
+    rawFeatures: effectiveRawFeatures,
+    featuresList: hasStoredSpec && !projectRawFeatures && !hasContradictoryProjectReq ? [] : uniqueExtraFeatures,
+    instructions: String(project.additional_instructions ?? storedSpec?.instructions ?? ''),
+    targetDurationMinutes: Number(project.target_duration_minutes ?? 0),
+    revision: briefRevision
+  });
+
+  const legacySourceReqs = explicitLegacyRequirements ?? storedSpecReqs;
+  const needsCheck =
+    Boolean(explicitLegacyRequirements && explicitLegacyRequirements.length > 0) ||
+    hasContradictoryProjectReq ||
+    Boolean(
+      legacySourceReqs &&
+        legacySourceReqs.length > 0 &&
+        projectRawFeatures &&
+        legacySourceReqs.some((r) => !freshCurrentSpec.requirements.some((cr) => cr.id === r.id))
+    );
+
+  const briefReconciliation =
+    needsCheck && legacySourceReqs && legacySourceReqs.length > 0
+      ? reconcileBriefVersions(legacySourceReqs, freshCurrentSpec)
+      : null;
+
+  if (
+    briefReconciliation &&
+    (!briefReconciliation.safeToApply ||
+      briefReconciliation.missingMandatoryLegacyIds.length > 0 ||
+      briefReconciliation.ambiguousLegacyIds.length > 0)
+  ) {
+    return {
+      briefReconciliation,
+      eligible: false,
+      code: 'BRIEF_RECONCILIATION_UNRESOLVED',
+      message: `Recovery blocked: brief reconciliation has ${briefReconciliation.missingMandatoryLegacyIds.length} unresolved mandatory requirement(s) and ${briefReconciliation.ambiguousLegacyIds.length} ambiguous match(es).`
+    };
+  }
+
+  return { briefReconciliation, eligible: true };
+}
 import type { EventManager } from './event-manager.js';
 import type { StateManager } from './state-manager.js';
 import type { CoreResponse } from './types.js';
@@ -291,37 +396,17 @@ export class RecoveryManager {
       targetFiles: proposedTargetFiles
     });
 
-    // Read-only brief reconciliation preview (old persisted brief IDs -> current parser IDs).
-    // Never mutates persisted bindings, never retries, never debits credits.
+    // Read-only brief reconciliation preview & eligibility check (zero mutation, zero debit, zero retry).
     const explicitLegacyReqs = Array.isArray(body.legacyRequirements)
       ? (body.legacyRequirements as Array<{ id: string; section?: string; sourceText: string; mandatory?: boolean }>)
       : null;
-    const storedSpecReqs =
-      project.brief_spec &&
-      typeof project.brief_spec === 'object' &&
-      Array.isArray((project.brief_spec as { requirements?: unknown }).requirements)
-        ? ((project.brief_spec as { requirements: Array<{ id: string; section?: string; sourceText: string; mandatory?: boolean }> }).requirements)
-        : null;
-    const freshCurrentSpec = parseProjectBrief({
+    const briefEligibility = evaluateRecoveryBriefEligibility({
       projectId,
-      name: String(project.name ?? ''),
-      description: String(project.description ?? ''),
-      rawFeatures: String(project.raw_features ?? ''),
-      featuresList: Array.isArray(project.requirements)
-        ? (project.requirements as unknown[]).map(String)
-        : [],
-      instructions: String(project.additional_instructions ?? ''),
-      targetDurationMinutes: Number(project.target_duration_minutes ?? 0),
-      revision: briefRevision
+      project,
+      briefRevision,
+      explicitLegacyRequirements: explicitLegacyReqs
     });
-    const legacySourceReqs = explicitLegacyReqs ?? storedSpecReqs;
-    const briefReconciliation =
-      legacySourceReqs &&
-      legacySourceReqs.length > 0 &&
-      (Boolean(explicitLegacyReqs) ||
-        legacySourceReqs.some((r) => !freshCurrentSpec.requirements.some((cr) => cr.id === r.id)))
-        ? reconcileBriefVersions(legacySourceReqs, freshCurrentSpec)
-        : null;
+    const briefReconciliation = briefEligibility.briefReconciliation;
     const devbridgeFilesTag = `[devbridge:files=${proposedTargetFiles.join(',')}]`;
     const normCurrent = currentTargets.map((f) => f.replace(/\\/g, '/')).filter(Boolean);
     const normProposed = proposedTargetFiles.map((f) => f.replace(/\\/g, '/')).filter(Boolean);
@@ -527,6 +612,29 @@ export class RecoveryManager {
           ok: false,
           code: 'STALE_RECOVERY_ATTEMPT',
           message: `Stale attempt: expected ${dbAttempt}, got ${lastReviewedAttempt}.`
+        }
+      };
+    }
+
+    // Re-evaluate brief reconciliation eligibility at authorization time before issuing any grant or charge.
+    const authLegacyReqs = Array.isArray(body.legacyRequirements)
+      ? (body.legacyRequirements as Array<{ id: string; section?: string; sourceText: string; mandatory?: boolean }>)
+      : null;
+    const authBriefEligibility = evaluateRecoveryBriefEligibility({
+      projectId,
+      project: authProj,
+      briefRevision: dbBriefRev,
+      explicitLegacyRequirements: authLegacyReqs
+    });
+    if (!authBriefEligibility.eligible) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: authBriefEligibility.code ?? 'BRIEF_RECONCILIATION_UNRESOLVED',
+          message: authBriefEligibility.message ?? 'Recovery blocked by unresolved brief reconciliation.',
+          briefReconciliation: authBriefEligibility.briefReconciliation
         }
       };
     }

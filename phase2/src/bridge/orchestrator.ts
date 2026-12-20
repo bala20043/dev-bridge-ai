@@ -992,6 +992,19 @@ export class EngineOrchestrator {
         message: `Cannot authorize recovery while required brief context is missing (${preflight.missingRequirementIds.length} IDs).`
       };
     }
+    if (
+      preflight.briefReconciliation &&
+      (!preflight.briefReconciliation.safeToApply ||
+        preflight.briefReconciliation.missingMandatoryLegacyIds.length > 0 ||
+        preflight.briefReconciliation.ambiguousLegacyIds.length > 0)
+    ) {
+      return {
+        ok: false,
+        code: 'BRIEF_RECONCILIATION_UNRESOLVED',
+        preflight,
+        message: `Cannot authorize recovery while brief reconciliation has unresolved (${preflight.briefReconciliation.missingMandatoryLegacyIds.length}) or ambiguous (${preflight.briefReconciliation.ambiguousLegacyIds.length}) mandatory requirements.`
+      };
+    }
     if (preflight.layoutCheck && !preflight.layoutCheck.ok && preflight.layoutCheck.mode === 'unsafe_target') {
       return {
         ok: false,
