@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { PHASE2_ROOT, bundlePluginServer } from './lib/bundle-plugin.mjs';
+import { PHASE2_ROOT, buildTypeScriptOnce, bundlePluginServer } from './lib/bundle-plugin.mjs';
 
 const TARGETS = [
   {
@@ -29,6 +29,8 @@ const TARGETS = [
   }
 ];
 
+buildTypeScriptOnce();
+
 for (const target of TARGETS) {
-  await bundlePluginServer(target);
+  await bundlePluginServer({ ...target, skipBuild: true });
 }

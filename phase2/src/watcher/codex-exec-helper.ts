@@ -37,30 +37,153 @@ export interface CodexExecOptions {
   logger: StderrLogger;
 }
 
-export function resolveCodexExecutable(): string {
-  const fromEnv = process.env.CODEX_CLI_PATH?.trim();
-  if (fromEnv && fs.existsSync(fromEnv)) {
-    return fromEnv;
+export interface CodexLoginStatusResult {
+  authenticated: boolean;
+  detail: string;
+  reason: 'AUTHENTICATED' | 'NON_ZERO_EXIT' | 'UNAUTHENTICATED_TEXT' | 'AMBIGUOUS_STATUS';
+}
+
+export function evaluateCodexLoginStatus(
+  exitCode: number | null | undefined,
+  stdout: string | null | undefined,
+  stderr: string | null | undefined
+): CodexLoginStatusResult {
+  const detail = `${stdout ?? ''} ${stderr ?? ''}`.replace(/\s+/g, ' ').trim();
+  if (exitCode !== 0) {
+    return {
+      authenticated: false,
+      detail: detail || `Exit code ${String(exitCode)}`,
+      reason: 'NON_ZERO_EXIT'
+    };
+  }
+  const negativePattern =
+    /\b(not\s+logged\s+in|not\s+signed\s+in|logged\s+out|signed\s+out|unauthenticated|sign[\s-]*in\s+required|login\s+required|no\s+active\s+session|invalid\s+(?:token|credentials)|token\s+expired|expired\s+session|failed\s+to\s+authenticate)\b/i;
+  if (negativePattern.test(detail)) {
+    return {
+      authenticated: false,
+      detail: detail || 'Not logged in',
+      reason: 'UNAUTHENTICATED_TEXT'
+    };
+  }
+  const positivePattern = /\b(logged\s+in|authenticated\s+as|signed\s+in\s+as)\b/i;
+  if (positivePattern.test(detail)) {
+    return {
+      authenticated: true,
+      detail,
+      reason: 'AUTHENTICATED'
+    };
+  }
+  return {
+    authenticated: false,
+    detail: detail || 'Unrecognized login status output',
+    reason: 'AMBIGUOUS_STATUS'
+  };
+}
+
+export interface CodexExecutableLookupResult {
+  found: boolean;
+  path: string | null;
+  source: 'env' | 'npm' | 'path' | 'programs' | 'appx' | 'where' | 'missing';
+}
+
+export function tryResolveCodexExecutable(options?: {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  skipAppx?: boolean;
+  existsFn?: (p: string) => boolean;
+}): CodexExecutableLookupResult {
+  const env = options?.env ?? process.env;
+  const platform = options?.platform ?? process.platform;
+  const exists = options?.existsFn ?? fs.existsSync;
+
+  const fromEnv = env.CODEX_CLI_PATH?.trim();
+  if (fromEnv && exists(fromEnv)) {
+    return { found: true, path: fromEnv, source: 'env' };
   }
 
-  try {
-    const out = execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-Command',
-        "$p = (Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1).InstallLocation; if ($p) { Join-Path $p 'app\\resources\\codex.exe' }"
-      ],
-      { encoding: 'utf8', timeout: 10_000 }
-    ).trim();
-    if (out && fs.existsSync(out)) {
-      return out;
+  const winExts = ['codex.exe', 'codex.cmd', 'codex.bat', 'codex'];
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
+  const rawPath = env[pathKey] ?? '';
+  const pathSep = platform === 'win32' ? ';' : ':';
+  const pathJoin = platform === 'win32' ? path.win32.join : path.posix.join;
+
+  if (platform === 'win32') {
+    const appData = env.APPDATA?.trim();
+    if (appData) {
+      for (const name of ['codex.cmd', 'codex.exe', 'codex.bat', 'codex']) {
+        const candidate = pathJoin(appData, 'npm', name);
+        if (exists(candidate)) {
+          return { found: true, path: candidate, source: 'npm' };
+        }
+      }
     }
-  } catch {
-    // Fall back to PATH
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) {
+      for (const candidate of [
+        pathJoin(localAppData, 'Programs', 'codex', 'codex.exe'),
+        pathJoin(localAppData, 'Programs', 'OpenAI Codex', 'codex.exe'),
+        pathJoin(localAppData, 'npm', 'codex.cmd')
+      ]) {
+        if (exists(candidate)) {
+          return { found: true, path: candidate, source: 'programs' };
+        }
+      }
+    }
   }
 
-  return 'codex';
+  const dirs = rawPath.split(pathSep).map((d) => d.trim()).filter(Boolean);
+  for (const dir of dirs) {
+    const names = platform === 'win32' ? winExts : ['codex'];
+    for (const name of names) {
+      const candidate = pathJoin(dir, name);
+      if (exists(candidate)) {
+        return { found: true, path: candidate, source: 'path' };
+      }
+    }
+  }
+
+  if (platform === 'win32' && !options?.skipAppx) {
+    try {
+      const out = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          "$p = (Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1).InstallLocation; if ($p) { Join-Path $p 'app\\resources\\codex.exe' }"
+        ],
+        { encoding: 'utf8', timeout: 10_000 }
+      ).trim();
+      if (out && exists(out)) {
+        return { found: true, path: out, source: 'appx' };
+      }
+    } catch {
+      // Fall through to missing
+    }
+  }
+
+  if (!options?.skipAppx) {
+    try {
+      const lookupCmd = platform === 'win32' ? 'where.exe' : 'which';
+      const out = execFileSync(lookupCmd, ['codex'], { encoding: 'utf8', timeout: 5_000 })
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      for (const line of out) {
+        if (exists(line)) {
+          return { found: true, path: line, source: 'where' };
+        }
+      }
+    } catch {
+      // Ignore missing command
+    }
+  }
+
+  return { found: false, path: null, source: 'missing' };
+}
+
+export function resolveCodexExecutable(): string {
+  const res = tryResolveCodexExecutable();
+  return res.found && res.path ? res.path : 'codex';
 }
 
 function toTomlBasicString(val: string): string {

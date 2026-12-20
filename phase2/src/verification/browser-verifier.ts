@@ -1132,86 +1132,127 @@ export async function verifyInRealBrowser(
             }
           }
         } else {
-          // General UI flow: distinguish interactive controls vs static content and require real DOM/state evidence.
+          // General UI flow: validate requested behavior semantically; never pass on unrelated text/DOM mutations or static presence.
           const kws = (flow.keywords ?? []).map((k) => k.toLowerCase());
-          const generalRes = await client.send('Runtime.evaluate', {
-            expression: `(() => {
-              const isVisible = (el) => {
-                if (!el || !el.isConnected) return false;
-                if (el.hidden) return false;
-                const s = getComputedStyle(el);
-                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
-                return el.getClientRects().length > 0;
-              };
-              const normalize = (t) => String(t || '').replace(/\\s+/g, ' ').trim();
-              const kws = ${JSON.stringify(kws)};
-              const hay = (normalize(document.body?.innerText || '') + ' ' + Array.from(document.querySelectorAll('button,a,input,label,[aria-label]')).map((e) => (e.textContent || '') + ' ' + (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('placeholder') || '')).join(' ')).toLowerCase();
-              const matchedKws = kws.filter((k) => hay.includes(k));
-              const interactive = Array.from(document.querySelectorAll('button, [role="button"], input, select, a[href]')).filter(isVisible);
-              const matchingControl = interactive.find((el) => {
-                const lbl = normalize((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '')).toLowerCase();
-                return kws.some((k) => lbl.includes(k));
-              }) || null;
-              if (matchingControl) {
-                matchingControl.setAttribute('data-db-general-ctl', '1');
-                matchingControl.focus();
-              }
-              return {
-                matchedKws,
-                hasMatchingControl: Boolean(matchingControl),
-                controlTag: matchingControl ? matchingControl.tagName.toLowerCase() : null,
-                beforeBody: normalize(document.body?.innerText || ''),
-                beforeState: matchingControl ? String(matchingControl.getAttribute('aria-expanded') || matchingControl.getAttribute('aria-pressed') || matchingControl.checked || '') : ''
-              };
-            })()`,
-            returnByValue: true
-          });
+          const reqDesc = `${flow.requirementText ?? ''} ${kws.join(' ')}`.trim();
+          const isThemeFlow = /\b(dark\s*mode|light\s*mode|theme\s*toggle|toggle\s*theme|color[\s-]*scheme|dark\s*theme|light\s*theme)\b/i.test(reqDesc)
+            || kws.some((k) => k === 'theme' || k === 'dark mode' || k === 'light mode' || k === 'dark theme');
 
-          const gState = generalRes?.result?.value as {
-            matchedKws: string[];
-            hasMatchingControl: boolean;
-            controlTag: string | null;
-            beforeBody: string;
-            beforeState: string;
-          };
-          if (kws.length > 0 && (!gState?.matchedKws || gState.matchedKws.length === 0)) {
-            const detail = `Rendered UI lacks controls or visible content matching requested behavior (${kws.slice(0, 4).join(', ')}).`;
-            builtInGaps.push(detail);
-            behavioralCases.push({ requirementId: flow.requirementId, id: `ui_${flow.kind}_check`, passed: false, detail });
-          } else if (gState?.hasMatchingControl && gState.controlTag !== 'a' && gState.controlTag !== 'input') {
-            await dispatchKey('Enter');
-            await new Promise((r) => setTimeout(r, 80));
-            const afterRes = await client.send('Runtime.evaluate', {
+          if (isThemeFlow) {
+            const themeBeforeRes = await client.send('Runtime.evaluate', {
               expression: `(() => {
-                const ctl = document.querySelector('[data-db-general-ctl="1"]');
-                const normalize = (t) => String(t || '').replace(/\\s+/g, ' ').trim();
-                return {
-                  afterBody: normalize(document.body?.innerText || ''),
-                  afterState: ctl ? String(ctl.getAttribute('aria-expanded') || ctl.getAttribute('aria-pressed') || ctl.checked || '') : ''
+                const isVisible = (el) => {
+                  if (!el || !el.isConnected) return false;
+                  if (el.hidden) return false;
+                  const s = getComputedStyle(el);
+                  if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                  return el.getClientRects().length > 0;
                 };
+                const normalize = (t) => String(t || '').replace(/\\s+/g, ' ').trim();
+                const themeKws = ['dark mode', 'light mode', 'dark theme', 'light theme', 'theme', 'dark', 'light'];
+                const interactive = Array.from(document.querySelectorAll('button, [role="button"], input[type="checkbox"], [aria-pressed]')).filter(isVisible);
+                const ctl = interactive.find((el) => {
+                  const lbl = normalize((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
+                  return themeKws.some((k) => lbl.includes(k));
+                }) || null;
+                if (ctl) {
+                  ctl.setAttribute('data-db-theme-ctl', '1');
+                  ctl.focus();
+                }
+                const snap = () => {
+                  const root = document.documentElement;
+                  const body = document.body;
+                  const rs = getComputedStyle(root);
+                  const bs = body ? getComputedStyle(body) : rs;
+                  const themeTokens = (el) => Array.from(el?.classList || []).filter((c) => /dark|light|theme/i.test(c)).sort().join(' ');
+                  return {
+                    bodyBg: bs.backgroundColor,
+                    rootBg: rs.backgroundColor,
+                    bodyColor: bs.color,
+                    colorScheme: rs.colorScheme || bs.colorScheme || '',
+                    dataTheme: (root.getAttribute('data-theme') || '') + '|' + (body?.getAttribute('data-theme') || ''),
+                    themeClasses: themeTokens(root) + '|' + themeTokens(body),
+                    ariaPressed: ctl ? String(ctl.getAttribute('aria-pressed') || '') : ''
+                  };
+                };
+                return { hasControl: Boolean(ctl), before: snap() };
               })()`,
               returnByValue: true
             });
-            const aState = afterRes?.result?.value as { afterBody: string; afterState: string };
-            if (aState.afterBody === gState.beforeBody && aState.afterState === gState.beforeState) {
-              const detail = `Interactive UI control matching (${gState.matchedKws.slice(0, 3).join(', ')}) produced no observable DOM or state change when activated.`;
+
+            const tb = themeBeforeRes?.result?.value as {
+              hasControl: boolean;
+              before: {
+                bodyBg: string;
+                rootBg: string;
+                bodyColor: string;
+                colorScheme: string;
+                dataTheme: string;
+                themeClasses: string;
+                ariaPressed: string;
+              };
+            };
+
+            if (!tb?.hasControl) {
+              const detail = 'UNVERIFIED: No visible theme/dark-mode toggle control found matching the requested theme behavior.';
               builtInGaps.push(detail);
-              behavioralCases.push({ requirementId: flow.requirementId, id: `ui_${flow.kind}_check`, passed: false, detail });
+              behavioralCases.push({ requirementId: flow.requirementId, id: 'ui_theme_toggle', passed: false, detail });
             } else {
-              behavioralCases.push({
-                requirementId: flow.requirementId,
-                id: `ui_${flow.kind}_check`,
-                passed: true,
-                detail: `Verified interactive UI behavior for (${gState.matchedKws.join(', ')}) via DOM state transition.`
+              await client.send('Runtime.evaluate', {
+                expression: `(() => {
+                  const ctl = document.querySelector('[data-db-theme-ctl="1"]');
+                  if (ctl && typeof ctl.click === 'function') ctl.click();
+                })()`
               });
+              await new Promise((r) => setTimeout(r, 120));
+              const themeAfterRes = await client.send('Runtime.evaluate', {
+                expression: `(() => {
+                  const root = document.documentElement;
+                  const body = document.body;
+                  const rs = getComputedStyle(root);
+                  const bs = body ? getComputedStyle(body) : rs;
+                  const ctl = document.querySelector('[data-db-theme-ctl="1"]');
+                  const themeTokens = (el) => Array.from(el?.classList || []).filter((c) => /dark|light|theme/i.test(c)).sort().join(' ');
+                  return {
+                    bodyBg: bs.backgroundColor,
+                    rootBg: rs.backgroundColor,
+                    bodyColor: bs.color,
+                    colorScheme: rs.colorScheme || bs.colorScheme || '',
+                    dataTheme: (root.getAttribute('data-theme') || '') + '|' + (body?.getAttribute('data-theme') || ''),
+                    themeClasses: themeTokens(root) + '|' + themeTokens(body),
+                    ariaPressed: ctl ? String(ctl.getAttribute('aria-pressed') || '') : ''
+                  };
+                })()`,
+                returnByValue: true
+              });
+              const ta = themeAfterRes?.result?.value as typeof tb.before;
+              const visualChanged =
+                ta.bodyBg !== tb.before.bodyBg ||
+                ta.rootBg !== tb.before.rootBg ||
+                ta.bodyColor !== tb.before.bodyColor ||
+                ta.colorScheme !== tb.before.colorScheme;
+              const attrChanged =
+                ta.dataTheme !== tb.before.dataTheme ||
+                ta.themeClasses !== tb.before.themeClasses;
+
+              if (visualChanged || attrChanged) {
+                behavioralCases.push({
+                  requirementId: flow.requirementId,
+                  id: 'ui_theme_toggle',
+                  passed: true,
+                  detail: `Verified theme toggle changed theme state (bg: ${tb.before.bodyBg} -> ${ta.bodyBg}, data-theme: "${tb.before.dataTheme}" -> "${ta.dataTheme}", classes: "${tb.before.themeClasses}" -> "${ta.themeClasses}").`
+                });
+              } else {
+                const detail = `Theme toggle control did not change background/text color, color-scheme, data-theme, or theme class (unrelated DOM/text change rejected).`;
+                builtInGaps.push(detail);
+                behavioralCases.push({ requirementId: flow.requirementId, id: 'ui_theme_toggle', passed: false, detail });
+              }
             }
           } else {
-            behavioralCases.push({
-              requirementId: flow.requirementId,
-              id: `ui_${flow.kind}_check`,
-              passed: true,
-              detail: `Verified rendered UI content for (${gState?.matchedKws?.join(', ') || 'presentational UI'}).`
-            });
+            const label = flow.requirementText || kws.slice(0, 4).join(', ') || flow.kind;
+            const detail = `UNVERIFIED: No automated behavioral verifier supports general UI flow "${label}". Refusing to pass on unrelated DOM/text mutations or static content presence.`;
+            builtInGaps.push(detail);
+            behavioralCases.push({ requirementId: flow.requirementId, id: `ui_${flow.kind}_check`, passed: false, detail });
           }
         }
       }

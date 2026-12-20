@@ -1156,6 +1156,19 @@
     },
 
     async controlLifecycle(projectId, action) {
+      const sCur = DevBridge.State.get();
+      const targetProj = sCur && Array.isArray(sCur.projects) ? sCur.projects.find((p) => p.id === projectId) : null;
+      if (
+        (action === 'start' || action === 'resume') &&
+        targetProj &&
+        (targetProj.dbStatus === 'COMPLETED' || targetProj.status === 'Completed')
+      ) {
+        return {
+          ok: false,
+          code: 'PROJECT_ALREADY_COMPLETED',
+          message: 'Completed projects cannot be started or resumed.'
+        };
+      }
       if (!isSignedIn()) {
         const nextStatus = action === 'pause' ? 'Paused (Demo)' : 'In Progress (Demo UI)';
         await this.updateProjectStatus(projectId, nextStatus, `Project ${action} (Demo UI)`);

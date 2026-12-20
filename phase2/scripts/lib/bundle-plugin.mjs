@@ -16,12 +16,24 @@ function runNpm(args, cwd) {
   execFileSync('npm', args, { cwd, stdio: 'inherit' });
 }
 
-/**
- * Compiles Phase 2 TypeScript sources and bundles a role-specific standalone
- * ESM MCP server runtime for portable plugin packaging.
- */
-export async function bundlePluginServer({ label, entryRelativeJs, bundleOutPath, cleanServerPaths = [] }) {
+export function buildTypeScriptOnce() {
   runNpm(['run', 'build'], PHASE2_ROOT);
+}
+
+/**
+ * Bundles a role-specific standalone ESM MCP server runtime for portable plugin packaging.
+ * Compiles Phase 2 TypeScript sources unless skipBuild is true (used when callers compile once up front).
+ */
+export async function bundlePluginServer({
+  label,
+  entryRelativeJs,
+  bundleOutPath,
+  cleanServerPaths = [],
+  skipBuild = false
+}) {
+  if (!skipBuild) {
+    buildTypeScriptOnce();
+  }
 
   for (const target of cleanServerPaths) {
     fs.rmSync(target, { recursive: true, force: true });

@@ -148,11 +148,11 @@
       {
         id: 'chatgpt-not-connected',
         title: 'ChatGPT not connected',
-        summary: 'Why ChatGPT shows Not Connected and how Phase 2 MCP linking works.',
+        summary: 'Why ChatGPT shows Disconnected or Authentication Required and how to reconnect.',
         steps: [
-          'Open the Connections page and read the ChatGPT plugin setup steps.',
-          'Make sure you are signed into ChatGPT on your computer once Phase 2 MCP support is released.',
-          'Use Test Connection to verify whether the bridge responds.'
+          'Open the Connections page and verify the paired local bridge and Codex CLI status.',
+          'Run "codex login" if Authentication Required is shown, and confirm devbridge_chatgpt MCP v0.2.2 is configured.',
+          'Click Connect or Check Again after resolving any issue; manual disconnects persist until you click Connect.'
         ]
       },
       {
@@ -161,8 +161,8 @@
         summary: 'How Google Antigravity pairs with DevBridge AI to code and run tests.',
         steps: [
           'Open the Connections page and check the Google Antigravity card.',
-          'Install the official DevBridge Antigravity MCP connector when available in Phase 2.',
-          'Ensure Antigravity is open to your authorized project folder before clicking Test Connection.'
+          'Ensure the Antigravity MCP v0.2.2 server bundle and CLI (agy) are available on this device.',
+          'Authorize your project folder and click Connect or Check Again.'
         ]
       },
       {

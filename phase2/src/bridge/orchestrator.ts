@@ -33,6 +33,11 @@ export const DEFAULT_MAX_AI_CALLS_PER_CYCLE = 6;
 export const DEFAULT_MAX_TOKENS_PER_CYCLE = 120_000;
 export const DEFAULT_MAX_PARALLEL_WORKERS = 2;
 export const STALE_PLANNING_MS = 120_000;
+export const STAGE_CREDIT_COSTS = {
+  planning: 500,
+  development: 1500,
+  review: 300
+} as const;
 
 export interface WorkerDiagnostics {
   isTimeout: boolean;
@@ -629,19 +634,49 @@ export class EngineOrchestrator {
     taskId: string,
     expectedVersion: number,
     body: Record<string, unknown>,
-    label: string
+    label: string,
+    options?: {
+      expectedClaimSessionId?: string | null;
+      normalizeOwnershipLoss?: boolean;
+    }
   ): Promise<Record<string, unknown>> {
-    const data = await this.mustRest(
+    const sidFilter = options?.expectedClaimSessionId
+      ? `&claim_session_id=eq.${encodeURIComponent(options.expectedClaimSessionId)}`
+      : '';
+    const res = await this.rest(
       accessToken,
-      `/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&owner_id=eq.${encodeURIComponent(userId)}&version=eq.${expectedVersion}`,
+      `/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&owner_id=eq.${encodeURIComponent(userId)}&version=eq.${expectedVersion}${sidFilter}`,
       {
         method: 'PATCH',
         prefer: 'return=representation',
         body
-      },
-      label
+      }
     );
+    const shouldNormalizeLoss = Boolean(options?.expectedClaimSessionId || options?.normalizeOwnershipLoss);
+    if (!res.ok) {
+      const msg =
+        res.data && typeof res.data === 'object' && 'message' in res.data
+          ? String((res.data as { message: unknown }).message)
+          : `HTTP ${res.status}`;
+      if (shouldNormalizeLoss && (res.status === 409 || res.status === 412 || /version|conflict|ownership|lease/i.test(msg))) {
+        throw new DevBridgeDomainError(
+          'LEASE_OWNERSHIP_LOST',
+          `Task ${taskId} lease ownership lost during ${label}: ${msg}`
+        );
+      }
+      throw new DevBridgeDomainError(
+        'SUPABASE_MUTATION_FAILED',
+        `Supabase mutation failed (${label}): ${msg}`
+      );
+    }
+    const data = res.data;
     if (!Array.isArray(data) || data.length !== 1) {
+      if (shouldNormalizeLoss) {
+        throw new DevBridgeDomainError(
+          'LEASE_OWNERSHIP_LOST',
+          `Task ${taskId} lease ownership lost at v${expectedVersion} during ${label}.`
+        );
+      }
       throw new DevBridgeDomainError(
         'TASK_VERSION_CONFLICT',
         `Task ${taskId} version conflict at v${expectedVersion} during ${label}.`
@@ -730,15 +765,38 @@ export class EngineOrchestrator {
     };
   }
 
-  private async checkCredits(userId: string, accessToken: string): Promise<number> {
+  private async readWalletBalance(
+    userId: string,
+    accessToken: string
+  ): Promise<{ ok: true; balance: number } | { ok: false; error: string }> {
     const res = await this.rest(
       accessToken,
       `/rest/v1/token_wallets?user_id=eq.${encodeURIComponent(userId)}&select=balance`
-    );
-    if (!res.ok || !Array.isArray(res.data) || res.data.length === 0) {
-      return 0;
+    ).catch((err) => ({
+      ok: false,
+      status: 0,
+      data: { message: err instanceof Error ? err.message : String(err) }
+    }));
+    if (!res.ok || !Array.isArray(res.data)) {
+      const msg =
+        res.data && typeof res.data === 'object' && 'message' in res.data
+          ? String((res.data as { message: unknown }).message)
+          : `HTTP ${res.status}`;
+      return { ok: false, error: msg };
     }
-    return Number((res.data[0] as { balance?: number }).balance ?? 0);
+    if (res.data.length === 0) {
+      return { ok: true, balance: 0 };
+    }
+    const rawBal = Number((res.data[0] as { balance?: number }).balance);
+    if (!Number.isFinite(rawBal)) {
+      return { ok: false, error: 'Invalid wallet balance returned from database.' };
+    }
+    return { ok: true, balance: rawBal };
+  }
+
+  private async checkCredits(userId: string, accessToken: string): Promise<number> {
+    const res = await this.readWalletBalance(userId, accessToken);
+    return res.ok ? res.balance : 0;
   }
 
   private async getProject(
@@ -1078,8 +1136,8 @@ export class EngineOrchestrator {
     userId: string;
     projectId: string;
     debitCreditsFn: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
-  }): Promise<{ ok: boolean; reconciledCount: number }> {
-    const [ledRes, repRes, revRes] = await Promise.all([
+  }): Promise<{ ok: boolean; reconciledCount: number; reason?: 'LEDGER_READ_FAILED' | 'CREDIT_EXHAUSTED' }> {
+    const [ledRes, repRes, revRes, planRes, planReqRes] = await Promise.all([
       this.rest(
         params.accessToken,
         `/rest/v1/token_ledger?project_id=eq.${encodeURIComponent(params.projectId)}&user_id=eq.${encodeURIComponent(params.userId)}&select=idempotency_key`
@@ -1091,11 +1149,30 @@ export class EngineOrchestrator {
       this.rest(
         params.accessToken,
         `/rest/v1/reviews?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`
+      ).catch(() => ({ ok: false, data: null })),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/plans?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`
+      ).catch(() => ({ ok: false, data: null })),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/planning_requests?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}`
       ).catch(() => ({ ok: false, data: null }))
     ]);
 
-    if (!ledRes.ok || !Array.isArray(ledRes.data) || !repRes.ok || !Array.isArray(repRes.data)) {
-      return { ok: true, reconciledCount: 0 };
+    if (
+      !ledRes.ok ||
+      !Array.isArray(ledRes.data) ||
+      !repRes.ok ||
+      !Array.isArray(repRes.data) ||
+      !revRes.ok ||
+      !Array.isArray(revRes.data) ||
+      !planRes.ok ||
+      !Array.isArray(planRes.data) ||
+      !planReqRes.ok ||
+      !Array.isArray(planReqRes.data)
+    ) {
+      return { ok: false, reconciledCount: 0, reason: 'LEDGER_READ_FAILED' };
     }
 
     const ledgerKeys = new Set<string>(
@@ -1106,6 +1183,52 @@ export class EngineOrchestrator {
     const reports = repRes.data as Array<Record<string, unknown>>;
     const reportById = new Map<string, Record<string, unknown>>();
     let reconciledCount = 0;
+
+    // 1) Reconcile missing legitimate planning debits (500 credits) when plan rows exist
+    const plans = planRes.data as Array<Record<string, unknown>>;
+    if (plans.length > 0) {
+      for (const preq of planReqRes.data as Array<Record<string, unknown>>) {
+        if (String(preq.status ?? '') !== 'COMPLETED') continue;
+        const preqId = String(preq.id ?? '').trim();
+        if (!preqId) continue;
+        const planKey = `debit:plan:${preqId}`;
+        if (this.hasSettledDebitKey(planKey) || ledgerKeys.has(planKey.toLowerCase())) {
+          this.recordSettledDebitKey(planKey);
+          continue;
+        }
+        const debitRes = await this.chargeStageCredits({
+          accessToken: params.accessToken,
+          userId: params.userId,
+          projectId: params.projectId,
+          taskId: null,
+          creditsUsed: STAGE_CREDIT_COSTS.planning,
+          idempotencyKey: planKey,
+          source: 'codex_exec',
+          providerName: 'codex_subscription',
+          inputTokens: 0,
+          cachedTokens: 0,
+          outputTokens: 0,
+          debitCreditsFn: params.debitCreditsFn
+        });
+        if (!debitRes.ok) {
+          return { ok: false, reconciledCount, reason: 'CREDIT_EXHAUSTED' };
+        }
+        ledgerKeys.add(planKey.toLowerCase());
+        reconciledCount += 1;
+        await this.rest(params.accessToken, '/rest/v1/communication_events', {
+          method: 'POST',
+          body: {
+            project_id: params.projectId,
+            owner_id: params.userId,
+            task_id: null,
+            event_type: 'CREDIT_DEBIT_RECONCILED',
+            actor_role: 'system',
+            summary: `Reconciled missing planning debit from completed planning request (${preqId}).`,
+            metadata: { planningRequestId: preqId, credits: STAGE_CREDIT_COSTS.planning, idempotencyKey: planKey }
+          }
+        }).catch(() => {});
+      }
+    }
 
     for (const rep of reports) {
       const repId = String(rep.id ?? '');
@@ -1132,7 +1255,7 @@ export class EngineOrchestrator {
         userId: params.userId,
         projectId: params.projectId,
         taskId,
-        creditsUsed: 1500,
+        creditsUsed: STAGE_CREDIT_COSTS.development,
         idempotencyKey: workKey,
         source: 'antigravity_run',
         providerName: 'antigravity_ide',
@@ -1142,7 +1265,7 @@ export class EngineOrchestrator {
         debitCreditsFn: params.debitCreditsFn
       });
       if (!debitRes.ok) {
-        return { ok: false, reconciledCount };
+        return { ok: false, reconciledCount, reason: 'CREDIT_EXHAUSTED' };
       }
       ledgerKeys.add(workKey.toLowerCase());
       reconciledCount += 1;
@@ -1160,39 +1283,37 @@ export class EngineOrchestrator {
       }).catch(() => {});
     }
 
-    if (revRes.ok && Array.isArray(revRes.data)) {
-      for (const rev of revRes.data as Array<Record<string, unknown>>) {
-        const taskId = String(rev.task_id ?? '').trim();
-        const reportId = String(rev.report_id ?? '').trim();
-        const linkedRep = reportId ? reportById.get(reportId) : undefined;
-        const attempt = Number(linkedRep?.attempt_number ?? 0);
-        if (!taskId || !Number.isInteger(attempt) || attempt < 1) continue;
+    for (const rev of revRes.data as Array<Record<string, unknown>>) {
+      const taskId = String(rev.task_id ?? '').trim();
+      const reportId = String(rev.report_id ?? '').trim();
+      const linkedRep = reportId ? reportById.get(reportId) : undefined;
+      const attempt = Number(linkedRep?.attempt_number ?? 0);
+      if (!taskId || !Number.isInteger(attempt) || attempt < 1) continue;
 
-        const revKey = `debit:rev:${taskId}:${attempt}`;
-        if (this.hasSettledDebitKey(revKey) || ledgerKeys.has(revKey.toLowerCase())) {
-          this.recordSettledDebitKey(revKey);
-          continue;
-        }
-        const debitRes = await this.chargeStageCredits({
-          accessToken: params.accessToken,
-          userId: params.userId,
-          projectId: params.projectId,
-          taskId,
-          creditsUsed: 300,
-          idempotencyKey: revKey,
-          source: 'codex_exec',
-          providerName: 'codex_subscription',
-          inputTokens: 0,
-          cachedTokens: 0,
-          outputTokens: 0,
-          debitCreditsFn: params.debitCreditsFn
-        });
-        if (!debitRes.ok) {
-          return { ok: false, reconciledCount };
-        }
-        ledgerKeys.add(revKey.toLowerCase());
-        reconciledCount += 1;
+      const revKey = `debit:rev:${taskId}:${attempt}`;
+      if (this.hasSettledDebitKey(revKey) || ledgerKeys.has(revKey.toLowerCase())) {
+        this.recordSettledDebitKey(revKey);
+        continue;
       }
+      const debitRes = await this.chargeStageCredits({
+        accessToken: params.accessToken,
+        userId: params.userId,
+        projectId: params.projectId,
+        taskId,
+        creditsUsed: STAGE_CREDIT_COSTS.review,
+        idempotencyKey: revKey,
+        source: 'codex_exec',
+        providerName: 'codex_subscription',
+        inputTokens: 0,
+        cachedTokens: 0,
+        outputTokens: 0,
+        debitCreditsFn: params.debitCreditsFn
+      });
+      if (!debitRes.ok) {
+        return { ok: false, reconciledCount, reason: 'CREDIT_EXHAUSTED' };
+      }
+      ledgerKeys.add(revKey.toLowerCase());
+      reconciledCount += 1;
     }
 
     return { ok: true, reconciledCount };
@@ -1665,7 +1786,8 @@ export class EngineOrchestrator {
         taskId,
         taskVer,
         { status: 'COMPLETED' },
-        'WAITING_FOR_REVIEW->COMPLETED'
+        'WAITING_FOR_REVIEW->COMPLETED',
+        { normalizeOwnershipLoss: true }
       );
     } else if (
       revOut.reviewDecision === 'CHANGES_REQUIRED' &&
@@ -1677,7 +1799,8 @@ export class EngineOrchestrator {
         taskId,
         taskVer,
         { status: 'READY' },
-        'WAITING_FOR_REVIEW->READY'
+        'WAITING_FOR_REVIEW->READY',
+        { normalizeOwnershipLoss: true }
       );
     } else {
       await this.patchTaskChecked(
@@ -1686,7 +1809,8 @@ export class EngineOrchestrator {
         taskId,
         taskVer,
         { status: 'BLOCKED' },
-        'WAITING_FOR_REVIEW->BLOCKED'
+        'WAITING_FOR_REVIEW->BLOCKED',
+        { normalizeOwnershipLoss: true }
       );
       blocked = true;
     }
@@ -2154,13 +2278,16 @@ export class EngineOrchestrator {
 
     this.setTaskActive(params.lockKey, taskId, true);
     let curVer = Number(claim.task.version ?? 2);
+    const claimSessionId = String(claim.task.claim_session_id ?? '').trim() || null;
+    const leaseOpts = { expectedClaimSessionId: claimSessionId, normalizeOwnershipLoss: true };
     const inProgressRow = await this.patchTaskChecked(
       params.accessToken,
       params.userId,
       taskId,
       curVer,
       { status: 'IN_PROGRESS', attempt_number: nextAttempt },
-      'CLAIMED->IN_PROGRESS'
+      'CLAIMED->IN_PROGRESS',
+      leaseOpts
     );
     curVer = Number(inProgressRow.version ?? curVer + 1);
 
@@ -2201,7 +2328,8 @@ export class EngineOrchestrator {
             taskId,
             curVer,
             { claim_expiry: newExpiry },
-            'renew_lease'
+            'renew_lease',
+            leaseOpts
           );
           curVer = Number(renewed.version ?? curVer + 1);
         })
@@ -2241,10 +2369,13 @@ export class EngineOrchestrator {
     } catch (err) {
       clearInterval(leaseRenewTimer);
       await leaseQueue;
-    if (leaseRenewError) {
-      throw leaseRenewError;
-    }
+      if (leaseRenewError) {
+        throw leaseRenewError;
+      }
       this.setTaskActive(params.lockKey, taskId, false);
+      if (err instanceof DevBridgeDomainError && err.code === 'LEASE_OWNERSHIP_LOST') {
+        throw err;
+      }
 
       if (err instanceof WorkerPartialTimeoutError) {
         const diag = err.diagnostics;
@@ -2303,7 +2434,8 @@ export class EngineOrchestrator {
               claim_session_id: null,
               claim_expiry: null
             },
-            'IN_PROGRESS->BLOCKED(partial-timeout-checkpoint)'
+            'IN_PROGRESS->BLOCKED(partial-timeout-checkpoint)',
+            leaseOpts
           );
           curVer = Number(blockedCheckpoint.version ?? curVer + 1);
           await this.patchTaskChecked(
@@ -2312,7 +2444,8 @@ export class EngineOrchestrator {
             taskId,
             curVer,
             { status: 'READY' },
-            'BLOCKED->READY(resumable-continuation)'
+            'BLOCKED->READY(resumable-continuation)',
+            { normalizeOwnershipLoss: true }
           );
           params.emitProgress({
             taskId,
@@ -2342,7 +2475,8 @@ export class EngineOrchestrator {
               claim_session_id: null,
               claim_expiry: null
             },
-            'IN_PROGRESS->BLOCKED(timeout-paused-preserving-files)'
+            'IN_PROGRESS->BLOCKED(timeout-paused-preserving-files)',
+            leaseOpts
           );
           const pauseReason = budgetExpiredAfterTimeout
             ? `User-selected development time budget exhausted after ${Math.round(diag.elapsedMs / 1000)}s; preserved ${mergedFiles.length} file(s).`
@@ -2389,7 +2523,8 @@ export class EngineOrchestrator {
             taskId,
             curVer,
             { status: 'TESTING' },
-            'disconnect IN_PROGRESS->TESTING(report-preserved)'
+            'disconnect IN_PROGRESS->TESTING(report-preserved)',
+            leaseOpts
           );
           curVer = Number(tsRow.version ?? curVer + 1);
           await this.patchTaskChecked(
@@ -2403,7 +2538,8 @@ export class EngineOrchestrator {
               claim_session_id: null,
               claim_expiry: null
             },
-            'disconnect TESTING->WAITING_FOR_REVIEW'
+            'disconnect TESTING->WAITING_FOR_REVIEW',
+            leaseOpts
           );
         } else {
           const blkRow = await this.patchTaskChecked(
@@ -2417,7 +2553,8 @@ export class EngineOrchestrator {
               claim_session_id: null,
               claim_expiry: null
             },
-            'disconnect IN_PROGRESS->BLOCKED'
+            'disconnect IN_PROGRESS->BLOCKED',
+            leaseOpts
           );
           curVer = Number(blkRow.version ?? curVer + 1);
           if (nonTimeoutAttempt <= this.maxCorrectionAttempts) {
@@ -2427,7 +2564,8 @@ export class EngineOrchestrator {
               taskId,
               curVer,
               { status: 'READY' },
-              'disconnect BLOCKED->READY(checkpoint-preserved)'
+              'disconnect BLOCKED->READY(checkpoint-preserved)',
+              { normalizeOwnershipLoss: true }
             );
           }
         }
@@ -2463,7 +2601,8 @@ export class EngineOrchestrator {
             claim_session_id: null,
             claim_expiry: null
           },
-          'IN_PROGRESS->FAILED'
+          'IN_PROGRESS->FAILED',
+          leaseOpts
         );
         curVer = Number(failedRow.version ?? curVer + 1);
         await this.patchTaskChecked(
@@ -2472,7 +2611,8 @@ export class EngineOrchestrator {
           taskId,
           curVer,
           { status: 'READY' },
-          'FAILED->READY'
+          'FAILED->READY',
+          { normalizeOwnershipLoss: true }
         );
       } else {
         await this.patchTaskChecked(
@@ -2486,7 +2626,8 @@ export class EngineOrchestrator {
             claim_session_id: null,
             claim_expiry: null
           },
-          'IN_PROGRESS->FAILED(no-auto-retry)'
+          'IN_PROGRESS->FAILED(no-auto-retry)',
+          leaseOpts
         );
       }
       await this.pauseProjectOnBlockingFailure(
@@ -2516,13 +2657,15 @@ export class EngineOrchestrator {
     if (leaseRenewError) {
       throw leaseRenewError;
     }
+    // Confirm lease ownership BEFORE submitting any report or debiting credits
     const testingRow = await this.patchTaskChecked(
       params.accessToken,
       params.userId,
       taskId,
       curVer,
       { status: 'TESTING' },
-      'IN_PROGRESS->TESTING'
+      'IN_PROGRESS->TESTING',
+      leaseOpts
     );
     curVer = Number(testingRow.version ?? curVer + 1);
 
@@ -2571,7 +2714,8 @@ export class EngineOrchestrator {
         claim_session_id: null,
         claim_expiry: null
       },
-      `TESTING->${targetTaskStatus}`
+      `TESTING->${targetTaskStatus}`,
+      leaseOpts
     );
 
     const creditRes = await this.chargeStageCredits({
@@ -2617,9 +2761,13 @@ export class EngineOrchestrator {
           params.accessToken,
           `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&order=created_at.asc`
         );
-        return res.ok && Array.isArray(res.data)
-          ? (res.data as Array<Record<string, unknown>>)
-          : [];
+        if (!res.ok || !Array.isArray(res.data)) {
+          throw new DevBridgeDomainError(
+            'CLOUD_READ_FAILED',
+            `Could not read tasks for completion evaluation (HTTP ${res.status}).`
+          );
+        }
+        return res.data as Array<Record<string, unknown>>;
       })());
     if (tasks.length === 0 || !tasks.every((t) => String(t.status ?? '') === 'COMPLETED')) {
       return { deliveryReport: null };
@@ -2633,14 +2781,20 @@ export class EngineOrchestrator {
       this.rest(
         params.accessToken,
         `/rest/v1/reports?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=submitted_at.desc`
-      ).catch(() => ({ ok: false, data: [] })),
+      ).catch(() => ({ ok: false, data: null })),
       this.rest(
         params.accessToken,
         `/rest/v1/reviews?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=review_timestamp.desc,id.desc`
-      ).catch(() => ({ ok: false, data: [] }))
+      ).catch(() => ({ ok: false, data: null }))
     ]);
-    const reports = repRes.ok && Array.isArray(repRes.data) ? (repRes.data as Record<string, unknown>[]) : [];
-    const reviews = revRes.ok && Array.isArray(revRes.data) ? (revRes.data as Record<string, unknown>[]) : [];
+    if (!repRes.ok || !Array.isArray(repRes.data) || !revRes.ok || !Array.isArray(revRes.data)) {
+      throw new DevBridgeDomainError(
+        'CLOUD_READ_FAILED',
+        'Could not read reports or reviews during completion evaluation.'
+      );
+    }
+    const reports = repRes.data as Record<string, unknown>[];
+    const reviews = revRes.data as Record<string, unknown>[];
 
     const briefObj = project.brief_spec as Record<string, unknown> | undefined;
     const isPhase5Verification =
@@ -3143,7 +3297,35 @@ export class EngineOrchestrator {
           };
         }
 
-        const balance = await this.checkCredits(params.userId, params.accessToken);
+        const walletRes = await this.readWalletBalance(params.userId, params.accessToken);
+        if (!walletRes.ok) {
+          await this.pauseProjectOnBlockingFailure(
+            params.accessToken,
+            params.userId,
+            params.projectId,
+            `Wallet read failed (${walletRes.error}); pausing billable execution.`,
+            null
+          );
+          return {
+            ok: false,
+            idle: aiCalls === 0,
+            aiCalls,
+            tokensUsedThisCycle,
+            plannedTasks,
+            executedTasks,
+            reviewedTasks,
+            recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
+            partialTimeoutContinuations,
+            completedProject: false,
+            hasMoreRunnableWork: false,
+            pausedReason: 'LEDGER_READ_FAILED',
+            error: walletRes.error,
+            blockedTasks
+          };
+        }
+        let balance = walletRes.balance;
         if (balance <= 0) {
           await this.pauseProjectOnBlockingFailure(
             params.accessToken,
@@ -3179,6 +3361,155 @@ export class EngineOrchestrator {
             debitCreditsFn
           });
           if (!recRes.ok) {
+            const failReason = recRes.reason ?? 'CREDIT_EXHAUSTED';
+            await this.pauseProjectOnBlockingFailure(
+              params.accessToken,
+              params.userId,
+              params.projectId,
+              failReason === 'LEDGER_READ_FAILED'
+                ? 'Ledger read failed; pausing billable execution.'
+                : 'Credit balance exhausted during debit reconciliation; project paused.',
+              null
+            );
+            return {
+              ok: false,
+              idle: aiCalls === 0,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              partialTimeoutContinuations,
+              completedProject: false,
+              hasMoreRunnableWork: false,
+              pausedReason: failReason,
+              blockedTasks
+            };
+          }
+          if (recRes.reconciledCount > 0) {
+            const refreshedWallet = await this.readWalletBalance(params.userId, params.accessToken);
+            if (!refreshedWallet.ok) {
+              await this.pauseProjectOnBlockingFailure(
+                params.accessToken,
+                params.userId,
+                params.projectId,
+                `Wallet refresh failed after reconciliation (${refreshedWallet.error}).`,
+                null
+              );
+              return {
+                ok: false,
+                idle: aiCalls === 0,
+                aiCalls,
+                tokensUsedThisCycle,
+                plannedTasks,
+                executedTasks,
+                reviewedTasks,
+                recoveredTasks,
+                parallelBatches,
+                verificationOnlyRecoveries,
+                partialTimeoutContinuations,
+                completedProject: false,
+                hasMoreRunnableWork: false,
+                pausedReason: 'LEDGER_READ_FAILED',
+                error: refreshedWallet.error,
+                blockedTasks
+              };
+            }
+            balance = refreshedWallet.balance;
+          }
+        }
+
+        // Single consolidated fetch of planning_requests and project tasks per iteration
+        const [planReqRes, allTasksRes] = await Promise.all([
+          this.rest(
+            params.accessToken,
+            `/rest/v1/planning_requests?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=created_at.asc`
+          ),
+          this.rest(
+            params.accessToken,
+            `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=created_at.asc`
+          )
+        ]);
+        if (
+          !planReqRes.ok ||
+          !Array.isArray(planReqRes.data) ||
+          !allTasksRes.ok ||
+          !Array.isArray(allTasksRes.data)
+        ) {
+          const readErrMsg = 'Could not read planning requests or tasks from database; pausing safely without creating duplicate planning.';
+          await this.pauseProjectOnBlockingFailure(
+            params.accessToken,
+            params.userId,
+            params.projectId,
+            readErrMsg,
+            null
+          );
+          emitProgress({ phase: 'paused', message: readErrMsg });
+          return {
+            ok: false,
+            idle: aiCalls === 0,
+            aiCalls,
+            tokensUsedThisCycle,
+            plannedTasks,
+            executedTasks,
+            reviewedTasks,
+            recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
+            partialTimeoutContinuations,
+            completedProject: false,
+            hasMoreRunnableWork: false,
+            pausedReason: 'CLOUD_READ_FAILED',
+            error: readErrMsg,
+            message: readErrMsg,
+            blockedTasks
+          };
+        }
+        const allPlanReqs = planReqRes.data as Record<string, unknown>[];
+        const allTasks = allTasksRes.data as Record<string, unknown>[];
+
+        // Step A: Recover ONLY truly stale IN_PROGRESS planning_requests atomically (never fresh ones on restart)
+        if (allTasks.length === 0) {
+          const staleInProgress = allPlanReqs.find((r) => {
+            if (String(r.status ?? '') !== 'IN_PROGRESS') return false;
+            const rawTs = r.updated_at ?? r.created_at;
+            const updMs = rawTs ? Date.parse(String(rawTs)) : NaN;
+            return Number.isFinite(updMs) && Date.now() - updMs > STALE_PLANNING_MS;
+          });
+          if (staleInProgress) {
+            const origUpdatedAt = staleInProgress.updated_at ? String(staleInProgress.updated_at) : '';
+            const tsFilter = origUpdatedAt
+              ? `&updated_at=eq.${encodeURIComponent(origUpdatedAt)}`
+              : '&updated_at=is.null';
+            const reclaimRes = await this.rest(
+              params.accessToken,
+              `/rest/v1/planning_requests?id=eq.${encodeURIComponent(String(staleInProgress.id))}&owner_id=eq.${encodeURIComponent(params.userId)}&status=eq.IN_PROGRESS${tsFilter}`,
+              {
+                method: 'PATCH',
+                prefer: 'return=representation',
+                body: { status: 'PENDING', updated_at: new Date().toISOString() }
+              }
+            );
+            if (reclaimRes.ok && Array.isArray(reclaimRes.data) && reclaimRes.data.length === 1) {
+              staleInProgress.status = 'PENDING';
+              recoveredTasks += 1;
+            }
+          }
+        }
+
+        const pendingPlans = allPlanReqs.filter((r) => String(r.status ?? '') === 'PENDING');
+        if (pendingPlans.length > 0) {
+          if (allTasks.length === 0 && balance < STAGE_CREDIT_COSTS.planning) {
+            await this.pauseProjectOnBlockingFailure(
+              params.accessToken,
+              params.userId,
+              params.projectId,
+              `Insufficient DevBridge credits for planning (requires ${STAGE_CREDIT_COSTS.planning}, available ${balance}).`,
+              null
+            );
             return {
               ok: false,
               idle: aiCalls === 0,
@@ -3197,46 +3528,6 @@ export class EngineOrchestrator {
               blockedTasks
             };
           }
-        }
-
-        // Single consolidated fetch of planning_requests and project tasks per iteration
-        const [planReqRes, allTasksRes] = await Promise.all([
-          this.rest(
-            params.accessToken,
-            `/rest/v1/planning_requests?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=created_at.asc`
-          ),
-          this.rest(
-            params.accessToken,
-            `/rest/v1/tasks?project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&order=created_at.asc`
-          )
-        ]);
-        const allPlanReqs = Array.isArray(planReqRes.data)
-          ? (planReqRes.data as Record<string, unknown>[])
-          : [];
-        const allTasks = Array.isArray(allTasksRes.data)
-          ? (allTasksRes.data as Record<string, unknown>[])
-          : [];
-
-        // Step A: Recover stale orphaned IN_PROGRESS planning_requests or execute PENDING planning_requests
-        if (allTasks.length === 0) {
-          const staleInProgress = allPlanReqs.find((r) => {
-            if (String(r.status ?? '') !== 'IN_PROGRESS') return false;
-            const updMs = r.updated_at ? Date.parse(String(r.updated_at)) : 0;
-            return !Number.isFinite(updMs) || Date.now() - updMs > STALE_PLANNING_MS || iter === 0;
-          });
-          if (staleInProgress) {
-            await this.rest(
-              params.accessToken,
-              `/rest/v1/planning_requests?id=eq.${encodeURIComponent(String(staleInProgress.id))}&owner_id=eq.${encodeURIComponent(params.userId)}`,
-              { method: 'PATCH', body: { status: 'PENDING', updated_at: new Date().toISOString() } }
-            );
-            staleInProgress.status = 'PENDING';
-            recoveredTasks += 1;
-          }
-        }
-
-        const pendingPlans = allPlanReqs.filter((r) => String(r.status ?? '') === 'PENDING');
-        if (pendingPlans.length > 0) {
           const preq = pendingPlans[0];
           const claimPlan = await this.rest(
             params.accessToken,
@@ -3605,7 +3896,34 @@ export class EngineOrchestrator {
               };
             }
           }
-          const revCap = Math.max(1, Math.min(maxParallel, maxAiCalls - aiCalls, wfrTasks.length));
+          const affordableReviews = Math.floor(balance / STAGE_CREDIT_COSTS.review);
+          if (affordableReviews < 1) {
+            await this.pauseProjectOnBlockingFailure(
+              params.accessToken,
+              params.userId,
+              params.projectId,
+              `Insufficient DevBridge credits for review (requires ${STAGE_CREDIT_COSTS.review}, available ${balance}).`,
+              String(wfrTasks[0].id)
+            );
+            return {
+              ok: false,
+              idle: aiCalls === 0,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              partialTimeoutContinuations,
+              completedProject: false,
+              hasMoreRunnableWork: false,
+              pausedReason: 'CREDIT_EXHAUSTED',
+              blockedTasks
+            };
+          }
+          const revCap = Math.max(1, Math.min(maxParallel, maxAiCalls - aiCalls, wfrTasks.length, affordableReviews));
           const revBatch = wfrTasks.slice(0, revCap);
           aiCalls += revBatch.length;
           reviewedTasks += revBatch.length;
@@ -3835,11 +4153,42 @@ export class EngineOrchestrator {
             blockedTasks
           };
         }
-        const { batch, deadlockedTasks } = selectRunnableTaskBatch(
+        const affordableWorkers = Math.floor(balance / STAGE_CREDIT_COSTS.development);
+        const { batch: selectedBatch, deadlockedTasks } = selectRunnableTaskBatch(
           allTasks,
-          Math.min(maxParallel, remainingCallBudget),
+          Math.min(maxParallel, remainingCallBudget, Math.max(1, affordableWorkers)),
           recoverySets
         );
+        const batch =
+          affordableWorkers >= 1
+            ? selectedBatch
+            : selectedBatch.filter((t) => recoverySets.unreviewedReportTaskIds?.has(String(t.id)));
+        if (selectedBatch.length > 0 && batch.length === 0 && affordableWorkers < 1) {
+          await this.pauseProjectOnBlockingFailure(
+            params.accessToken,
+            params.userId,
+            params.projectId,
+            `Insufficient DevBridge credits for development (requires ${STAGE_CREDIT_COSTS.development}, available ${balance}).`,
+            String(selectedBatch[0].id)
+          );
+          return {
+            ok: false,
+            idle: aiCalls === 0,
+            aiCalls,
+            tokensUsedThisCycle,
+            plannedTasks,
+            executedTasks,
+            reviewedTasks,
+            recoveredTasks,
+            parallelBatches,
+            verificationOnlyRecoveries,
+            partialTimeoutContinuations,
+            completedProject: false,
+            hasMoreRunnableWork: false,
+            pausedReason: 'CREDIT_EXHAUSTED',
+            blockedTasks
+          };
+        }
         if (deadlockedTasks.length > 0 && batch.length === 0) {
           for (const dt of deadlockedTasks) {
             const dtId = String(dt.id);

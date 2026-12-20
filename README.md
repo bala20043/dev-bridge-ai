@@ -1,15 +1,17 @@
-# DevBridge AI 2.0 — Phase 1 Frontend
+# DevBridge AI 2.0
 
-DevBridge AI 2.0 is a lightweight, beginner-friendly browser extension and separate private admin console that coordinates software development between **ChatGPT** (planning & review) and **Google Antigravity** (coding, testing & project database).
+DevBridge AI 2.0 is a browser extension and local orchestration platform that coordinates software development between **ChatGPT / Codex** (planning & review) and **Google Antigravity** (coding, testing & reporting), backed by **Supabase** (authentication, project state, credits, RLS, and verified completion gates) and **Phase 2/5 MCP** servers (`v0.2.2`).
 
-> **Phase 1 Status:** Complete frontend UI & non-sensitive local demo mode only. Live Google OAuth, live ChatGPT/Antigravity MCP integrations, real token billing, and real payment verification are reserved for Phase 2.
+> **Current Status (Phase 5):** Full Supabase-backed auth/project/credit orchestration, role-specific MCP v0.2.2 plugins, brief verification and completion gating, manual connection lifecycle controls, idempotent credit accounting, and disposable PostgreSQL/PGlite migration tests are implemented. Demo mode remains available when signed out.
 
 ## Folder Structure
 
 - `extension/` — Public Chrome & Microsoft Edge Manifest V3 extension (`popup.html`, `workspace.html`, vanilla HTML/CSS/JS, local SVG/PNG assets, demo fixtures). **Contains zero admin files or routes.**
-- `admin/` — Completely separate private administrator console (`login.html`, `index.html`) with fail-closed Phase 1 authentication placeholder and an explicit development-only design preview (`?preview=phase1-design`).
-- `tests/` — Automated security/isolation tests, unit validation checks, and real Chrome/Edge browser E2E UI verification scripts.
-- `docs/` — Architecture notes and Phase 2 backend integration guide.
+- `phase2/` — TypeScript local bridge (`src/bridge/`), role-specific MCP servers (`src/mcp/`), verification engine (`src/verification/`), Codex/Antigravity adapters, plugin bundles (`plugins/`), plugin ZIP packages (`packages/`), and offline regression/benchmark suites (`scripts/`, `tests/`).
+- `supabase/` — Forward SQL migrations for auth, RLS, credit accounting, recovery grants, and Phase 5 completion gates.
+- `admin/` — Completely separate private administrator console (`login.html`, `index.html`). Never bundle `admin/` into the public extension.
+- `tests/` — Root extension security/isolation tests and browser UI verification scripts.
+- `docs/` — Architecture notes, including the unified backend migration plan (`docs/UNIFIED_BACKEND_ARCHITECTURE_AND_MIGRATION.md`).
 
 ## Install the Browser Extension (Chrome / Microsoft Edge)
 
@@ -18,17 +20,26 @@ DevBridge AI 2.0 is a lightweight, beginner-friendly browser extension and separ
 3. Click **Load unpacked** and select the `extension/` folder inside this project.
 4. Pin **DevBridge AI** from the extensions menu and click it to open the 380px popup, then click **Open Workspace**.
 
-## Open the Local Admin Design Preview
+## Build Phase 2 & MCP Plugin Bundles
 
-1. Serve the workspace locally (for example, via a local static server) or open `admin/login.html`.
-2. Submitting the login form intentionally fails closed because the backend authentication service is not configured in Phase 1.
-3. To inspect the admin screens with non-sensitive sample data, click **Open Phase 1 Design Preview (Non-Sensitive Sample Data)** on `admin/login.html` (or open `admin/index.html?preview=phase1-design`).
-4. Never deploy the `admin/` design preview mode into a public extension package or unauthenticated production environment.
+```bash
+cd phase2
+npm ci
+npm run build:bundles
+```
 
-## Running Tests
+`build-mcp-bundles.mjs` and `build-v022-plugins.mjs` compile TypeScript once and bundle/verify the `0.2.2` standalone plugin runtimes.
+
+## Running Offline Tests
 
 ```bash
 node --test tests/security-and-unit.test.mjs
-node tests/browser-ui-test.mjs
+cd phase2
+npm test
+node --test scripts/test-phase5-stabilization.mjs
+node scripts/devbridge-phase5-checks.mjs
+node scripts/test-campusbite-architecture.mjs
 ```
+
+See `docs/UNIFIED_BACKEND_ARCHITECTURE_AND_MIGRATION.md` for the design and phased migration plan toward a single managed DevBridge execution host without manual PowerShell startup.
 

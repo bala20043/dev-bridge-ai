@@ -535,14 +535,18 @@ try {
     assert.equal(workerCalls, 1, 'Resuming one READY task must invoke exactly 1 worker');
     assert.equal(db.plans.length, 1, 'Must not create a 2nd plan');
     assert.equal(db.tasks.length, 1, 'Must not create a 2nd task');
-    assert.equal(db.ledger.length, 2, 'Exactly 1 work debit (1500) + 1 review debit (300)');
-    assert.equal(db.walletBalance, 100000 - 1800);
+    assert.equal(db.ledger.length, 3, 'Exactly 1 reconciled planning debit (500) + 1 work debit (1500) + 1 review debit (300)');
+    assert.deepEqual(
+      db.ledger.map((l) => l.delta_tokens).sort((a, b) => a - b),
+      [-1500, -500, -300]
+    );
+    assert.equal(db.walletBalance, 100000 - 2300);
 
     await sandbox.DevBridge.TokenService.syncWalletAndLedger();
     await sandbox.DevBridge.ProjectService.syncFromSupabase();
     st = sandbox.DevBridge.State.get();
     assert.equal(st.projects[0].progress, 100);
-    assert.equal(st.projects[0].tokensUsed, 1800);
+    assert.equal(st.projects[0].tokensUsed, 2300);
     assert.equal(st.projects[0].currentStageIndex, 5);
     assert.equal(st.tasks[0].status, 'Completed');
     assert.equal(st.tasks[0].reviewDecision, 'ACCEPTED');

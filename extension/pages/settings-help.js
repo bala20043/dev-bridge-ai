@@ -217,7 +217,7 @@
                 onClick: () =>
                   confirmDialog({
                     title: 'Request Account Deletion?',
-                    message: 'In Phase 1, this clears your local demo workspace and returns to the login screen. Backend account deletion will be wired in Phase 2.',
+                    message: 'When signed out, this clears your local demo workspace and returns to the login screen. Signed-in account deletion requests are processed securely via your configured account service.',
                     confirmLabel: 'Clear & Delete Demo Data',
                     confirmVariant: 'danger',
                     onConfirm: async () => {
@@ -262,14 +262,14 @@
         {
           check: 'ChatGPT MCP Bridge',
           status: s.connections.chatgpt.status,
-          variant: 'warning',
-          detail: 'Phase 2 integration pending — live AI link not active yet.'
+          variant: s.connections.chatgpt.status === 'Connected' ? 'success' : 'warning',
+          detail: s.connections.chatgpt.error || 'Live status synced from the paired local bridge and Codex CLI verification.'
         },
         {
           check: 'Antigravity MCP Bridge',
           status: s.connections.antigravity.status,
-          variant: 'warning',
-          detail: 'Phase 2 integration pending — live AI link not active yet.'
+          variant: s.connections.antigravity.status === 'Connected' ? 'success' : 'warning',
+          detail: s.connections.antigravity.error || 'Live status synced from the paired local bridge and Antigravity MCP ping.'
         }
       ];
       DevBridge.Router.rerender();
@@ -505,7 +505,7 @@
                     el('p', { text: `Configured reference: ${project.folderRef}` }),
                     el('p', {
                       className: 'text-muted',
-                      text: 'Browser extensions cannot open native OS file explorer folders without local integration permissions. Local folder authorization is planned for Phase 2.'
+                      text: 'Authorize or validate local project folders through the paired DevBridge Local Bridge from Connections or Project Workspace. Direct OS folder opening from the browser extension requires native messaging integration.'
                     })
                   ],
                   footerButtons: [el('button', { type: 'button', className: 'btn btn-primary', onClick: closeModal }, 'Close')]

@@ -55,6 +55,9 @@ const jwtAuthFetch = async (url, init = {}) => {
     }
     return new Response(JSON.stringify({ error: 'invalid_jwt' }), { status: 401 });
   }
+  if (u.includes('/rest/v1/projects')) {
+    return new Response('[]', { status: 200 });
+  }
   return new Response('{}', { status: 404 });
 };
 

@@ -20,7 +20,10 @@ import {
   DEFAULT_SUPABASE_PUBLISHABLE_KEY,
   DEFAULT_SUPABASE_URL
 } from '../storage/supabase-store-sync.js';
-import { resolveCodexExecutable } from '../watcher/codex-exec-helper.js';
+import {
+  evaluateCodexLoginStatus,
+  tryResolveCodexExecutable
+} from '../watcher/codex-exec-helper.js';
 import {
   computeAuthoritativeElapsedSeconds,
   computeRemainingProjectMs,
@@ -1233,7 +1236,7 @@ export class LocalBridgeServer {
     projectId: string,
     accessToken: string,
     outcome: ConnectionCheckOutcome
-  ): Promise<void> {
+  ): Promise<boolean> {
     const key = `${userId}:${projectId}`;
     this.activeConnectionAbort.set(key, outcome);
     this.liveProgress.set(key, {
@@ -1244,39 +1247,48 @@ export class LocalBridgeServer {
     });
     this.cancelProjectScheduler(userId, projectId, 'paused');
     this.terminateProjectProcesses(userId, projectId);
-    if (accessToken) {
-      await this.pauseDatabaseProjectOnSchedulerFailure(userId, projectId, accessToken, outcome.message);
-      await this.fetchFn(`${this.supabaseUrl}/rest/v1/communication_events`, {
-        method: 'POST',
-        headers: {
-          apikey: this.publishableKey,
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          project_id: projectId,
-          owner_id: userId,
-          task_id: null,
-          event_type: 'EXECUTION_BLOCKED',
-          actor_role: 'system',
-          summary: outcome.message.slice(0, 500),
-          metadata: {
-            code: outcome.code ?? 'PROVIDER_NOT_READY',
-            missingProviders: outcome.missingProviders ?? [],
-            authExpiredProviders: outcome.authExpiredProviders ?? [],
-            technicalDetails: outcome.technicalDetails ?? ''
-          }
-        })
-      }).catch(() => {});
+    if (!accessToken) {
+      return false;
     }
+    const pausedOk = await this.pauseDatabaseProjectOnSchedulerFailure(userId, projectId, accessToken, outcome.message);
+    await this.fetchFn(`${this.supabaseUrl}/rest/v1/communication_events`, {
+      method: 'POST',
+      headers: {
+        apikey: this.publishableKey,
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        project_id: projectId,
+        owner_id: userId,
+        task_id: null,
+        event_type: 'EXECUTION_BLOCKED',
+        actor_role: 'system',
+        summary: outcome.message.slice(0, 500),
+        metadata: {
+          code: outcome.code ?? 'PROVIDER_NOT_READY',
+          missingProviders: outcome.missingProviders ?? [],
+          authExpiredProviders: outcome.authExpiredProviders ?? [],
+          technicalDetails: outcome.technicalDetails ?? ''
+        }
+      })
+    }).catch(() => {});
+    return pausedOk;
   }
 
   private async pauseUserRunningProjectsOnDisconnect(
     userId: string,
     provider: 'chatgpt' | 'antigravity',
     bearer: string
-  ): Promise<string[]> {
+  ): Promise<{
+    pausedProjects: string[];
+    failedProjects: string[];
+    stopConfirmed: boolean;
+    cloudPausePending: boolean;
+  }> {
     const pausedIds: string[] = [];
+    const failedIds: string[] = [];
+    let queryFailed = false;
     const readiness = await this.checkExecutionReadiness(userId);
     const outcome: ConnectionCheckOutcome = {
       ok: false,
@@ -1293,8 +1305,12 @@ export class LocalBridgeServer {
       if (job.userId !== userId) continue;
       if (job.state === 'running' || job.state === 'scheduled' || this.activeProcesses.has(key)) {
         const tok = job.accessToken || rawAccessToken;
-        await this.abortRunningProjectForConnectionLoss(userId, job.projectId, tok, outcome);
-        if (!pausedIds.includes(job.projectId)) pausedIds.push(job.projectId);
+        const ok = await this.abortRunningProjectForConnectionLoss(userId, job.projectId, tok, outcome);
+        if (ok) {
+          if (!pausedIds.includes(job.projectId)) pausedIds.push(job.projectId);
+        } else {
+          if (!failedIds.includes(job.projectId)) failedIds.push(job.projectId);
+        }
       }
     }
 
@@ -1302,8 +1318,10 @@ export class LocalBridgeServer {
     for (const key of Array.from(this.activeProcesses.keys())) {
       if (!key.startsWith(`${userId}:`)) continue;
       const pid = key.slice(userId.length + 1);
-      await this.abortRunningProjectForConnectionLoss(userId, pid, rawAccessToken, outcome);
-      if (!pausedIds.includes(pid)) pausedIds.push(pid);
+      if (pausedIds.includes(pid) || failedIds.includes(pid)) continue;
+      const ok = await this.abortRunningProjectForConnectionLoss(userId, pid, rawAccessToken, outcome);
+      if (ok) pausedIds.push(pid);
+      else failedIds.push(pid);
     }
 
     // 3) Check Supabase for any other RUNNING projects owned by this user and pause them cleanly
@@ -1318,19 +1336,43 @@ export class LocalBridgeServer {
           }
         }
       ).catch(() => null);
-      if (runningRes && runningRes.ok) {
-        const rows = (await runningRes.json().catch(() => [])) as Record<string, unknown>[];
-        for (const r of Array.isArray(rows) ? rows : []) {
-          const pid = String(r.id ?? '').trim();
-          if (!pid) continue;
-          await this.abortRunningProjectForConnectionLoss(userId, pid, rawAccessToken, outcome);
-          if (!pausedIds.includes(pid)) pausedIds.push(pid);
+      if (!runningRes || !runningRes.ok) {
+        queryFailed = true;
+      } else {
+        const rows = (await runningRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+        if (!Array.isArray(rows)) {
+          queryFailed = true;
+        } else {
+          for (const r of rows) {
+            const pid = String(r.id ?? '').trim();
+            if (!pid) continue;
+            const ok = await this.abortRunningProjectForConnectionLoss(userId, pid, rawAccessToken, outcome);
+            if (ok) {
+              if (!pausedIds.includes(pid)) pausedIds.push(pid);
+            } else {
+              if (!failedIds.includes(pid)) failedIds.push(pid);
+            }
+          }
         }
       }
+    } else if (this.scheduledJobs.size > 0 || this.activeProcesses.size > 0) {
+      queryFailed = true;
     }
 
-    this.logger.info('provider_manually_disconnected', { userId, provider, pausedProjects: pausedIds });
-    return pausedIds;
+    const stopConfirmed = failedIds.length === 0 && !queryFailed;
+    this.logger.info('provider_manually_disconnected', {
+      userId,
+      provider,
+      pausedProjects: pausedIds,
+      failedProjects: failedIds,
+      stopConfirmed
+    });
+    return {
+      pausedProjects: pausedIds,
+      failedProjects: failedIds,
+      stopConfirmed,
+      cloudPausePending: !stopConfirmed
+    };
   }
 
   public async checkExecutionReadiness(
@@ -1518,33 +1560,48 @@ export class LocalBridgeServer {
     if (provider === 'chatgpt') {
       let codexExe = '';
       let codexInstalled = false;
+      let codexSource = 'missing';
       let codexVersion = 'Not found';
       let codexAuthenticated = false;
       let authDetail = 'Not logged in';
+      let authReason = 'UNAUTHENTICATED_TEXT';
 
       try {
-        codexExe = resolveCodexExecutable();
-        codexInstalled = Boolean(codexExe && fs.existsSync(codexExe));
+        const lookup = tryResolveCodexExecutable({ env: this.env });
+        codexExe = lookup.path ?? '';
+        codexSource = lookup.source;
+        codexInstalled = Boolean(lookup.found && codexExe && fs.existsSync(codexExe));
       } catch {
         codexInstalled = false;
       }
 
-      if (codexInstalled) {
-        try {
-          codexVersion = execFileSync(codexExe, ['--version'], {
+      const spawnCli = (exe: string, args: string[]) => {
+        if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe)) {
+          return spawnSync(process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', exe, ...args], {
             encoding: 'utf8',
-            timeout: 8000
-          }).trim() || 'Installed';
-        } catch {
-          codexVersion = 'Installed (version check failed)';
+            timeout: 8000,
+            windowsHide: true
+          });
         }
-        const loginRes = spawnSync(codexExe, ['login', 'status'], {
+        return spawnSync(exe, args, {
           encoding: 'utf8',
-          timeout: 8000
+          timeout: 8000,
+          windowsHide: true
         });
-        const loginOut = `${loginRes.stdout ?? ''} ${loginRes.stderr ?? ''}`.trim();
-        codexAuthenticated = /logged in/i.test(loginOut);
-        authDetail = loginOut || 'Not logged in';
+      };
+
+      if (codexInstalled) {
+        const verRes = spawnCli(codexExe, ['--version']);
+        codexVersion =
+          verRes.status === 0 && (verRes.stdout ?? '').trim()
+            ? String(verRes.stdout).trim()
+            : 'Installed (version check failed)';
+
+        const loginRes = spawnCli(codexExe, ['login', 'status']);
+        const loginEval = evaluateCodexLoginStatus(loginRes.status, loginRes.stdout, loginRes.stderr);
+        codexAuthenticated = loginEval.authenticated;
+        authDetail = loginEval.detail;
+        authReason = loginEval.reason;
       }
 
       const codexConfigPath = path.join(os.homedir(), '.codex', 'config.toml');
@@ -1600,14 +1657,16 @@ export class LocalBridgeServer {
         checks: {
           bridgeHealthy: true,
           codexInstalled,
+          codexSource,
           codexAuthenticated,
+          authReason,
           mcpInstalled,
           mcpReachable
         }
       };
     }
 
-    // Antigravity verification: MCP v0.2.2 binary + real stdio devbridge_ping + CLI/IDE detection
+    // Antigravity verification: distinguish IDE/CLI installation, MCP availability, and auth state
     const agServerEntry = path.join(PHASE2_DIST_ROOT, 'mcp', 'antigravity-server.js');
     const mcpInstalled = fs.existsSync(agServerEntry);
     let mcpReachable = false;
@@ -1621,10 +1680,27 @@ export class LocalBridgeServer {
       pingError = ping.error;
     }
 
-    const agHomeDir = path.join(os.homedir(), '.gemini', 'antigravity');
+    const geminiRoot = path.join(os.homedir(), '.gemini');
+    const agHomeDir = path.join(geminiRoot, 'antigravity');
     const agyLookup = tryResolveAntigravityExecutable();
     const cliInstalled = Boolean(agyLookup.found && agyLookup.path && fs.existsSync(agyLookup.path));
     const ideDetected = fs.existsSync(agHomeDir);
+    const hasNonEmptyFile = (filePath: string) => {
+      try {
+        return fs.existsSync(filePath) && fs.statSync(filePath).size > 2;
+      } catch {
+        return false;
+      }
+    };
+    const authArtifactDetected =
+      hasNonEmptyFile(path.join(geminiRoot, 'oauth_creds.json')) ||
+      hasNonEmptyFile(path.join(agHomeDir, 'auth.json'));
+    // Without reading secret tokens or launching a paid AI turn, we only distinguish presence vs missing/unverified.
+    const authStatus: 'verified' | 'unverified' | 'missing' = !ideDetected && !cliInstalled
+      ? 'missing'
+      : authArtifactDetected
+        ? 'unverified'
+        : 'missing';
     const authorizedWorkspaces = Object.keys(this.readUserWorkspaces(userId)).length;
     const connected = mcpInstalled && mcpReachable && ideDetected && cliInstalled;
     const error = !mcpInstalled
@@ -1647,9 +1723,12 @@ export class LocalBridgeServer {
       checks: {
         bridgeHealthy: true,
         mcpInstalled,
+        mcpAvailable: mcpInstalled && mcpReachable,
         mcpReachable,
         cliInstalled,
         ideDetected,
+        authStatus,
+        authVerified: false,
         authorizedWorkspaces: String(authorizedWorkspaces)
       }
     };
@@ -3133,24 +3212,31 @@ export class LocalBridgeServer {
           throw new DevBridgeDomainError('INVALID_PROVIDER', 'provider must be chatgpt or antigravity.');
         }
         const preferences = this.setProviderManualDisconnect(verified.userId, provider, true);
-        const pausedProjects = await this.pauseUserRunningProjectsOnDisconnect(
+        const pauseOutcome = await this.pauseUserRunningProjectsOnDisconnect(
           verified.userId,
           provider,
           String(req.headers.authorization ?? '')
         );
         const label = provider === 'chatgpt' ? 'ChatGPT' : 'Google Antigravity';
+        const statusCode = pauseOutcome.stopConfirmed ? 200 : 503;
         this.writeJson(
           res,
-          200,
+          statusCode,
           {
-            ok: true,
+            ok: pauseOutcome.stopConfirmed,
+            code: pauseOutcome.stopConfirmed ? undefined : 'DISCONNECT_STOP_UNCONFIRMED',
             provider,
             connected: false,
             manuallyDisconnected: true,
+            stopConfirmed: pauseOutcome.stopConfirmed,
+            cloudPausePending: pauseOutcome.cloudPausePending,
             status: 'Disconnected',
-            message: `${label} is disconnected. Please reconnect to continue your project.`,
+            message: pauseOutcome.stopConfirmed
+              ? `${label} is disconnected. Please reconnect to continue your project.`
+              : `${label} was marked disconnected locally, but stopping running project execution in the cloud could not be confirmed yet. Keep the bridge connected to reconcile.`,
             preferences,
-            pausedProjects
+            pausedProjects: pauseOutcome.pausedProjects,
+            failedProjects: pauseOutcome.failedProjects
           },
           origin
         );

@@ -133,9 +133,14 @@
     const projectApprovals = s.approvals.filter((a) => a.projectId === project.id && a.status === 'Pending');
     const projectActivities = s.activities.filter((a) => a.projectId === project.id);
 
+    const isCompleted = project.dbStatus === 'COMPLETED' || project.status === 'Completed';
     ensurePollForRunning(project);
 
     const handleControl = async (action, fallbackStatus, note) => {
+      if (isCompleted && (action === 'start' || action === 'resume')) {
+        toast('Completed projects cannot be started or resumed.');
+        return;
+      }
       if (s.auth && s.auth.status === 'signed_in') {
         delete lastErrorByProject[project.id];
         delete lastTechnicalErrorByProject[project.id];
@@ -496,7 +501,7 @@
               type: 'button',
               id: 'btn-ws-start',
               className: 'btn btn-primary btn-sm',
-              disabled: isSignedIn && (!wsConnectionsReady || Boolean(startingByProject[project.id])),
+              disabled: isCompleted || (isSignedIn && (!wsConnectionsReady || Boolean(startingByProject[project.id]))),
               onClick: () => handleControl('start', 'In Progress (Demo UI)', 'Started project execution')
             },
             'Start'
@@ -517,7 +522,7 @@
               type: 'button',
               id: 'btn-ws-resume',
               className: 'btn btn-secondary btn-sm',
-              disabled: isSignedIn && (!wsConnectionsReady || Boolean(startingByProject[project.id])),
+              disabled: isCompleted || (isSignedIn && (!wsConnectionsReady || Boolean(startingByProject[project.id]))),
               onClick: () => handleControl('resume', 'In Progress (Demo UI)', 'Resumed project execution')
             },
             'Resume'

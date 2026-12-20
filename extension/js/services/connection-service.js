@@ -5,9 +5,65 @@
 
   let activePairing = null;
   const CONN_PREFS_PREFIX = 'devbridge.connPrefs.';
+  const PENDING_DISCONNECTS_PREFIX = 'devbridge.pendingDisconnects.';
+  const DISCONNECT_TIMEOUT_MS = 10_000;
 
   function getPrefsKey(userId) {
     return userId ? `${CONN_PREFS_PREFIX}${userId}` : `${CONN_PREFS_PREFIX}local`;
+  }
+
+  function getPendingDisconnectsKey(userId) {
+    return userId ? `${PENDING_DISCONNECTS_PREFIX}${userId}` : `${PENDING_DISCONNECTS_PREFIX}local`;
+  }
+
+  async function readPendingDisconnects(userId) {
+    if (!DevBridge.Storage || typeof DevBridge.Storage.get !== 'function') return [];
+    const raw = await DevBridge.Storage.get(getPendingDisconnectsKey(userId)).catch(() => null);
+    if (!Array.isArray(raw)) return [];
+    return Array.from(new Set(raw.filter((p) => p === 'chatgpt' || p === 'antigravity')));
+  }
+
+  async function writePendingDisconnects(userId, providers) {
+    if (!DevBridge.Storage || typeof DevBridge.Storage.set !== 'function') return;
+    const clean = Array.from(new Set((providers || []).filter((p) => p === 'chatgpt' || p === 'antigravity')));
+    await DevBridge.Storage.set(getPendingDisconnectsKey(userId), clean).catch(() => {});
+  }
+
+  async function fetchWithTimeout(url, options, timeoutMs) {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    let timer = null;
+    try {
+      if (ctrl && timeoutMs > 0) {
+        timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      }
+      return await global.fetch(url, ctrl ? { ...(options || {}), signal: ctrl.signal } : options);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function bestEffortPauseRunningProjectsInSupabase(accessToken, userId, reason) {
+    const cfg = getSupabaseConfig();
+    if (!cfg || !accessToken || !userId) return false;
+    try {
+      const res = await fetchWithTimeout(
+        `${cfg.URL}/rest/v1/projects?owner_id=eq.${encodeURIComponent(userId)}&status=eq.RUNNING`,
+        {
+          method: 'PATCH',
+          headers: {
+            apikey: cfg.PUBLISHABLE_KEY,
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+            Prefer: 'return=representation'
+          },
+          body: JSON.stringify({ status: 'PAUSED' })
+        },
+        DISCONNECT_TIMEOUT_MS
+      );
+      return Boolean(res && res.ok);
+    } catch {
+      return false;
+    }
   }
 
   async function readManualPrefs(userId) {
@@ -707,6 +763,7 @@
       }
 
       await this.hydrateManualPreferences();
+      await this.reconcilePendingDisconnects().catch(() => null);
       const [cgRes, agRes] = await Promise.all([
         this.testConnection('chatgpt', { explicitConnect: false }),
         this.testConnection('antigravity', { explicitConnect: false })
@@ -819,6 +876,7 @@
         if (!res.ok) {
           return { ok: false, code: res.code, message: res.message };
         }
+        await this.reconcilePendingDisconnects().catch(() => null);
         return { ok: true, session, pairing: res.pairing };
       } catch (err) {
         return {
@@ -914,6 +972,63 @@
       return { ok: true, authorizedPath: data.authorizedPath };
     },
 
+    async reconcilePendingDisconnects() {
+      const s = DevBridge.State.get();
+      if (!s || !s.auth || s.auth.status !== 'signed_in' || !DevBridge.AuthService) {
+        return { ok: false, reconciled: [], remainingPending: [] };
+      }
+      const session = await DevBridge.AuthService.ensureValidSession();
+      if (!session.ok) {
+        const cur = await readPendingDisconnects(
+          (s.auth.user && s.auth.user.id) || s.auth.userId || null
+        );
+        return { ok: false, reconciled: [], remainingPending: cur };
+      }
+      const pending = await readPendingDisconnects(session.userId);
+      if (pending.length === 0) {
+        return { ok: true, reconciled: [], remainingPending: [] };
+      }
+      if (!activePairing || activePairing.userId !== session.userId) {
+        await pairWithLocalBridge(session.accessToken, session.userId).catch(() => null);
+      }
+      if (!activePairing || activePairing.userId !== session.userId) {
+        return { ok: false, reconciled: [], remainingPending: pending };
+      }
+
+      const reconciled = [];
+      const remaining = [];
+      for (const provider of pending) {
+        let confirmed = false;
+        try {
+          const disRes = await fetchWithTimeout(
+            `${getBridgeUrl()}/v1/connections/disconnect`,
+            {
+              method: 'POST',
+              headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken),
+              body: JSON.stringify({ provider })
+            },
+            DISCONNECT_TIMEOUT_MS
+          );
+          if (disRes && disRes.ok) {
+            const disData = await disRes.json().catch(() => null);
+            confirmed = Boolean(disData && disData.ok === true && disData.stopConfirmed === true);
+          }
+        } catch {
+          confirmed = false;
+        }
+        if (confirmed) {
+          reconciled.push(provider);
+        } else {
+          remaining.push(provider);
+        }
+      }
+      await writePendingDisconnects(session.userId, remaining);
+      if (reconciled.length > 0 && DevBridge.ProjectService && typeof DevBridge.ProjectService.syncFromSupabase === 'function') {
+        await DevBridge.ProjectService.syncFromSupabase().catch(() => {});
+      }
+      return { ok: remaining.length === 0, reconciled, remainingPending: remaining };
+    },
+
     async disconnect(provider) {
       const sBefore = DevBridge.State.get();
       const uid =
@@ -962,28 +1077,44 @@
       );
 
       let pausedProjects = [];
+      let stopConfirmed = false;
+      let syncErrorDetail = '';
       if (s && s.auth && s.auth.status === 'signed_in' && DevBridge.AuthService) {
         const session = await DevBridge.AuthService.ensureValidSession();
         if (session.ok) {
-          // Persist disconnect preference on local bridge & immediately pause any running projects
           if (!activePairing || activePairing.userId !== session.userId) {
-            await pairWithLocalBridge(session.accessToken, session.userId).catch(() => null);
+            await pairWithLocalBridge(session.accessToken, session.userId).catch((err) => {
+              syncErrorDetail = (err && err.message) || 'Bridge pairing failed during disconnect.';
+              return null;
+            });
           }
           if (activePairing && activePairing.userId === session.userId) {
-            const disRes = await global
-              .fetch(`${getBridgeUrl()}/v1/connections/disconnect`, {
-                method: 'POST',
-                headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken),
-                body: JSON.stringify({ provider })
-              })
-              .catch(() => null);
-            if (disRes && disRes.ok) {
-              const disData = await disRes.json().catch(() => ({}));
-              if (Array.isArray(disData.pausedProjects)) {
-                pausedProjects = disData.pausedProjects;
+            try {
+              const disRes = await fetchWithTimeout(
+                `${getBridgeUrl()}/v1/connections/disconnect`,
+                {
+                  method: 'POST',
+                  headers: buildPairedHeaders(session.accessToken, activePairing.pairingToken),
+                  body: JSON.stringify({ provider })
+                },
+                DISCONNECT_TIMEOUT_MS
+              );
+              const disData = await disRes.json().catch(() => null);
+              if (disRes && disRes.ok && disData && disData.ok === true && disData.stopConfirmed === true) {
+                stopConfirmed = true;
+                if (Array.isArray(disData.pausedProjects)) {
+                  pausedProjects = disData.pausedProjects;
+                }
+              } else {
+                syncErrorDetail =
+                  (disData && disData.message) ||
+                  `Execution backend returned HTTP ${disRes ? disRes.status : 'unknown'} without confirming stop.`;
               }
+            } catch (err) {
+              syncErrorDetail = (err && err.message) || 'Disconnect request timed out or lost connection.';
             }
-            if (!otherStillConnected) {
+
+            if (stopConfirmed && !otherStillConnected) {
               await global
                 .fetch(`${getBridgeUrl()}/v1/pairing/revoke`, {
                   method: 'POST',
@@ -994,7 +1125,24 @@
             }
           }
 
-          if (!otherStillConnected) {
+          if (!stopConfirmed) {
+            const curPending = await readPendingDisconnects(session.userId);
+            if (!curPending.includes(provider)) curPending.push(provider);
+            await writePendingDisconnects(session.userId, curPending);
+            await bestEffortPauseRunningProjectsInSupabase(
+              session.accessToken,
+              session.userId,
+              friendlyMsg
+            );
+          } else {
+            const curPending = await readPendingDisconnects(session.userId);
+            await writePendingDisconnects(
+              session.userId,
+              curPending.filter((p) => p !== provider)
+            );
+          }
+
+          if (stopConfirmed && !otherStillConnected) {
             activePairing = null;
             const cfg = getSupabaseConfig();
             const sessionKey = `ext-dev-${session.userId.slice(0, 8)}`;
@@ -1013,12 +1161,44 @@
           if (pausedProjects.length > 0 && DevBridge.ProjectService && typeof DevBridge.ProjectService.syncFromSupabase === 'function') {
             await DevBridge.ProjectService.syncFromSupabase().catch(() => {});
           }
+        } else {
+          syncErrorDetail = session.message || 'Sign-in expired before disconnect could be confirmed.';
+          if (uid) {
+            const curPending = await readPendingDisconnects(uid);
+            if (!curPending.includes(provider)) curPending.push(provider);
+            await writePendingDisconnects(uid, curPending);
+          }
         }
+      } else {
+        // Demo/signed-out mode has no running backend worker to stop
+        stopConfirmed = true;
       }
-      if (!otherStillConnected) {
+
+      if (stopConfirmed && !otherStillConnected) {
         activePairing = null;
       }
-      return { ok: true, provider, manuallyDisconnected: true, pausedProjects, message: friendlyMsg };
+      if (!stopConfirmed) {
+        return {
+          ok: false,
+          code: 'DISCONNECT_SYNC_PENDING',
+          provider,
+          manuallyDisconnected: true,
+          stopConfirmed: false,
+          pendingDisconnectSync: true,
+          pausedProjects,
+          message: `${friendlyMsg} Execution stop has not been confirmed by the local bridge yet and will be reconciled automatically on reconnect.`,
+          technicalDetails: syncErrorDetail || 'Backend did not confirm stop.'
+        };
+      }
+      return {
+        ok: true,
+        provider,
+        manuallyDisconnected: true,
+        stopConfirmed: true,
+        pendingDisconnectSync: false,
+        pausedProjects,
+        message: friendlyMsg
+      };
     }
   };
 })(window);
