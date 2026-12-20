@@ -1184,17 +1184,57 @@ export class EngineOrchestrator {
     const reportById = new Map<string, Record<string, unknown>>();
     let reconciledCount = 0;
 
-    // 1) Reconcile missing legitimate planning debits (500 credits) when plan rows exist
+    // 1) Reconcile missing legitimate planning debits (500 credits) bound strictly to actual plan rows.
+    // Never charge duplicate planning requests that were completed without generating a new plan.
     const plans = planRes.data as Array<Record<string, unknown>>;
     if (plans.length > 0) {
-      for (const preq of planReqRes.data as Array<Record<string, unknown>>) {
-        if (String(preq.status ?? '') !== 'COMPLETED') continue;
+      const planReqs = (planReqRes.data as Array<Record<string, unknown>>)
+        .filter((r) => String(r.status ?? '') === 'COMPLETED')
+        .sort((a, b) => {
+          const ta = Date.parse(String(a.created_at ?? ''));
+          const tb = Date.parse(String(b.created_at ?? ''));
+          if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+          return String(a.id ?? '').localeCompare(String(b.id ?? ''));
+        });
+
+      const linkedPlanReqIds = new Set<string>();
+      let unlinkedPlanCount = 0;
+      for (const p of plans) {
+        const linkedId = String(p.planning_request_id ?? '').trim().toLowerCase();
+        if (linkedId) {
+          linkedPlanReqIds.add(linkedId);
+        } else {
+          unlinkedPlanCount += 1;
+        }
+      }
+
+      const billedPlanReqIds = new Set<string>();
+      for (const key of ledgerKeys) {
+        const m = /^debit:plan:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(key);
+        if (m) billedPlanReqIds.add(m[1].toLowerCase());
+      }
+      for (const preq of planReqs) {
+        const preqId = String(preq.id ?? '').trim().toLowerCase();
+        if (preqId && this.hasSettledDebitKey(`debit:plan:${preqId}`)) {
+          billedPlanReqIds.add(preqId);
+        }
+      }
+
+      let unlinkedBilledCount = 0;
+      for (const reqId of billedPlanReqIds) {
+        if (!linkedPlanReqIds.has(reqId)) {
+          unlinkedBilledCount += 1;
+        }
+      }
+
+      const reconcileOnePlanReq = async (preq: Record<string, unknown>, isLinked: boolean): Promise<boolean> => {
         const preqId = String(preq.id ?? '').trim();
-        if (!preqId) continue;
+        const preqNorm = preqId.toLowerCase();
+        if (!preqId) return true;
         const planKey = `debit:plan:${preqId}`;
-        if (this.hasSettledDebitKey(planKey) || ledgerKeys.has(planKey.toLowerCase())) {
+        if (billedPlanReqIds.has(preqNorm) || ledgerKeys.has(planKey.toLowerCase())) {
           this.recordSettledDebitKey(planKey);
-          continue;
+          return true;
         }
         const debitRes = await this.chargeStageCredits({
           accessToken: params.accessToken,
@@ -1211,9 +1251,13 @@ export class EngineOrchestrator {
           debitCreditsFn: params.debitCreditsFn
         });
         if (!debitRes.ok) {
-          return { ok: false, reconciledCount, reason: 'CREDIT_EXHAUSTED' };
+          return false;
         }
         ledgerKeys.add(planKey.toLowerCase());
+        billedPlanReqIds.add(preqNorm);
+        if (!isLinked) {
+          unlinkedBilledCount += 1;
+        }
         reconciledCount += 1;
         await this.rest(params.accessToken, '/rest/v1/communication_events', {
           method: 'POST',
@@ -1227,6 +1271,34 @@ export class EngineOrchestrator {
             metadata: { planningRequestId: preqId, credits: STAGE_CREDIT_COSTS.planning, idempotencyKey: planKey }
           }
         }).catch(() => {});
+        return true;
+      };
+
+      // First reconcile requests explicitly linked 1:1 to generated plan rows (preserves brief-revision replanning)
+      for (const preq of planReqs) {
+        const preqNorm = String(preq.id ?? '').trim().toLowerCase();
+        if (!preqNorm || !linkedPlanReqIds.has(preqNorm)) continue;
+        const ok = await reconcileOnePlanReq(preq, true);
+        if (!ok) {
+          return { ok: false, reconciledCount, reason: 'CREDIT_EXHAUSTED' };
+        }
+      }
+
+      // Then reconcile historical unlinked plans only up to the exact number of unlinked plan rows
+      for (const preq of planReqs) {
+        const preqNorm = String(preq.id ?? '').trim().toLowerCase();
+        if (!preqNorm || linkedPlanReqIds.has(preqNorm)) continue;
+        if (billedPlanReqIds.has(preqNorm)) {
+          this.recordSettledDebitKey(`debit:plan:${preqNorm}`);
+          continue;
+        }
+        if (unlinkedBilledCount >= unlinkedPlanCount) {
+          continue;
+        }
+        const ok = await reconcileOnePlanReq(preq, false);
+        if (!ok) {
+          return { ok: false, reconciledCount, reason: 'CREDIT_EXHAUSTED' };
+        }
       }
     }
 
@@ -3723,6 +3795,8 @@ export class EngineOrchestrator {
                   owner_id: params.userId,
                   title: planOut.title,
                   summary: planOut.summary,
+                  planning_request_id: String(preq.id),
+                  brief_revision: effectiveBrief.revision,
                   idempotency_key: `plan:${params.projectId}${revSuffix}:${planOut.planKey}`
                 }
               },

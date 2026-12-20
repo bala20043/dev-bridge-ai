@@ -2446,8 +2446,122 @@ try {
 }
 console.log('PASS STEP 5e: Approved task version binding, recovery evidence outage handling, 12-correction preservation, and shared diagnostic command budget verified.');
 
+// ============================================================================
+// STEP 5f: Plan-Debit Evidence Binding (Duplicate Planning Protection + Rev-2 Replan)
+// ============================================================================
+await pg.exec('BEGIN; SET LOCAL ROLE authenticated;');
+await pg.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [USER_A]);
+try {
+  const p5fId = (
+    await pg.query(
+      `SELECT id FROM public.create_project_safe('s5f-plan-key', 'Plan Debit Guard App', 'Verify duplicate plan debit blocked', '["Plan"]'::jsonb, 'C:/Work/PlanGuard')`
+    )
+  ).rows[0].id;
+  await pg.query(`UPDATE public.projects SET status = 'RUNNING', target_duration_minutes = 60 WHERE id = $1`, [p5fId]);
+
+  const bal5f = async () =>
+    Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [USER_A])).rows[0].balance);
+  const start5f = await bal5f();
+
+  const makeReq5f = async (key) => {
+    const id = (
+      await pg.query(
+        `INSERT INTO public.planning_requests (project_id, owner_id, request_key, status, idempotency_key) VALUES ($1,$2,$3,'PENDING',$3) RETURNING id`,
+        [p5fId, USER_A, key]
+      )
+    ).rows[0].id;
+    await pg.query(`UPDATE public.planning_requests SET status = 'IN_PROGRESS' WHERE id = $1`, [id]);
+    await pg.query(`UPDATE public.planning_requests SET status = 'COMPLETED' WHERE id = $1`, [id]);
+    return id;
+  };
+  const bill5f = async (key) =>
+    (await pg.query(`SELECT public.debit_project_credits_safe($1,NULL,'plan',$2,0,0,0) AS receipt`, [p5fId, key])).rows[0].receipt;
+
+  const reqFirst = await makeReq5f('s5f-first');
+  // 1 historical unlinked plan row (planning_request_id IS NULL)
+  await pg.query(
+    `INSERT INTO public.plans (project_id, owner_id, plan_key, title, summary, idempotency_key)
+     VALUES ($1,$2,'plan-one','Plan One','Single real plan','s5f-plan-one')`,
+    [p5fId, USER_A]
+  );
+  // First bill deducts 500; same-key retry is idempotent (total 500)
+  await bill5f(`debit:plan:${reqFirst}`);
+  await bill5f(`debit:plan:${reqFirst}`);
+  assert.equal(await bal5f(), start5f - 500, 'First plan debit + same-key retry must charge exactly 500');
+
+  // Second request completed as duplicate without creating a new plan -> MUST BE BLOCKED!
+  const reqDup = await makeReq5f('s5f-dup');
+  await pg.exec('SAVEPOINT sp_dup1;');
+  await expectSqlError(
+    () => bill5f(`debit:plan:${reqDup}`),
+    /DUPLICATE_PLAN_DEBIT_BLOCKED/,
+    'duplicate completed planning request without new plan'
+  );
+  await pg.exec('ROLLBACK TO SAVEPOINT sp_dup1;');
+  assert.equal(await bal5f(), start5f - 500, 'Blocked duplicate plan debit must not alter balance');
+
+  // Reconciliation client guard must also make zero debit attempts for the duplicate request
+  const orch5f = new EngineOrchestrator({
+    fetchFn: async (url) => {
+      const table = new URL(String(url), 'http://localhost').pathname.split('/').pop();
+      if (table === 'communication_events') return new Response('[]', { status: 200 });
+      const rows = (await pg.query(`SELECT * FROM public.${table} WHERE project_id = $1`, [p5fId])).rows;
+      return new Response(JSON.stringify(rows), { status: 200 });
+    }
+  });
+  const recAttempts5f = [];
+  const recOut5f = await orch5f.reconcileMissingStageDebits({
+    accessToken: 'tok-a',
+    userId: USER_A,
+    projectId: p5fId,
+    debitCreditsFn: async (x) => {
+      recAttempts5f.push(x.idempotencyKey);
+      return await bill5f(x.idempotencyKey);
+    }
+  });
+  assert.equal(recOut5f.ok, true);
+  assert.equal(recOut5f.reconciledCount, 0);
+  assert.deepEqual(recAttempts5f, [], 'Reconciliation must not attempt duplicate planning debit');
+
+  // Legitimate replanning for brief_revision = 2 linked 1:1 to its own plan row -> MUST SUCCEED (+500)!
+  const reqRev2 = await makeReq5f('s5f-rev2');
+  await pg.query(
+    `INSERT INTO public.plans (project_id, owner_id, plan_key, title, summary, planning_request_id, brief_revision, idempotency_key)
+     VALUES ($1,$2,'plan-rev2','Plan Rev 2','Brief revision 2 replan',$3,2,'s5f-plan-rev2')`,
+    [p5fId, USER_A, reqRev2]
+  );
+  await bill5f(`debit:plan:${reqRev2}`);
+  assert.equal(await bal5f(), start5f - 1000, 'Legitimate brief-revision replan must charge 500');
+
+  // Duplicate planning request after rev-2 MUST STILL be blocked
+  const reqDup2 = await makeReq5f('s5f-dup2');
+  await pg.exec('SAVEPOINT sp_dup2;');
+  await expectSqlError(
+    () => bill5f(`debit:plan:${reqDup2}`),
+    /DUPLICATE_PLAN_DEBIT_BLOCKED/,
+    'duplicate request after rev-2 replan'
+  );
+  await pg.exec('ROLLBACK TO SAVEPOINT sp_dup2;');
+} finally {
+  await pg.exec('ROLLBACK;');
+}
+console.log('PASS STEP 5f: Plan-debit evidence binding blocks duplicate requests while allowing linked brief-revision replanning.');
+
 await pg.exec('RESET ROLE;');
 await pg.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [USER_A]);
+
+// Test clean rollback of 20261220140000_phase5_bind_plan_debit_evidence.sql
+const planDebitRollbackSql = fs.readFileSync(
+  path.resolve(MIGRATIONS_DIR, '..', 'rollback', '20261220140000_phase5_bind_plan_debit_evidence.down.sql'),
+  'utf8'
+);
+await pg.exec(planDebitRollbackSql);
+const planReqColGone = (
+  await pg.query(
+    `SELECT COUNT(*)::int AS c FROM information_schema.columns WHERE table_schema='public' AND table_name='plans' AND column_name='planning_request_id'`
+  )
+).rows[0].c;
+assert.equal(planReqColGone, 0, 'planning_request_id dropped cleanly on rollback');
 
 // Test clean rollback of 20261219150000_phase5_task_recovery_grant.sql
 const recRollbackSql = fs.readFileSync(

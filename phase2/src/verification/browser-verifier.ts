@@ -1139,11 +1139,91 @@ export async function verifyInRealBrowser(
             || kws.some((k) => k === 'theme' || k === 'dark mode' || k === 'light mode' || k === 'dark theme');
 
           if (isThemeFlow) {
-            const themeBeforeRes = await client.send('Runtime.evaluate', {
+            const themeSnapExpr = `(() => {
+              const parseRgba = (raw) => {
+                const m = String(raw || '').match(/rgba?\\(\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)(?:\\s*,\\s*(\\d+(?:\\.\\d+)?))?\\s*\\)/i);
+                if (!m) return null;
+                return {
+                  r: Math.max(0, Math.min(255, Number(m[1]))),
+                  g: Math.max(0, Math.min(255, Number(m[2]))),
+                  b: Math.max(0, Math.min(255, Number(m[3]))),
+                  a: m[4] === undefined ? 1 : Math.max(0, Math.min(1, Number(m[4])))
+                };
+              };
+              const blend = (top, bottom) => {
+                const a = top.a + bottom.a * (1 - top.a);
+                if (a <= 0) return { r: 255, g: 255, b: 255, a: 1 };
+                return {
+                  r: (top.r * top.a + bottom.r * bottom.a * (1 - top.a)) / a,
+                  g: (top.g * top.a + bottom.g * bottom.a * (1 - top.a)) / a,
+                  b: (top.b * top.a + bottom.b * bottom.a * (1 - top.a)) / a,
+                  a
+                };
+              };
+              const lum = (c) => {
+                const ch = (v) => {
+                  const s = v / 255;
+                  return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+                };
+                return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
+              };
+              const contrast = (c1, c2) => {
+                const l1 = lum(c1);
+                const l2 = lum(c2);
+                return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+              };
+              const isVisible = (el) => {
+                if (!el || !el.isConnected || el.hidden) return false;
+                const s = getComputedStyle(el);
+                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                return el.getClientRects().length > 0;
+              };
+              const root = document.documentElement;
+              const body = document.body;
+              const rs = getComputedStyle(root);
+              const bs = body ? getComputedStyle(body) : rs;
+              const rootBgRaw = parseRgba(rs.backgroundColor) || { r: 0, g: 0, b: 0, a: 0 };
+              const bodyBgRaw = parseRgba(bs.backgroundColor) || { r: 0, g: 0, b: 0, a: 0 };
+              // Browser default canvas is white when root/body are transparent
+              const effRootBg = blend(rootBgRaw, { r: 255, g: 255, b: 255, a: 1 });
+              const effBg = blend(bodyBgRaw, effRootBg);
+              const bodyFgRaw = parseRgba(bs.color) || { r: 0, g: 0, b: 0, a: 1 };
+              const effFg = blend(bodyFgRaw, effBg);
+
+              const contentCandidates = Array.from(document.querySelectorAll('h1,h2,h3,p,main,article,span,a,button')).filter((el) => {
+                if (!isVisible(el)) return false;
+                return String(el.innerText || el.textContent || '').trim().length > 0;
+              });
+              let worstContentContrast = contrast(effFg, effBg);
+              let visibleContentCount = contentCandidates.length;
+              for (const el of contentCandidates.slice(0, 12)) {
+                const es = getComputedStyle(el);
+                const elFgRaw = parseRgba(es.color);
+                const elBgRaw = parseRgba(es.backgroundColor);
+                const elBg = elBgRaw && elBgRaw.a > 0.05 ? blend(elBgRaw, effBg) : effBg;
+                const elFg = elFgRaw ? blend(elFgRaw, elBg) : effFg;
+                const cr = contrast(elFg, elBg);
+                if (cr < worstContentContrast) worstContentContrast = cr;
+              }
+              return {
+                effBg: { r: Math.round(effBg.r), g: Math.round(effBg.g), b: Math.round(effBg.b) },
+                effFg: { r: Math.round(effFg.r), g: Math.round(effFg.g), b: Math.round(effFg.b) },
+                bgLum: Number(lum(effBg).toFixed(4)),
+                fgLum: Number(lum(effFg).toFixed(4)),
+                bodyContrast: Number(contrast(effFg, effBg).toFixed(2)),
+                worstContentContrast: Number(worstContentContrast.toFixed(2)),
+                visibleContentCount,
+                colorScheme: rs.colorScheme || bs.colorScheme || '',
+                bodyBgRaw: bs.backgroundColor,
+                rootBgRaw: rs.backgroundColor,
+                bodyColorRaw: bs.color
+              };
+            })()`;
+
+            const findThemeCtlRes = await client.send('Runtime.evaluate', {
               expression: `(() => {
                 const isVisible = (el) => {
-                  if (!el || !el.isConnected) return false;
-                  if (el.hidden) return false;
+                  if (!el || !el.isConnected || el.hidden) return false;
                   const s = getComputedStyle(el);
                   if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
                   return el.getClientRects().length > 0;
@@ -1159,93 +1239,103 @@ export async function verifyInRealBrowser(
                   ctl.setAttribute('data-db-theme-ctl', '1');
                   ctl.focus();
                 }
-                const snap = () => {
-                  const root = document.documentElement;
-                  const body = document.body;
-                  const rs = getComputedStyle(root);
-                  const bs = body ? getComputedStyle(body) : rs;
-                  const themeTokens = (el) => Array.from(el?.classList || []).filter((c) => /dark|light|theme/i.test(c)).sort().join(' ');
-                  return {
-                    bodyBg: bs.backgroundColor,
-                    rootBg: rs.backgroundColor,
-                    bodyColor: bs.color,
-                    colorScheme: rs.colorScheme || bs.colorScheme || '',
-                    dataTheme: (root.getAttribute('data-theme') || '') + '|' + (body?.getAttribute('data-theme') || ''),
-                    themeClasses: themeTokens(root) + '|' + themeTokens(body),
-                    ariaPressed: ctl ? String(ctl.getAttribute('aria-pressed') || '') : ''
-                  };
-                };
-                return { hasControl: Boolean(ctl), before: snap() };
+                return { hasControl: Boolean(ctl) };
               })()`,
               returnByValue: true
             });
 
-            const tb = themeBeforeRes?.result?.value as {
-              hasControl: boolean;
-              before: {
-                bodyBg: string;
-                rootBg: string;
-                bodyColor: string;
-                colorScheme: string;
-                dataTheme: string;
-                themeClasses: string;
-                ariaPressed: string;
-              };
-            };
-
-            if (!tb?.hasControl) {
+            const hasControl = Boolean((findThemeCtlRes?.result?.value as { hasControl?: boolean })?.hasControl);
+            if (!hasControl) {
               const detail = 'UNVERIFIED: No visible theme/dark-mode toggle control found matching the requested theme behavior.';
               builtInGaps.push(detail);
               behavioralCases.push({ requirementId: flow.requirementId, id: 'ui_theme_toggle', passed: false, detail });
             } else {
-              await client.send('Runtime.evaluate', {
-                expression: `(() => {
-                  const ctl = document.querySelector('[data-db-theme-ctl="1"]');
-                  if (ctl && typeof ctl.click === 'function') ctl.click();
-                })()`
-              });
-              await new Promise((r) => setTimeout(r, 120));
-              const themeAfterRes = await client.send('Runtime.evaluate', {
-                expression: `(() => {
-                  const root = document.documentElement;
-                  const body = document.body;
-                  const rs = getComputedStyle(root);
-                  const bs = body ? getComputedStyle(body) : rs;
-                  const ctl = document.querySelector('[data-db-theme-ctl="1"]');
-                  const themeTokens = (el) => Array.from(el?.classList || []).filter((c) => /dark|light|theme/i.test(c)).sort().join(' ');
-                  return {
-                    bodyBg: bs.backgroundColor,
-                    rootBg: rs.backgroundColor,
-                    bodyColor: bs.color,
-                    colorScheme: rs.colorScheme || bs.colorScheme || '',
-                    dataTheme: (root.getAttribute('data-theme') || '') + '|' + (body?.getAttribute('data-theme') || ''),
-                    themeClasses: themeTokens(root) + '|' + themeTokens(body),
-                    ariaPressed: ctl ? String(ctl.getAttribute('aria-pressed') || '') : ''
-                  };
-                })()`,
-                returnByValue: true
-              });
-              const ta = themeAfterRes?.result?.value as typeof tb.before;
-              const visualChanged =
-                ta.bodyBg !== tb.before.bodyBg ||
-                ta.rootBg !== tb.before.rootBg ||
-                ta.bodyColor !== tb.before.bodyColor ||
-                ta.colorScheme !== tb.before.colorScheme;
-              const attrChanged =
-                ta.dataTheme !== tb.before.dataTheme ||
-                ta.themeClasses !== tb.before.themeClasses;
+              type ThemeSnapshot = {
+                effBg: { r: number; g: number; b: number };
+                effFg: { r: number; g: number; b: number };
+                bgLum: number;
+                fgLum: number;
+                bodyContrast: number;
+                worstContentContrast: number;
+                visibleContentCount: number;
+                colorScheme: string;
+                bodyBgRaw: string;
+                rootBgRaw: string;
+                bodyColorRaw: string;
+              };
+              const cdp = client;
+              const beforeSnap = (await cdp.send('Runtime.evaluate', { expression: themeSnapExpr, returnByValue: true }))?.result?.value as ThemeSnapshot;
+              const clickThemeCtl = async () => {
+                await cdp.send('Runtime.evaluate', {
+                  expression: `(() => {
+                    const ctl = document.querySelector('[data-db-theme-ctl="1"]');
+                    if (ctl && typeof ctl.click === 'function') ctl.click();
+                  })()`
+                });
+                await new Promise((r) => setTimeout(r, 150));
+                return (await cdp.send('Runtime.evaluate', { expression: themeSnapExpr, returnByValue: true }))?.result?.value as ThemeSnapshot;
+              };
 
-              if (visualChanged || attrChanged) {
+              const afterSnap = await clickThemeCtl();
+              const restoredSnap = await clickThemeCtl();
+
+              const wantsLightToDark = /\b(light\s+to\s+dark|switch\s+to\s+dark|enable\s+dark|dark\s*mode|dark\s*theme)\b/i.test(reqDesc)
+                && !/\b(dark\s+to\s+light|switch\s+to\s+light|enable\s+light)\b/i.test(reqDesc);
+              const wantsDarkToLight = /\b(dark\s+to\s+light|switch\s+to\s+light|enable\s+light)\b/i.test(reqDesc);
+
+              const rgbFmt = (c: { r: number; g: number; b: number }) => `rgb(${c.r}, ${c.g}, ${c.b})`;
+              const rgbDist = (a: { r: number; g: number; b: number }, b: { r: number; g: number; b: number }) =>
+                Math.max(Math.abs(a.r - b.r), Math.abs(a.g - b.g), Math.abs(a.b - b.b));
+
+              const bgShifted = rgbDist(beforeSnap.effBg, afterSnap.effBg) > 2;
+              const fgShifted = rgbDist(beforeSnap.effFg, afterSnap.effFg) > 2;
+              const lumDelta = beforeSnap.bgLum - afterSnap.bgLum;
+              const restoredBg = rgbDist(beforeSnap.effBg, restoredSnap.effBg) <= 4 && Math.abs(beforeSnap.bgLum - restoredSnap.bgLum) <= 0.04;
+              const restoredFg = rgbDist(beforeSnap.effFg, restoredSnap.effFg) <= 4 && Math.abs(beforeSnap.fgLum - restoredSnap.fgLum) <= 0.04;
+
+              let failReason: string | null = null;
+              if (!bgShifted && !fgShifted) {
+                failReason = `Theme toggle produced no rendered background or foreground color change (effective bg remained ${rgbFmt(afterSnap.effBg)}, fg remained ${rgbFmt(afterSnap.effFg)}). CSS classes or attributes alone do not prove theme behavior.`;
+              } else if (wantsLightToDark) {
+                if (beforeSnap.bgLum < 0.5) {
+                  failReason = `UNVERIFIED: Initial rendered background (${rgbFmt(beforeSnap.effBg)}, L=${beforeSnap.bgLum}) was not light, so light-to-dark transition could not be confirmed.`;
+                } else if (afterSnap.bgLum >= 0.25 || lumDelta < 0.35) {
+                  failReason = `Theme toggle did not transition page from light to dark mode (effective bg ${rgbFmt(beforeSnap.effBg)} [L=${beforeSnap.bgLum}] -> ${rgbFmt(afterSnap.effBg)} [L=${afterSnap.bgLum}]).`;
+                } else if (afterSnap.fgLum <= afterSnap.bgLum || afterSnap.bodyContrast < 4.5) {
+                  failReason = `Dark mode foreground/background contrast is insufficient for readable content (fg ${rgbFmt(afterSnap.effFg)} [L=${afterSnap.fgLum}] on bg ${rgbFmt(afterSnap.effBg)} [L=${afterSnap.bgLum}], contrast=${afterSnap.bodyContrast}).`;
+                } else if (afterSnap.visibleContentCount === 0 || afterSnap.worstContentContrast < 3.0) {
+                  failReason = `Visible page content failed readability/visibility check in dark mode (visible=${afterSnap.visibleContentCount}, minContrast=${afterSnap.worstContentContrast}).`;
+                }
+              } else if (wantsDarkToLight) {
+                if (beforeSnap.bgLum >= 0.25) {
+                  failReason = `UNVERIFIED: Initial rendered background (${rgbFmt(beforeSnap.effBg)}, L=${beforeSnap.bgLum}) was not dark, so dark-to-light transition could not be confirmed.`;
+                } else if (afterSnap.bgLum < 0.6 || (afterSnap.bgLum - beforeSnap.bgLum) < 0.35) {
+                  failReason = `Theme toggle did not transition page from dark to light mode (effective bg ${rgbFmt(beforeSnap.effBg)} [L=${beforeSnap.bgLum}] -> ${rgbFmt(afterSnap.effBg)} [L=${afterSnap.bgLum}]).`;
+                } else if (afterSnap.fgLum >= afterSnap.bgLum || afterSnap.bodyContrast < 4.5) {
+                  failReason = `Light mode foreground/background contrast is insufficient (fg ${rgbFmt(afterSnap.effFg)} on bg ${rgbFmt(afterSnap.effBg)}, contrast=${afterSnap.bodyContrast}).`;
+                }
+              } else {
+                const flippedToDark = beforeSnap.bgLum >= 0.5 && afterSnap.bgLum < 0.25 && afterSnap.fgLum > afterSnap.bgLum;
+                const flippedToLight = beforeSnap.bgLum < 0.25 && afterSnap.bgLum >= 0.6 && afterSnap.fgLum < afterSnap.bgLum;
+                if ((!flippedToDark && !flippedToLight) || afterSnap.bodyContrast < 4.5) {
+                  failReason = `UNVERIFIED: Theme toggle did not produce a valid high-contrast light/dark polarity shift (bg ${rgbFmt(beforeSnap.effBg)} [L=${beforeSnap.bgLum}] -> ${rgbFmt(afterSnap.effBg)} [L=${afterSnap.bgLum}], contrast=${afterSnap.bodyContrast}).`;
+                }
+              }
+
+              if (!failReason && (!restoredBg || !restoredFg)) {
+                failReason = `Theme toggle did not restore original rendered colors when toggled again (before bg=${rgbFmt(beforeSnap.effBg)} fg=${rgbFmt(beforeSnap.effFg)}, restored bg=${rgbFmt(restoredSnap.effBg)} fg=${rgbFmt(restoredSnap.effFg)}).`;
+              }
+
+              if (failReason) {
+                builtInGaps.push(failReason);
+                behavioralCases.push({ requirementId: flow.requirementId, id: 'ui_theme_toggle', passed: false, detail: failReason });
+              } else {
                 behavioralCases.push({
                   requirementId: flow.requirementId,
                   id: 'ui_theme_toggle',
                   passed: true,
-                  detail: `Verified theme toggle changed theme state (bg: ${tb.before.bodyBg} -> ${ta.bodyBg}, data-theme: "${tb.before.dataTheme}" -> "${ta.dataTheme}", classes: "${tb.before.themeClasses}" -> "${ta.themeClasses}").`
+                  detail: `Verified theme toggle polarity, contrast, visible content, and restore (bg ${rgbFmt(beforeSnap.effBg)} [L=${beforeSnap.bgLum}] -> ${rgbFmt(afterSnap.effBg)} [L=${afterSnap.bgLum}] -> ${rgbFmt(restoredSnap.effBg)}, fg ${rgbFmt(beforeSnap.effFg)} -> ${rgbFmt(afterSnap.effFg)} -> ${rgbFmt(restoredSnap.effFg)}, contrast=${afterSnap.bodyContrast}).`
                 });
-              } else {
-                const detail = `Theme toggle control did not change background/text color, color-scheme, data-theme, or theme class (unrelated DOM/text change rejected).`;
-                builtInGaps.push(detail);
-                behavioralCases.push({ requirementId: flow.requirementId, id: 'ui_theme_toggle', passed: false, detail });
               }
             }
           } else {

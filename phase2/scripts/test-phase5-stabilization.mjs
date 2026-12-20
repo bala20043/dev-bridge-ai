@@ -18,7 +18,15 @@ const { verifyInRealBrowser, findLocalChromiumExecutable } = await import(
 const codexHelper = await import('../dist/src/watcher/codex-exec-helper.js');
 const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
 const { LocalBridgeServer } = await import('../dist/src/bridge/local-bridge.js');
-const { parseProjectBrief } = await import('../dist/src/verification/brief-parser.js');
+const {
+  CodexPlannerRunner
+} = await import('../dist/src/watcher/codex-planner-runner.js');
+const {
+  CodexReviewRunner
+} = await import('../dist/src/watcher/codex-review-runner.js');
+const {
+  ensureLocalProjectRegistration
+} = await import('../dist/src/bridge/real-engine-adapters.js');
 
 const EXT_ORIGIN = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
@@ -54,7 +62,31 @@ test('SECTION 1: Dark mode button displaying "Help opened" fails; real theme tog
     }
     if (u === '/real-dark') {
       res.end(`<!doctype html><html><body style="background:#ffffff;color:#111111">
-        <button id="dm" aria-pressed="false" onclick="document.documentElement.setAttribute('data-theme','dark');document.body.style.backgroundColor='rgb(17, 24, 39)';document.body.style.color='rgb(249, 250, 251)';this.setAttribute('aria-pressed','true');">Dark mode</button>
+        <button id="dm" aria-pressed="false" onclick="const d=document.documentElement.getAttribute('data-theme')!=='dark';document.documentElement.setAttribute('data-theme',d?'dark':'light');document.body.style.backgroundColor=d?'rgb(17, 24, 39)':'rgb(255, 255, 255)';document.body.style.color=d?'rgb(249, 250, 251)':'rgb(17, 17, 17)';this.setAttribute('aria-pressed',String(d));">Dark mode</button>
+      </body></html>`);
+      return;
+    }
+    if (u === '/nocss-dark') {
+      res.end(`<!doctype html><html><body>
+        <button onclick="document.body.classList.toggle('dark')">Toggle dark mode</button>
+      </body></html>`);
+      return;
+    }
+    if (u === '/yellow-dark') {
+      res.end(`<!doctype html><html><body>
+        <button onclick="document.body.style.backgroundColor=document.body.style.backgroundColor==='yellow'?'':'yellow'">Toggle dark mode</button>
+      </body></html>`);
+      return;
+    }
+    if (u === '/oneway-dark') {
+      res.end(`<!doctype html><html><body style="background:#ffffff;color:#111111">
+        <button onclick="document.body.style.backgroundColor='rgb(17, 24, 39)';document.body.style.color='rgb(249, 250, 251)';">Toggle dark mode</button>
+      </body></html>`);
+      return;
+    }
+    if (u === '/lowcontrast-dark') {
+      res.end(`<!doctype html><html><body style="background:#ffffff;color:#111111">
+        <button onclick="const d=this.dataset.on!=='1';this.dataset.on=d?'1':'0';document.body.style.backgroundColor=d?'rgb(17, 17, 17)':'rgb(255, 255, 255)';document.body.style.color=d?'rgb(30, 30, 30)':'rgb(17, 17, 17)';">Toggle dark mode</button>
       </body></html>`);
       return;
     }
@@ -90,12 +122,33 @@ test('SECTION 1: Dark mode button displaying "Help opened" fails; real theme tog
           requirementId: 'REQ-DARK-2',
           kind: 'general',
           keywords: ['dark mode', 'theme'],
-          requirementText: 'Toggle dark mode theme'
+          requirementText: 'Switch page from light to dark mode and back'
         }
       ],
       timeoutMs: 12_000
     });
-    assert.equal(realDark.passed, true, `Genuine dark mode toggle should pass: ${realDark.reason}`);
+    assert.equal(realDark.passed, true, `Genuine light<->dark toggle should pass: ${realDark.reason}`);
+
+    for (const [route, msg] of [
+      ['/nocss-dark', 'CSS class toggle with zero visual change MUST fail'],
+      ['/yellow-dark', 'Yellow background MUST fail light-to-dark verification'],
+      ['/oneway-dark', 'One-way dark mode that fails to restore on 2nd toggle MUST fail'],
+      ['/lowcontrast-dark', 'Low-contrast dark mode text MUST fail']
+    ]) {
+      const r = await verifyInRealBrowser({
+        url: `${baseUrl}${route}`,
+        interactionFlows: [
+          {
+            requirementId: `REQ-${route.slice(1)}`,
+            kind: 'general',
+            keywords: ['dark mode', 'theme'],
+            requirementText: 'Switch page from light to dark mode'
+          }
+        ],
+        timeoutMs: 12_000
+      });
+      assert.equal(r.passed, false, msg);
+    }
 
     const unsupported = await verifyInRealBrowser({
       url: `${baseUrl}/unsupported`,
@@ -128,37 +181,237 @@ test('SECTION 2: Codex login status rejects "Not logged in" and non-zero exit; W
   assert.equal(codexHelper.evaluateCodexLoginStatus(0, 'Token expired — not logged in', '').authenticated, false);
   assert.equal(codexHelper.evaluateCodexLoginStatus(0, 'Logged in using ChatGPT', '').authenticated, true);
 
-  // Verify CODEX_CLI_PATH and npm global directory discovery
+  // Verify CODEX_CLI_PATH, Windows npm global directory (explicit platform='win32'), and PATH discovery
   const tmp = makeTempDir('devbridge-codex-disc-');
   const fakeNpmDir = path.join(tmp, 'npm');
   fs.mkdirSync(fakeNpmDir, { recursive: true });
-  const fakeCodexCmd = path.join(fakeNpmDir, process.platform === 'win32' ? 'codex.cmd' : 'codex');
-  fs.writeFileSync(fakeCodexCmd, 'echo ok\n', 'utf8');
+  const fakePosixCodex = path.join(fakeNpmDir, 'codex');
+  fs.writeFileSync(fakePosixCodex, '#!/bin/sh\necho ok\n', 'utf8');
   const fakeExplicit = path.join(tmp, 'custom-codex.exe');
   fs.writeFileSync(fakeExplicit, 'stub', 'utf8');
+
+  // Cross-platform simulated Windows npm & POSIX paths (runs identically on Linux & Windows)
+  const simWinAppData = 'C:\\Users\\tester\\AppData\\Roaming';
+  const simWinNpmDir = 'C:\\Users\\tester\\AppData\\Roaming\\npm';
+  const simWinCodexCmd = 'C:\\Users\\tester\\AppData\\Roaming\\npm\\codex.cmd';
+  const simPosixBinDir = '/opt/codex/bin';
+  const simPosixCodex = '/opt/codex/bin/codex';
+  const simExists = (p) =>
+    p === fakeExplicit || p === simPosixCodex || p === simWinCodexCmd;
 
   try {
     assert.equal(typeof codexHelper.tryResolveCodexExecutable, 'function', 'tryResolveCodexExecutable must exist');
     const explicitHit = codexHelper.tryResolveCodexExecutable({
-      env: { CODEX_CLI_PATH: fakeExplicit, APPDATA: tmp, PATH: '' },
+      platform: 'win32',
+      env: { CODEX_CLI_PATH: fakeExplicit, APPDATA: simWinAppData, PATH: '' },
+      existsFn: simExists,
       skipAppx: true
     });
     assert.equal(explicitHit.found, true);
     assert.equal(explicitHit.path, fakeExplicit);
+    assert.equal(explicitHit.source, 'env');
 
-    const npmHit = codexHelper.tryResolveCodexExecutable({
-      env: { CODEX_CLI_PATH: '', APPDATA: tmp, PATH: '' },
+    const npmWinHit = codexHelper.tryResolveCodexExecutable({
+      platform: 'win32',
+      env: { CODEX_CLI_PATH: '', APPDATA: simWinAppData, PATH: '' },
+      existsFn: simExists,
       skipAppx: true
     });
-    assert.equal(npmHit.found, true);
-    assert.equal(npmHit.path, fakeCodexCmd);
+    assert.equal(npmWinHit.found, true);
+    assert.equal(npmWinHit.path, simWinCodexCmd);
+    assert.equal(npmWinHit.source, 'npm');
 
-    const pathHit = codexHelper.tryResolveCodexExecutable({
-      env: { CODEX_CLI_PATH: '', APPDATA: path.join(tmp, 'empty'), PATH: fakeNpmDir },
+    const pathWinHit = codexHelper.tryResolveCodexExecutable({
+      platform: 'win32',
+      env: { CODEX_CLI_PATH: '', APPDATA: 'C:\\Empty', PATH: simWinNpmDir },
+      existsFn: simExists,
       skipAppx: true
     });
-    assert.equal(pathHit.found, true);
-    assert.equal(pathHit.path, fakeCodexCmd);
+    assert.equal(pathWinHit.found, true);
+    assert.equal(pathWinHit.path, simWinCodexCmd);
+    assert.equal(pathWinHit.source, 'path');
+
+    const pathPosixHit = codexHelper.tryResolveCodexExecutable({
+      platform: 'linux',
+      env: { CODEX_CLI_PATH: '', PATH: simPosixBinDir },
+      existsFn: simExists,
+      skipAppx: true
+    });
+    assert.equal(pathPosixHit.found, true);
+    assert.equal(pathPosixHit.path, simPosixCodex);
+    assert.equal(pathPosixHit.source, 'path');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('SECTION 2c: Windows npm codex.cmd executes planning and review via offline stand-in without live AI workers', async () => {
+  const tmp = makeTempDir('devbridge-codex-cmd-exec-');
+  const fakeNpmDir = path.join(tmp, 'npm');
+  const fakePkgDir = path.join(fakeNpmDir, 'node_modules', '@openai', 'codex', 'bin');
+  const storeDir = path.join(tmp, 'store');
+  const isolatedCwd = path.join(tmp, 'cwd');
+  fs.mkdirSync(fakePkgDir, { recursive: true });
+  fs.mkdirSync(storeDir, { recursive: true });
+  fs.mkdirSync(isolatedCwd, { recursive: true });
+
+  const standinJs = path.join(fakePkgDir, 'codex.js');
+  const standinCmd = path.join(fakeNpmDir, 'codex.cmd');
+  const planSvcUrl = path.join(PHASE2_ROOT, 'dist', 'src', 'communication', 'plan-service.js');
+  const taskSvcUrl = path.join(PHASE2_ROOT, 'dist', 'src', 'communication', 'task-service.js');
+  const reportSvcUrl = path.join(PHASE2_ROOT, 'dist', 'src', 'communication', 'report-service.js');
+  const reviewSvcUrl = path.join(PHASE2_ROOT, 'dist', 'src', 'communication', 'review-service.js');
+  fs.writeFileSync(
+    standinJs,
+    `
+import { pathToFileURL } from 'node:url';
+const prompt = process.argv[process.argv.length - 1] || '';
+const isReview = /submit_review/i.test(prompt);
+const storeEnv = { ...process.env, DEVBRIDGE_STORE_DIR: ${JSON.stringify(storeDir)} };
+if (isReview) {
+  const { getReport } = await import(pathToFileURL(${JSON.stringify(reportSvcUrl)}).href);
+  const { submitReview } = await import(pathToFileURL(${JSON.stringify(reviewSvcUrl)}).href);
+  const repMatch = /report_id="([^"]+)"/.exec(prompt);
+  const taskMatch = /task_id="([^"]+)"/.exec(prompt);
+  const rep = getReport('chatgpt', { project_id: 'proj-cmd-1', report_id: repMatch?.[1] }, storeEnv);
+  if (rep?.report?.report_id && taskMatch?.[1]) {
+    submitReview('chatgpt', {
+      project_id: 'proj-cmd-1',
+      task_id: taskMatch[1],
+      report_id: rep.report.report_id,
+      review_decision: 'ACCEPTED',
+      review_summary: 'Verified via offline codex.cmd stand-in',
+      identified_problems: [],
+      requested_corrections: []
+    }, storeEnv);
+  }
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call', server: 'devbridge_chatgpt', tool: 'submit_review', status: 'completed' } }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ review_decision: 'ACCEPTED' }) } }));
+} else {
+  const { submitPlan } = await import(pathToFileURL(${JSON.stringify(planSvcUrl)}).href);
+  const { createTask } = await import(pathToFileURL(${JSON.stringify(taskSvcUrl)}).href);
+  const planOut = submitPlan('chatgpt', {
+    project_id: 'proj-cmd-1',
+    title: 'Offline Cmd Plan',
+    summary: 'Generated via codex.cmd stand-in',
+    steps: ['Create calc.js'],
+    acceptance_criteria: ['Calculates cleanly'],
+    idempotency_key: 'plan-cmd-idem-1'
+  }, storeEnv);
+  createTask('chatgpt', {
+    project_id: 'proj-cmd-1',
+    plan_id: planOut.plan.plan_id,
+    title: 'Build calc',
+    instructions: 'Create calc.js and test',
+    acceptance_criteria: ['Calculates cleanly'],
+    priority: 'HIGH',
+    requires_review: true,
+    initial_status: 'READY',
+    idempotency_key: 'task-cmd-idem-1'
+  }, storeEnv);
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call', server: 'devbridge_chatgpt', tool: 'submit_plan', status: 'completed' } }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call', server: 'devbridge_chatgpt', tool: 'create_task', status: 'completed' } }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ ok: true }) } }));
+}
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 120, cached_input_tokens: 20, output_tokens: 30 } }));
+`.trimStart(),
+    'utf8'
+  );
+  // Standard npm .cmd shim layout referencing %dp0%\node_modules\...
+  fs.writeFileSync(
+    standinCmd,
+    '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+    'utf8'
+  );
+
+  // Verify buildCodexSpawnSpec unwraps npm .cmd shim safely & falls back to cmd.exe for non-JS .cmd
+  const jsSpec = codexHelper.buildCodexSpawnSpec(standinCmd, ['exec', 'hello world'], { platform: 'win32' });
+  assert.equal(jsSpec.via, 'node_shim');
+  assert.equal(jsSpec.args[0], standinJs);
+
+  const traversalCmd = path.join(fakeNpmDir, 'bad-traversal.cmd');
+  fs.writeFileSync(traversalCmd, '"%_prog%" "%dp0%\\..\\outside.js" %*\r\n', 'utf8');
+  const travSpec = codexHelper.buildCodexSpawnSpec(traversalCmd, ['exec'], { platform: 'win32' });
+  assert.equal(travSpec.via, 'cmd_exe', 'Traversal shim target MUST NOT unwrap to node_shim');
+
+  try {
+    if (process.platform === 'win32') {
+      const storeEnv = { ...process.env, DEVBRIDGE_STORE_DIR: storeDir };
+      await ensureLocalProjectRegistration({
+        storeDir,
+        userId: 'u-cmd',
+        projectId: 'proj-cmd-1',
+        canonicalWorkspace: isolatedCwd,
+        projectName: 'Codex Cmd Test',
+        projectDescription: 'Verify codex.cmd planning and review',
+        requirements: ['Verify planning', 'Verify review'],
+        env: storeEnv
+      });
+
+      const planner = new CodexPlannerRunner({
+        codexExecutable: standinCmd,
+        storeDirOverride: storeDir,
+        isolatedCwd,
+        dedupStatePath: path.join(storeDir, 'planner-dedup.json'),
+        logger: { info() {}, warn() {}, error() {} }
+      });
+      const planRes = await planner.handlePlanningEvent({
+        project_id: 'proj-cmd-1',
+        request_id: 'req-cmd-1',
+        goal_summary: 'Build offline calculator via codex.cmd'
+      });
+      assert.ok(planRes, 'Planner via codex.cmd must return result');
+      assert.equal(planRes.exit_code, 0, `Planning via codex.cmd failed: ${JSON.stringify(planRes)}`);
+      assert.ok(planRes.mcp_calls.some((c) => c.tool === 'submit_plan'));
+      assert.equal(planRes.usage?.input_tokens, 120);
+
+      const { claimTask, updateTaskStatus } = await import('../dist/src/communication/task-service.js');
+      const { submitReport } = await import('../dist/src/communication/report-service.js');
+      const claimed = claimTask('antigravity', 'ag-cmd-sess', { project_id: 'proj-cmd-1' }, storeEnv);
+      assert.ok(claimed?.task?.task_id);
+      const taskId = claimed.task.task_id;
+      updateTaskStatus('antigravity', 'ag-cmd-sess', { project_id: 'proj-cmd-1', task_id: taskId, status: 'IN_PROGRESS' }, storeEnv);
+      updateTaskStatus('antigravity', 'ag-cmd-sess', { project_id: 'proj-cmd-1', task_id: taskId, status: 'TESTING' }, storeEnv);
+      const rep = submitReport(
+        'antigravity',
+        'ag-cmd-sess',
+        {
+          project_id: 'proj-cmd-1',
+          task_id: taskId,
+          implementation_summary: 'Built calc.js',
+          modified_files: ['calc.js'],
+          commands_executed: ['node --test'],
+          test_results: '1 passed',
+          passed_tests: 1,
+          failed_tests: 0,
+          completion_status: 'READY_FOR_REVIEW',
+          idempotency_key: 'rep-cmd-idem-1'
+        },
+        storeEnv
+      );
+      assert.ok(rep?.report?.report_id);
+
+      const reviewer = new CodexReviewRunner({
+        codexExecutable: standinCmd,
+        storeDirOverride: storeDir,
+        isolatedCwd,
+        dedupStatePath: path.join(storeDir, 'review-dedup.json'),
+        logger: { info() {}, warn() {}, error() {} }
+      });
+      const revRes = await reviewer.handleNotification({
+        notification_id: 'notif-cmd-1',
+        notification_type: 'TASK_WAITING_FOR_REVIEW',
+        target_role: 'chatgpt',
+        project_id: 'proj-cmd-1',
+        task_id: taskId,
+        related_report_id: rep.report.report_id,
+        created_at: new Date().toISOString()
+      });
+      assert.ok(revRes, 'Reviewer via codex.cmd must return result');
+      assert.equal(revRes.exit_code, 0, `Review via codex.cmd failed: ${JSON.stringify(revRes)}`);
+      assert.ok(revRes.mcp_calls.some((c) => c.tool === 'submit_review'));
+      assert.equal(revRes.usage?.output_tokens, 30);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -564,6 +817,61 @@ test('SECTION 5: Prevents parallel overspend, reconciles missing planning debit 
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('SECTION 5b: Duplicate completed planning request never charges twice; linked brief-revision replan charges 500', async () => {
+  const req1 = '11111111-1111-4111-8111-000000000001';
+  const reqDup = '11111111-1111-4111-8111-000000000002';
+  const reqRev2 = '11111111-1111-4111-8111-000000000003';
+  const plans = [
+    { id: 'pl-1', project_id: 'p-dup', owner_id: 'u-dup', plan_key: 'P1', planning_request_id: null, brief_revision: 1 }
+  ];
+  const planReqs = [
+    { id: req1, project_id: 'p-dup', owner_id: 'u-dup', status: 'COMPLETED', created_at: '2026-12-20T01:00:00Z' },
+    { id: reqDup, project_id: 'p-dup', owner_id: 'u-dup', status: 'COMPLETED', created_at: '2026-12-20T01:01:00Z' }
+  ];
+  const ledger = [{ idempotency_key: `debit:plan:${req1}` }];
+  const attempts = [];
+
+  const mockFetch = async (url) => {
+    const table = new URL(String(url), 'http://localhost').pathname.split('/').pop();
+    if (table === 'token_ledger') return new Response(JSON.stringify(ledger), { status: 200 });
+    if (table === 'plans') return new Response(JSON.stringify(plans), { status: 200 });
+    if (table === 'planning_requests') return new Response(JSON.stringify(planReqs), { status: 200 });
+    return new Response('[]', { status: 200 });
+  };
+
+  const orch = new EngineOrchestrator({ fetchFn: mockFetch });
+  const r1 = await orch.reconcileMissingStageDebits({
+    accessToken: 'tok',
+    userId: 'u-dup',
+    projectId: 'p-dup',
+    debitCreditsFn: async (input) => {
+      attempts.push(input.idempotencyKey);
+      ledger.push({ idempotency_key: input.idempotencyKey });
+      return { ok: true, balance: 96200 };
+    }
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.reconciledCount, 0);
+  assert.deepEqual(attempts, [], 'Duplicate completed planning request must NEVER trigger another debit');
+
+  // Now add a legitimate rev-2 replan linked to reqRev2 -> MUST reconcile exactly once (+500)
+  planReqs.push({ id: reqRev2, project_id: 'p-dup', owner_id: 'u-dup', status: 'COMPLETED', created_at: '2026-12-20T01:05:00Z' });
+  plans.push({ id: 'pl-2', project_id: 'p-dup', owner_id: 'u-dup', plan_key: 'P2', planning_request_id: reqRev2, brief_revision: 2 });
+  const r2 = await orch.reconcileMissingStageDebits({
+    accessToken: 'tok',
+    userId: 'u-dup',
+    projectId: 'p-dup',
+    debitCreditsFn: async (input) => {
+      attempts.push(input.idempotencyKey);
+      ledger.push({ idempotency_key: input.idempotencyKey });
+      return { ok: true, balance: 96200 };
+    }
+  });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.reconciledCount, 1);
+  assert.deepEqual(attempts, [`debit:plan:${reqRev2}`]);
 });
 
 // ===========================================================================

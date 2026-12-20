@@ -268,6 +268,92 @@ export async function safeRemoveDirWithRetries(
   return false;
 }
 
+export interface CodexSpawnSpec {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments: boolean;
+  via: 'direct' | 'node_shim' | 'cmd_exe';
+}
+
+function escapeCmdArg(arg: string): string {
+  const s = String(arg ?? '');
+  if (/[\r\n\0]/.test(s)) {
+    throw new Error('Cannot pass raw newline or NUL character through Windows cmd.exe shim.');
+  }
+  if (s.length === 0) return '""';
+  if (!/[\s"&|<>^()%!]/.test(s)) return s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function tryResolveNpmCmdJsTarget(cmdPath: string): string | null {
+  if (!fs.existsSync(cmdPath)) return null;
+  let content = '';
+  try {
+    content = fs.readFileSync(cmdPath, 'utf8');
+  } catch {
+    return null;
+  }
+  const cmdDir = path.dirname(path.resolve(cmdPath));
+  // Standard npm .cmd shims invoke "%dp0%\<relative>.js" %* (or %~dp0\<relative>.js)
+  const patterns = [
+    /"%(?:~)?dp0%[\\/]([^"%]+?\.(?:mjs|cjs|js))"\s+%\*/i,
+    /node(?:\.exe)?"?\s+"%(?:~)?dp0%[\\/]([^"%]+?\.(?:mjs|cjs|js))"\s+%\*/i
+  ];
+  for (const re of patterns) {
+    const m = re.exec(content);
+    if (!m?.[1]) continue;
+    const rel = m[1].replace(/\//g, path.sep);
+    const resolved = path.resolve(cmdDir, rel);
+    const relFromDir = path.relative(cmdDir, resolved);
+    if (relFromDir.startsWith('..') || path.isAbsolute(relFromDir)) {
+      continue;
+    }
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      return resolved;
+    }
+  }
+  return null;
+}
+
+export function buildCodexSpawnSpec(
+  codexExe: string,
+  spawnArgs: readonly string[],
+  options?: {
+    platform?: NodeJS.Platform;
+    comspec?: string;
+    nodeExe?: string;
+    resolveJsShim?: (cmdPath: string) => string | null;
+  }
+): CodexSpawnSpec {
+  const platform = options?.platform ?? process.platform;
+  if (platform === 'win32' && /\.(cmd|bat)$/i.test(codexExe)) {
+    const resolver = options?.resolveJsShim ?? tryResolveNpmCmdJsTarget;
+    const jsTarget = resolver(codexExe);
+    if (jsTarget) {
+      return {
+        command: options?.nodeExe ?? process.execPath,
+        args: [jsTarget, ...spawnArgs],
+        windowsVerbatimArguments: false,
+        via: 'node_shim'
+      };
+    }
+    const comspec = options?.comspec || process.env.COMSPEC || 'cmd.exe';
+    const fullCmd = [escapeCmdArg(codexExe), ...spawnArgs.map(escapeCmdArg)].join(' ');
+    return {
+      command: comspec,
+      args: ['/d', '/s', '/c', `"${fullCmd}"`],
+      windowsVerbatimArguments: true,
+      via: 'cmd_exe'
+    };
+  }
+  return {
+    command: codexExe,
+    args: [...spawnArgs],
+    windowsVerbatimArguments: false,
+    via: 'direct'
+  };
+}
+
 /**
  * Executes a non-interactive read-only codex exec turn with restricted MCP tools,
  * isolated working directory, and preserved execpolicy rules (no --ignore-rules).
@@ -303,11 +389,14 @@ export function runCodexMcpExec(opts: CodexExecOptions): Promise<CodexExecResult
   args.push(opts.prompt);
 
   const spawnArgs = [...(opts.codexArgsPrefix ?? []), ...args];
+  const spawnSpec = buildCodexSpawnSpec(opts.codexExe, spawnArgs);
 
   return new Promise((resolve, reject) => {
-    const child = spawn(opts.codexExe, spawnArgs, {
+    const child = spawn(spawnSpec.command, spawnSpec.args, {
       cwd: opts.isolatedCwd,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments
     });
 
     let stdoutBuf = '';
