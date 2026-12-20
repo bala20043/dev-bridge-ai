@@ -498,10 +498,14 @@ function normalizeMatchText(raw: string): string {
   return String(raw ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
 }
 
-function isLegacyStructuralHeadingText(raw: string): boolean {
+export function isStructuralHeadingText(raw: string): boolean {
   const trimmed = String(raw ?? '').trim();
   if (!trimmed || BULLET_PREFIX_RE.test(trimmed)) return false;
   return MODULE_HEADING_RE.test(trimmed) || STRUCTURAL_UPPER_HEADING_RE.test(trimmed);
+}
+
+function isLegacyStructuralHeadingText(raw: string): boolean {
+  return isStructuralHeadingText(raw);
 }
 
 /**

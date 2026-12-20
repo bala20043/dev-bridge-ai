@@ -23,6 +23,7 @@ import {
   discoverBackendEntrypoint,
   extractHttpRoutesFromRequirement,
   extractRequestedSchemaExpectations,
+  isStructuralHeadingText,
   parseProjectBrief,
   reconcileBackendTargetLayout,
   resolveSafeTargetPatterns,
@@ -3119,7 +3120,15 @@ async function runRuntimeTaskVerification(params: {
     let missingCapabilities: string[] = [];
     let cmdUsed = executedCommands[0] ?? 'node --test --test-reporter=tap';
 
-    if (isPaymentReq) {
+    if (isStructuralHeadingText(reqText)) {
+      verifierIdentity = 'devbridge-brief-reconciler/0.2.2';
+      execMode = 'static-check';
+      cmdUsed = 'devbridge-brief-reconciler';
+      reqPassed = false;
+      missingCapabilities = ['structural-heading-requires-reconciliation'];
+      diagnostics =
+        'UNVERIFIED: Structural heading was reclassified as section metadata and cannot be counted as a verified requirement until approved brief reconciliation completes.';
+    } else if (isPaymentReq) {
       execMode = 'static-check';
       verifierIdentity = 'devbridge-payment-safety-verifier/0.2.2';
       reqPassed = safetyFinding.passed && (testFiles.length === 0 ? true : allSuitesRanAndPassed);

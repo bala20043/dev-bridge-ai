@@ -3,6 +3,7 @@ import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, 
 import { dirname, join, relative, resolve } from 'node:path';
 import * as z from 'zod';
 import {
+  isStructuralHeadingText,
   ParsedRequirement,
   ProjectBriefSpec,
   parseProjectBrief
@@ -983,8 +984,26 @@ export function evaluateProjectVerification(params: {
       ? scanDemoPaymentSafety(params.workspaceDir, { requireDemoLabel: true }).findings
       : [];
 
-  const requirements: RequirementEvaluation[] = params.brief.requirements.map((req) =>
-    evaluateSingleRequirement({
+  const requirements: RequirementEvaluation[] = params.brief.requirements.map((req) => {
+    if (isStructuralHeadingText(req.sourceText)) {
+      return {
+        id: req.id,
+        title: req.title,
+        section: req.section,
+        sourceText: req.sourceText,
+        mandatory: req.mandatory,
+        optional: req.optional,
+        category: req.category,
+        verificationMethod: req.verificationMethod,
+        status: 'UNVERIFIED' as const,
+        reason:
+          'Structural heading was reclassified as section metadata; approved brief reconciliation is required before completion.',
+        nextAction: 'Approve read-only brief reconciliation to reclassify this heading before final completion.',
+        linkedTaskIds: [],
+        evidenceRefs: []
+      };
+    }
+    return evaluateSingleRequirement({
       req,
       brief: params.brief,
       currentFingerprint,
@@ -994,8 +1013,8 @@ export function evaluateProjectVerification(params: {
       acceptedReviewByReport,
       evidenceList,
       paymentSafetyFindings
-    })
-  );
+    });
+  });
 
   const mandatoryReqs = requirements.filter((r) => r.mandatory);
   const optionalReqs = requirements.filter((r) => !r.mandatory);

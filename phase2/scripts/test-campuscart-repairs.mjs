@@ -19,6 +19,7 @@ const {
 } = await import('../dist/src/verification/backend-verifier.js');
 const { createRealEngineAdapters } = await import('../dist/src/bridge/real-engine-adapters.js');
 const { RecoveryManager } = await import('../dist/src/core/recovery-manager.js');
+const { evaluateProjectVerification } = await import('../dist/src/verification/evidence-verifier.js');
 
 function loadExtensionBriefParser() {
   const sandbox = { window: null, TextEncoder };
@@ -736,6 +737,88 @@ test('10c. Legacy brief without raw_features detects ID drift & unsupported mand
     assert.equal(driftTx, 0);
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('10d. Structural headings are never counted as verified in runtime verification or final completion', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-heading-sync-'));
+  const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-heading-sync-store-'));
+  try {
+    fs.writeFileSync(path.join(ws, 'app.test.js'), 'import test from "node:test"; test("module backend development instructions", () => {});\n', 'utf8');
+    const legacyBrief = {
+      version: 2,
+      name: 'Heading Sync',
+      goalSummary: 'Heading Sync',
+      description: 'Legacy brief with heading requirements',
+      rawFeatures: 'MODULE 7 — Backend and Database\n- Implement GET /api/health returning JSON.',
+      projectTypes: [],
+      languages: '',
+      instructions: '',
+      targetDurationMinutes: 60,
+      revision: 1,
+      hash: 'f45213361114ff52d9887f2688f3477bac12d0cd1db59930a568b9b28792e4ff',
+      sourceComplete: true,
+      requirements: [
+        { id: 'REQ-fcd1b5d3', title: 'MODULE 7 — Backend and Database', sourceText: 'MODULE 7 — Backend and Database', section: 'Features', mandatory: true, optional: false, isConstraint: false, category: 'backend', verificationMethod: 'http_api_and_db_restart' },
+        { id: 'REQ-21bb7375', title: 'DEVELOPMENT INSTRUCTIONS', sourceText: 'DEVELOPMENT INSTRUCTIONS', section: 'Features', mandatory: true, optional: false, isConstraint: false, category: 'general', verificationMethod: 'unit_test' }
+      ],
+      mandatoryIds: ['REQ-fcd1b5d3', 'REQ-21bb7375'],
+      optionalIds: [],
+      constraints: []
+    };
+
+    const adapters = createRealEngineAdapters({
+      storeDir,
+      workspaceGuard: { allowedRoots: [ws] },
+      executeWorkspaceStep: async () => ({
+        summary: 'Ran tests.',
+        passedTests: 1,
+        failedTests: 0,
+        testResults: '1 passed',
+        modifiedFiles: ['app.test.js'],
+        commandsExecuted: []
+      })
+    });
+
+    const res = await adapters.runWorker({
+      userId: 'u-hs',
+      projectId: 'p-hs',
+      workspacePath: ws,
+      workspaceApproved: true,
+      briefSpec: legacyBrief,
+      task: {
+        id: 't-hs',
+        task_key: 'T-HS',
+        title: 'Legacy heading check',
+        brief_hash: legacyBrief.hash,
+        brief_revision: 1,
+        target_files: ['app.test.js'],
+        requirement_ids: ['REQ-fcd1b5d3', 'REQ-21bb7375'],
+        verification_method: 'unit_test'
+      },
+      attemptNumber: 1
+    });
+
+    for (const check of res.evidence.requirementChecks) {
+      assert.equal(check.passed, false, `Structural heading ${check.requirementId} must NEVER pass runtime verification`);
+      assert.equal(check.verifierIdentity, 'devbridge-brief-reconciler/0.2.2');
+      assert.match(check.diagnostics ?? '', /Structural heading was reclassified/i);
+    }
+
+    const evalRes = evaluateProjectVerification({
+      brief: legacyBrief,
+      workspaceDir: ws,
+      tasks: [{ id: 't-hs', status: 'COMPLETED', requirement_ids: ['REQ-fcd1b5d3', 'REQ-21bb7375'] }],
+      reports: [],
+      reviews: [],
+      deliveryReportId: 'rep-del'
+    });
+    assert.equal(evalRes.canMarkCompleted, false);
+    assert.equal(evalRes.verifiedMandatory, 0);
+    assert.ok(evalRes.requirements.every((r) => r.status === 'UNVERIFIED'));
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(storeDir, { recursive: true, force: true });
   }
 });
 
