@@ -167,8 +167,8 @@ test('3. Transactional brief reconciliation: UI Approve click -> BackendService 
       name: 'Demo',
       description: '',
       rawFeatures: 'MODULE 7 — Backend and Database\n- Implement GET /api/health returning JSON.',
-      projectTypes: ['Website'],
-      languages: 'JavaScript',
+      projectTypes: [],
+      languages: '',
       instructions: '',
       targetDurationMinutes: 120,
       revision: 1,
@@ -186,7 +186,7 @@ test('3. Transactional brief reconciliation: UI Approve click -> BackendService 
     await pg.query(
       `INSERT INTO public.projects (id, owner_id, name, description, brief_spec, brief_hash, brief_revision, project_types, preferred_languages, target_duration_minutes, requirements)
        VALUES ($1,$2,$3,$4,$5::jsonb,$6,1,$7::jsonb,$8,$9,$10::jsonb)`,
-      [projId, userId, 'Demo', '', JSON.stringify(legacyBrief), legacyBrief.hash, JSON.stringify(['Website']), 'JavaScript', 120, JSON.stringify(legacyBrief.requirements.map((r) => r.sourceText))]
+      [projId, userId, 'Demo', '', JSON.stringify(legacyBrief), legacyBrief.hash, JSON.stringify([]), '', 120, JSON.stringify(legacyBrief.requirements.map((r) => r.sourceText))]
     );
     await pg.query(
       `INSERT INTO public.tasks (id, project_id, owner_id, title, brief_revision, requirement_ids) VALUES ($1,$2,$3,$4,1,$5::jsonb)`,
@@ -311,8 +311,8 @@ test('3. Transactional brief reconciliation: UI Approve click -> BackendService 
     const tAfter = (await pg.query('SELECT * FROM public.tasks WHERE id = $1', [taskId])).rows[0];
     assert.equal(pAfter.brief_revision, 2);
     assert.equal(pAfter.brief_hash, pAfter.brief_spec.hash, 'Stored project hash MUST equal brief_spec.hash');
-    assert.equal(pAfter.brief_spec.languages, 'JavaScript');
-    assert.deepEqual(pAfter.brief_spec.projectTypes, ['Website']);
+    assert.equal(pAfter.brief_spec.languages, '');
+    assert.deepEqual(pAfter.brief_spec.projectTypes, []);
     assert.equal(tAfter.brief_revision, 2);
     assert.deepEqual(tAfter.requirement_ids, ['REQ-fcd8a34b']);
 

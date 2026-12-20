@@ -136,7 +136,7 @@ test('3. Valid-looking 64-hex WRONG brief_hash fails AUTHORITATIVE_HASH_MISMATCH
 
 test('4. Project revision updated while task revision remains stale fails AUTHORITATIVE_REVISION_MISMATCH', async () => {
   const { m, f } = runWithConfirmReadback((tbl, fx) => {
-    const newHash = parseProjectBrief({
+    const newSpec = parseProjectBrief({
       projectId: fx.projId,
       name: fx.project.name,
       description: fx.project.description,
@@ -146,9 +146,9 @@ test('4. Project revision updated while task revision remains stale fails AUTHOR
       instructions: '',
       targetDurationMinutes: fx.project.target_duration_minutes,
       revision: 2
-    }).hash;
+    });
     if (tbl === 'projects') {
-      return Response.json([{ id: fx.projId, owner_id: fx.userId, brief_revision: 2, brief_hash: newHash, brief_spec: { hash: newHash } }]);
+      return Response.json([{ id: fx.projId, owner_id: fx.userId, brief_revision: 2, brief_hash: newSpec.hash, brief_spec: newSpec }]);
     }
     return Response.json([{ id: fx.taskId, owner_id: fx.userId, project_id: fx.projId, brief_revision: 1, requirement_ids: ['REQ-fcd8a34b'] }]);
   });
@@ -191,5 +191,42 @@ test('5. Extension UI shows pending-confirmation warning (never success toast) o
   assert.equal(toasts.length, 1);
   assert.equal(toasts[0].tone, 'warning');
   assert.match(toasts[0].m, /Changes may have been saved, but DevBridge could not confirm/);
+});
+
+test('6. Missing brief_spec, altered content with copied hash, wrong task owner, and duplicate requirement_ids all fail closed', async () => {
+  for (const mode of ['missingSpec', 'differentContent', 'wrongTaskOwner', 'duplicateIds']) {
+    let lastInput;
+    const { m, f } = runWithConfirmReadback((tbl, fx) => {
+      const b = lastInput;
+      const spec = structuredClone(b.p_new_brief_spec);
+      if (mode === 'differentContent') spec.rawFeatures = 'tampered content with copied hash';
+      if (tbl === 'projects') {
+        return Response.json([{
+          ...fx.project,
+          brief_revision: 2,
+          brief_hash: b.p_new_brief_hash,
+          brief_spec: mode === 'missingSpec' ? null : spec
+        }]);
+      }
+      const ids = b.p_task_updates[0].newRequirementIds;
+      return Response.json([{
+        ...fx.task,
+        owner_id: mode === 'wrongTaskOwner' ? fx.projId : fx.userId,
+        brief_revision: 2,
+        requirement_ids: mode === 'duplicateIds' ? ids.concat(ids) : ids
+      }]);
+    });
+    const origFetch = m.fetchFn;
+    m.fetchFn = async (url, init) => {
+      if (new URL(url).pathname.split('/').pop() === 'apply_brief_reconciliation_tx') {
+        lastInput = JSON.parse(String(init.body));
+      }
+      return origFetch(url, init);
+    };
+    const res = await m.applyBriefReconciliation(f.userId, 'Bearer t', {
+      projectId: f.projId, approvedByUser: true, expectedBriefRevision: 1, idempotencyKey: `k-${mode}`
+    });
+    assert.equal(res.ok, false, `Mode ${mode} MUST be rejected`);
+  }
 });
 

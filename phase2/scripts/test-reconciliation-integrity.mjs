@@ -56,10 +56,13 @@ test('Payload-bound reconciliation idempotency, rollback safety, duplicate rejec
 
     const m20 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'migrations', '20261221100000_phase5_atomic_brief_reconciliation.sql'), 'utf8');
     const m21 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'migrations', '20261221110000_phase5_reconciliation_payload_binding.sql'), 'utf8');
+    const m22 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'migrations', '20261221120000_phase5_rollback_content_guard.sql'), 'utf8');
+    const d22 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'rollback', '20261221120000_phase5_rollback_content_guard.down.sql'), 'utf8');
     const d21 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'rollback', '20261221110000_phase5_reconciliation_payload_binding.down.sql'), 'utf8');
     const d20 = fs.readFileSync(path.join(REPO_ROOT, 'supabase', 'rollback', '20261221100000_phase5_atomic_brief_reconciliation.down.sql'), 'utf8');
     await pg.exec(m20);
     await pg.exec(m21);
+    await pg.exec(m22);
 
     const uA = '11111111-1111-4111-8111-111111111111';
     const uB = '99999999-9999-4999-8999-999999999999';
@@ -145,7 +148,18 @@ test('Payload-bound reconciliation idempotency, rollback safety, duplicate rejec
     assert.equal(r2.ok, true);
     assert.equal(r2.data.briefRevision, 2);
 
-    // 10. Clean rollback migrations down (21 then 20)
+    // 9b. Same-revision task requirement edit MUST block rollback (never silently overwrite!)
+    await pg.query('UPDATE public.tasks SET requirement_ids = $1::jsonb WHERE id = $2', [JSON.stringify(['REQ-changed']), tId]);
+    await pg.exec(`SET request.jwt.claim.sub = '${uA}'; SET ROLE authenticated;`);
+    await assert.rejects(
+      () => pg.query('SELECT public.rollback_brief_reconciliation_tx($1::uuid, $2::uuid)', [pId, r2.data.snapshotId]),
+      /INTERVENING_TASK_MODIFICATION/
+    );
+    await pg.exec('RESET ROLE;');
+    assert.deepEqual((await pg.query('SELECT requirement_ids FROM public.tasks WHERE id = $1', [tId])).rows[0].requirement_ids, ['REQ-changed']);
+
+    // 10. Clean rollback migrations down (22 -> 21 -> 20)
+    await pg.exec(d22);
     await pg.exec(d21);
     await pg.exec(d20);
     assert.equal((await pg.query("SELECT to_regclass('public.brief_reconciliation_snapshots') AS t")).rows[0].t, null);

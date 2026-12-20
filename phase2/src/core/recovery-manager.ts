@@ -1374,8 +1374,26 @@ export class RecoveryManager {
       };
     }
 
-    const storedSpec = row.brief_spec && typeof row.brief_spec === 'object' ? (row.brief_spec as Record<string, unknown>) : null;
-    if (storedSpec && typeof storedSpec.hash === 'string' && storedSpec.hash.trim().toLowerCase() !== params.expectedHash.toLowerCase()) {
+    const storedSpec = row.brief_spec && typeof row.brief_spec === 'object' && !Array.isArray(row.brief_spec)
+      ? (row.brief_spec as Record<string, unknown>)
+      : null;
+    if (!storedSpec) {
+      return {
+        ok: false,
+        response: {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            code: 'AUTHORITATIVE_READBACK_INVALID',
+            confirmationPending: false,
+            message: 'Database confirmation failed: missing or invalid brief_spec object.'
+          }
+        }
+      };
+    }
+    const storedSpecHash = typeof storedSpec.hash === 'string' ? storedSpec.hash.trim().toLowerCase() : '';
+    if (!SHA256_HEX_RE.test(storedSpecHash) || storedSpecHash !== params.expectedHash.toLowerCase()) {
       return {
         ok: false,
         response: {
@@ -1386,6 +1404,35 @@ export class RecoveryManager {
             code: 'AUTHORITATIVE_HASH_MISMATCH',
             confirmationPending: false,
             message: 'Database confirmation failed: stored brief_spec.hash does not match the approved canonical brief hash.'
+          }
+        }
+      };
+    }
+    // Recompute canonical brief hash from stored brief_spec content so tampered content with a copied hash is rejected!
+    const recomputedSpec = parseProjectBrief({
+      projectId: params.projectId,
+      name: String(storedSpec.name ?? ''),
+      description: String(storedSpec.description ?? ''),
+      rawFeatures: String(storedSpec.rawFeatures ?? ''),
+      projectTypes: Array.isArray(storedSpec.projectTypes)
+        ? (storedSpec.projectTypes as unknown[]).map(String)
+        : [],
+      languages: String(storedSpec.languages ?? ''),
+      instructions: String(storedSpec.instructions ?? ''),
+      targetDurationMinutes: Number(storedSpec.targetDurationMinutes ?? 0),
+      revision: rawRev
+    });
+    if (recomputedSpec.hash.toLowerCase() !== params.expectedHash.toLowerCase()) {
+      return {
+        ok: false,
+        response: {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            code: 'AUTHORITATIVE_HASH_MISMATCH',
+            confirmationPending: false,
+            message: 'Database confirmation failed: stored brief_spec content does not match its approved SHA-256 hash.'
           }
         }
       };
@@ -1405,8 +1452,15 @@ export class RecoveryManager {
           return [String(rec.id ?? ''), rec] as const;
         })
       );
-      const normIds = (arr: unknown): string =>
-        Array.isArray(arr) ? [...new Set(arr.map((x) => String(x ?? '').trim()).filter(Boolean))].sort().join(',') : '';
+      const parseStrictIds = (arr: unknown): { ok: true; canonical: string } | { ok: false; reason: string } => {
+        if (!Array.isArray(arr)) return { ok: false, reason: 'requirement_ids is not an array.' };
+        const cleaned = arr.map((x) => String(x ?? '').trim());
+        if (cleaned.some((x) => !x)) return { ok: false, reason: 'requirement_ids contains an empty entry.' };
+        if (new Set(cleaned).size !== cleaned.length) {
+          return { ok: false, reason: 'requirement_ids contains duplicate requirement IDs.' };
+        }
+        return { ok: true, canonical: [...cleaned].sort().join(',') };
+      };
       for (const expTask of params.expectedTasks) {
         const dbTask = dbTasksById.get(expTask.taskId);
         if (!dbTask) {
@@ -1416,6 +1470,26 @@ export class RecoveryManager {
               ok: false,
               status: 409,
               body: { ok: false, code: 'AUTHORITATIVE_READBACK_INVALID', message: `Expected task ${expTask.taskId} missing after ${params.operation}.` }
+            }
+          };
+        }
+        if (String(dbTask.project_id ?? '') !== params.projectId) {
+          return {
+            ok: false,
+            response: {
+              ok: false,
+              status: 409,
+              body: { ok: false, code: 'AUTHORITATIVE_READBACK_INVALID', message: `Task ${expTask.taskId} project_id mismatch.` }
+            }
+          };
+        }
+        if (String(dbTask.owner_id ?? '') !== params.verifiedUserId) {
+          return {
+            ok: false,
+            response: {
+              ok: false,
+              status: 403,
+              body: { ok: false, code: 'ACCOUNT_MISMATCH', message: `Task ${expTask.taskId} owner_id does not match authenticated user.` }
             }
           };
         }
@@ -1429,7 +1503,19 @@ export class RecoveryManager {
             }
           };
         }
-        if (normIds(dbTask.requirement_ids) !== normIds(expTask.requirementIds)) {
+        const dbIdsParsed = parseStrictIds(dbTask.requirement_ids);
+        if (!dbIdsParsed.ok) {
+          return {
+            ok: false,
+            response: {
+              ok: false,
+              status: 409,
+              body: { ok: false, code: 'AUTHORITATIVE_READBACK_INVALID', message: `Task ${expTask.taskId}: ${dbIdsParsed.reason}` }
+            }
+          };
+        }
+        const expIdsParsed = parseStrictIds(expTask.requirementIds);
+        if (!expIdsParsed.ok || dbIdsParsed.canonical !== expIdsParsed.canonical) {
           return {
             ok: false,
             response: {
