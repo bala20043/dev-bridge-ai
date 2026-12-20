@@ -1,7 +1,10 @@
 import { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import crypto from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { join, relative } from 'node:path';
+import os from 'node:os';
+import { dirname, join, relative } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 export interface BackendCheckItem {
   checkId: string;
@@ -530,12 +533,123 @@ export interface FoundationVerificationOptions {
   tempDbPath?: string;
   startupTimeoutMs?: number;
   env?: Record<string, string>;
+  /** When true, strictly verifies real SQLite integrity, schema, and sentinel persistence across restart. */
+  requireSqliteProbe?: boolean;
+}
+
+interface SqliteIntegrityResult {
+  ok: boolean;
+  reason: string;
+  tables: string[];
+  sentinelMatch?: boolean;
+}
+
+const SQLITE_MAGIC_HEADER = 'SQLite format 3\0';
+
+function hasSqliteMagicHeader(filePath: string): boolean {
+  try {
+    if (!existsSync(filePath) || statSync(filePath).size < 100) return false;
+    const raw = readFileSync(filePath);
+    return raw.subarray(0, SQLITE_MAGIC_HEADER.length).toString('utf8') === SQLITE_MAGIC_HEADER;
+  } catch {
+    return false;
+  }
+}
+
+function inspectSqliteDatabase(
+  dbPath: string,
+  options: { writeSentinel?: { id: string; value: string }; expectSentinel?: { id: string; value: string }; cleanupSentinel?: boolean } = {}
+): SqliteIntegrityResult {
+  if (!existsSync(dbPath)) {
+    return { ok: false, reason: `SQLite DB file does not exist at ${dbPath}.`, tables: [] };
+  }
+  if (!hasSqliteMagicHeader(dbPath)) {
+    return {
+      ok: false,
+      reason: 'Database file is not a valid SQLite format 3 database (plain text or truncated/corrupt file rejected).',
+      tables: []
+    };
+  }
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath);
+    const integrityRow = db.prepare('PRAGMA integrity_check;').get() as Record<string, unknown> | undefined;
+    const integrityVal = integrityRow ? String(Object.values(integrityRow)[0] ?? '') : '';
+    if (integrityVal.toLowerCase() !== 'ok') {
+      return {
+        ok: false,
+        reason: `SQLite PRAGMA integrity_check failed: ${integrityVal || 'no result'}.`,
+        tables: []
+      };
+    }
+
+    const tableRows = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '_devbridge_restart_probe' ORDER BY name;"
+      )
+      .all() as Array<{ name: string }>;
+    const tables = tableRows.map((r) => String(r.name));
+
+    if (options.writeSentinel) {
+      db.exec(
+        'CREATE TABLE IF NOT EXISTS _devbridge_restart_probe (id TEXT PRIMARY KEY, probe_value TEXT NOT NULL, created_at TEXT NOT NULL);'
+      );
+      db.prepare(
+        'INSERT OR REPLACE INTO _devbridge_restart_probe (id, probe_value, created_at) VALUES (?, ?, ?);'
+      ).run(options.writeSentinel.id, options.writeSentinel.value, new Date().toISOString());
+    }
+
+    let sentinelMatch: boolean | undefined;
+    if (options.expectSentinel) {
+      const probeExists = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_devbridge_restart_probe';")
+        .get();
+      if (!probeExists) {
+        return {
+          ok: false,
+          reason: 'Database lost restart probe table (recreated or wiped on server restart).',
+          tables,
+          sentinelMatch: false
+        };
+      }
+      const row = db
+        .prepare('SELECT probe_value FROM _devbridge_restart_probe WHERE id = ?;')
+        .get(options.expectSentinel.id) as { probe_value?: string } | undefined;
+      sentinelMatch = Boolean(row && row.probe_value === options.expectSentinel.value);
+      if (!sentinelMatch) {
+        return {
+          ok: false,
+          reason: 'Controlled restart probe record was lost or mutated across server restart.',
+          tables,
+          sentinelMatch: false
+        };
+      }
+      if (options.cleanupSentinel) {
+        db.exec('DROP TABLE IF EXISTS _devbridge_restart_probe;');
+      }
+    }
+
+    return { ok: true, reason: 'SQLite integrity verified.', tables, sentinelMatch };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `SQLite verification error: ${err instanceof Error ? err.message : String(err)}`,
+      tables: []
+    };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close error
+    }
+  }
 }
 
 /**
  * Independent, layout-agnostic backend foundation verifier.
  * Runs in an isolated loopback port + temp DB path (never mutating runtime SQLite DBs)
- * and verifies Express startup, JSON /api/health, JSON 404 errors, and restart persistence.
+ * and verifies Express startup, JSON /api/health, JSON 404 errors, real SQLite integrity,
+ * schema tables, and sentinel record persistence across an actual process restart.
  */
 export async function verifyBackendFoundation(
   options: FoundationVerificationOptions
@@ -563,12 +677,20 @@ export async function verifyBackendFoundation(
   const healthPath = options.healthPath ?? '/api/health';
   const port = await allocateFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const tempDbEnv: Record<string, string> = options.tempDbPath
+  const ownsTempDir = !options.tempDbPath && Boolean(options.requireSqliteProbe);
+  const ownedDir = ownsTempDir
+    ? join(os.tmpdir(), `devbridge-foundation-db-${crypto.randomUUID()}`)
+    : null;
+  if (ownedDir) mkdirSync(ownedDir, { recursive: true });
+  const tempDbPath = options.tempDbPath ?? (ownedDir ? join(ownedDir, 'isolated.sqlite') : undefined);
+  if (tempDbPath) mkdirSync(dirname(tempDbPath), { recursive: true });
+
+  const tempDbEnv: Record<string, string> = tempDbPath
     ? {
-        DB_PATH: options.tempDbPath,
-        SQLITE_PATH: options.tempDbPath,
-        DATABASE_PATH: options.tempDbPath,
-        DATABASE_URL: `sqlite:${options.tempDbPath}`
+        DB_PATH: tempDbPath,
+        SQLITE_PATH: tempDbPath,
+        DATABASE_PATH: tempDbPath,
+        DATABASE_URL: `sqlite:${tempDbPath}`
       }
     : {};
 
@@ -645,7 +767,27 @@ export async function verifyBackendFoundation(
         : `Unknown API route did not return JSON 4xx (status=${errRes.status}, contentType=${errRes.contentType}).`
     });
 
-    // 3. Process restart verification (confirm clean shutdown & restart serving JSON health!)
+    // 3. Real SQLite integrity + schema + sentinel write BEFORE restart
+    const sentinel = {
+      id: `probe-${crypto.randomUUID()}`,
+      value: `devbridge-persist-${crypto.randomUUID()}`
+    };
+    let preDb: SqliteIntegrityResult | null = null;
+    if (tempDbPath) {
+      preDb = inspectSqliteDatabase(tempDbPath, { writeSentinel: sentinel });
+      const schemaOk = preDb.ok && preDb.tables.length > 0;
+      checks.push({
+        checkId: 'sqlite_integrity_and_schema',
+        passed: schemaOk,
+        detail: !preDb.ok
+          ? preDb.reason
+          : preDb.tables.length > 0
+            ? `SQLite PRAGMA integrity_check passed with ${preDb.tables.length} table(s): ${preDb.tables.join(', ')}.`
+            : 'SQLite database is valid but contains zero application tables (empty schema rejected).'
+      });
+    }
+
+    // 4. Process restart verification (confirm clean shutdown & restart serving JSON health!)
     await stopIsolatedServer(session1.proc);
     session1 = null;
 
@@ -666,16 +808,28 @@ export async function verifyBackendFoundation(
         : `Server failed health check after restart (status=${restartHealth.status}).`
     });
 
-    // 4. Temp SQLite file existence/non-empty check when tempDbPath supplied
-    if (options.tempDbPath) {
-      const dbPersisted = existsSync(options.tempDbPath) && statSync(options.tempDbPath).size > 0;
-      checks.push({
-        checkId: 'sqlite_db_persisted_restart',
-        passed: dbPersisted,
-        detail: dbPersisted
-          ? `Isolated SQLite DB initialized and persisted across restart (${statSync(options.tempDbPath).size} bytes).`
-          : `Isolated SQLite DB file was not created at ${options.tempDbPath}.`
-      });
+    // 5. Real SQLite persistence readback AFTER process restart (rejects plain text, corrupt, empty, wiped DBs!)
+    if (tempDbPath) {
+      if (!preDb || !preDb.ok) {
+        checks.push({
+          checkId: 'sqlite_db_persisted_restart',
+          passed: false,
+          detail: preDb?.reason || 'Pre-restart SQLite integrity verification failed.'
+        });
+      } else {
+        const postDb = inspectSqliteDatabase(tempDbPath, {
+          expectSentinel: sentinel,
+          cleanupSentinel: true
+        });
+        const persistedOk = postDb.ok && postDb.tables.length > 0 && postDb.sentinelMatch === true;
+        checks.push({
+          checkId: 'sqlite_db_persisted_restart',
+          passed: persistedOk,
+          detail: persistedOk
+            ? `Real SQLite DB verified post-restart (integrity=ok, tables=${postDb.tables.length}, sentinel row preserved).`
+            : postDb.reason || 'SQLite database lost tables or sentinel row across restart.'
+        });
+      }
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -688,6 +842,13 @@ export async function verifyBackendFoundation(
   } finally {
     if (session1) await stopIsolatedServer(session1.proc);
     if (session2) await stopIsolatedServer(session2.proc);
+    if (ownedDir) {
+      try {
+        rmSync(ownedDir, { recursive: true, force: true });
+      } catch {
+        // best-effort temp cleanup
+      }
+    }
   }
 
   const failedChecks = checks.filter((c) => !c.passed).map((c) => `${c.checkId}: ${c.detail}`);

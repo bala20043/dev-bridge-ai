@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -9,11 +10,14 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
-const { parseProjectBrief } = await import('../dist/src/verification/brief-parser.js');
+const { parseProjectBrief, reconcileBriefVersions } = await import(
+  '../dist/src/verification/brief-parser.js'
+);
 const {
   discoverBackendEntrypoint,
   verifyBackendFoundation
 } = await import('../dist/src/verification/backend-verifier.js');
+const { createRealEngineAdapters } = await import('../dist/src/bridge/real-engine-adapters.js');
 
 function loadExtensionBriefParser() {
   const sandbox = { window: null, TextEncoder };
@@ -45,6 +49,58 @@ const CAMPUSCART_STYLE_BRIEF = [
   'PLANNING AND VERIFICATION',
   '- Run automated tests after every task.'
 ].join('\n');
+
+function writeRealFoundationServer(ws, opts = {}) {
+  fs.mkdirSync(path.join(ws, 'server', 'src'), { recursive: true });
+  fs.mkdirSync(path.join(ws, 'server', 'db'), { recursive: true });
+  const healthRoute = opts.omitHealth
+    ? ''
+    : `if (req.url === "/api/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, db: true }));
+      return;
+    }`;
+  const dbInit = opts.dbMode === 'plaintext'
+    ? `if (dbPath && !fs.existsSync(dbPath)) { fs.writeFileSync(dbPath, "hello"); }`
+    : opts.dbMode === 'corrupt'
+      ? `if (dbPath && !fs.existsSync(dbPath)) {
+          const buf = Buffer.alloc(4096, 0x7f);
+          buf.write("SQLite format 3\\0", 0, "utf8");
+          fs.writeFileSync(dbPath, buf);
+        }`
+      : opts.dbMode === 'wipe-on-restart'
+        ? `if (dbPath) {
+            if (fs.existsSync(dbPath)) fs.rmSync(dbPath, { force: true });
+            const db = new DatabaseSync(dbPath);
+            db.exec("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);");
+            db.close();
+          }`
+        : `if (dbPath) {
+            const db = new DatabaseSync(dbPath);
+            db.exec("PRAGMA foreign_keys = ON;");
+            db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL);");
+            db.close();
+          }`;
+
+  fs.writeFileSync(
+    path.join(ws, 'server', 'src', 'app.js'),
+    [
+      'import fs from "node:fs";',
+      'import http from "node:http";',
+      'import { DatabaseSync } from "node:sqlite";',
+      'export function createApp() {',
+      '  const dbPath = process.env.DB_PATH;',
+      `  ${dbInit}`,
+      '  return http.createServer((req, res) => {',
+      `    ${healthRoute}`,
+      '    res.writeHead(404, { "Content-Type": "application/json" });',
+      '    res.end(JSON.stringify({ error: "Not found" }));',
+      '  });',
+      '}'
+    ].join('\n'),
+    'utf8'
+  );
+}
 
 test('1-3. Structural headings filtered as section metadata with 100% TS/JS SHA-256 parity', () => {
   const tsParsed = parseProjectBrief({
@@ -86,7 +142,6 @@ test('1-3. Structural headings filtered as section metadata with 100% TS/JS SHA-
     assert.ok(!texts.includes(heading), `Structural heading must NOT become a requirement: ${heading}`);
   }
 
-  // Genuine requirements & constraints preserved with section metadata
   const healthReq = tsParsed.requirements.find((r) => r.sourceText.includes('/api/health'));
   assert.ok(healthReq);
   assert.equal(healthReq.section, 'MODULE 7 — Backend and Database');
@@ -95,33 +150,11 @@ test('1-3. Structural headings filtered as section metadata with 100% TS/JS SHA-
   assert.ok(tsParsed.constraints.some((c) => /Do not modify DevBridge AI itself/i.test(c)));
 });
 
-test('4-6. General backend discovery & isolated HTTP + restart persistence on server/src/app.js layout', async () => {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-foundation-'));
-  const tempDb = path.join(ws, 'temp-verify.sqlite');
+test('4. Real SQLite database passes verifyBackendFoundation with schema & restart sentinel proof', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-sqlite-ok-'));
+  const tempDb = path.join(ws, 'isolated.sqlite');
   try {
-    fs.mkdirSync(path.join(ws, 'server', 'src'), { recursive: true });
-    fs.writeFileSync(
-      path.join(ws, 'server', 'src', 'app.js'),
-      [
-        'import fs from "node:fs";',
-        'import http from "node:http";',
-        'export function createApp() {',
-        '  const dbPath = process.env.DB_PATH;',
-        '  if (dbPath && !fs.existsSync(dbPath)) { fs.writeFileSync(dbPath, "SQLite-init-ok"); }',
-        '  return http.createServer((req, res) => {',
-        '    if (req.url === "/api/health") {',
-        '      res.writeHead(200, { "Content-Type": "application/json" });',
-        '      res.end(JSON.stringify({ ok: true, db: Boolean(dbPath && fs.existsSync(dbPath)) }));',
-        '      return;',
-        '    }',
-        '    res.writeHead(404, { "Content-Type": "application/json" });',
-        '    res.end(JSON.stringify({ error: "Not found" }));',
-        '  });',
-        '}'
-      ].join('\n'),
-      'utf8'
-    );
-
+    writeRealFoundationServer(ws, { dbMode: 'real' });
     const discovered = discoverBackendEntrypoint(ws);
     assert.ok(discovered);
     assert.equal(discovered.file, 'server/src/app.js');
@@ -137,10 +170,248 @@ test('4-6. General backend discovery & isolated HTTP + restart persistence on se
     assert.ok(result.checks.some((c) => c.checkId === 'server_startup' && c.passed));
     assert.ok(result.checks.some((c) => c.checkId === 'api_health_json' && c.passed));
     assert.ok(result.checks.some((c) => c.checkId === 'json_error_responses' && c.passed));
+    assert.ok(result.checks.some((c) => c.checkId === 'sqlite_integrity_and_schema' && c.passed));
     assert.ok(result.checks.some((c) => c.checkId === 'process_restart_health' && c.passed));
     assert.ok(result.checks.some((c) => c.checkId === 'sqlite_db_persisted_restart' && c.passed));
+
+    // Confirm temporary sentinel probe table was cleaned up
+    const db = new DatabaseSync(tempDb);
+    const leftOver = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='_devbridge_restart_probe';").get();
+    db.close();
+    assert.equal(leftOver, undefined, 'Sentinel probe table should be cleaned up after verification');
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('5. Plain text "hello" database file fails real SQLite persistence verification', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-sqlite-txt-'));
+  const tempDb = path.join(ws, 'fake.sqlite');
+  try {
+    writeRealFoundationServer(ws, { dbMode: 'plaintext' });
+    const result = await verifyBackendFoundation({
+      workspaceDir: ws,
+      healthPath: '/api/health',
+      tempDbPath: tempDb
+    });
+    assert.equal(result.passed, false);
+    assert.ok(result.checks.some((c) => c.checkId === 'sqlite_integrity_and_schema' && !c.passed));
+    assert.ok(result.checks.some((c) => c.checkId === 'sqlite_db_persisted_restart' && !c.passed));
+    assert.ok(result.failedChecks.some((m) => /not a valid SQLite/i.test(m)));
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('6. Corrupt SQLite database fails PRAGMA integrity_check', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-sqlite-corrupt-'));
+  const tempDb = path.join(ws, 'corrupt.sqlite');
+  try {
+    writeRealFoundationServer(ws, { dbMode: 'corrupt' });
+    const result = await verifyBackendFoundation({
+      workspaceDir: ws,
+      healthPath: '/api/health',
+      tempDbPath: tempDb
+    });
+    assert.equal(result.passed, false);
+    assert.ok(result.checks.some((c) => c.checkId === 'sqlite_integrity_and_schema' && !c.passed));
+    assert.ok(result.checks.some((c) => c.checkId === 'sqlite_db_persisted_restart' && !c.passed));
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('7. Database wiped/recreated on server restart fails sentinel persistence readback', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-sqlite-wipe-'));
+  const tempDb = path.join(ws, 'wiped.sqlite');
+  try {
+    writeRealFoundationServer(ws, { dbMode: 'wipe-on-restart' });
+    const result = await verifyBackendFoundation({
+      workspaceDir: ws,
+      healthPath: '/api/health',
+      tempDbPath: tempDb
+    });
+    assert.equal(result.passed, false);
+    assert.ok(result.checks.some((c) => c.checkId === 'sqlite_integrity_and_schema' && c.passed));
+    assert.ok(result.checks.some((c) => c.checkId === 'sqlite_db_persisted_restart' && !c.passed));
+    assert.ok(result.failedChecks.some((m) => /lost restart probe|recreated or wiped/i.test(m)));
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('8. Missing /api/health endpoint fails foundation verification', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-no-health-'));
+  const tempDb = path.join(ws, 'isolated.sqlite');
+  try {
+    writeRealFoundationServer(ws, { dbMode: 'real', omitHealth: true });
+    const result = await verifyBackendFoundation({
+      workspaceDir: ws,
+      healthPath: '/api/health',
+      tempDbPath: tempDb
+    });
+    assert.equal(result.passed, false);
+    assert.ok(result.checks.some((c) => c.checkId === 'api_health_json' && !c.passed));
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('9. Production runWorker path executes foundation verifier without commerce routes & audits constraints', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-prod-worker-'));
+  const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-store-'));
+  try {
+    writeRealFoundationServer(ws, { dbMode: 'real' });
+    const brief = parseProjectBrief({
+      projectId: 'cc-prod-test',
+      name: 'CampusCart Foundation',
+      description: 'Backend foundation without commerce APIs',
+      rawFeatures: [
+        'MODULE 7 — Backend and Database',
+        '- Implement GET /api/health returning JSON.',
+        'BUSINESS RULES',
+        '- Do not modify DevBridge AI itself.',
+        '- Do not deploy publicly.'
+      ].join('\n'),
+      featuresList: [],
+      instructions: '',
+      targetDurationMinutes: 60,
+      revision: 1
+    });
+
+    const healthReq = brief.requirements.find((r) => r.sourceText.includes('/api/health'));
+    const boundaryReq = brief.requirements.find((r) => r.sourceText.includes('DevBridge AI'));
+    const deployReq = brief.requirements.find((r) => r.sourceText.includes('deploy publicly'));
+    assert.ok(healthReq && boundaryReq && deployReq);
+
+    const adapters = createRealEngineAdapters({
+      storeDir,
+      workspaceGuard: { allowedRoots: [ws] },
+      executeWorkspaceStep: async () => ({
+        summary: 'Implemented Express health & SQLite foundation.',
+        passedTests: 1,
+        failedTests: 0,
+        testResults: 'foundation ok',
+        modifiedFiles: ['server/src/app.js'],
+        commandsExecuted: []
+      })
+    });
+
+    const res = await adapters.runWorker({
+      userId: 'user-cc-test',
+      projectId: 'cc-prod-test',
+      workspacePath: ws,
+      workspaceApproved: true,
+      briefSpec: brief,
+      task: {
+        id: 'task-foundation-1',
+        task_key: 'T-FOUND-1',
+        title: 'Backend foundation setup',
+        brief_hash: brief.hash,
+        brief_revision: 1,
+        target_files: ['server/src/app.js'],
+        requirement_ids: [healthReq.id, boundaryReq.id, deployReq.id],
+        verification_method: 'http_api_and_db_restart'
+      },
+      attemptNumber: 1
+    });
+
+    assert.equal(res.evidence.executionMode, 'http-integration', 'Foundation task must run real http-integration verifier');
+    const checks = res.evidence.requirementChecks;
+    const healthCheck = checks.find((c) => c.requirementId === healthReq.id);
+    const boundaryCheck = checks.find((c) => c.requirementId === boundaryReq.id);
+    const deployCheck = checks.find((c) => c.requirementId === deployReq.id);
+
+    assert.equal(healthCheck?.passed, true, `Health foundation check should pass: ${healthCheck?.diagnostics}`);
+    assert.equal(boundaryCheck?.passed, true, `Clean workspace containment audit should pass: ${boundaryCheck?.diagnostics}`);
+    assert.equal(deployCheck?.passed, false, 'External deployment policy must remain UNVERIFIED without external audit proof');
+    assert.match(deployCheck?.diagnostics ?? '', /UNVERIFIED:/);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(storeDir, { recursive: true, force: true });
+  }
+});
+
+test('10. Brief compatibility reconciliation maps legacy v1 requirement IDs read-only without dropping mandatory items', () => {
+  const newBrief = parseProjectBrief({
+    projectId: 'cc-compat',
+    name: 'CampusCart',
+    description: 'Smart College Store',
+    rawFeatures: 'MODULE 7 — Backend and Database\n- Implement GET /api/health returning JSON.',
+    featuresList: [],
+    instructions: '',
+    targetDurationMinutes: 60,
+    revision: 1
+  });
+
+  const legacyReqs = [
+    { id: 'REQ-heading-old', section: 'features', sourceText: 'MODULE 7 — Backend and Database', mandatory: true },
+    { id: 'REQ-2a1aef28', section: 'features', sourceText: 'Implement GET /api/health returning JSON.', mandatory: true }
+  ];
+
+  const preview = reconcileBriefVersions(legacyReqs, newBrief);
+  assert.equal(preview.readOnly, true);
+  assert.equal(preview.requiresApproval, true);
+  assert.equal(preview.safeToApply, true);
+  assert.deepEqual(preview.reclassifiedHeadingLegacyIds, ['REQ-heading-old']);
+  assert.deepEqual(preview.missingMandatoryLegacyIds, []);
+
+  const mapped = preview.mappings.find((m) => m.legacyId === 'REQ-2a1aef28');
+  assert.ok(mapped);
+  assert.equal(mapped.status, 'remapped-by-text');
+  assert.equal(mapped.currentId, newBrief.requirements[0].id);
+
+  // Confirm genuinely removed mandatory requirement sets safeToApply=false
+  const missingPreview = reconcileBriefVersions(
+    [...legacyReqs, { id: 'REQ-dropped', section: 'features', sourceText: 'Removed mandatory feature.', mandatory: true }],
+    newBrief
+  );
+  assert.equal(missingPreview.safeToApply, false);
+  assert.deepEqual(missingPreview.missingMandatoryLegacyIds, ['REQ-dropped']);
+});
+
+test('11. CHANGES_REQUIRED with 7 passing tests blocks verification-only recovery inside runWorker', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-recovery-'));
+  const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cc-rec-store-'));
+  try {
+    fs.writeFileSync(path.join(ws, 'ok.test.js'), 'import test from "node:test"; test("ok", () => {});\n', 'utf8');
+    let workerCalled = false;
+    const adapters = createRealEngineAdapters({
+      storeDir,
+      workspaceGuard: { allowedRoots: [ws] },
+      enableVerificationOnlyRecovery: true,
+      executeWorkspaceStep: async () => {
+        workerCalled = true;
+        return {
+          summary: 'Applied requested backend corrections.',
+          passedTests: 7,
+          failedTests: 0,
+          testResults: '7 passed',
+          modifiedFiles: ['server/src/app.js'],
+          commandsExecuted: []
+        };
+      }
+    });
+
+    await adapters.runWorker({
+      userId: 'user-cc-rec',
+      projectId: 'cc-rec',
+      workspacePath: ws,
+      workspaceApproved: true,
+      task: {
+        id: 'task-rec-2',
+        task_key: 'T-FOUND-2',
+        title: 'Backend foundation',
+        latest_review_decision: 'CHANGES_REQUIRED',
+        requested_corrections: ['Expose GET /api/health returning JSON', 'Add real SQLite persistence test']
+      },
+      attemptNumber: 2
+    });
+
+    assert.equal(workerCalled, true, 'CHANGES_REQUIRED with requested corrections must run corrective worker, NOT verification-only recovery');
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(storeDir, { recursive: true, force: true });
   }
 });
 
@@ -208,4 +479,3 @@ test('16. Activity & Reports UI separates 7 passing automated tests from failed/
   assert.ok(full.includes('[REQ-3]'));
   assert.ok(full.includes('UNVERIFIED: Negative environment constraint'));
 });
-

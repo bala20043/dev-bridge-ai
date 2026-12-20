@@ -51,6 +51,56 @@
               : 'Not reviewed yet'
           })
         ]),
+        (() => {
+          const s = DevBridge.State.get();
+          const latestReport = (s.reports || []).find((r) => r.taskId === task.id) || null;
+          const reqChecks =
+            latestReport && latestReport.evidence && Array.isArray(latestReport.evidence.requirementChecks)
+              ? latestReport.evidence.requirementChecks
+              : [];
+          const failedChecks = reqChecks.filter((c) => !c.passed);
+          const corrections = Array.isArray(task.requestedCorrections)
+            ? task.requestedCorrections
+            : Array.isArray(task.requested_corrections)
+              ? task.requested_corrections
+              : [];
+          if (failedChecks.length === 0 && corrections.length === 0) return null;
+          const briefReqs =
+            (s.projects || []).find((p) => p.id === task.projectId)?.briefSpec?.requirements || [];
+          const reqTextById = new Map(briefReqs.map((r) => [r.id, r.sourceText]));
+          return el('div', { className: 'meta-item stack-sm' }, [
+            failedChecks.length > 0
+              ? el('div', { className: 'stack-sm' }, [
+                  el('div', {
+                    className: 'meta-label',
+                    text: `Failed / Unverified Requirements (${failedChecks.length} of ${reqChecks.length})`
+                  }),
+                  el(
+                    'ul',
+                    {},
+                    failedChecks.slice(0, 15).map((c) =>
+                      el('li', {
+                        className: 'text-small',
+                        text: `[${c.requirementId}]${reqTextById.has(c.requirementId) ? ` ${reqTextById.get(c.requirementId)}` : ''} — ${c.diagnostics || 'Verification failed.'}`
+                      })
+                    )
+                  )
+                ])
+              : null,
+            corrections.length > 0
+              ? el('div', { className: 'stack-sm' }, [
+                  el('div', { className: 'meta-label', text: `Requested Corrections (${corrections.length})` }),
+                  el(
+                    'ul',
+                    {},
+                    corrections.slice(0, 15).map((item) =>
+                      el('li', { className: 'text-small', text: String(item) })
+                    )
+                  )
+                ])
+              : null
+          ]);
+        })(),
         el('div', { className: 'form-field mt-4' }, [
           el('label', { className: 'form-label', for: 'task-demo-status-select', text: 'Update Task Status' }),
           el(

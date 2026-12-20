@@ -637,7 +637,49 @@
               el('div', {
                 className: 'text-small text-muted',
                 text: `Review: ${currentTask.reviewDecision ? `${currentTask.reviewDecision}${currentTask.reviewSummary ? ` — ${currentTask.reviewSummary}` : ''}` : 'Not reviewed yet'}`
-              })
+              }),
+              (() => {
+                const latestReport = (s.reports || []).find((r) => r.taskId === currentTask.id) || null;
+                const reqChecks =
+                  latestReport && latestReport.evidence && Array.isArray(latestReport.evidence.requirementChecks)
+                    ? latestReport.evidence.requirementChecks
+                    : [];
+                const failedChecks = reqChecks.filter((c) => !c.passed);
+                const corrections = Array.isArray(currentTask.requestedCorrections)
+                  ? currentTask.requestedCorrections
+                  : Array.isArray(currentTask.requested_corrections)
+                    ? currentTask.requested_corrections
+                    : [];
+                if (failedChecks.length === 0 && corrections.length === 0) return null;
+                const briefReqs = project.briefSpec?.requirements || [];
+                const reqTextById = new Map(briefReqs.map((r) => [r.id, r.sourceText]));
+                return el('div', { className: 'stack-sm mt-2' }, [
+                  failedChecks.length > 0
+                    ? el('div', {
+                        className: 'text-small text-warning',
+                        text: `Requirement Checks: ${reqChecks.length - failedChecks.length} passed · ${failedChecks.length} failed/unverified`
+                      })
+                    : null,
+                  failedChecks.length > 0
+                    ? el(
+                        'ul',
+                        {},
+                        failedChecks.slice(0, 6).map((c) =>
+                          el('li', {
+                            className: 'text-small text-muted',
+                            text: `[${c.requirementId}]${reqTextById.has(c.requirementId) ? ` ${reqTextById.get(c.requirementId)}` : ''} — ${c.diagnostics || 'Verification failed.'}`
+                          })
+                        )
+                      )
+                    : null,
+                  corrections.length > 0
+                    ? el('div', {
+                        className: 'text-small text-muted',
+                        text: `Requested Corrections: ${corrections.slice(0, 4).join(' | ')}`
+                      })
+                    : null
+                ]);
+              })()
             ])
           : el('p', {
               className: 'text-muted',

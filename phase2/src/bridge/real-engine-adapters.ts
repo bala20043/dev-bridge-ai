@@ -20,10 +20,12 @@ import {
   buildBoundedBriefChunks,
   collectWorkspaceDependencyClosure,
   computeWorkspaceSourceFingerprint,
+  discoverBackendEntrypoint,
   parseProjectBrief,
   reconcileBackendTargetLayout,
   resolveSafeTargetPatterns,
   scanDemoPaymentSafety,
+  verifyBackendFoundation,
   verifyInRealBrowser,
   verifyManifestCompleteness,
   verifyRealBackendService,
@@ -2740,6 +2742,7 @@ async function runRuntimeTaskVerification(params: {
   const combinedSourceText = Array.from(sourceTexts.values()).join('\n');
 
   let backendVerifiedResult: Awaited<ReturnType<typeof verifyRealBackendService>> | null = null;
+  let foundationVerifiedResult: Awaited<ReturnType<typeof verifyBackendFoundation>> | null = null;
   const verMethod = String(params.task.verification_method ?? '');
   const taskNeedsBackend =
     verMethod === 'http_api_and_db_restart' ||
@@ -2778,6 +2781,38 @@ async function runRuntimeTaskVerification(params: {
         failedCount += Math.max(1, backendVerifiedResult.failedChecks.length);
       } else {
         passedCount += Math.max(1, backendVerifiedResult.checks.length);
+      }
+    }
+  } else if (taskNeedsBackend) {
+    const discoveredEntry = discoverBackendEntrypoint(params.workspacePath);
+    if (discoveredEntry) {
+      foundationVerifiedResult = await verifyBackendFoundation({
+        workspaceDir: params.workspacePath,
+        entrypoint: discoveredEntry,
+        requireSqliteProbe: true
+      }).catch((err) => ({
+        passed: false,
+        executionMode: 'http-integration' as const,
+        command: `node ${discoveredEntry.file}`,
+        checks: [],
+        failedChecks: ['server_startup'],
+        diagnostics: [err instanceof Error ? err.message : String(err)]
+      }));
+      executedCommands.push(foundationVerifiedResult.command);
+      for (const ch of foundationVerifiedResult.checks) {
+        collectedCases.push({
+          file: discoveredEntry.file,
+          suite: 'http-foundation',
+          test: ch.checkId,
+          status: ch.passed ? 'PASS' : 'FAIL',
+          executionMode: 'http-integration'
+        });
+        checkedOutputs.push(ch.detail);
+      }
+      if (!foundationVerifiedResult.passed) {
+        failedCount += Math.max(1, foundationVerifiedResult.failedChecks.length);
+      } else {
+        passedCount += Math.max(1, foundationVerifiedResult.checks.length);
       }
     }
   }
@@ -3050,7 +3085,14 @@ async function runRuntimeTaskVerification(params: {
     const isPaymentReq =
       Boolean(reqObj?.isConstraint && /\b(?:card|cvv|cvc|payment|credential)\b/i.test(reqObj.sourceText)) ||
       verMethod === 'security_and_payment_safety';
-    const isBackendReq = reqObj?.category === 'backend' || verMethod === 'http_api_and_db_restart';
+    const isEnvConstraintReq =
+      /\b(?:do not modify devbridge|never modify devbridge|devbridge supabase|unrelated project folders?|do not deploy publicly|never deploy publicly|do not store secrets|never store secrets)\b/i.test(
+        reqText
+      );
+    const isBackendReq =
+      !isEnvConstraintReq &&
+      !reqObj?.isConstraint &&
+      (reqObj?.category === 'backend' || verMethod === 'http_api_and_db_restart');
     const isUiReq = reqObj?.category === 'ui' || reqObj?.verificationMethod === 'browser_dom_and_a11y' || verMethod === 'browser_dom_and_a11y';
     const needsBrowserForReq =
       verMethod === 'browser_dom_and_a11y' ||
@@ -3127,7 +3169,8 @@ async function runRuntimeTaskVerification(params: {
       }
     } else if (isBackendReq) {
       verifierIdentity = 'devbridge-http-verifier/0.2.2';
-      execMode = backendVerifiedResult ? 'http-integration' : 'node-test';
+      const activeBackendResult = backendVerifiedResult ?? foundationVerifiedResult;
+      execMode = activeBackendResult ? 'http-integration' : 'node-test';
       if (backendVerifiedResult) {
         cmdUsed = backendVerifiedResult.command;
         const featCheck =
@@ -3140,6 +3183,18 @@ async function runRuntimeTaskVerification(params: {
         diagnostics = reqPassed
           ? `Isolated HTTP + restart persistence passed (${backendVerifiedResult.checks.length} checks).`
           : `Backend verification incomplete/failed: ${missingCapabilities.join(', ')}`;
+      } else if (foundationVerifiedResult) {
+        cmdUsed = foundationVerifiedResult.command;
+        const suiteOk = testFiles.length === 0 ? true : allSuitesRanAndPassed;
+        reqPassed = foundationVerifiedResult.passed && suiteOk;
+        matchedTestIds = foundationVerifiedResult.checks
+          .filter((c) => c.passed)
+          .map((c) => `http-foundation::${c.checkId}`);
+        missingCapabilities = [...foundationVerifiedResult.failedChecks];
+        if (!suiteOk) missingCapabilities.push('workspace-unit-tests-failed');
+        diagnostics = reqPassed
+          ? `Isolated backend foundation + real SQLite restart persistence passed (${foundationVerifiedResult.checks.length} checks).`
+          : `Backend foundation verification failed: ${missingCapabilities.join(', ')}`;
       } else {
         const metaCheck = validateBackendTargetAndTests(params.workspacePath, targetFiles, testFiles);
         reqPassed = false; // Without real HTTP integration runner, cannot certify backend HTTP+DB persistence
@@ -3148,16 +3203,68 @@ async function runRuntimeTaskVerification(params: {
           : metaCheck.reason;
       }
     } else if (
-      /\b(?:do not modify devbridge|never modify devbridge|devbridge supabase|unrelated project folders?|do not deploy publicly|never deploy publicly)\b/i.test(
+      /\b(?:do not modify devbridge|never modify devbridge|devbridge supabase|unrelated project folders?|do not deploy publicly|never deploy publicly|do not store secrets|never store secrets)\b/i.test(
         reqText
       )
     ) {
       verifierIdentity = 'devbridge-constraint-auditor/0.2.2';
       execMode = 'static-check';
-      reqPassed = false;
-      missingCapabilities = ['policy-audit-unverified'];
-      diagnostics =
-        'UNVERIFIED: Negative environment constraint requires workspace-boundary/policy audit evidence; keyword test matching is not valid proof.';
+      cmdUsed = 'devbridge-constraint-auditor';
+
+      const resolvedRoot = path.resolve(params.workspacePath);
+      const modified = Array.isArray(params.workRes.modifiedFiles) ? params.workRes.modifiedFiles : [];
+      const escapedPaths: string[] = [];
+      for (const mf of modified) {
+        const candidate = path.resolve(resolvedRoot, mf);
+        const rel = path.relative(resolvedRoot, candidate);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) {
+          escapedPaths.push(mf);
+        }
+      }
+
+      const isWorkspaceBoundaryConstraint =
+        /\b(?:do not modify devbridge|never modify devbridge|unrelated project folders?)\b/i.test(reqText);
+      const isSecretConstraint = /\b(?:do not store secrets|never store secrets|real payment credentials?)\b/i.test(reqText);
+      const isExternalPolicyConstraint =
+        /\b(?:devbridge supabase|do not deploy publicly|never deploy publicly)\b/i.test(reqText);
+
+      const secretHits: string[] = [];
+      if (isSecretConstraint) {
+        for (const [relFile, text] of sourceTexts.entries()) {
+          if (/\b(?:sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{20,}|AKIA[0-9A-Z]{16}|SUPABASE_SERVICE_ROLE_KEY\s*=\s*['"][^'"]+['"])\b/.test(text)) {
+            secretHits.push(relFile);
+          }
+        }
+      }
+
+      if (escapedPaths.length > 0) {
+        reqPassed = false;
+        missingCapabilities = ['workspace-containment-violated'];
+        diagnostics = `Constraint violated: modified file(s) escaped authorized workspace root: ${escapedPaths.join(', ')}.`;
+      } else if (secretHits.length > 0) {
+        reqPassed = false;
+        missingCapabilities = ['hardcoded-secret-detected'];
+        diagnostics = `Constraint violated: potential hardcoded secret(s) detected in: ${secretHits.join(', ')}.`;
+      } else if (isExternalPolicyConstraint) {
+        reqPassed = false;
+        missingCapabilities = ['policy-audit-unverified'];
+        diagnostics =
+          'UNVERIFIED: External environment policy constraint (deployment/Supabase) requires external audit evidence not available inside the local workspace.';
+      } else if ((isWorkspaceBoundaryConstraint || isSecretConstraint) && sourceFiles.length > 0) {
+        reqPassed = true;
+        matchedTestIds = ['static-check::workspace-containment-audit'];
+        outputsForReq = [
+          `Workspace containment audit: ${modified.length} modified file(s) verified strictly within authorized root.`,
+          ...(isSecretConstraint ? [`Secret scan: 0 hardcoded secret patterns across ${sourceFiles.length} source file(s).`] : [])
+        ];
+        diagnostics =
+          'Verified via workspace containment and static policy audit (no escaping paths or detected secrets).';
+      } else {
+        reqPassed = false;
+        missingCapabilities = ['policy-audit-unverified'];
+        diagnostics =
+          'UNVERIFIED: Insufficient workspace audit evidence to verify negative environment constraint.';
+      }
     } else if (testFiles.length === 0) {
       reqPassed = false;
       missingCapabilities = ['no-test-files'];
@@ -3205,7 +3312,7 @@ async function runRuntimeTaskVerification(params: {
     briefRevision: params.briefRevision,
     briefHash: params.briefHash,
     verificationRunId,
-    executionMode: backendVerifiedResult
+    executionMode: backendVerifiedResult || foundationVerifiedResult
       ? 'http-integration'
       : browserVerifiedResult && !browserVerifiedResult.unsupportedEnvironment
         ? 'real-browser'
@@ -3221,9 +3328,9 @@ async function runRuntimeTaskVerification(params: {
     requirementChecks
   };
 
-  const finalPassed = testFiles.length > 0 || backendVerifiedResult || browserVerifiedResult ? passedCount : params.workRes.passedTests;
+  const finalPassed = testFiles.length > 0 || backendVerifiedResult || foundationVerifiedResult || browserVerifiedResult ? passedCount : params.workRes.passedTests;
   const finalFailed =
-    (testFiles.length > 0 || backendVerifiedResult || browserVerifiedResult ? failedCount : params.workRes.failedTests) +
+    (testFiles.length > 0 || backendVerifiedResult || foundationVerifiedResult || browserVerifiedResult ? failedCount : params.workRes.failedTests) +
     (incompleteCoverageReasons.length > 0 ? incompleteCoverageReasons.length : 0);
 
   return {

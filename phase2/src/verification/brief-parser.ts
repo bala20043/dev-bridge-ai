@@ -471,3 +471,127 @@ export function verifyManifestCompleteness(
     missingAllIds
   };
 }
+
+export interface BriefReconciliationMapping {
+  legacyId: string;
+  currentId: string | null;
+  status: 'exact-id-match' | 'remapped-by-text' | 'heading-reclassified' | 'missing-in-current';
+  legacySection: string;
+  currentSection?: string;
+  sourceText: string;
+}
+
+export interface BriefReconciliationPreview {
+  readOnly: true;
+  requiresApproval: true;
+  briefHash: string;
+  safeToApply: boolean;
+  mappings: BriefReconciliationMapping[];
+  addedRequirementIds: string[];
+  missingMandatoryLegacyIds: string[];
+  reclassifiedHeadingLegacyIds: string[];
+}
+
+function normalizeMatchText(raw: string): string {
+  return String(raw ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function isLegacyStructuralHeadingText(raw: string): boolean {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed || BULLET_PREFIX_RE.test(trimmed)) return false;
+  return MODULE_HEADING_RE.test(trimmed) || STRUCTURAL_UPPER_HEADING_RE.test(trimmed);
+}
+
+/**
+ * Produces a read-only compatibility & reconciliation preview between legacy persisted
+ * requirements (e.g., parser v1 where structural headings leaked into requirement lists)
+ * and a newly parsed brief spec. Never mutates historical records, tasks, reports, or billing.
+ */
+export function reconcileBriefVersions(
+  legacyRequirements: ReadonlyArray<{ id: string; section?: string; sourceText: string; mandatory?: boolean }>,
+  currentBrief: ProjectBriefSpec
+): BriefReconciliationPreview {
+  const currentById = new Map(currentBrief.requirements.map((r) => [r.id, r]));
+  const currentByText = new Map<string, ParsedRequirement[]>();
+  for (const req of currentBrief.requirements) {
+    const key = normalizeMatchText(req.sourceText);
+    const list = currentByText.get(key) ?? [];
+    list.push(req);
+    currentByText.set(key, list);
+  }
+
+  const matchedCurrentIds = new Set<string>();
+  const mappings: BriefReconciliationMapping[] = [];
+  const missingMandatoryLegacyIds: string[] = [];
+  const reclassifiedHeadingLegacyIds: string[] = [];
+
+  for (const legacy of legacyRequirements) {
+    const legacySection = String(legacy.section ?? '');
+    if (currentById.has(legacy.id)) {
+      const cur = currentById.get(legacy.id)!;
+      matchedCurrentIds.add(cur.id);
+      mappings.push({
+        legacyId: legacy.id,
+        currentId: cur.id,
+        status: 'exact-id-match',
+        legacySection,
+        currentSection: cur.section,
+        sourceText: legacy.sourceText
+      });
+      continue;
+    }
+
+    const candidates = currentByText.get(normalizeMatchText(legacy.sourceText)) ?? [];
+    const unused = candidates.find((c) => !matchedCurrentIds.has(c.id));
+    if (unused) {
+      matchedCurrentIds.add(unused.id);
+      mappings.push({
+        legacyId: legacy.id,
+        currentId: unused.id,
+        status: 'remapped-by-text',
+        legacySection,
+        currentSection: unused.section,
+        sourceText: legacy.sourceText
+      });
+      continue;
+    }
+
+    if (isLegacyStructuralHeadingText(legacy.sourceText)) {
+      reclassifiedHeadingLegacyIds.push(legacy.id);
+      mappings.push({
+        legacyId: legacy.id,
+        currentId: null,
+        status: 'heading-reclassified',
+        legacySection,
+        sourceText: legacy.sourceText
+      });
+      continue;
+    }
+
+    if (legacy.mandatory !== false) {
+      missingMandatoryLegacyIds.push(legacy.id);
+    }
+    mappings.push({
+      legacyId: legacy.id,
+      currentId: null,
+      status: 'missing-in-current',
+      legacySection,
+      sourceText: legacy.sourceText
+    });
+  }
+
+  const addedRequirementIds = currentBrief.requirements
+    .filter((r) => !matchedCurrentIds.has(r.id))
+    .map((r) => r.id);
+
+  return {
+    readOnly: true,
+    requiresApproval: true,
+    briefHash: currentBrief.hash,
+    safeToApply: missingMandatoryLegacyIds.length === 0,
+    mappings,
+    addedRequirementIds,
+    missingMandatoryLegacyIds,
+    reclassifiedHeadingLegacyIds
+  };
+}
