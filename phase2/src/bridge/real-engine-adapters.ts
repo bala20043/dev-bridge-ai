@@ -53,6 +53,11 @@ import {
 import { validateAndAuthorizeWorkspacePath, type WorkspaceGuardOptions } from './workspace-guard.js';
 
 import { resolveRuntimePaths } from '../runtime/runtime-paths.js';
+import {
+  captureProtectedPathSnapshot,
+  verifyProtectedPathSnapshot,
+  type ExecutionPolicyAuditResult
+} from '../runtime/execution-policy.js';
 
 function getMcpServerConfig(env: Record<string, string | undefined> = process.env): {
   command: string;
@@ -77,6 +82,8 @@ export interface RealEngineAdapterOptions {
   leaseRenewalIntervalMs?: number | null;
   enableVerificationOnlyRecovery?: boolean;
   workspaceGuard?: WorkspaceGuardOptions;
+  /** Optional protected roots monitored via independent SHA-256 pre/post integrity audit during worker execution. */
+  protectedRoots?: readonly string[];
   debitCredits?: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
   executeWorkspaceStep?: (ctx: {
     workspacePath: string;
@@ -4371,6 +4378,14 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           verificationOnly?: boolean;
           conversationId?: string | null;
         };
+        let policyBaseline =
+          Array.isArray(options.protectedRoots) && options.protectedRoots.length > 0
+            ? captureProtectedPathSnapshot({
+                authorizedWorkspaceRoot: canonicalWorkspace,
+                protectedRoots: options.protectedRoots
+              })
+            : null;
+        let policyAudit: ExecutionPolicyAuditResult | null = null;
         try {
           const leaseAbortPromise = new Promise<never>((_, reject) => {
             rejectOnLeaseLoss = reject;
@@ -4528,6 +4543,10 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         if (leaseOwnershipError) {
           throw leaseOwnershipError;
         }
+        if (policyBaseline) {
+          policyAudit = verifyProtectedPathSnapshot(policyBaseline);
+          policyBaseline = null;
+        }
 
         assertToolOk(
           'update_status(TESTING)',
@@ -4566,6 +4585,13 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           abortSignal: abortController.signal,
           workRes
         });
+        if (policyAudit) {
+          runtimeVer.evidence.policyAudit = policyAudit;
+          if (policyAudit.violated) {
+            runtimeVer.runtimeFailed = Math.max(1, runtimeVer.runtimeFailed + 1);
+            runtimeVer.runtimeTestResults = `${runtimeVer.runtimeTestResults}\nPOLICY VIOLATION: Protected file(s) modified outside authorized workspace: ${policyAudit.violatedPaths.join(', ')}`;
+          }
+        }
 
         const rawRepRes = await client.callTool({
           name: 'submit_report',

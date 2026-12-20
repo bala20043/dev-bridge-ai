@@ -338,6 +338,32 @@ test('3. Transactional brief reconciliation: UI Approve click -> BackendService 
     assert.equal(pRestored.brief_hash, legacyBrief.hash);
     assert.deepEqual(tRestored.requirement_ids, ['REQ-fcd1b5d3', 'REQ-2a1aef28']);
 
+    // 4b. Replaying the PREVIOUS rolled-back idempotency key MUST FAIL 409 (never fake rev 2!)
+    const snapRow = (await pg.query('SELECT idempotency_key, status FROM public.brief_reconciliation_snapshots WHERE id = $1', [lastApplyBody.snapshotId])).rows[0];
+    assert.equal(snapRow.status, 'ROLLED_BACK');
+    const replayRolledBack = await m.applyBriefReconciliation(userId, 'Bearer t', {
+      projectId: projId,
+      approvedByUser: true,
+      expectedBriefRevision: 1,
+      idempotencyKey: snapRow.idempotency_key
+    });
+    assert.equal(replayRolledBack.status, 409);
+    assert.equal(replayRolledBack.body.code, 'IDEMPOTENCY_KEY_ROLLED_BACK');
+    assert.equal((await pg.query('SELECT brief_revision FROM public.projects WHERE id = $1', [projId])).rows[0].brief_revision, 1);
+
+    // 4c. Fresh explicit approval (new modal open -> new nonce key) SUCCEEDS and advances DB back to rev 2!
+    const reButtons = [];
+    await svc.openRecoveryModal(taskId, { openModal() {}, closeModal() {}, toast: (msg) => toasts.push(msg), el: (tag, props, children) => { if (tag === 'button') reButtons.push([children, props]); return { ...props, children }; } });
+    const reApproveBtn = reButtons.find(([label]) => label === 'Approve Changes')[1];
+    await reApproveBtn.onClick();
+    assert.equal(lastApplyBody.ok, true);
+    assert.equal(lastApplyBody.briefRevision, 2);
+    const pReapplied = (await pg.query('SELECT * FROM public.projects WHERE id = $1', [projId])).rows[0];
+    const tReapplied = (await pg.query('SELECT * FROM public.tasks WHERE id = $1', [taskId])).rows[0];
+    assert.equal(pReapplied.brief_revision, 2, 'Authoritative DB MUST be at revision 2 after fresh reapproval');
+    assert.equal(pReapplied.brief_hash, pReapplied.brief_spec.hash);
+    assert.deepEqual(tReapplied.requirement_ids, ['REQ-fcd8a34b']);
+
     // 5. Verify rollback SQL drops migration cleanly
     await pg.exec(rollbackSql);
     const left = await pg.query("SELECT to_regclass('public.brief_reconciliation_snapshots') AS tbl");

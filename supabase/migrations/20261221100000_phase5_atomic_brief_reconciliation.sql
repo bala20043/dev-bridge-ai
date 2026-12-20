@@ -86,14 +86,20 @@ BEGIN
     IF v_existing.owner_id <> v_uid OR v_existing.project_id <> p_project_id THEN
       RAISE EXCEPTION 'ACCOUNT_MISMATCH' USING ERRCODE = '42501';
     END IF;
+    -- Never replay a ROLLED_BACK approval as if revision 2 were still active.
+    IF v_existing.status = 'ROLLED_BACK' THEN
+      RAISE EXCEPTION 'IDEMPOTENCY_KEY_ROLLED_BACK: this approval key was already rolled back; submit a fresh explicit approval key.'
+        USING ERRCODE = '40001';
+    END IF;
+    SELECT * INTO v_project FROM public.projects WHERE id = p_project_id;
     RETURN jsonb_build_object(
       'ok', true,
       'idempotentReplay', true,
       'snapshotId', v_existing.id,
       'projectId', v_existing.project_id,
       'previousBriefRevision', v_existing.previous_brief_revision,
-      'briefRevision', v_existing.new_brief_revision,
-      'briefHash', v_existing.new_brief_hash,
+      'briefRevision', v_project.brief_revision,
+      'briefHash', v_project.brief_hash,
       'status', v_existing.status,
       'taskSnapshots', v_existing.task_snapshots,
       'invalidatedGrantIds', v_existing.invalidated_grant_ids

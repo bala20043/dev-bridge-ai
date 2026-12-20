@@ -1114,7 +1114,7 @@ export class RecoveryManager {
       : [];
     const idempotencyKey =
       String(body.idempotencyKey ?? '').trim() ||
-      `reconcile:${projectId}:r${prevRevision}:${newBriefSpec.hash.slice(0, 12)}`;
+      `reconcile:${projectId}:r${prevRevision}:${newBriefSpec.hash.slice(0, 12)}:${crypto.randomUUID().slice(0, 8)}`;
 
     const rpcRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/apply_brief_reconciliation_tx`, {
       method: 'POST',
@@ -1138,8 +1138,40 @@ export class RecoveryManager {
         status: rpcRes.status >= 400 ? rpcRes.status : 409,
         body: {
           ok: false,
-          code: String(rpcData.code ?? 'RECONCILIATION_TX_FAILED'),
+          code: String(rpcData.code ?? (/ROLLED_BACK/i.test(String(rpcData.message ?? '')) ? 'IDEMPOTENCY_KEY_ROLLED_BACK' : 'RECONCILIATION_TX_FAILED')),
           message: String(rpcData.message ?? 'Transactional brief reconciliation failed; no partial changes were saved.')
+        }
+      };
+    }
+    if (String(rpcData.status ?? '') === 'ROLLED_BACK') {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'IDEMPOTENCY_KEY_ROLLED_BACK',
+          message: 'This reconciliation approval key was previously rolled back. Submit a fresh explicit approval to re-apply.'
+        }
+      };
+    }
+
+    // Authoritative readback from projects table so UI never reports stale revision/hash.
+    const verifyRes = await this.fetchFn(
+      `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=brief_revision,brief_hash`,
+      { headers }
+    );
+    const verifyRows = await verifyRes.json().catch(() => null);
+    const verifiedProj = Array.isArray(verifyRows) ? (verifyRows[0] as Record<string, unknown> | undefined) : undefined;
+    const authoritativeRevision = Number(verifiedProj?.brief_revision ?? rpcData.briefRevision ?? nextRevision);
+    const authoritativeHash = String(verifiedProj?.brief_hash ?? rpcData.briefHash ?? newBriefSpec.hash);
+    if (authoritativeRevision !== Number(rpcData.briefRevision ?? nextRevision)) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'AUTHORITATIVE_REVISION_MISMATCH',
+          message: `Database readback mismatch: expected brief_revision ${rpcData.briefRevision ?? nextRevision}, observed ${authoritativeRevision}.`
         }
       };
     }
@@ -1155,8 +1187,8 @@ export class RecoveryManager {
         snapshotId: rpcData.snapshotId ?? null,
         idempotentReplay: Boolean(rpcData.idempotentReplay),
         previousBriefRevision: Number(rpcData.previousBriefRevision ?? prevRevision),
-        briefRevision: Number(rpcData.briefRevision ?? nextRevision),
-        briefHash: String(rpcData.briefHash ?? newBriefSpec.hash),
+        briefRevision: authoritativeRevision,
+        briefHash: authoritativeHash,
         briefSpec: newBriefSpec,
         reboundTasks: affectedTasks.length,
         invalidatedGrantIds: Array.isArray(rpcData.invalidatedGrantIds) ? rpcData.invalidatedGrantIds : [],

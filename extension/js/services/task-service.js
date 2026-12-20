@@ -403,6 +403,7 @@
         let consentBillable = false;
         let approveReconcile = !preflight.targetReconciliationRequired;
         let consentSessionKey = this._mintRecoveryConsentKey(preflight);
+        const reconcileApprovalNonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
         const latestRev = preflight.latestReview || null;
         const latestRep = preflight.latestReport || null;
         const curTargets = Array.isArray(preflight.currentTargetFiles) ? preflight.currentTargetFiles : [];
@@ -663,7 +664,7 @@
                           authState.accessToken ||
                           (typeof DevBridge.AuthService?.getSession === 'function' && (await DevBridge.AuthService.getSession())?.accessToken) ||
                           '';
-                        const idemKey = `reconcile:${preflight.projectId}:r${preflight.briefRevision || 1}:${(preflight.briefReconciliation.briefHash || '').slice(0, 12)}`;
+                        const idemKey = `reconcile:${preflight.projectId}:r${preflight.briefRevision || 1}:${(preflight.briefReconciliation.briefHash || '').slice(0, 12)}:${reconcileApprovalNonce}`;
                         let applyRes;
                         try {
                           applyRes = await svc.briefReconcileApply(token, {
@@ -682,7 +683,13 @@
                           if (toast) toast(msg, 'error');
                           return;
                         }
-                        if (toast) toast('Brief reconciliation applied atomically. Review preflight before resuming.', 'success');
+                        const confirmedRev = applyRes && applyRes.body && applyRes.body.briefRevision;
+                        if (toast) {
+                          toast(
+                            `Brief reconciliation applied atomically${confirmedRev ? ` (revision ${confirmedRev})` : ''}. Review preflight before resuming.`,
+                            'success'
+                          );
+                        }
                         const refreshed = await DevBridge.TaskService.preflightTaskRecovery(taskId);
                         if (refreshed && refreshed.ok) renderModal(refreshed);
                       }
