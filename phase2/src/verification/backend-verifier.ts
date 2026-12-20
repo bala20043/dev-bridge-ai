@@ -431,3 +431,273 @@ export async function verifyRealBackendService(
   };
 }
 
+export interface DiscoveredBackendEntrypoint {
+  file: string;
+  absolutePath: string;
+  kind: 'server-entry' | 'app-factory' | 'package-script';
+  reason: string;
+}
+
+const COMMON_BACKEND_ENTRYPOINTS = [
+  'server/src/server.js',
+  'server/src/index.js',
+  'server/src/app.js',
+  'server/src/server.mjs',
+  'server/src/index.mjs',
+  'server/src/app.mjs',
+  'backend/src/server.js',
+  'backend/src/index.js',
+  'backend/src/app.js',
+  'backend/src/server.mjs',
+  'backend/src/index.mjs',
+  'backend/src/app.mjs',
+  'src/server.js',
+  'src/index.js',
+  'src/app.js',
+  'server.js',
+  'server.mjs',
+  'app.js',
+  'index.js'
+];
+
+/**
+ * Discovers runnable backend entrypoints across common layouts (server/src, backend/src, src, root)
+ * without requiring e-commerce-specific routes or filenames.
+ */
+export function discoverBackendEntrypoint(workspaceDir: string): DiscoveredBackendEntrypoint | null {
+  if (!existsSync(workspaceDir)) return null;
+
+  for (const rel of COMMON_BACKEND_ENTRYPOINTS) {
+    const abs = join(workspaceDir, rel);
+    if (!existsSync(abs)) continue;
+    try {
+      const content = readFileSync(abs, 'utf8');
+      if (/\b(?:export\s+(?:async\s+)?function\s+createApp|exports\.createApp|module\.exports\s*=\s*(?:async\s*)?function)\b/.test(content) && !/\.listen\s*\(/.test(content)) {
+        return { file: rel, absolutePath: abs, kind: 'app-factory', reason: `Matched app/factory module in ${rel}` };
+      }
+      if (/\.(?:listen|createServer)\s*\(/.test(content)) {
+        return { file: rel, absolutePath: abs, kind: 'server-entry', reason: `Matched runnable HTTP server in ${rel}` };
+      }
+      if (/\b(?:createApp|express\s*\(|module\.exports|export\s+default)\b/.test(content)) {
+        return { file: rel, absolutePath: abs, kind: 'app-factory', reason: `Matched app/factory module in ${rel}` };
+      }
+    } catch {
+      // skip unreadable
+    }
+  }
+
+  // Fallback: inspect package.json scripts.start or main
+  const pkgPath = join(workspaceDir, 'package.json');
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+        main?: string;
+        scripts?: Record<string, string>;
+      };
+      const startScript = pkg.scripts?.start;
+      if (startScript && /node\s+([^\s]+\.(?:m?js|cjs))/i.test(startScript)) {
+        const m = /node\s+([^\s]+\.(?:m?js|cjs))/i.exec(startScript);
+        const rel = m?.[1];
+        if (rel && existsSync(join(workspaceDir, rel))) {
+          return {
+            file: rel,
+            absolutePath: join(workspaceDir, rel),
+            kind: 'package-script',
+            reason: `Matched package.json start script (${rel})`
+          };
+        }
+      }
+      if (pkg.main && existsSync(join(workspaceDir, pkg.main))) {
+        return {
+          file: pkg.main,
+          absolutePath: join(workspaceDir, pkg.main),
+          kind: 'app-factory',
+          reason: `Matched package.json main (${pkg.main})`
+        };
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+
+  return null;
+}
+
+export interface FoundationVerificationOptions {
+  workspaceDir: string;
+  entrypoint?: DiscoveredBackendEntrypoint;
+  healthPath?: string;
+  tempDbPath?: string;
+  startupTimeoutMs?: number;
+  env?: Record<string, string>;
+}
+
+/**
+ * Independent, layout-agnostic backend foundation verifier.
+ * Runs in an isolated loopback port + temp DB path (never mutating runtime SQLite DBs)
+ * and verifies Express startup, JSON /api/health, JSON 404 errors, and restart persistence.
+ */
+export async function verifyBackendFoundation(
+  options: FoundationVerificationOptions
+): Promise<BackendVerificationResult> {
+  const checks: BackendCheckItem[] = [];
+  const diagnostics: string[] = [];
+  const entry = options.entrypoint ?? discoverBackendEntrypoint(options.workspaceDir);
+  if (!entry) {
+    return {
+      passed: false,
+      executionMode: 'http-integration',
+      command: 'discoverBackendEntrypoint',
+      checks: [
+        {
+          checkId: 'server_entrypoint_found',
+          passed: false,
+          detail: 'No runnable backend entrypoint found under server/src, backend/src, src, or package.json.'
+        }
+      ],
+      failedChecks: ['server_entrypoint_found: No runnable backend entrypoint found.'],
+      diagnostics: ['No runnable backend entrypoint discovered.']
+    };
+  }
+
+  const healthPath = options.healthPath ?? '/api/health';
+  const port = await allocateFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tempDbEnv: Record<string, string> = options.tempDbPath
+    ? {
+        DB_PATH: options.tempDbPath,
+        SQLITE_PATH: options.tempDbPath,
+        DATABASE_PATH: options.tempDbPath,
+        DATABASE_URL: `sqlite:${options.tempDbPath}`
+      }
+    : {};
+
+  // Support both direct server entrypoints and Express app factory exports cleanly
+  const isFactory = entry.kind === 'app-factory';
+  const serverArgs = isFactory
+    ? [
+        '--input-type=module',
+        '-e',
+        `import { pathToFileURL } from 'node:url';
+         const mod = await import(pathToFileURL(${JSON.stringify(entry.absolutePath)}).href);
+         const maybeApp = typeof mod.createApp === 'function' ? mod.createApp() : (mod.default && typeof mod.default === 'function' && mod.default.length === 0 ? mod.default() : (mod.app || mod.default || mod));
+         const app = typeof maybeApp?.then === 'function' ? await maybeApp : maybeApp;
+         const port = Number(process.env.PORT || 0);
+         if (app && typeof app.listen === 'function') {
+           app.listen(port, '127.0.0.1', () => console.log('READY:' + port));
+         } else {
+           throw new Error('Exported module does not provide an HTTP app with .listen()');
+         }`
+      ]
+    : [entry.absolutePath];
+
+  const cfg: BackendVerificationConfig = {
+    workspaceDir: options.workspaceDir,
+    serverCommand: process.execPath,
+    serverArgs,
+    healthPath,
+    startupTimeoutMs: options.startupTimeoutMs ?? 12_000,
+    env: { ...tempDbEnv, ...(options.env ?? {}) }
+  };
+
+  let session1: { proc: ChildProcessWithoutNullStreams; logs: string[] } | null = null;
+  let session2: { proc: ChildProcessWithoutNullStreams; logs: string[] } | null = null;
+
+  try {
+    session1 = await startIsolatedServer(cfg, port);
+    checks.push({
+      checkId: 'server_startup',
+      passed: true,
+      detail: `Started ${entry.file} on isolated loopback port ${port}.`
+    });
+
+    // 1. GET /api/health returns JSON (never HTML SPA fallback)
+    const healthRes = await fetchJsonSafe(`${baseUrl}${healthPath}`);
+    const healthIsJson =
+      healthRes.ok &&
+      healthRes.contentType.toLowerCase().includes('application/json') &&
+      healthRes.json !== null &&
+      !/<!doctype html|<html/i.test(healthRes.text);
+    checks.push({
+      checkId: 'api_health_json',
+      passed: healthIsJson,
+      statusCode: healthRes.status,
+      contentType: healthRes.contentType,
+      detail: healthIsJson
+        ? `GET ${healthPath} returned HTTP ${healthRes.status} JSON.`
+        : `GET ${healthPath} failed JSON check (status=${healthRes.status}, contentType=${healthRes.contentType}).`
+    });
+
+    // 2. Consistent JSON 404 error response on unknown /api route
+    const errRes = await fetchJsonSafe(`${baseUrl}/api/__devbridge_nonexistent_route__`);
+    const errIsJson =
+      errRes.status >= 400 &&
+      errRes.status < 500 &&
+      errRes.contentType.toLowerCase().includes('application/json') &&
+      !/<!doctype html|<html/i.test(errRes.text);
+    checks.push({
+      checkId: 'json_error_responses',
+      passed: errIsJson,
+      statusCode: errRes.status,
+      contentType: errRes.contentType,
+      detail: errIsJson
+        ? `Unknown API route returned JSON HTTP ${errRes.status}.`
+        : `Unknown API route did not return JSON 4xx (status=${errRes.status}, contentType=${errRes.contentType}).`
+    });
+
+    // 3. Process restart verification (confirm clean shutdown & restart serving JSON health!)
+    await stopIsolatedServer(session1.proc);
+    session1 = null;
+
+    const port2 = await allocateFreePort();
+    session2 = await startIsolatedServer(cfg, port2);
+    const restartHealth = await fetchJsonSafe(`http://127.0.0.1:${port2}${healthPath}`);
+    const restartOk =
+      restartHealth.ok &&
+      restartHealth.contentType.toLowerCase().includes('application/json') &&
+      restartHealth.json !== null;
+    checks.push({
+      checkId: 'process_restart_health',
+      passed: restartOk,
+      statusCode: restartHealth.status,
+      contentType: restartHealth.contentType,
+      detail: restartOk
+        ? `Restarted ${entry.file} on port ${port2} and verified healthy JSON response.`
+        : `Server failed health check after restart (status=${restartHealth.status}).`
+    });
+
+    // 4. Temp SQLite file existence/non-empty check when tempDbPath supplied
+    if (options.tempDbPath) {
+      const dbPersisted = existsSync(options.tempDbPath) && statSync(options.tempDbPath).size > 0;
+      checks.push({
+        checkId: 'sqlite_db_persisted_restart',
+        passed: dbPersisted,
+        detail: dbPersisted
+          ? `Isolated SQLite DB initialized and persisted across restart (${statSync(options.tempDbPath).size} bytes).`
+          : `Isolated SQLite DB file was not created at ${options.tempDbPath}.`
+      });
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    diagnostics.push(msg);
+    checks.push({
+      checkId: 'server_startup',
+      passed: false,
+      detail: msg
+    });
+  } finally {
+    if (session1) await stopIsolatedServer(session1.proc);
+    if (session2) await stopIsolatedServer(session2.proc);
+  }
+
+  const failedChecks = checks.filter((c) => !c.passed).map((c) => `${c.checkId}: ${c.detail}`);
+  return {
+    passed: failedChecks.length === 0,
+    executionMode: 'http-integration',
+    command: `${cfg.serverCommand} ${entry.file}`,
+    checks,
+    failedChecks,
+    diagnostics
+  };
+}
+

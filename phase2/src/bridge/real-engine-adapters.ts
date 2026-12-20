@@ -3147,6 +3147,17 @@ async function runRuntimeTaskVerification(params: {
           ? 'Backend test suite ran as unit tests only; isolated HTTP + restart persistence proof required.'
           : metaCheck.reason;
       }
+    } else if (
+      /\b(?:do not modify devbridge|never modify devbridge|devbridge supabase|unrelated project folders?|do not deploy publicly|never deploy publicly)\b/i.test(
+        reqText
+      )
+    ) {
+      verifierIdentity = 'devbridge-constraint-auditor/0.2.2';
+      execMode = 'static-check';
+      reqPassed = false;
+      missingCapabilities = ['policy-audit-unverified'];
+      diagnostics =
+        'UNVERIFIED: Negative environment constraint requires workspace-boundary/policy audit evidence; keyword test matching is not valid proof.';
     } else if (testFiles.length === 0) {
       reqPassed = false;
       missingCapabilities = ['no-test-files'];
@@ -4117,7 +4128,16 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
               });
             }
             const existingFiles = discoverAllAuthorizedWorkspaceFiles(canonicalWorkspace).allFiles;
-            const allowPrecheck = options.enableVerificationOnlyRecovery !== false;
+            const taskRec = task as Record<string, unknown>;
+            const taskCorrections = Array.isArray(taskRec.requested_corrections)
+              ? (taskRec.requested_corrections as unknown[]).filter((c) => String(c ?? '').trim().length > 0)
+              : [];
+            const hasUnresolvedCorrections =
+              taskCorrections.length > 0 ||
+              String(taskRec.latest_review_decision ?? '').toUpperCase() === 'CHANGES_REQUIRED' ||
+              Boolean(partialSummaryHint && /CHANGES_REQUIRED|requested correction/i.test(partialSummaryHint));
+            const allowPrecheck =
+              options.enableVerificationOnlyRecovery !== false && !hasUnresolvedCorrections;
             const precheck =
               allowPrecheck && existingFiles.length > 0 && attemptNumber > 1
                 ? runDeterministicWorkspaceVerification(

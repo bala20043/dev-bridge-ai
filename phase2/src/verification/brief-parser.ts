@@ -77,6 +77,9 @@ export interface BriefChunkManifest {
 }
 
 const SECTION_HEADING_RE = /^(?:#{1,4}\s*(.+)|([A-Za-z0-9 &/+_(),.-]{2,96}):\s*)$/;
+const MODULE_HEADING_RE = /^(?:MODULE|SECTION|PHASE|PART|CHAPTER)\s+\d+\s*[—–\-:]\s*(.+)$/i;
+const STRUCTURAL_UPPER_HEADING_RE =
+  /^(?:DEVELOPMENT INSTRUCTIONS|DESIGN REQUIREMENTS|BUSINESS RULES|DEMONSTRATION DATA|DEMO DATA|PLANNING AND VERIFICATION|SECURITY REQUIREMENTS|NON-FUNCTIONAL REQUIREMENTS|FUNCTIONAL REQUIREMENTS|ACCEPTANCE CRITERIA|CORE FEATURES|USER ROLES|DATABASE SCHEMA|API ENDPOINTS|TECH STACK|TECHNOLOGY STACK|PROJECT OVERVIEW|ARCHITECTURE|CONSTRAINTS|NEGATIVE CONSTRAINTS|OPTIONAL FEATURES|TESTING REQUIREMENTS|DEPLOYMENT NOTES|GETTING STARTED)\s*:?\s*$/i;
 const BULLET_PREFIX_RE = /^\s*(?:[-*+•]|\d+[.)]|\[[ xX]?\])\s+(.*)$/;
 const INLINE_NUMBERED_SPLIT_RE = /(?=(?:^|\s)\d+[.)]\s+)/;
 
@@ -214,6 +217,19 @@ export function parseRawBriefEntries(
     if (boldHeadingMatch) {
       flushPending();
       currentSection = boldHeadingMatch[1].replace(/:\s*$/, '').trim() || defaultSection;
+      continue;
+    }
+
+    const moduleHeadingMatch = MODULE_HEADING_RE.exec(trimmed);
+    if (moduleHeadingMatch && !BULLET_PREFIX_RE.test(trimmed)) {
+      flushPending();
+      currentSection = trimmed.replace(/:\s*$/, '').trim() || defaultSection;
+      continue;
+    }
+
+    if (STRUCTURAL_UPPER_HEADING_RE.test(trimmed) && !BULLET_PREFIX_RE.test(trimmed)) {
+      flushPending();
+      currentSection = trimmed.replace(/:\s*$/, '').trim() || defaultSection;
       continue;
     }
 
