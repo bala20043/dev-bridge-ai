@@ -1186,30 +1186,15 @@
           : null;
 
       if (action === 'start' || action === 'resume') {
-        if (!pairing || pairing.userId !== session.userId) {
+        if (!DevBridge.BackendService) {
           return {
             ok: false,
-            code: 'BRIDGE_PAIRING_REQUIRED',
-            message: 'Pair with the local bridge and authorize the workspace folder before starting.'
+            code: 'SETUP_REQUIRED',
+            message: 'DevBridge setup is incomplete. Select Repair Setup to continue.'
           };
         }
-        const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
-        const nonce =
-          global.crypto && typeof global.crypto.randomUUID === 'function'
-            ? global.crypto.randomUUID()
-            : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        const res = await global.fetch(`${bridgeUrl}/v1/project/lifecycle`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${session.accessToken}`,
-            'Content-Type': 'application/json',
-            'X-DevBridge-Pairing': pairing.pairingToken,
-            'X-DevBridge-Nonce': nonce,
-            'X-DevBridge-Timestamp': String(Date.now())
-          },
-          body: JSON.stringify({ projectId, action })
-        });
-        const data = await res.json().catch(() => ({}));
+        const res = await DevBridge.BackendService.projectLifecycle(session.accessToken, { projectId, action });
+        const data = (res && res.body) || {};
         if (!res.ok) {
           return {
             ok: false,
@@ -1229,30 +1214,18 @@
       }
 
       if (action === 'pause') {
-        if (pairing && pairing.userId === session.userId) {
-          const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
-          const nonce =
-            global.crypto && typeof global.crypto.randomUUID === 'function'
-              ? global.crypto.randomUUID()
-              : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        if (DevBridge.BackendService) {
           try {
-            const bridgePause = await global.fetch(`${bridgeUrl}/v1/project/lifecycle`, {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${session.accessToken}`,
-                'Content-Type': 'application/json',
-                'X-DevBridge-Pairing': pairing.pairingToken,
-                'X-DevBridge-Nonce': nonce,
-                'X-DevBridge-Timestamp': String(Date.now())
-              },
-              body: JSON.stringify({ projectId, action: 'pause' })
+            const backendPause = await DevBridge.BackendService.projectLifecycle(session.accessToken, {
+              projectId,
+              action: 'pause'
             });
-            if (bridgePause.ok) {
+            if (backendPause && backendPause.ok) {
               await this.syncFromSupabase();
               return { ok: true };
             }
           } catch {
-            // Fall through to Supabase direct PATCH if bridge is offline
+            // Fall through to Supabase direct PATCH if backend is temporarily unavailable
           }
         }
         const s = DevBridge.State.get();
@@ -1308,29 +1281,19 @@
           ? DevBridge.ConnectionService.getActivePairing()
           : null;
 
-      if (pairing && pairing.userId === session.userId) {
-        const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
-        const nonce =
-          global.crypto && typeof global.crypto.randomUUID === 'function'
-            ? global.crypto.randomUUID()
-            : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        const res = await global.fetch(`${bridgeUrl}/v1/project/cancel`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${session.accessToken}`,
-            'Content-Type': 'application/json',
-            'X-DevBridge-Pairing': pairing.pairingToken,
-            'X-DevBridge-Nonce': nonce,
-            'X-DevBridge-Timestamp': String(Date.now())
-          },
-          body: JSON.stringify({ projectId, reason: reason || 'Cancelled by user' })
+      if (DevBridge.BackendService) {
+        const res = await DevBridge.BackendService.projectCancel(session.accessToken, {
+          projectId,
+          reason: reason || 'Cancelled by user'
         });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
+        const data = (res && res.body) || {};
+        if (res && res.ok) {
+          await this.syncFromSupabase();
+          return { ok: true, ...data };
+        }
+        if (data.code && data.code !== 'SETUP_REQUIRED' && data.code !== 'HOST_DISCONNECTED') {
           return { ok: false, code: data.code || 'CANCEL_FAILED', message: data.message };
         }
-        await this.syncFromSupabase();
-        return { ok: true, ...data };
       }
 
       const rpcRes = await supabaseRequest('/rest/v1/rpc/cancel_project_safe', session.accessToken, {
@@ -1553,31 +1516,15 @@
       if (!session.ok) {
         return { ok: false, code: session.code || 'SESSION_EXPIRED' };
       }
-      const pairing =
-        DevBridge.ConnectionService &&
-        typeof DevBridge.ConnectionService.getActivePairing === 'function'
-          ? DevBridge.ConnectionService.getActivePairing()
-          : null;
-      if (!pairing || pairing.userId !== session.userId) {
-        return { ok: false, code: 'BRIDGE_PAIRING_REQUIRED', message: 'Pair local bridge before orchestration.' };
+      if (!DevBridge.BackendService) {
+        return {
+          ok: false,
+          code: 'SETUP_REQUIRED',
+          message: 'DevBridge setup is incomplete. Select Repair Setup to continue.'
+        };
       }
-      const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
-      const nonce =
-        global.crypto && typeof global.crypto.randomUUID === 'function'
-          ? global.crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const res = await global.fetch(`${bridgeUrl}/v1/project/orchestrate`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${session.accessToken}`,
-          'Content-Type': 'application/json',
-          'X-DevBridge-Pairing': pairing.pairingToken,
-          'X-DevBridge-Nonce': nonce,
-          'X-DevBridge-Timestamp': String(Date.now())
-        },
-        body: JSON.stringify({ projectId })
-      });
-      const data = await res.json().catch(() => ({}));
+      const res = await DevBridge.BackendService.projectOrchestrate(session.accessToken, { projectId });
+      const data = (res && res.body) || {};
       if (!res.ok) {
         return {
           ok: false,
@@ -1597,34 +1544,10 @@
     async getWorkerProgress(projectId) {
       if (!isSignedIn()) return { ok: false, progress: null };
       const session = await DevBridge.AuthService.ensureValidSession();
-      if (!session.ok) return { ok: false, progress: null };
-      const pairing =
-        DevBridge.ConnectionService &&
-        typeof DevBridge.ConnectionService.getActivePairing === 'function'
-          ? DevBridge.ConnectionService.getActivePairing()
-          : null;
-      if (!pairing || pairing.userId !== session.userId) {
-        return { ok: false, progress: null };
-      }
-      const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
-      const nonce =
-        global.crypto && typeof global.crypto.randomUUID === 'function'
-          ? global.crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const res = await global.fetch(
-        `${bridgeUrl}/v1/project/progress?projectId=${encodeURIComponent(projectId)}`,
-        {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${session.accessToken}`,
-            'X-DevBridge-Pairing': pairing.pairingToken,
-            'X-DevBridge-Nonce': nonce,
-            'X-DevBridge-Timestamp': String(Date.now())
-          }
-        }
-      );
-      if (!res.ok) return { ok: false, progress: null };
-      return res.json().catch(() => ({ ok: false, progress: null }));
+      if (!session.ok || !DevBridge.BackendService) return { ok: false, progress: null };
+      const res = await DevBridge.BackendService.projectProgress(session.accessToken, projectId);
+      if (!res || !res.ok) return { ok: false, progress: null };
+      return res.body || { ok: false, progress: null };
     },
 
     async checkOriginalRequirements(projectId) {
@@ -1634,35 +1557,14 @@
         return { ok: false, message: 'Project not found.' };
       }
 
-      if (isSignedIn()) {
+      if (isSignedIn() && DevBridge.BackendService) {
         const session = await DevBridge.AuthService.ensureValidSession();
-        const pairing =
-          DevBridge.ConnectionService &&
-          typeof DevBridge.ConnectionService.getActivePairing === 'function'
-            ? DevBridge.ConnectionService.getActivePairing()
-            : null;
-        if (session.ok && pairing && pairing.userId === session.userId) {
+        if (session.ok) {
           try {
-            const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
-            const nonce =
-              global.crypto && typeof global.crypto.randomUUID === 'function'
-                ? global.crypto.randomUUID()
-                : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-            const res = await global.fetch(
-              `${bridgeUrl}/v1/project/legacy-audit?projectId=${encodeURIComponent(projectId)}`,
-              {
-                method: 'GET',
-                headers: {
-                  Authorization: `Bearer ${session.accessToken}`,
-                  'X-DevBridge-Pairing': pairing.pairingToken,
-                  'X-DevBridge-Nonce': nonce,
-                  'X-DevBridge-Timestamp': String(Date.now())
-                }
-              }
-            );
-            const data = await res.json().catch(() => null);
-            if (res.ok && data && data.audit) {
-              return { ok: true, readOnly: true, source: 'bridge', audit: data.audit };
+            const res = await DevBridge.BackendService.projectLegacyAudit(session.accessToken, projectId);
+            const data = (res && res.body) || null;
+            if (res && res.ok && data && data.audit) {
+              return { ok: true, readOnly: true, source: 'backend', audit: data.audit };
             }
           } catch {
             // Fall through cleanly to local read-only analyzer without mutating state

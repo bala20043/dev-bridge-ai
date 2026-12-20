@@ -70,7 +70,8 @@ test('Extension manifest follows Manifest V3 with minimal permissions and strict
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 
   assert.equal(manifest.manifest_version, 3);
-  assert.deepEqual(manifest.permissions, ['storage', 'identity']);
+  assert.deepEqual(manifest.permissions, ['storage', 'identity', 'nativeMessaging']);
+  assert.equal(manifest.background?.service_worker, 'js/service-worker.js');
   assert.equal(manifest.host_permissions, undefined);
 
   const csp = manifest.content_security_policy?.extension_pages || '';
@@ -78,6 +79,8 @@ test('Extension manifest follows Manifest V3 with minimal permissions and strict
   assert.ok(csp.includes("script-src 'self'"), 'CSP must restrict script-src');
   assert.ok(csp.includes("style-src 'self'"), 'CSP must restrict style-src');
   assert.ok(csp.includes("connect-src 'self' https://szupymtumvpuujqzdvaa.supabase.co"), 'CSP must restrict connect-src to Supabase');
+  assert.ok(!csp.includes('43117'), 'CSP must not allow legacy localhost port 43117');
+  assert.ok(!csp.includes('127.0.0.1'), 'CSP must not allow legacy 127.0.0.1 bridge origin');
   assert.ok(!csp.includes('unsafe-inline'), 'CSP must not allow unsafe-inline');
   assert.ok(!csp.includes('unsafe-eval'), 'CSP must not allow unsafe-eval');
 

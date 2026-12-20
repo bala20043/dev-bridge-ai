@@ -117,11 +117,9 @@
         ? DevBridge.ConnectionService.getDisplayState(s, key)
         : (s.connections && s.connections[key]) || { status: 'Unknown', error: 'Not checked yet.' };
 
-    const bridgeState = getConnDisplay('bridge');
     const cgState = getConnDisplay('chatgpt');
     const agState = getConnDisplay('antigravity');
-    const allLiveReady =
-      bridgeState.status === 'Connected' && cgState.status === 'Connected' && agState.status === 'Connected';
+    const allLiveReady = cgState.status === 'Connected' && agState.status === 'Connected';
 
     const connectionsCard = el('section', { className: 'card' }, [
       el('div', { className: 'card-header' }, [
@@ -132,9 +130,9 @@
             text:
               s.auth && s.auth.status === 'signed_in'
                 ? allLiveReady
-                  ? 'Live bridge, ChatGPT / Codex, and Google Antigravity verified for this account'
-                  : 'Live status for paired local bridge, ChatGPT / Codex, and Google Antigravity'
-                : 'Sign in to verify live local bridge, ChatGPT / Codex, and Google Antigravity status'
+                  ? 'ChatGPT / Codex and Google Antigravity are connected and ready'
+                  : 'Status for ChatGPT / Codex and Google Antigravity'
+                : 'Sign in to check ChatGPT / Codex and Google Antigravity status'
           })
         ]),
         el('div', { className: 'row' }, [
@@ -166,20 +164,7 @@
       el('div', { className: 'stack-sm' }, [
         el('div', { className: 'row-between meta-item' }, [
           el('div', {}, [
-            el('strong', { text: 'Local Bridge' }),
-            el('div', {
-              className: 'text-small text-muted',
-              text:
-                bridgeState.status === 'Connected'
-                  ? 'Paired on 127.0.0.1:43117'
-                  : bridgeState.error || 'Localhost execution bridge status'
-            })
-          ]),
-          statusBadge(bridgeState.displayStatus || bridgeState.status)
-        ]),
-        el('div', { className: 'row-between meta-item' }, [
-          el('div', {}, [
-            el('strong', { text: 'ChatGPT' }),
+            el('strong', { text: 'ChatGPT / Codex' }),
             el('div', {
               className: 'text-small text-muted',
               text:

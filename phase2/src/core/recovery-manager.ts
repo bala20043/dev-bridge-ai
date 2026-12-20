@@ -1,0 +1,789 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { buildRecoveryScopeDigest } from '../bridge/orchestrator.js';
+import { validateWorkerCommandBudgetForTask } from '../bridge/real-engine-adapters.js';
+import {
+  parseProjectBrief,
+  reconcileBackendTargetLayout,
+  suggestReconciledTargetFiles,
+  validateProposedTargetFiles
+} from '../verification/index.js';
+import type { EventManager } from './event-manager.js';
+import type { StateManager } from './state-manager.js';
+import type { CoreResponse } from './types.js';
+import type { WorkspaceManager } from './workspace-manager.js';
+
+export class RecoveryManager {
+  private readonly supabaseUrl: string;
+  private readonly publishableKey: string;
+  private readonly fetchFn: typeof fetch;
+  private readonly stateManager: StateManager;
+  private readonly workspaceManager: WorkspaceManager;
+  private readonly eventManager: EventManager;
+
+  public constructor(options: {
+    supabaseUrl: string;
+    publishableKey: string;
+    fetchFn: typeof fetch;
+    stateManager: StateManager;
+    workspaceManager: WorkspaceManager;
+    eventManager: EventManager;
+  }) {
+    this.supabaseUrl = options.supabaseUrl.replace(/\/+$/, '');
+    this.publishableKey = options.publishableKey;
+    this.fetchFn = options.fetchFn;
+    this.stateManager = options.stateManager;
+    this.workspaceManager = options.workspaceManager;
+    this.eventManager = options.eventManager;
+  }
+
+  public async runRecovery(
+    userId: string,
+    bearer: string,
+    body: Record<string, unknown>
+  ): Promise<CoreResponse> {
+    const projectId =
+      typeof body.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : null;
+    const rpcRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/recover_stale_task_leases`, {
+      method: 'POST',
+      headers: {
+        apikey: this.publishableKey,
+        Authorization: bearer,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ p_project_id: projectId })
+    });
+    const recoveredLeases = await rpcRes.json().catch(() => 0);
+    const interruptedWorkersCleaned = this.stateManager.clearUserInflightMarkers(userId);
+    if (projectId) {
+      this.eventManager.appendProjectLog(userId, projectId, {
+        eventType: 'RESTART_RECOVERY',
+        summary: `Recovered ${Number(recoveredLeases || 0)} stale lease(s) and cleaned ${interruptedWorkersCleaned} interrupted worker marker(s).`,
+        metadata: { recoveredLeases, interruptedWorkersCleaned }
+      });
+    }
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        recoveredLeases: Number(recoveredLeases || 0),
+        interruptedWorkersCleaned
+      }
+    };
+  }
+
+  public async preflightTaskRecovery(
+    verifiedUserId: string,
+    bearer: string,
+    body: Record<string, unknown>
+  ): Promise<CoreResponse> {
+    const userId = String(body.userId ?? verifiedUserId ?? '').trim();
+    const projectId = String(body.projectId ?? '').trim();
+    const taskId = String(body.taskId ?? '').trim();
+    if (!bearer || !projectId || !taskId) {
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, code: 'INVALID_REQUEST', message: 'Authorization, projectId, and taskId are required.' }
+      };
+    }
+    const pairedPreWs = this.stateManager.readUserWorkspaces(verifiedUserId)[projectId];
+    if (!pairedPreWs || !String(pairedPreWs.workspacePath ?? '').trim()) {
+      return {
+        ok: false,
+        status: 403,
+        body: {
+          ok: false,
+          code: 'WORKSPACE_NOT_AUTHORIZED',
+          message:
+            'Local workspace folder must be explicitly authorized for this signed-in account and project before recovery.'
+        }
+      };
+    }
+
+    const headers = { apikey: this.publishableKey, Authorization: bearer };
+    const [projRes, taskRes, repRes, revRes] = await Promise.all([
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=*`, { headers }),
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&select=*`, { headers }),
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=attempt_number.desc&limit=5`, { headers }),
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=review_timestamp.desc,id.desc&limit=5`, { headers })
+    ]);
+    const projectsRaw = await projRes.json().catch(() => null);
+    const tasksRaw = await taskRes.json().catch(() => null);
+    const reportsRaw = await repRes.json().catch(() => null);
+    const reviewsRaw = await revRes.json().catch(() => null);
+
+    if (!projRes.ok || !Array.isArray(projectsRaw) || !taskRes.ok || !Array.isArray(tasksRaw)) {
+      const detail =
+        (projectsRaw && typeof projectsRaw === 'object' && 'message' in projectsRaw && String((projectsRaw as Record<string, unknown>).message)) ||
+        (tasksRaw && typeof tasksRaw === 'object' && 'message' in tasksRaw && String((tasksRaw as Record<string, unknown>).message)) ||
+        `HTTP ${projRes.status}/${taskRes.status}`;
+      return {
+        ok: false,
+        status: projRes.ok && taskRes.ok ? 404 : 502,
+        body: {
+          ok: false,
+          code: projRes.ok && taskRes.ok ? 'TASK_NOT_FOUND_OR_UNAUTHORIZED' : 'CLOUD_READ_FAILED',
+          message: 'Failed to load task or project details from Supabase.',
+          technicalDetails: detail
+        }
+      };
+    }
+    if (!repRes.ok || !Array.isArray(reportsRaw) || !revRes.ok || !Array.isArray(reviewsRaw)) {
+      const detail =
+        (reportsRaw && typeof reportsRaw === 'object' && 'message' in reportsRaw && String((reportsRaw as Record<string, unknown>).message)) ||
+        (reviewsRaw && typeof reviewsRaw === 'object' && 'message' in reviewsRaw && String((reviewsRaw as Record<string, unknown>).message)) ||
+        `HTTP ${repRes.status}/${revRes.status}`;
+      return {
+        ok: false,
+        status: 502,
+        body: {
+          ok: false,
+          code: 'CLOUD_READ_FAILED',
+          message: 'Failed to load task reports or reviews from Supabase before recovery preflight.',
+          technicalDetails: detail
+        }
+      };
+    }
+
+    const projects = projectsRaw as Array<Record<string, unknown>>;
+    const tasks = tasksRaw as Array<Record<string, unknown>>;
+    const reports = reportsRaw as Array<Record<string, unknown>>;
+    const reviews = reviewsRaw as Array<Record<string, unknown>>;
+    if (!projects[0] || !tasks[0]) {
+      return {
+        ok: false,
+        status: 404,
+        body: {
+          ok: false,
+          code: 'TASK_NOT_FOUND_OR_UNAUTHORIZED',
+          message: 'Task or project not found for the signed-in account.'
+        }
+      };
+    }
+    const project = projects[0];
+    if (userId && String(project.owner_id ?? '') !== userId) {
+      return {
+        ok: false,
+        status: 403,
+        body: { ok: false, code: 'WRONG_ACCOUNT', message: 'Project belongs to a different account.' }
+      };
+    }
+
+    const task = tasks[0];
+    const currentTargets = Array.isArray(task.target_files)
+      ? (task.target_files as unknown[]).map((f) => String(f ?? '').trim()).filter(Boolean)
+      : [];
+    const hasExplicitProposed = Array.isArray(body.proposedTargetFiles) && body.proposedTargetFiles.length > 0;
+    const rawProposedTargets = hasExplicitProposed
+      ? (body.proposedTargetFiles as unknown[]).map((f) => String(f ?? '').trim()).filter(Boolean)
+      : currentTargets;
+    const briefRevision = Math.max(1, Number(task.brief_revision ?? project.brief_revision ?? 1));
+    const currentAttempt = Math.max(0, Number(task.attempt_number ?? 0));
+    const reviewedIds = new Set(reviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean));
+    const unreviewedSavedReport =
+      reports.find(
+        (r) =>
+          String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
+          Number(r.attempt_number ?? 0) >= Math.max(1, currentAttempt) &&
+          !reviewedIds.has(String(r.id ?? ''))
+      ) ?? null;
+
+    const wsCheck = this.workspaceManager.verifyAuthorizedRecoveryWorkspace(
+      verifiedUserId,
+      projectId,
+      project,
+      body.workspacePath
+    );
+    if (!wsCheck.ok) return wsCheck.response;
+    const wsPath = wsCheck.canonicalPath;
+
+    if (hasExplicitProposed || currentTargets.length > 0) {
+      const targetsToValidate = hasExplicitProposed ? rawProposedTargets : currentTargets;
+      const targetCheck = validateProposedTargetFiles(wsPath, targetsToValidate);
+      if (
+        !targetCheck.ok &&
+        (hasExplicitProposed || targetCheck.rejected.some((r) => /unsafe|traversal|data\//i.test(r.reason)))
+      ) {
+        if (hasExplicitProposed) {
+          return {
+            ok: false,
+            status: 400,
+            body: {
+              ok: false,
+              code: targetCheck.rejected.some((r) => /data\//i.test(r.reason))
+                ? 'RUNTIME_DATA_TARGET_FORBIDDEN'
+                : 'INVALID_TARGET_FILES',
+              message:
+                targetCheck.rejected.map((r) => `${r.pattern}: ${r.reason}`).join('; ') ||
+                'Invalid proposed target_files.'
+            }
+          };
+        }
+      }
+    }
+
+    const currentLayoutCheck =
+      wsPath && fs.existsSync(wsPath) && currentTargets.length > 0
+        ? reconcileBackendTargetLayout(wsPath, currentTargets)
+        : null;
+    const proposedTargetFiles =
+      !hasExplicitProposed &&
+      wsPath &&
+      currentLayoutCheck &&
+      !currentLayoutCheck.ok &&
+      currentLayoutCheck.mode === 'reconciled_mismatch'
+        ? suggestReconciledTargetFiles(wsPath, currentTargets, currentLayoutCheck)
+        : rawProposedTargets;
+    const layoutCheck =
+      wsPath && fs.existsSync(wsPath) && proposedTargetFiles.length > 0
+        ? reconcileBackendTargetLayout(wsPath, proposedTargetFiles)
+        : null;
+
+    const briefSpec =
+      project.brief_spec && typeof project.brief_spec === 'object'
+        ? (project.brief_spec as ReturnType<typeof parseProjectBrief>)
+        : parseProjectBrief({
+            projectId,
+            name: String(project.name ?? ''),
+            description: String(project.description ?? ''),
+            rawFeatures: String(project.raw_features ?? ''),
+            featuresList: Array.isArray(project.requirements)
+              ? (project.requirements as unknown[]).map(String)
+              : [],
+            instructions: String(project.additional_instructions ?? ''),
+            targetDurationMinutes: Number(project.target_duration_minutes ?? 0),
+            revision: briefRevision
+          });
+    const budgetEval = validateWorkerCommandBudgetForTask({
+      task: { ...task, target_files: proposedTargetFiles },
+      briefSpec,
+      workspacePath: wsPath || 'local',
+      attemptNumber: currentAttempt + 1,
+      reviewSummary: reviews[0] ? String(reviews[0].review_summary ?? '') : undefined,
+      requestedCorrections:
+        reviews[0] && Array.isArray(reviews[0].requested_corrections)
+          ? (reviews[0].requested_corrections as unknown[]).map(String)
+          : undefined,
+      stepTimeoutMs: 600_000,
+      antigravityExecutable: process.env.DEVBRIDGE_AGY_PATH
+    });
+    const reqCtx = {
+      valid: budgetEval.contextValid,
+      missingRequirementIds: budgetEval.missingRequirementIds,
+      overflow: budgetEval.contextOverflow
+    };
+    const commandBudget = {
+      ok: budgetEval.ok,
+      estimatedLength: budgetEval.estimatedLength,
+      limit: budgetEval.limit,
+      hardLimit: budgetEval.hardLimit,
+      reason: budgetEval.reason,
+      cliAvailable: budgetEval.cliAvailable
+    };
+    const scopeDigest = buildRecoveryScopeDigest({
+      projectId,
+      taskId,
+      briefRevision,
+      lastReviewedAttempt: currentAttempt,
+      targetFiles: proposedTargetFiles
+    });
+    const devbridgeFilesTag = `[devbridge:files=${proposedTargetFiles.join(',')}]`;
+    const normCurrent = currentTargets.map((f) => f.replace(/\\/g, '/')).filter(Boolean);
+    const normProposed = proposedTargetFiles.map((f) => f.replace(/\\/g, '/')).filter(Boolean);
+    const targetReconciliationRequired =
+      JSON.stringify([...normCurrent].sort()) !== JSON.stringify([...normProposed].sort());
+
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        noCharge: true,
+        zeroWorkers: true,
+        projectId,
+        taskId,
+        workspacePath: wsPath || null,
+        taskVersion: Number(task.version ?? 1),
+        currentStatus: String(task.status ?? ''),
+        currentAttempt,
+        nextAuthorizedAttempt: currentAttempt + 1,
+        briefRevision,
+        currentTargetFiles: currentTargets,
+        proposedTargetFiles,
+        devbridgeFilesTag,
+        targetReconciliationRequired,
+        scopeDigest,
+        hasUnreviewedSavedReport: Boolean(unreviewedSavedReport),
+        unreviewedReport: unreviewedSavedReport,
+        latestReview: reviews[0] ?? null,
+        latestReport: reports[0] ?? null,
+        currentLayoutCheck,
+        layoutCheck,
+        missingRequirementIds: reqCtx.missingRequirementIds,
+        contextOverflow: reqCtx.overflow,
+        commandBudget,
+        requiresExplicitGrant: !unreviewedSavedReport && currentAttempt >= 2,
+        recommendedAction: unreviewedSavedReport
+          ? 'Review the saved unreviewed report before spending credits on a new worker call.'
+          : !reqCtx.valid
+            ? 'Restore missing canonical brief requirement context before authorizing recovery.'
+            : !commandBudget.ok
+              ? commandBudget.reason
+              : targetReconciliationRequired
+                ? `Approve reconciled target_files (${normProposed.join(', ')}) and confirm one potentially billable attempt (${currentAttempt + 1}), then click Resume separately.`
+                : currentLayoutCheck && !currentLayoutCheck.ok
+                  ? currentLayoutCheck.recommendedAction
+                  : currentAttempt >= 2
+                    ? `Confirm one potentially billable attempt (${currentAttempt + 1}), then click Resume separately.`
+                    : 'Resume normally once connections are ready.'
+      }
+    };
+  }
+
+  public async authorizeTaskRecovery(
+    verifiedUserId: string,
+    bearer: string,
+    body: Record<string, unknown>
+  ): Promise<CoreResponse> {
+    if (!bearer) {
+      return {
+        ok: false,
+        status: 401,
+        body: { ok: false, code: 'AUTHENTICATION_REQUIRED', message: 'Authentication required.' }
+      };
+    }
+    if (body.userConfirmedBillableAttempt !== true) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          ok: false,
+          code: 'EXPLICIT_CONSENT_REQUIRED',
+          message: 'Explicit user consent for one potentially billable attempt is required.'
+        }
+      };
+    }
+    const projectId = String(body.projectId ?? '').trim();
+    const taskId = String(body.taskId ?? '').trim();
+    const briefRevision = Number(body.briefRevision ?? 0);
+    const expectedVersion = Number(body.expectedVersion ?? 0);
+    const lastReviewedAttempt = Number(body.lastReviewedAttempt ?? -1);
+    const scopeDigest = String(body.scopeDigest ?? '').trim();
+    const proposedTargetFiles = Array.isArray(body.proposedTargetFiles)
+      ? (body.proposedTargetFiles as unknown[]).map((f) => String(f ?? '').trim()).filter(Boolean)
+      : [];
+    if (
+      !projectId ||
+      !taskId ||
+      briefRevision < 1 ||
+      expectedVersion < 1 ||
+      lastReviewedAttempt < 0 ||
+      scopeDigest.length < 16
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          ok: false,
+          code: 'INVALID_REQUEST',
+          message:
+            'Missing authoritative recovery metadata (projectId, taskId, expectedVersion, briefRevision, lastReviewedAttempt, scopeDigest).'
+        }
+      };
+    }
+
+    const pairedAuthWs = this.stateManager.readUserWorkspaces(verifiedUserId)[projectId];
+    if (!pairedAuthWs || !String(pairedAuthWs.workspacePath ?? '').trim()) {
+      return {
+        ok: false,
+        status: 403,
+        body: {
+          ok: false,
+          code: 'WORKSPACE_NOT_AUTHORIZED',
+          message:
+            'Local workspace folder must be explicitly authorized for this signed-in account and project before recovery.'
+        }
+      };
+    }
+
+    const headers = {
+      apikey: this.publishableKey,
+      Authorization: bearer,
+      'Content-Type': 'application/json'
+    };
+    const [authProjRes, authTaskRes, authRepRes, authRevRes] = await Promise.all([
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=*`, { headers }),
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&select=*`, { headers }),
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=attempt_number.desc&limit=5`, { headers }),
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=review_timestamp.desc,id.desc&limit=5`, { headers })
+    ]);
+    const authProjRows = await authProjRes.json().catch(() => null);
+    const authTaskRows = await authTaskRes.json().catch(() => null);
+    const authRepRows = await authRepRes.json().catch(() => null);
+    const authRevRows = await authRevRes.json().catch(() => null);
+    if (
+      !authProjRes.ok ||
+      !Array.isArray(authProjRows) ||
+      !authProjRows[0] ||
+      !authTaskRes.ok ||
+      !Array.isArray(authTaskRows) ||
+      !authTaskRows[0] ||
+      !authRepRes.ok ||
+      !Array.isArray(authRepRows) ||
+      !authRevRes.ok ||
+      !Array.isArray(authRevRows)
+    ) {
+      return {
+        ok: false,
+        status: 502,
+        body: {
+          ok: false,
+          code: 'CLOUD_READ_FAILED',
+          message:
+            'Could not verify authoritative task state, reports, and reviews before recovery authorization.'
+        }
+      };
+    }
+
+    const authProj = authProjRows[0] as Record<string, unknown>;
+    if (String(authProj.owner_id ?? '') !== verifiedUserId) {
+      return {
+        ok: false,
+        status: 403,
+        body: { ok: false, code: 'WRONG_ACCOUNT', message: 'Project belongs to a different account.' }
+      };
+    }
+    const authTask = authTaskRows[0] as Record<string, unknown>;
+    const authReports = authRepRows as Array<Record<string, unknown>>;
+    const authReviews = authRevRows as Array<Record<string, unknown>>;
+
+    const wsCheck = this.workspaceManager.verifyAuthorizedRecoveryWorkspace(
+      verifiedUserId,
+      projectId,
+      authProj,
+      body.workspacePath
+    );
+    if (!wsCheck.ok) return wsCheck.response;
+    const wsPath = wsCheck.canonicalPath;
+
+    const dbBriefRev = Math.max(1, Number(authTask.brief_revision ?? authProj.brief_revision ?? 1));
+    const dbAttempt = Math.max(0, Number(authTask.attempt_number ?? 0));
+    if (dbBriefRev !== briefRevision) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'STALE_BRIEF_REVISION',
+          message: `Stale briefRevision: expected ${dbBriefRev}, got ${briefRevision}.`
+        }
+      };
+    }
+    if (dbAttempt !== lastReviewedAttempt) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'STALE_RECOVERY_ATTEMPT',
+          message: `Stale attempt: expected ${dbAttempt}, got ${lastReviewedAttempt}.`
+        }
+      };
+    }
+
+    const currentTaskTargets = Array.isArray(authTask.target_files)
+      ? (authTask.target_files as unknown[]).map((f) => String(f ?? '').trim()).filter(Boolean)
+      : [];
+    const effectiveTargetsRaw =
+      proposedTargetFiles.length > 0 ? proposedTargetFiles : currentTaskTargets;
+    const targetCheck = validateProposedTargetFiles(wsPath, effectiveTargetsRaw);
+    if (!targetCheck.ok) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          ok: false,
+          code: targetCheck.rejected.some((r) => /data\//i.test(r.reason))
+            ? 'RUNTIME_DATA_TARGET_FORBIDDEN'
+            : 'INVALID_TARGET_FILES',
+          message:
+            targetCheck.rejected.map((r) => `${r.pattern}: ${r.reason}`).join('; ') ||
+            'Invalid or unsafe target_files.'
+        }
+      };
+    }
+    const effectiveTargets = targetCheck.normalized;
+
+    const computedScopeDigest = buildRecoveryScopeDigest({
+      projectId,
+      taskId,
+      briefRevision: dbBriefRev,
+      lastReviewedAttempt: dbAttempt,
+      targetFiles: effectiveTargets
+    });
+    if (scopeDigest !== computedScopeDigest) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'RECOVERY_SCOPE_MISMATCH',
+          message:
+            'Recovery scope digest does not match validated targets, brief revision, or attempt state. Re-run preflight.'
+        }
+      };
+    }
+
+    const normSet = (arr: string[]) =>
+      Array.from(
+        new Set(
+          arr
+            .map((f) => f.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase())
+            .filter(Boolean)
+        )
+      ).sort();
+    const targetsDiffer =
+      JSON.stringify(normSet(currentTaskTargets)) !== JSON.stringify(normSet(effectiveTargets));
+    if (targetsDiffer && body.approveTargetReconciliation !== true) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          ok: false,
+          code: 'TARGET_RECONCILIATION_APPROVAL_REQUIRED',
+          message: 'Changing target_files requires explicit approveTargetReconciliation=true.'
+        }
+      };
+    }
+    if (effectiveTargets.length > 0 && targetsDiffer) {
+      const postLayout = reconcileBackendTargetLayout(wsPath, effectiveTargets);
+      if (!postLayout.ok) {
+        return {
+          ok: false,
+          status: 409,
+          body: { ok: false, code: 'UNRESOLVED_TARGET_LAYOUT', message: postLayout.reason }
+        };
+      }
+    }
+
+    const authBriefSpec =
+      authProj.brief_spec && typeof authProj.brief_spec === 'object'
+        ? (authProj.brief_spec as ReturnType<typeof parseProjectBrief>)
+        : parseProjectBrief({
+            projectId,
+            name: String(authProj.name ?? ''),
+            description: String(authProj.description ?? ''),
+            rawFeatures: String(authProj.raw_features ?? ''),
+            featuresList: Array.isArray(authProj.requirements)
+              ? (authProj.requirements as unknown[]).map(String)
+              : [],
+            instructions: String(authProj.additional_instructions ?? ''),
+            targetDurationMinutes: Number(authProj.target_duration_minutes ?? 0),
+            revision: dbBriefRev
+          });
+    const authBudget = validateWorkerCommandBudgetForTask({
+      task: { ...authTask, target_files: effectiveTargets },
+      briefSpec: authBriefSpec,
+      workspacePath: wsPath,
+      attemptNumber: dbAttempt + 1,
+      reviewSummary: authReviews[0] ? String(authReviews[0].review_summary ?? '') : undefined,
+      requestedCorrections:
+        authReviews[0] && Array.isArray(authReviews[0].requested_corrections)
+          ? (authReviews[0].requested_corrections as unknown[]).map(String)
+          : undefined,
+      stepTimeoutMs: 600_000,
+      antigravityExecutable: process.env.DEVBRIDGE_AGY_PATH
+    });
+    if (!authBudget.contextValid) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'MISSING_BRIEF_CONTEXT',
+          message: `Canonical brief context missing requirement IDs: ${authBudget.missingRequirementIds.join(', ')}`
+        }
+      };
+    }
+    if (!authBudget.ok) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'WORKER_COMMAND_LINE_TOO_LONG',
+          message: authBudget.reason ?? 'Recovery prompt exceeds Windows command-line limit.'
+        }
+      };
+    }
+
+    const reviewedIds = new Set(authReviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean));
+    const hasUnreviewed = authReports.some(
+      (r) =>
+        String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
+        Number(r.attempt_number ?? 0) >= Math.max(1, dbAttempt) &&
+        !reviewedIds.has(String(r.id ?? ''))
+    );
+    if (hasUnreviewed) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'UNREVIEWED_REPORT_EXISTS',
+          message: 'A saved report is awaiting review. Review it before authorizing another billable attempt.'
+        }
+      };
+    }
+
+    const idemKey =
+      String(body.idempotencyKey ?? '').trim() ||
+      `recovery:${taskId}:r${dbBriefRev}:a${dbAttempt + 1}:${computedScopeDigest.slice(0, 12)}:${crypto.randomUUID()}`;
+
+    const grantCheckRes = await this.fetchFn(
+      `${this.supabaseUrl}/rest/v1/task_recovery_grants?project_id=eq.${encodeURIComponent(projectId)}&task_id=eq.${encodeURIComponent(taskId)}&select=*`,
+      { headers }
+    ).catch(() => null);
+    if (grantCheckRes && grantCheckRes.ok) {
+      const grantRowsRaw = await grantCheckRes.json().catch(() => null);
+      if (Array.isArray(grantRowsRaw)) {
+        const grantRows = grantRowsRaw as Array<Record<string, unknown>>;
+        const existingByKey = grantRows.find((g) => String(g.idempotency_key ?? '') === idemKey);
+        if (existingByKey) {
+          const st = String(existingByKey.status ?? '');
+          const exp = existingByKey.expires_at
+            ? Date.parse(String(existingByKey.expires_at)) <= Date.now()
+            : false;
+          if (st === 'EXPIRED' || (st === 'AUTHORIZED' && exp)) {
+            return { ok: false, status: 409, body: { ok: false, code: 'RECOVERY_GRANT_EXPIRED', message: 'RECOVERY_GRANT_EXPIRED' } };
+          }
+          if (st === 'CANCELLED') {
+            return { ok: false, status: 409, body: { ok: false, code: 'RECOVERY_GRANT_CANCELLED', message: 'RECOVERY_GRANT_CANCELLED' } };
+          }
+          if (st === 'CONSUMED') {
+            return { ok: false, status: 409, body: { ok: false, code: 'RECOVERY_GRANT_ALREADY_CONSUMED', message: 'RECOVERY_GRANT_ALREADY_CONSUMED' } };
+          }
+          const approvedVer =
+            existingByKey.approved_task_version === null ||
+            existingByKey.approved_task_version === undefined
+              ? NaN
+              : Number(existingByKey.approved_task_version);
+          if (!Number.isFinite(approvedVer) || approvedVer !== Number(authTask.version ?? -1)) {
+            return { ok: false, status: 409, body: { ok: false, code: 'STALE_APPROVED_TASK_VERSION', message: 'STALE_APPROVED_TASK_VERSION' } };
+          }
+          if (
+            String(existingByKey.scope_digest ?? '') !== computedScopeDigest ||
+            Number(existingByKey.brief_revision ?? 0) !== dbBriefRev ||
+            Number(existingByKey.last_reviewed_attempt ?? -1) !== dbAttempt
+          ) {
+            return { ok: false, status: 409, body: { ok: false, code: 'RECOVERY_GRANT_MISMATCH', message: 'RECOVERY_GRANT_MISMATCH' } };
+          }
+        } else {
+          const activeDup = grantRows.find(
+            (g) =>
+              Number(g.authorized_attempt ?? 0) === dbAttempt + 1 &&
+              String(g.status ?? '') === 'AUTHORIZED' &&
+              (!g.expires_at || Date.parse(String(g.expires_at)) > Date.now()) &&
+              g.approved_task_version !== null &&
+              g.approved_task_version !== undefined &&
+              Number(g.approved_task_version) === Number(authTask.version ?? -1)
+          );
+          if (activeDup) {
+            return { ok: false, status: 409, body: { ok: false, code: 'RECOVERY_GRANT_ALREADY_ACTIVE', message: 'RECOVERY_GRANT_ALREADY_ACTIVE' } };
+          }
+        }
+      }
+    }
+
+    const txRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/authorize_task_recovery_tx`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        p_project_id: projectId,
+        p_task_id: taskId,
+        p_expected_version: expectedVersion,
+        p_brief_revision: dbBriefRev,
+        p_last_reviewed_attempt: dbAttempt,
+        p_scope_digest: computedScopeDigest,
+        p_reason: String(body.reason ?? 'User-authorized recovery attempt after preflight'),
+        p_idempotency_key: idemKey,
+        p_target_files: effectiveTargets,
+        p_approve_target_reconciliation: Boolean(body.approveTargetReconciliation),
+        p_ttl_seconds: Number(body.ttlSeconds ?? 900)
+      })
+    });
+    const txData = (await txRes.json().catch(() => ({}))) as {
+      grant?: Record<string, unknown>;
+      task?: Record<string, unknown>;
+      idempotentReplay?: boolean;
+      message?: string;
+    };
+    if (!txRes.ok || !txData || !txData.grant) {
+      const msg = String(txData?.message ?? 'Recovery authorization rejected.');
+      const isMissing = txRes.status === 404 || /does not exist|schema cache/i.test(msg);
+      return {
+        ok: false,
+        status: isMissing ? 503 : 409,
+        body: {
+          ok: false,
+          code: isMissing
+            ? 'RECOVERY_MIGRATION_REQUIRED'
+            : /TARGET_RECONCILIATION|UNSAFE_TARGET|RUNTIME_DATA_TARGET|INVALID_TARGET/i.test(msg)
+              ? 'TARGET_RECONCILIATION_FAILED'
+              : 'RECOVERY_GRANT_REJECTED',
+          message: msg
+        }
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        grant: txData.grant,
+        task: txData.task ?? authTask,
+        idempotentReplay: Boolean(txData.idempotentReplay),
+        requiresManualResume: true
+      }
+    };
+  }
+
+  public async cancelTaskRecovery(
+    bearer: string,
+    body: Record<string, unknown>
+  ): Promise<CoreResponse> {
+    const grantId = String(body.grantId ?? '').trim();
+    if (!bearer || !grantId) {
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, code: 'INVALID_REQUEST', message: 'Authorization and grantId are required.' }
+      };
+    }
+    const cancelRes = await this.fetchFn(`${this.supabaseUrl}/rest/v1/rpc/cancel_task_recovery_grant`, {
+      method: 'POST',
+      headers: {
+        apikey: this.publishableKey,
+        Authorization: bearer,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ p_grant_id: grantId })
+    });
+    const cancelData = (await cancelRes.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!cancelRes.ok) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'RECOVERY_CANCEL_FAILED',
+          message: String(cancelData.message ?? 'Could not cancel recovery grant.')
+        }
+      };
+    }
+    return { ok: true, status: 200, body: { ok: true, grant: cancelData } };
+  }
+}
+

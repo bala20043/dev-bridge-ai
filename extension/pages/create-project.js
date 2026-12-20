@@ -81,11 +81,13 @@
     let title = 'Could Not Start Project';
     const actions = [];
 
-    if (reason === 'BRIDGE_OFFLINE' || reason === 'BRIDGE_PAIRING_REQUIRED' || reason === 'BRIDGE_UNHEALTHY' || reason === 'PROVIDER_NOT_READY') {
+    if (reason === 'SETUP_REQUIRED' || reason === 'RECONNECTING' || reason === 'PROVIDER_NOT_READY') {
       title =
-        reason === 'BRIDGE_OFFLINE' || reason === 'BRIDGE_PAIRING_REQUIRED'
-          ? 'Local Bridge Attention Needed'
-          : 'AI Connection Attention Needed';
+        reason === 'SETUP_REQUIRED'
+          ? 'DevBridge Setup Required'
+          : reason === 'RECONNECTING'
+            ? 'Reconnecting Automatically'
+            : 'AI Connection Attention Needed';
       actions.push(
         el(
           'button',
@@ -260,14 +262,14 @@
             submitError = {
               reason: connCheck.reason || 'PROVIDER_NOT_READY',
               missingProviders: connCheck.missingProviders || [],
-              message: connCheck.message || 'Verify local bridge, ChatGPT / Codex, and Google Antigravity before starting.',
+              message: connCheck.message || 'Please connect ChatGPT / Codex and Google Antigravity before starting.',
               technicalDetails: connCheck.technicalDetails || ''
             };
             statusAnnouncement = submitError.message;
           } else {
             submitError = null;
             statusAnnouncement = 'Connections verified. Ready to start building.';
-            toast('Local bridge, ChatGPT, and Google Antigravity are ready.', 'success');
+            toast('ChatGPT and Google Antigravity are ready.', 'success');
           }
           DevBridge.Router.rerender();
           return;
@@ -279,8 +281,8 @@
         submitting = false;
         submitPhase = 'idle';
         submitError = {
-          reason: 'BRIDGE_OFFLINE',
-          message: (err && err.message) || 'Could not reach local bridge.'
+          reason: 'SETUP_REQUIRED',
+          message: (err && err.message) || 'DevBridge setup is incomplete. Select Repair Setup to continue.'
         };
         statusAnnouncement = submitError.message;
         DevBridge.Router.rerender();
@@ -305,7 +307,7 @@
             submitError = {
               reason: connCheck.reason || 'PROVIDER_NOT_READY',
               missingProviders: connCheck.missingProviders || [],
-              message: connCheck.message || 'Verify local bridge, ChatGPT / Codex, and Google Antigravity before starting.',
+              message: connCheck.message || 'Please connect ChatGPT / Codex and Google Antigravity before starting.',
               technicalDetails: connCheck.technicalDetails || ''
             };
             statusAnnouncement = submitError.message;
@@ -431,7 +433,7 @@
           ? banner(
               'info',
               'Live Connection Check & MCP Planning',
-              'Start Building verifies your paired local bridge, ChatGPT / Codex, and Google Antigravity before registering the project and queuing planning.'
+              'Start Building verifies your ChatGPT / Codex and Google Antigravity connections before registering the project and queuing planning.'
             )
           : banner(
               'info',
@@ -563,10 +565,10 @@
                 createIfMissing: Boolean(data.createFolderIfMissing),
                 approvedByUser: true
               });
-              const isBridgeOfflineDuringDraft =
+              const isBackendUnavailableDuringDraft =
                 !valRes.ok &&
-                ['BRIDGE_OFFLINE', 'BRIDGE_PAIRING_REQUIRED', 'BRIDGE_UNHEALTHY', 'NOT_PAIRED'].includes(valRes.code);
-              if (!valRes.ok && !isBridgeOfflineDuringDraft) {
+                ['SETUP_REQUIRED', 'HOST_DISCONNECTED', 'HOST_CONNECT_FAILED'].includes(valRes.code);
+              if (!valRes.ok && !isBackendUnavailableDuringDraft) {
                 formErrors = { folderRef: valRes.message || 'Local folder validation failed.' };
                 DevBridge.Router.rerender();
                 return;

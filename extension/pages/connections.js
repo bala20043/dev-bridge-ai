@@ -16,26 +16,30 @@
           {},
           info.steps.map((step) => el('li', { text: step }))
         ),
-        el('div', { className: 'meta-item' }, [
-          el('div', { className: 'meta-label', text: 'Local Bridge Startup Command' }),
-          el('div', { className: 'meta-value mono text-small', text: info.command })
-        ])
+        info.command
+          ? el('div', { className: 'meta-item' }, [
+              el('div', { className: 'meta-label', text: 'Sign-In Command (Optional)' }),
+              el('div', { className: 'meta-value mono text-small', text: info.command })
+            ])
+          : null
       ],
       footerButtons: [
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'btn btn-outline',
-            onClick: async () => {
-              if (global.navigator && global.navigator.clipboard) {
-                await global.navigator.clipboard.writeText(info.command).catch(() => {});
-                toast('Bridge command copied.');
-              }
-            }
-          },
-          'Copy Command'
-        ),
+        info.command
+          ? el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn-outline',
+                onClick: async () => {
+                  if (global.navigator && global.navigator.clipboard) {
+                    await global.navigator.clipboard.writeText(info.command).catch(() => {});
+                    toast('Command copied.');
+                  }
+                }
+              },
+              'Copy Command'
+            )
+          : null,
         el(
           'button',
           {
@@ -47,7 +51,7 @@
               toast(res.message);
             }
           },
-          'Verify Now'
+          'Check Again'
         ),
         el('button', { type: 'button', className: 'btn btn-ghost', onClick: closeModal }, 'Close')
       ]
@@ -58,12 +62,12 @@
     const { el } = DevBridge.UI;
     if (!checks || typeof checks !== 'object') return null;
     const labels = [
-      ['bridgeHealthy', 'Bridge'],
-      ['codexInstalled', 'Codex CLI'],
-      ['codexAuthenticated', 'Codex Auth'],
-      ['mcpInstalled', 'MCP v0.2.2'],
-      ['mcpReachable', 'MCP Ping'],
-      ['ideDetected', 'Antigravity IDE']
+      ['codexInstalled', 'Codex App'],
+      ['codexAuthenticated', 'Account Login'],
+      ['mcpInstalled', 'MCP Tools'],
+      ['mcpReachable', 'Ready Check'],
+      ['ideDetected', 'Antigravity IDE'],
+      ['cliInstalled', 'CLI Tool']
     ];
     const items = labels
       .filter(([k]) => k in checks)
@@ -76,6 +80,61 @@
     return items.length ? el('div', { className: 'row' }, items) : null;
   }
 
+  function renderSystemAttentionBanner() {
+    const { el, banner, toast } = DevBridge.UI;
+    const s = DevBridge.State.get();
+    const sys =
+      DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getDisplayState === 'function'
+        ? DevBridge.ConnectionService.getDisplayState(s, 'bridge')
+        : null;
+    if (!sys || sys.status === 'Connected' || sys.status === 'Unknown' || sys.status === 'Checking') {
+      return null;
+    }
+    const isSetup = sys.status === 'Setup Required';
+    const message = isSetup
+      ? 'DevBridge setup is incomplete. Select Repair Setup to continue.'
+      : 'DevBridge is reconnecting automatically.';
+    return banner(
+      'warning',
+      isSetup ? 'Setup Required' : 'Reconnecting',
+      message,
+      el('div', { className: 'row' }, [
+        isSetup
+          ? el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn-primary btn-sm',
+                onClick: () => openSetupModal('chatgpt')
+              },
+              'Repair Setup'
+            )
+          : null,
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-outline btn-sm',
+            onClick: async () => {
+              if (DevBridge.NativeMessagingService) {
+                await DevBridge.NativeMessagingService.reconnect().catch(() => {});
+              }
+              const res = await DevBridge.ConnectionService.refreshAllConnections();
+              toast(res.message, res.ok ? 'success' : 'error');
+            }
+          },
+          'Check Again'
+        )
+      ]),
+      sys.technicalDetails || ''
+    );
+  }
+
+  /**
+   * Simplified Connections view: shows ONLY the two AI provider cards
+   * (ChatGPT / Codex and Google Antigravity). The unified backend operates
+   * automatically via Microsoft Edge Native Messaging.
+   */
   DevBridge.Pages.Connections = function renderConnections() {
     const { el, statusBadge, formatDate, toast } = DevBridge.UI;
     const s = DevBridge.State.get();
@@ -84,20 +143,21 @@
         ? DevBridge.ConnectionService.getDisplayState(s, key)
         : (s.connections && s.connections[key]) || { status: 'Unknown', version: 'Not checked yet', error: 'Not checked yet.' };
 
-    const bridgeConn = getDisplay('bridge');
     const cards = [
       {
         key: 'chatgpt',
         title: 'ChatGPT / Codex',
-        role: 'Planning & Quality Review (MCP v0.2.2)',
-        guide: 'Verifies OpenAI Codex CLI subscription login and the devbridge_chatgpt MCP server.',
+        role: 'Planning & Quality Review',
+        guide: 'Connects to your OpenAI Codex CLI login for project planning and final review.',
+        connectLabel: 'Connect ChatGPT',
         conn: getDisplay('chatgpt')
       },
       {
         key: 'antigravity',
         title: 'Google Antigravity',
-        role: 'Coding, Testing & Local Execution (MCP v0.2.2)',
-        guide: 'Verifies Antigravity MCP stdio ping, IDE installation, and authorized project folders.',
+        role: 'Coding, Testing & Local Development',
+        guide: 'Connects to Google Antigravity IDE for implementation and automated testing.',
+        connectLabel: 'Connect Antigravity',
         conn: getDisplay('antigravity')
       }
     ];
@@ -108,7 +168,7 @@
           el('h1', { className: 'page-heading', text: 'Connections' }),
           el('p', {
             className: 'page-description',
-            text: 'Live status for your paired local bridge, OpenAI Codex CLI + MCP v0.2.2, and Google Antigravity IDE + MCP v0.2.2.'
+            text: 'Manage your ChatGPT / Codex and Google Antigravity connections. DevBridge connects automatically in the background.'
           })
         ]),
         DevBridge.ConnectionService && typeof DevBridge.ConnectionService.refreshAllConnections === 'function'
@@ -122,26 +182,11 @@
                   toast(res.message, res.ok ? 'success' : 'error');
                 }
               },
-              'Refresh All Connections'
+              'Check Again'
             )
           : null
       ]),
-      el('section', { className: 'card stack-sm' }, [
-        el('div', { className: 'row-between' }, [
-          el('div', {}, [
-            el('h2', { className: 'card-title', text: 'Local Execution Bridge (127.0.0.1:43117)' }),
-            el('div', {
-              className: 'card-subtitle',
-              text:
-                bridgeConn.status === 'Connected'
-                  ? 'Paired and reachable for the currently signed-in account.'
-                  : bridgeConn.error || 'Run node phase2/dist/src/bridge/cli.js and click Refresh All Connections.'
-            })
-          ]),
-          statusBadge(bridgeConn.displayStatus || bridgeConn.status)
-        ])
-      ]),
-
+      renderSystemAttentionBanner(),
       el(
         'div',
         { className: 'grid grid-2' },
@@ -163,8 +208,8 @@
                 el('div', { className: 'meta-value', text: formatDate(item.conn.lastVerified) })
               ]),
               el('div', { className: 'meta-item' }, [
-                el('div', { className: 'meta-label', text: 'Detected Version' }),
-                el('div', { className: 'meta-value', text: item.conn.version || 'Not detected' })
+                el('div', { className: 'meta-label', text: 'Status Detail' }),
+                el('div', { className: 'meta-value', text: item.conn.version || 'Not checked yet' })
               ])
             ]),
             item.conn.error
@@ -181,7 +226,7 @@
                     toast(res.message);
                   }
                 },
-                isConnected ? 'Reconnect' : `Connect ${item.key === 'chatgpt' ? 'ChatGPT' : 'Antigravity'}`
+                isConnected ? 'Reconnect' : item.connectLabel
               ),
               el(
                 'button',
@@ -202,9 +247,9 @@
                   className: 'btn btn-secondary btn-sm',
                   onClick: () => openSetupModal(item.key)
                 },
-                'Setup Guide'
+                'Technical Details'
               ),
-              isConnected || DevBridge.ConnectionService.getActivePairing()
+              isConnected
                 ? el(
                     'button',
                     {

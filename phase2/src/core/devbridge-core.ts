@@ -1,0 +1,503 @@
+import { EngineOrchestrator } from '../bridge/orchestrator.js';
+import type { WorkspaceGuardOptions } from '../bridge/workspace-guard.js';
+import { createStderrLogger, type StderrLogger } from '../common/logger.js';
+import { DevBridgeDomainError } from '../communication/schemas.js';
+import {
+  DEFAULT_SUPABASE_PUBLISHABLE_KEY,
+  DEFAULT_SUPABASE_URL
+} from '../storage/supabase-store-sync.js';
+import { ApprovalManager } from './approval-manager.js';
+import { ConnectionManager } from './connection-manager.js';
+import { CreditManager } from './credit-manager.js';
+import { EventManager, type CoreEventListener } from './event-manager.js';
+import { ExecutionManager } from './execution-manager.js';
+import { ProcessManager } from './process-manager.js';
+import { RecoveryManager } from './recovery-manager.js';
+import { RuntimeManager } from './runtime-manager.js';
+import { Scheduler } from './scheduler.js';
+import { SessionManager } from './session-manager.js';
+import { StateManager } from './state-manager.js';
+import {
+  ALLOWED_CORE_ACTIONS,
+  type AuthContext,
+  type CoreAction,
+  type CoreResponse,
+  type DevBridgeCoreOptions,
+  type ManagedWorkerProcess,
+  type ProviderName
+} from './types.js';
+import { VerificationManager } from './verification-manager.js';
+import { WorkspaceManager } from './workspace-manager.js';
+
+const ALLOWED_ACTION_SET = new Set<string>(ALLOWED_CORE_ACTIONS);
+
+/**
+ * Unified, transport-independent DevBridge AI application core.
+ * Powers Edge Native Messaging, secure local IPC, and MCP adapters
+ * without any localhost HTTP server or port 43117 dependency.
+ */
+export class DevBridgeCore {
+  public readonly stateManager: StateManager;
+  public readonly eventManager: EventManager;
+  public readonly sessionManager: SessionManager;
+  public readonly workspaceManager: WorkspaceManager;
+  public readonly connectionManager: ConnectionManager;
+  public readonly processManager: ProcessManager;
+  public readonly scheduler: Scheduler;
+  public readonly executionManager: ExecutionManager;
+  public readonly approvalManager: ApprovalManager;
+  public readonly verificationManager: VerificationManager;
+  public readonly recoveryManager: RecoveryManager;
+  public readonly creditManager: CreditManager;
+  public readonly runtimeManager: RuntimeManager;
+  private readonly logger: StderrLogger;
+  private readonly orchestrator: EngineOrchestrator;
+
+  public constructor(options: DevBridgeCoreOptions = {}) {
+    const supabaseUrl = (options.supabaseUrl ?? DEFAULT_SUPABASE_URL).replace(/\/+$/, '');
+    const publishableKey = options.publishableKey ?? DEFAULT_SUPABASE_PUBLISHABLE_KEY;
+    const fetchFn = options.fetchFn ?? globalThis.fetch;
+    const workspaceGuard: WorkspaceGuardOptions =
+      options.workspaceGuard ?? (options.allowedRoots ? { allowedRoots: options.allowedRoots } : {});
+    const baseEnv = options.storeDir
+      ? { ...(options.env ?? process.env), DEVBRIDGE_STORE_DIR: options.storeDir }
+      : (options.env ?? process.env);
+    const transport = options.transport ?? 'native-messaging';
+
+    this.logger = options.logger ?? createStderrLogger('devbridge-core');
+    this.stateManager = new StateManager(baseEnv);
+    this.eventManager = new EventManager(this.stateManager);
+    this.creditManager = new CreditManager();
+    this.sessionManager = new SessionManager({
+      supabaseUrl,
+      publishableKey,
+      fetchFn,
+      allowedOrigins: options.allowedOrigins
+    });
+    this.workspaceManager = new WorkspaceManager(
+      workspaceGuard,
+      this.stateManager,
+      this.eventManager
+    );
+    this.connectionManager = new ConnectionManager({
+      stateManager: this.stateManager,
+      eventManager: this.eventManager,
+      env: baseEnv,
+      verifyProviderOverride: options.verifyProviderOverride
+    });
+    this.processManager = new ProcessManager(this.stateManager, this.logger);
+    this.scheduler = new Scheduler(baseEnv);
+    this.orchestrator = new EngineOrchestrator({
+      supabaseUrl,
+      publishableKey,
+      fetchFn,
+      maxParallelWorkers: options.maxParallelWorkers,
+      cliMaxTurnTimeoutMs: options.cliMaxTurnTimeoutMs,
+      env: baseEnv
+    });
+    this.executionManager = new ExecutionManager({
+      supabaseUrl,
+      publishableKey,
+      fetchFn,
+      orchestrator: this.orchestrator,
+      engineAdapters: options.engineAdapters,
+      autoOrchestrateDelayMs: options.autoOrchestrateDelayMs ?? 250,
+      scheduler: this.scheduler,
+      processManager: this.processManager,
+      workspaceManager: this.workspaceManager,
+      connectionManager: this.connectionManager,
+      eventManager: this.eventManager,
+      logger: this.logger
+    });
+    this.approvalManager = new ApprovalManager({ supabaseUrl, publishableKey, fetchFn });
+    this.verificationManager = new VerificationManager({
+      supabaseUrl,
+      publishableKey,
+      fetchFn,
+      stateManager: this.stateManager
+    });
+    this.recoveryManager = new RecoveryManager({
+      supabaseUrl,
+      publishableKey,
+      fetchFn,
+      stateManager: this.stateManager,
+      workspaceManager: this.workspaceManager,
+      eventManager: this.eventManager
+    });
+    this.runtimeManager = new RuntimeManager({
+      env: baseEnv,
+      transport,
+      executionManager: this.executionManager,
+      processManager: this.processManager,
+      scheduler: this.scheduler,
+      sessionManager: this.sessionManager,
+      logger: this.logger
+    });
+  }
+
+  public start(options: { requireOwnerLock?: boolean; runMigration?: boolean } = {}) {
+    return this.runtimeManager.start(options);
+  }
+
+  public stop(): void {
+    this.runtimeManager.stop();
+  }
+
+  public subscribe(listener: CoreEventListener): () => void {
+    return this.eventManager.subscribe(listener);
+  }
+
+  public registerActiveProcess(
+    userId: string,
+    projectId: string,
+    proc: ManagedWorkerProcess
+  ): () => void {
+    return this.processManager.registerActiveProcess(userId, projectId, proc);
+  }
+
+  public terminateProjectProcesses(userId: string, projectId: string): number {
+    return this.processManager.terminateProjectProcesses(userId, projectId);
+  }
+
+  public async checkExecutionReadiness(userId: string, options: { maxLiveCacheMs?: number } = {}) {
+    return this.connectionManager.checkExecutionReadiness(userId, options);
+  }
+
+  public async verifyProviderRespectingPreference(
+    provider: ProviderName,
+    userId: string,
+    options: { explicitConnect?: boolean; maxLiveCacheMs?: number } = {}
+  ) {
+    return this.connectionManager.verifyProviderRespectingPreference(provider, userId, options);
+  }
+
+  public async dispatch(
+    action: string,
+    params: Record<string, unknown> = {},
+    auth: AuthContext = { transport: 'in-process' }
+  ): Promise<CoreResponse> {
+    if (!ALLOWED_ACTION_SET.has(action)) {
+      return {
+        ok: false,
+        status: 404,
+        body: {
+          ok: false,
+          code: 'ACTION_NOT_ALLOWED',
+          message: `Unsupported or disallowed action "${action}".`
+        }
+      };
+    }
+    const typedAction = action as CoreAction;
+
+    try {
+      // Origin guard when an origin is presented (Native Messaging always supplies/pins extension origin)
+      if (auth.origin !== undefined && !this.sessionManager.isAllowedOrigin(auth.origin)) {
+        return {
+          ok: false,
+          status: 403,
+          body: {
+            ok: false,
+            code: 'ORIGIN_FORBIDDEN',
+            message: 'Origin is not an authorized extension.'
+          }
+        };
+      }
+
+      // 1. Health check (unauthenticated liveness + runtime owner metadata)
+      if (typedAction === 'health.get') {
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            ...this.runtimeManager.getHealth(),
+            credits: this.creditManager.getCreditPolicySummary()
+          }
+        };
+      }
+
+      // Everything else requires a verified Supabase JWT
+      const verified = await this.sessionManager.verifySupabaseJwt(auth);
+      const bearer = this.sessionManager.toBearerHeader(auth);
+
+      // 2. Pairing challenge / verify (kept for protocol parity & optional session tokens)
+      if (typedAction === 'pairing.challenge') {
+        const origin = auth.origin ?? 'native-messaging://com.devbridge.ai.host';
+        const challenge = this.sessionManager.createChallenge(verified.userId, origin);
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            ok: true,
+            challengeId: challenge.challengeId,
+            nonce: challenge.nonce,
+            expiresAt: challenge.expiresAt
+          }
+        };
+      }
+
+      if (typedAction === 'pairing.verify') {
+        const origin = auth.origin ?? 'native-messaging://com.devbridge.ai.host';
+        const session = this.sessionManager.verifyChallenge({
+          challengeId: String(params.challengeId ?? ''),
+          nonce: String(params.nonce ?? ''),
+          userId: verified.userId,
+          origin
+        });
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            ok: true,
+            pairingId: session.pairingId,
+            pairingToken: session.pairingToken,
+            expiresAt: session.expiresAt
+          }
+        };
+      }
+
+      // Replay protection / optional pairing token verification
+      const pairingSession = this.sessionManager.verifyPairingSession(auth, verified);
+
+      if (typedAction === 'pairing.revoke') {
+        if (pairingSession) {
+          this.sessionManager.revokeSession(pairingSession.pairingToken);
+        } else if (typeof params.pairingToken === 'string' && params.pairingToken) {
+          this.sessionManager.revokeSession(params.pairingToken);
+        }
+        return { ok: true, status: 200, body: { ok: true, revoked: true } };
+      }
+
+      // 3. Status
+      if (typedAction === 'status.get') {
+        const workspaces = this.stateManager.readUserWorkspaces(verified.userId);
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            ok: true,
+            userId: verified.userId,
+            pairingId: pairingSession?.pairingId ?? null,
+            authorizedWorkspacesCount: Object.keys(workspaces).length,
+            runtime: this.runtimeManager.getHealth()
+          }
+        };
+      }
+
+      // 4. Provider connections
+      if (typedAction === 'connections.status') {
+        const preferences = this.connectionManager.getPreferences(verified.userId);
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            ok: true,
+            backend: 'Connected',
+            transport: auth.transport,
+            preferences
+          }
+        };
+      }
+
+      if (typedAction === 'connections.disconnect') {
+        const provider = String(params.provider ?? '').trim().toLowerCase();
+        if (provider !== 'chatgpt' && provider !== 'antigravity') {
+          throw new DevBridgeDomainError('INVALID_PROVIDER', 'provider must be chatgpt or antigravity.');
+        }
+        const preferences = this.connectionManager.setManualDisconnect(
+          verified.userId,
+          provider,
+          true
+        );
+        const pauseOutcome = await this.executionManager.pauseUserRunningProjectsOnDisconnect(
+          verified.userId,
+          provider,
+          bearer
+        );
+        const label = provider === 'chatgpt' ? 'ChatGPT' : 'Google Antigravity';
+        return {
+          ok: pauseOutcome.stopConfirmed,
+          status: pauseOutcome.stopConfirmed ? 200 : 503,
+          body: {
+            ok: pauseOutcome.stopConfirmed,
+            code: pauseOutcome.stopConfirmed ? undefined : 'DISCONNECT_STOP_UNCONFIRMED',
+            provider,
+            connected: false,
+            manuallyDisconnected: true,
+            stopConfirmed: pauseOutcome.stopConfirmed,
+            cloudPausePending: pauseOutcome.cloudPausePending,
+            status: 'Disconnected',
+            message: pauseOutcome.stopConfirmed
+              ? `${label} is disconnected. Please reconnect to continue your project.`
+              : `${label} was marked disconnected locally, but stopping running project execution in the cloud could not be confirmed yet. DevBridge will reconcile automatically.`,
+            preferences,
+            pausedProjects: pauseOutcome.pausedProjects,
+            failedProjects: pauseOutcome.failedProjects
+          }
+        };
+      }
+
+      if (typedAction === 'connections.connect') {
+        const provider = String(params.provider ?? '').trim().toLowerCase();
+        if (provider !== 'chatgpt' && provider !== 'antigravity') {
+          throw new DevBridgeDomainError('INVALID_PROVIDER', 'provider must be chatgpt or antigravity.');
+        }
+        const verification = await this.connectionManager.verifyProviderRespectingPreference(
+          provider,
+          verified.userId,
+          { explicitConnect: true }
+        );
+        return { ok: true, status: 200, body: verification as unknown as Record<string, unknown> };
+      }
+
+      if (typedAction === 'connections.verify') {
+        const provider = String(params.provider ?? '').trim().toLowerCase();
+        const explicitConnect = params.explicitConnect === true;
+        if (provider !== 'chatgpt' && provider !== 'antigravity') {
+          throw new DevBridgeDomainError('INVALID_PROVIDER', 'provider must be chatgpt or antigravity.');
+        }
+        const verification = await this.connectionManager.verifyProviderRespectingPreference(
+          provider,
+          verified.userId,
+          { explicitConnect }
+        );
+        return { ok: true, status: 200, body: verification as unknown as Record<string, unknown> };
+      }
+
+      // 5. Workspace
+      if (typedAction === 'workspace.validate') {
+        return this.workspaceManager.validateWorkspace({
+          workspacePath: String(params.workspacePath ?? ''),
+          createIfMissing: params.createIfMissing === true,
+          approvedByUser: params.approvedByUser === true
+        });
+      }
+
+      if (typedAction === 'workspace.browse') {
+        return this.workspaceManager.browseWorkspace({
+          approvedByUser: params.approvedByUser === true
+        });
+      }
+
+      if (typedAction === 'workspace.authorize') {
+        return this.workspaceManager.authorizeWorkspace(verified.userId, {
+          projectId: String(params.projectId ?? ''),
+          workspacePath: String(params.workspacePath ?? ''),
+          approvedByUser: params.approvedByUser === true
+        });
+      }
+
+      // 6. Project lifecycle & execution
+      if (typedAction === 'project.lifecycle') {
+        return await this.executionManager.handleLifecycle(verified.userId, bearer, params);
+      }
+
+      if (typedAction === 'project.orchestrate') {
+        return await this.executionManager.handleOrchestrate(verified.userId, bearer, params);
+      }
+
+      if (typedAction === 'project.cancel') {
+        return await this.executionManager.handleCancel(verified.userId, bearer, params);
+      }
+
+      if (typedAction === 'project.logs') {
+        const projectId = String(params.projectId ?? '').trim();
+        if (!projectId) {
+          throw new DevBridgeDomainError('PROJECT_ID_REQUIRED', 'projectId is required.');
+        }
+        const logs = this.eventManager.readProjectLogs(verified.userId, projectId);
+        return { ok: true, status: 200, body: { ok: true, projectId, logs } };
+      }
+
+      if (typedAction === 'project.progress') {
+        return this.executionManager.getProgress(
+          verified.userId,
+          String(params.projectId ?? '')
+        );
+      }
+
+      if (typedAction === 'project.legacy_audit') {
+        return await this.verificationManager.auditLegacyProject(
+          verified.userId,
+          bearer,
+          String(params.projectId ?? '')
+        );
+      }
+
+      // 7. Approvals & recovery
+      if (typedAction === 'approval.consume') {
+        return await this.approvalManager.consumeApproval(bearer, params);
+      }
+
+      if (typedAction === 'recovery.run') {
+        return await this.recoveryManager.runRecovery(verified.userId, bearer, params);
+      }
+
+      if (typedAction === 'task.recovery.preflight') {
+        return await this.recoveryManager.preflightTaskRecovery(verified.userId, bearer, params);
+      }
+
+      if (typedAction === 'task.recovery.authorize') {
+        return await this.recoveryManager.authorizeTaskRecovery(verified.userId, bearer, params);
+      }
+
+      if (typedAction === 'task.recovery.cancel') {
+        return await this.recoveryManager.cancelTaskRecovery(bearer, params);
+      }
+
+      return {
+        ok: false,
+        status: 404,
+        body: { ok: false, code: 'ACTION_NOT_ALLOWED', message: 'Action not found.' }
+      };
+    } catch (err) {
+      if (err instanceof DevBridgeDomainError) {
+        const status =
+          err.code === 'UNAUTHORIZED' ||
+          err.code === 'INVALID_JWT' ||
+          err.code === 'PAIRING_INVALID_OR_REVOKED' ||
+          err.code === 'REPLAY_DETECTED' ||
+          err.code === 'STALE_TIMESTAMP' ||
+          err.code === 'PAIRING_HEADERS_REQUIRED' ||
+          err.code === 'CHALLENGE_NOT_FOUND' ||
+          err.code === 'CHALLENGE_ALREADY_USED' ||
+          err.code === 'CHALLENGE_EXPIRED'
+            ? 401
+            : err.code === 'ACCOUNT_MISMATCH' ||
+                err.code === 'ORIGIN_MISMATCH' ||
+                err.code === 'CHALLENGE_MISMATCH' ||
+                err.code === 'SYMLINK_OR_JUNCTION_FORBIDDEN' ||
+                err.code === 'SENSITIVE_PATH_FORBIDDEN' ||
+                err.code === 'OUTSIDE_ALLOWED_ROOT' ||
+                err.code === 'WORKSPACE_NOT_AUTHORIZED'
+              ? 403
+              : err.code === 'PROVIDER_NOT_READY'
+                ? 424
+                : 400;
+        return {
+          ok: false,
+          status,
+          body: {
+            ok: false,
+            code: err.code,
+            message: err.message,
+            ...(err.details ? err.details : {})
+          }
+        };
+      }
+      this.logger.error('devbridge_core_internal_error', {
+        action,
+        message: err instanceof Error ? err.message : String(err)
+      });
+      return {
+        ok: false,
+        status: 500,
+        body: {
+          ok: false,
+          code: 'INTERNAL_ERROR',
+          message: err instanceof Error ? err.message : 'Unexpected backend error.'
+        }
+      };
+    }
+  }
+}
+

@@ -191,7 +191,7 @@
               if (!pairing || pairing.userId !== (s.auth.user && s.auth.user.id)) {
                 const pairRes = await DevBridge.ConnectionService.testConnection('antigravity');
                 if (!pairRes.ok && !pairRes.pairedLocalBridge) {
-                  lastErrorByProject[project.id] = pairRes.message || 'Local bridge is offline on 127.0.0.1:43117.';
+                  lastErrorByProject[project.id] = pairRes.message || 'DevBridge setup is incomplete. Select Repair Setup to continue.';
                   toast(lastErrorByProject[project.id]);
                   DevBridge.Router.rerender();
                   return;
@@ -420,7 +420,7 @@
                 ? 'Execution Paused — Connection Required'
                 : 'Connection Required Before Starting',
               (connWarningInfo && connWarningInfo.message) ||
-                'Connect Local Bridge, ChatGPT, and Google Antigravity before starting execution.',
+                'Connect ChatGPT and Google Antigravity before starting execution.',
               connActions,
               effectiveTechDetails
             )
@@ -435,7 +435,7 @@
               : banner(
                   'warning',
                   'Sign In for Live Execution',
-                  'Sign in with Google or Email to pair your local bridge and run Codex + Antigravity orchestration.'
+                  'Sign in with Google or Email to coordinate ChatGPT / Codex and Google Antigravity automatically.'
                 );
 
     const reqMandatoryTotal = Number(project.totalMandatory || 0);
@@ -600,8 +600,8 @@
           text:
             wsChatGptConn.status === 'Connected' && !wsChatGptConn.manuallyDisconnected
               ? wsBridgeConn.status === 'Connected'
-                ? 'Connected via Codex CLI + devbridge_chatgpt MCP v0.2.2 for planning and review.'
-                : wsBridgeConn.error || 'DevBridge Local Bridge is offline. Please restart it.'
+                ? 'Connected via Codex CLI for planning and review.'
+                : wsBridgeConn.error || 'DevBridge is reconnecting automatically.'
               : wsChatGptConn.error || 'ChatGPT is disconnected. Please reconnect to continue your project.'
         })
       ]),
@@ -615,8 +615,8 @@
           text:
             wsAgyConn.status === 'Connected' && !wsAgyConn.manuallyDisconnected
               ? wsBridgeConn.status === 'Connected'
-                ? 'Connected via Antigravity MCP v0.2.2 for code generation, testing, and implementation reports.'
-                : wsBridgeConn.error || 'DevBridge Local Bridge is offline. Please restart it.'
+                ? 'Connected via Google Antigravity for code generation, testing, and implementation reports.'
+                : wsBridgeConn.error || 'DevBridge is reconnecting automatically.'
               : wsAgyConn.error || 'Google Antigravity is disconnected. Please reconnect to continue your project.'
         })
       ])

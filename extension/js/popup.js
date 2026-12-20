@@ -43,10 +43,16 @@
       return (s.connections && s.connections[key] && s.connections[key].status) || 'Unknown';
     };
 
-    const bridgeEl = document.getElementById('popup-bridge-status');
-    if (bridgeEl) {
+    const sysRow = document.getElementById('popup-system-alert-row');
+    const sysEl = document.getElementById('popup-system-alert-status');
+    if (sysRow && sysEl) {
       const st = getConnStatus('bridge');
-      applyBadge(bridgeEl, st, DevBridge.Config.STATUS_BADGE_MAP[st] || 'neutral');
+      if (st === 'Setup Required' || st === 'Reconnecting') {
+        sysRow.hidden = false;
+        applyBadge(sysEl, st, DevBridge.Config.STATUS_BADGE_MAP[st] || 'warning');
+      } else {
+        sysRow.hidden = true;
+      }
     }
 
     const cgEl = document.getElementById('popup-chatgpt-status');

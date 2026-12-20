@@ -1,0 +1,122 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const PHASE2_DIR = path.join(REPO_ROOT, 'phase2');
+const EXT_DIR = path.join(REPO_ROOT, 'extension');
+const INSTALLER_DIR = path.join(REPO_ROOT, 'installer');
+const DIST_DIR = path.join(INSTALLER_DIR, 'dist');
+const PAYLOAD_DIR = path.join(DIST_DIR, 'payload');
+const CSC_PATH = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
+
+const require = createRequire(path.join(PHASE2_DIR, 'package.json'));
+const esbuild = require('esbuild');
+
+function copyDir(src, dst) {
+  fs.mkdirSync(dst, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, entry.name);
+    const d = path.join(dst, entry.name);
+    if (entry.isDirectory()) copyDir(s, d);
+    else fs.copyFileSync(s, d);
+  }
+}
+
+async function main() {
+  if (!fs.existsSync(CSC_PATH)) {
+    throw new Error(`Windows .NET C# compiler not found at ${CSC_PATH}`);
+  }
+
+  console.log('1) Cleaning installer/dist...');
+  fs.rmSync(DIST_DIR, { recursive: true, force: true });
+  fs.mkdirSync(path.join(PAYLOAD_DIR, 'backend'), { recursive: true });
+  fs.mkdirSync(path.join(PAYLOAD_DIR, 'runtime'), { recursive: true });
+  fs.mkdirSync(path.join(PAYLOAD_DIR, 'manifests'), { recursive: true });
+
+  console.log('2) Building TypeScript (phase2)...');
+  execFileSync('npx', ['tsc'], {
+    cwd: PHASE2_DIR,
+    stdio: 'inherit',
+    shell: process.platform === 'win32'
+  });
+
+  console.log('3) Bundling unified backend (native-host.mjs, chatgpt-server.mjs, antigravity-server.mjs)...');
+  const commonEsbuild = {
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node20',
+    logLevel: 'warning',
+    banner: {
+      js: 'import { createRequire as __dbCreateRequire } from "node:module"; const require = __dbCreateRequire(import.meta.url);'
+    }
+  };
+  await esbuild.build({
+    ...commonEsbuild,
+    entryPoints: [path.join(PHASE2_DIR, 'dist', 'src', 'transports', 'native-messaging', 'host.js')],
+    outfile: path.join(PAYLOAD_DIR, 'backend', 'native-host.mjs')
+  });
+  await esbuild.build({
+    ...commonEsbuild,
+    entryPoints: [path.join(PHASE2_DIR, 'dist', 'src', 'mcp', 'chatgpt-server.js')],
+    outfile: path.join(PAYLOAD_DIR, 'backend', 'chatgpt-server.mjs')
+  });
+  await esbuild.build({
+    ...commonEsbuild,
+    entryPoints: [path.join(PHASE2_DIR, 'dist', 'src', 'mcp', 'antigravity-server.js')],
+    outfile: path.join(PAYLOAD_DIR, 'backend', 'antigravity-server.mjs')
+  });
+
+  console.log('4) Bundling Node.js runtime + extension + manifest template...');
+  fs.copyFileSync(process.execPath, path.join(PAYLOAD_DIR, 'runtime', 'node.exe'));
+  copyDir(EXT_DIR, path.join(PAYLOAD_DIR, 'extension'));
+  fs.copyFileSync(
+    path.join(INSTALLER_DIR, 'manifests', 'com.devbridge.ai.host.template.json'),
+    path.join(PAYLOAD_DIR, 'manifests', 'com.devbridge.ai.host.template.json')
+  );
+
+  console.log('5) Compiling devbridge-native-host.exe...');
+  const hostStubOut = path.join(PAYLOAD_DIR, 'devbridge-native-host.exe');
+  execFileSync(
+    CSC_PATH,
+    [
+      '/nologo',
+      '/target:exe',
+      '/optimize+',
+      `/out:${hostStubOut}`,
+      path.join(__dirname, 'DevBridgeNativeHostStub.cs')
+    ],
+    { stdio: 'inherit' }
+  );
+
+  console.log('6) Compiling graphical DevBridge-AI-Setup.exe...');
+  const setupExeOut = path.join(DIST_DIR, 'DevBridge-AI-Setup.exe');
+  execFileSync(
+    CSC_PATH,
+    [
+      '/nologo',
+      '/target:winexe',
+      '/optimize+',
+      '/r:System.Windows.Forms.dll',
+      '/r:System.Drawing.dll',
+      `/out:${setupExeOut}`,
+      path.join(__dirname, 'DevBridgeSetup.cs')
+    ],
+    { stdio: 'inherit' }
+  );
+
+  const setupSizeMb = (fs.statSync(setupExeOut).size / (1024 * 1024)).toFixed(2);
+  console.log(`Built DevBridge-AI-Setup.exe (${setupSizeMb} MB, unsigned) and payload cleanly!`);
+  console.log(`  Installer: ${setupExeOut}`);
+  console.log(`  Host stub: ${hostStubOut}`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+

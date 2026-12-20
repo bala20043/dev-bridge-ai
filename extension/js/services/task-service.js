@@ -200,48 +200,32 @@
               ? task.target_files
               : null;
 
-      // Signed-in recovery uses the paired local bridge preflight for authoritative DB + workspace checks.
+      // Signed-in recovery uses the unified DevBridge backend preflight for authoritative DB + workspace checks.
       if (isSignedIn() && !(options && options.localOnly)) {
         const session = await DevBridge.AuthService.ensureValidSession();
         if (!session.ok) {
           return { ok: false, code: session.code || 'SESSION_EXPIRED', message: 'Please sign in again before running recovery preflight.' };
         }
-        const pairing =
-          DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getActivePairing === 'function'
-            ? DevBridge.ConnectionService.getActivePairing()
-            : null;
-        if (!pairing || !pairing.pairingToken || (pairing.userId && pairing.userId !== session.userId)) {
+        if (!DevBridge.BackendService) {
           return {
             ok: false,
-            code: 'BRIDGE_PAIRING_REQUIRED',
-            message: 'Pair with the DevBridge Local Bridge for the signed-in account before running recovery preflight.'
+            code: 'SETUP_REQUIRED',
+            message: 'DevBridge setup is incomplete. Select Repair Setup to continue.'
           };
         }
-        const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
-        const nonce = `rec-pre-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
         try {
-          const res = await global.fetch(`${bridgeUrl}/v1/task/recovery/preflight`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${session.accessToken}`,
-              'X-DevBridge-Pairing': pairing.pairingToken,
-              'X-DevBridge-Nonce': nonce,
-              'X-DevBridge-Timestamp': String(Date.now()),
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              userId: session.userId,
-              projectId: task.projectId,
-              taskId: task.id,
-              workspacePath:
-                (options && options.workspacePath) ||
-                (parentProject &&
-                  (parentProject.workspacePath || parentProject.folderRef || parentProject.approvedWorkspaceRef)) ||
-                undefined,
-              proposedTargetFiles: options && Array.isArray(options.proposedTargetFiles) ? options.proposedTargetFiles : undefined
-            })
+          const res = await DevBridge.BackendService.taskRecoveryPreflight(session.accessToken, {
+            userId: session.userId,
+            projectId: task.projectId,
+            taskId: task.id,
+            workspacePath:
+              (options && options.workspacePath) ||
+              (parentProject &&
+                (parentProject.workspacePath || parentProject.folderRef || parentProject.approvedWorkspaceRef)) ||
+              undefined,
+            proposedTargetFiles: options && Array.isArray(options.proposedTargetFiles) ? options.proposedTargetFiles : undefined
           });
-          const data = await res.json().catch(() => ({}));
+          const data = (res && res.body) || {};
           if (!res.ok || !data.ok) {
             return {
               ok: false,
@@ -254,8 +238,8 @@
         } catch (err) {
           return {
             ok: false,
-            code: 'NETWORK_ERROR',
-            message: err instanceof Error ? err.message : 'Network error calling local bridge recovery preflight.'
+            code: 'HOST_DISCONNECTED',
+            message: err instanceof Error ? err.message : 'DevBridge is reconnecting automatically.'
           };
         }
       }
@@ -334,57 +318,39 @@
         };
       }
 
-      const pairing =
-        DevBridge.ConnectionService && typeof DevBridge.ConnectionService.getActivePairing === 'function'
-          ? DevBridge.ConnectionService.getActivePairing()
-          : null;
-      if (!pairing || !pairing.pairingToken || (pairing.userId && pairing.userId !== session.userId)) {
+      if (!DevBridge.BackendService) {
         return {
           ok: false,
-          code: 'BRIDGE_PAIRING_REQUIRED',
-          message: 'Pair with the DevBridge Local Bridge for the signed-in account before authorizing recovery.'
+          code: 'SETUP_REQUIRED',
+          message: 'DevBridge setup is incomplete. Select Repair Setup to continue.'
         };
       }
-      const bridgeUrl = (DevBridge.Config && DevBridge.Config.LOCAL_BRIDGE_URL) || 'http://127.0.0.1:43117';
-      // Each fresh explicit user confirmation uses a fresh consent key; callers pass options.idempotencyKey
-      // only for retrying/deduplicating that exact confirmation request.
       const idemKey =
         (options && typeof options.idempotencyKey === 'string' && options.idempotencyKey.trim()) ||
         this._mintRecoveryConsentKey(preflight);
-      const nonce = `rec-auth-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       let res;
       let data = {};
       try {
-        res = await global.fetch(`${bridgeUrl}/v1/task/recovery/authorize`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${session.accessToken}`,
-            'X-DevBridge-Pairing': pairing.pairingToken,
-            'X-DevBridge-Nonce': nonce,
-            'X-DevBridge-Timestamp': String(Date.now()),
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            projectId: preflight.projectId,
-            taskId: preflight.taskId,
-            expectedVersion: preflight.taskVersion || Number(task.version || 1),
-            briefRevision: preflight.briefRevision,
-            lastReviewedAttempt: preflight.currentAttempt,
-            scopeDigest: preflight.scopeDigest,
-            proposedTargetFiles: preflight.proposedTargetFiles || preflight.targetFiles,
-            approveTargetReconciliation: Boolean(options.approveTargetReconciliation),
-            userConfirmedBillableAttempt: true,
-            reason: options.reason || 'User-authorized recovery attempt after preflight',
-            idempotencyKey: idemKey,
-            ttlSeconds: options.ttlSeconds || 900
-          })
+        res = await DevBridge.BackendService.taskRecoveryAuthorize(session.accessToken, {
+          projectId: preflight.projectId,
+          taskId: preflight.taskId,
+          expectedVersion: preflight.taskVersion || Number(task.version || 1),
+          briefRevision: preflight.briefRevision,
+          lastReviewedAttempt: preflight.currentAttempt,
+          scopeDigest: preflight.scopeDigest,
+          proposedTargetFiles: preflight.proposedTargetFiles || preflight.targetFiles,
+          approveTargetReconciliation: Boolean(options.approveTargetReconciliation),
+          userConfirmedBillableAttempt: true,
+          reason: options.reason || 'User-authorized recovery attempt after preflight',
+          idempotencyKey: idemKey,
+          ttlSeconds: options.ttlSeconds || 900
         });
-        data = await res.json().catch(() => ({}));
+        data = (res && res.body) || {};
       } catch (err) {
         return {
           ok: false,
-          code: 'NETWORK_ERROR',
-          message: err instanceof Error ? err.message : 'Network error authorizing recovery via local bridge.'
+          code: 'HOST_DISCONNECTED',
+          message: err instanceof Error ? err.message : 'DevBridge is reconnecting automatically.'
         };
       }
       if (!res.ok || !data.ok) {

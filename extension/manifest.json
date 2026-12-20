@@ -18,12 +18,16 @@
       "48": "assets/icons/icon-48.png"
     }
   },
+  "background": {
+    "service_worker": "js/service-worker.js"
+  },
   "permissions": [
     "storage",
-    "identity"
+    "identity",
+    "nativeMessaging"
   ],
   "content_security_policy": {
-    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://lh3.googleusercontent.com; font-src 'self'; connect-src 'self' https://szupymtumvpuujqzdvaa.supabase.co http://127.0.0.1:43117; object-src 'none'; base-uri 'self'; form-action 'self';"
+    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://lh3.googleusercontent.com; font-src 'self'; connect-src 'self' https://szupymtumvpuujqzdvaa.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self';"
   }
 }
 

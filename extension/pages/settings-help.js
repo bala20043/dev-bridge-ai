@@ -263,13 +263,13 @@
           check: 'ChatGPT MCP Bridge',
           status: s.connections.chatgpt.status,
           variant: s.connections.chatgpt.status === 'Connected' ? 'success' : 'warning',
-          detail: s.connections.chatgpt.error || 'Live status synced from the paired local bridge and Codex CLI verification.'
+          detail: s.connections.chatgpt.error || 'Status verified automatically via Codex CLI and DevBridge.'
         },
         {
           check: 'Antigravity MCP Bridge',
           status: s.connections.antigravity.status,
           variant: s.connections.antigravity.status === 'Connected' ? 'success' : 'warning',
-          detail: s.connections.antigravity.error || 'Live status synced from the paired local bridge and Antigravity MCP ping.'
+          detail: s.connections.antigravity.error || 'Status verified automatically via Google Antigravity and DevBridge.'
         }
       ];
       DevBridge.Router.rerender();
@@ -505,7 +505,7 @@
                     el('p', { text: `Configured reference: ${project.folderRef}` }),
                     el('p', {
                       className: 'text-muted',
-                      text: 'Authorize or validate local project folders through the paired DevBridge Local Bridge from Connections or Project Workspace. Direct OS folder opening from the browser extension requires native messaging integration.'
+                      text: 'Authorize or validate local project folders through DevBridge from Connections or Project Workspace. All folder access uses Microsoft Edge Native Messaging and requires your explicit approval.'
                     })
                   ],
                   footerButtons: [el('button', { type: 'button', className: 'btn btn-primary', onClick: closeModal }, 'Close')]

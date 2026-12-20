@@ -30,9 +30,9 @@
           <span class="text-muted">Account</span>
           <span class="badge badge-neutral" id="popup-auth-status">Checking...</span>
         </div>
-        <div class="popup-status-row">
-          <span class="text-muted">Local Bridge</span>
-          <span class="badge badge-neutral" id="popup-bridge-status">Unknown</span>
+        <div class="popup-status-row" id="popup-system-alert-row" hidden>
+          <span class="text-muted">DevBridge Setup</span>
+          <span class="badge badge-warning" id="popup-system-alert-status">Setup Required</span>
         </div>
         <div class="popup-status-row">
           <span class="text-muted">ChatGPT</span>
@@ -90,6 +90,8 @@
   <script defer src="demo/demo-data.js"></script>
   <script defer src="js/state.js"></script>
   <script defer src="js/ui.js"></script>
+  <script defer src="js/services/native-messaging-service.js"></script>
+  <script defer src="js/services/backend-service.js"></script>
   <script defer src="js/services/auth-service.js"></script>
   <script defer src="js/services/connection-service.js"></script>
   <script defer src="js/popup.js"></script>

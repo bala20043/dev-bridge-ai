@@ -6,13 +6,13 @@
   DevBridge.Config = {
     APP_NAME: 'DevBridge AI',
     APP_VERSION: '2.1.0',
-    PHASE_LABEL: 'Phase 3 Supabase Auth',
+    PHASE_LABEL: 'Unified Native Backend',
     STORAGE_KEY: 'devbridge_ai_phase1_demo_state_v1',
     SUPABASE: {
       URL: 'https://szupymtumvpuujqzdvaa.supabase.co',
       PUBLISHABLE_KEY: 'sb_publishable_py1EAH_XlYfDfUUAuORDCw_adBXunfj'
     },
-    LOCAL_BRIDGE_URL: 'http://127.0.0.1:43117',
+    NATIVE_HOST_NAME: 'com.devbridge.ai.host',
 
     SIDEBAR_NAV: [
       { id: 'home', label: 'Home', icon: 'home' },
@@ -117,7 +117,8 @@
       'Checking...': 'primary',
       'Connected': 'success',
       'Disconnected': 'error',
-      'Bridge Offline': 'error',
+      'Setup Required': 'warning',
+      'Temporarily Unavailable': 'warning',
       'Authentication Required': 'warning',
       'Auth Required': 'warning',
       'IDE Not Detected': 'warning',
@@ -150,9 +151,9 @@
         title: 'ChatGPT not connected',
         summary: 'Why ChatGPT shows Disconnected or Authentication Required and how to reconnect.',
         steps: [
-          'Open the Connections page and verify the paired local bridge and Codex CLI status.',
+          'Open the Connections page and check the ChatGPT / Codex card.',
           'Run "codex login" if Authentication Required is shown, and confirm devbridge_chatgpt MCP v0.2.2 is configured.',
-          'Click Connect or Check Again after resolving any issue; manual disconnects persist until you click Connect.'
+          'Click Connect ChatGPT or Check Again after resolving any issue; manual disconnects persist until you click Connect.'
         ]
       },
       {

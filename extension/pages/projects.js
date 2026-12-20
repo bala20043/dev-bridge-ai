@@ -55,7 +55,7 @@
       body: [
         el('div', { className: 'alert alert-info' }, [
           el('div', {
-            text: 'In demo mode, the extension saves your folder label only. When signed in, local folder access requires explicit user approval and local bridge verification.'
+            text: 'In demo mode, the extension saves your folder label only. When signed in, local folder access requires your explicit approval and verification through DevBridge.'
           })
         ]),
         errBox,
