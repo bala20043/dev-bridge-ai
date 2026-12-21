@@ -277,6 +277,7 @@ import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 
 const cfg = JSON.parse(process.env.DEVBRIDGE_ECOM_CFG || '{}');
+const phase = Number(cfg.phase || 1);
 const checks = [];
 const failedChecks = [];
 const diagnostics = [];
@@ -300,7 +301,7 @@ async function startOne() {
   process.env.DEVBRIDGE_DISABLE_LOCAL_FALLBACK = '1';
   process.env.DEVBRIDGE_STRICT_API = '1';
   const entryAbs = path.resolve(cfg.workspaceDir, cfg.serverArgs[0]);
-  const mod = await import(pathToFileURL(entryAbs).href + '?v=' + Date.now() + '-' + Math.random());
+  const mod = await import(pathToFileURL(entryAbs).href);
   const maybeApp = typeof mod.createApp === 'function'
     ? mod.createApp()
     : (mod.default && typeof mod.default === 'function' && mod.default.length === 0 ? mod.default() : (mod.app || mod.default || mod));
@@ -315,6 +316,7 @@ async function startOne() {
 }
 
 let srv = null;
+let phaseState = {};
 try {
   const productsPath = cfg.productsPath || '/api/products';
   const cartPath = cfg.cartPath || '/api/cart';
@@ -324,52 +326,88 @@ try {
   const headers = { 'x-session-id': 'verify-buyer-1', 'content-type': 'application/json' };
 
   srv = await startOne();
-  let base = 'http://127.0.0.1:' + srv.address().port;
-  push('server_startup', true, 'Started e-commerce server inside Windows AppContainer.');
+  const base = 'http://127.0.0.1:' + srv.address().port;
 
-  const prodRes = await fetchJsonSafe(base + productsPath);
-  const isJsonProd = prodRes.ok && prodRes.contentType.toLowerCase().includes('application/json') && prodRes.json !== null && !/<!doctype html|<html/i.test(prodRes.text);
-  const itemsList = Array.isArray(prodRes.json) ? prodRes.json : (Array.isArray(prodRes.json?.products) ? prodRes.json.products : []);
-  const targetBefore = itemsList.find((item) => String(item.id) === targetProductId);
-  const stockBefore = Number(targetBefore?.stock ?? cfg.initialExpectedStock ?? 0);
-  push('api_products_json', isJsonProd && itemsList.length > 0, isJsonProd ? ('GET ' + productsPath + ' returned JSON (' + itemsList.length + ' products; stock=' + stockBefore + ').') : ('GET ' + productsPath + ' failed JSON check.'), prodRes.status, prodRes.contentType);
+  if (phase === 1) {
+    push('server_startup', true, 'Started e-commerce server process #1 (pid=' + process.pid + ') inside Windows AppContainer.');
 
-  const cartGet = await fetchJsonSafe(base + cartPath, { headers });
-  push('api_cart_json', cartGet.ok && cartGet.contentType.toLowerCase().includes('application/json') && cartGet.json !== null, cartGet.ok ? ('GET ' + cartPath + ' returned JSON cart state.') : ('GET ' + cartPath + ' status=' + cartGet.status), cartGet.status, cartGet.contentType);
+    const prodRes = await fetchJsonSafe(base + productsPath);
+    const isJsonProd = prodRes.ok && prodRes.contentType.toLowerCase().includes('application/json') && prodRes.json !== null && !/<!doctype html|<html/i.test(prodRes.text);
+    const itemsList = Array.isArray(prodRes.json) ? prodRes.json : (Array.isArray(prodRes.json?.products) ? prodRes.json.products : []);
+    const targetBefore = itemsList.find((item) => String(item.id) === targetProductId);
+    const stockBefore = Number(targetBefore?.stock ?? cfg.initialExpectedStock ?? 0);
+    push('api_products_json', isJsonProd && itemsList.length > 0, isJsonProd ? ('GET ' + productsPath + ' returned JSON (' + itemsList.length + ' products; stock=' + stockBefore + ').') : ('GET ' + productsPath + ' failed JSON check.'), prodRes.status, prodRes.contentType);
 
-  const addRes = await fetchJsonSafe(base + cartPath + '/items', { method: 'POST', headers, body: JSON.stringify({ productId: targetProductId, quantity: buyQty, price: 0.01, unitPrice: 0.01 }) });
-  push('cart_add_item', addRes.ok && addRes.json !== null, addRes.ok ? ('Added ' + buyQty + 'x ' + targetProductId + ' to cart.') : ('Add cart item status=' + addRes.status), addRes.status, addRes.contentType);
+    const cartGet = await fetchJsonSafe(base + cartPath, { headers });
+    push('api_cart_json', cartGet.ok && cartGet.contentType.toLowerCase().includes('application/json') && cartGet.json !== null, cartGet.ok ? ('GET ' + cartPath + ' returned JSON cart state.') : ('GET ' + cartPath + ' status=' + cartGet.status), cartGet.status, cartGet.contentType);
 
-  const failOrderRes = await fetchJsonSafe(base + ordersPath, { method: 'POST', headers: { ...headers, 'idempotency-key': 'order-fail-test-1' }, body: JSON.stringify({ paymentMode: 'demo_simulated', simulateFailure: true, clientTotal: 0.01 }) });
-  const cartAfterFail = await fetchJsonSafe(base + cartPath, { headers });
-  const cartItemsAfterFail = Array.isArray(cartAfterFail.json?.items) ? cartAfterFail.json.items : [];
-  push('failed_order_preserves_cart', !failOrderRes.ok && cartAfterFail.ok && cartItemsAfterFail.length > 0, 'Intentional order failure status=' + failOrderRes.status + ', remainingCart=' + cartItemsAfterFail.length);
+    const addRes = await fetchJsonSafe(base + cartPath + '/items', { method: 'POST', headers, body: JSON.stringify({ productId: targetProductId, quantity: buyQty, price: 0.01, unitPrice: 0.01 }) });
+    push('cart_add_item', addRes.ok && addRes.json !== null, addRes.ok ? ('Added ' + buyQty + 'x ' + targetProductId + ' to cart.') : ('Add cart item status=' + addRes.status), addRes.status, addRes.contentType);
 
-  const idempKey = 'order-valid-idemp-1';
-  const orderRes1 = await fetchJsonSafe(base + ordersPath, { method: 'POST', headers: { ...headers, 'idempotency-key': idempKey }, body: JSON.stringify({ paymentMode: 'demo_simulated', clientTotal: 0.01 }) });
-  const orderRes2 = await fetchJsonSafe(base + ordersPath, { method: 'POST', headers: { ...headers, 'idempotency-key': idempKey }, body: JSON.stringify({ paymentMode: 'demo_simulated', clientTotal: 0.01 }) });
-  const createdOrderId = orderRes1.json?.order?.id ?? orderRes1.json?.id ?? '';
-  const serverTotal = Number(orderRes1.json?.order?.total ?? orderRes1.json?.total ?? 0);
-  const expectedMinTotal = Number(targetBefore?.price ?? 1) * buyQty;
-  const dupOrderId = orderRes2.json?.order?.id ?? orderRes2.json?.id ?? '';
-  const duplicateProtected = orderRes1.ok && Boolean(createdOrderId) && (orderRes2.status === 409 || dupOrderId === createdOrderId);
-  push('order_server_total_and_idempotency', orderRes1.ok && orderRes1.status !== 404 && serverTotal >= expectedMinTotal && duplicateProtected, 'Order status=' + orderRes1.status + ', total=' + serverTotal + ', idempSafe=' + duplicateProtected, orderRes1.status);
+    const failOrderRes = await fetchJsonSafe(base + ordersPath, { method: 'POST', headers: { ...headers, 'idempotency-key': 'order-fail-test-1' }, body: JSON.stringify({ paymentMode: 'demo_simulated', simulateFailure: true, clientTotal: 0.01 }) });
+    const cartAfterFail = await fetchJsonSafe(base + cartPath, { headers });
+    const cartItemsAfterFail = Array.isArray(cartAfterFail.json?.items) ? cartAfterFail.json.items : [];
+    push('failed_order_preserves_cart', !failOrderRes.ok && cartAfterFail.ok && cartItemsAfterFail.length > 0, 'Intentional order failure status=' + failOrderRes.status + ', remainingCart=' + cartItemsAfterFail.length);
 
-  // Stop server #1 and restart server #2 inside AppContainer to verify real persistence.
-  await new Promise((r) => srv.close(() => r()));
-  srv = null;
-  srv = await startOne();
-  base = 'http://127.0.0.1:' + srv.address().port;
+    const idempKey = 'order-valid-idemp-1';
+    const orderRes1 = await fetchJsonSafe(base + ordersPath, { method: 'POST', headers: { ...headers, 'idempotency-key': idempKey }, body: JSON.stringify({ paymentMode: 'demo_simulated', clientTotal: 0.01 }) });
+    const orderRes2 = await fetchJsonSafe(base + ordersPath, { method: 'POST', headers: { ...headers, 'idempotency-key': idempKey }, body: JSON.stringify({ paymentMode: 'demo_simulated', clientTotal: 0.01 }) });
+    const orderObj1 = orderRes1.json?.order ?? orderRes1.json ?? {};
+    const createdOrderId = String(orderObj1?.id ?? '');
+    const serverTotal = Number(orderObj1?.total ?? 0);
+    const expectedMinTotal = Number(targetBefore?.price ?? 1) * buyQty;
+    const dupOrderId = String(orderRes2.json?.order?.id ?? orderRes2.json?.id ?? '');
+    const duplicateProtected = orderRes1.ok && Boolean(createdOrderId) && (orderRes2.status === 409 || dupOrderId === createdOrderId);
+    push('order_server_total_and_idempotency', orderRes1.ok && orderRes1.status !== 404 && serverTotal >= expectedMinTotal && duplicateProtected, 'Order status=' + orderRes1.status + ', total=' + serverTotal + ', idempSafe=' + duplicateProtected, orderRes1.status);
 
-  const orderReadBack = createdOrderId
-    ? await fetchJsonSafe(base + ordersPath + '/' + encodeURIComponent(String(createdOrderId)), { headers })
-    : { ok: false, status: 404 };
-  const prodAfter = await fetchJsonSafe(base + productsPath);
-  const afterList = Array.isArray(prodAfter.json) ? prodAfter.json : (Array.isArray(prodAfter.json?.products) ? prodAfter.json.products : []);
-  const targetAfter = afterList.find((item) => String(item.id) === targetProductId);
-  const stockAfter = Number(targetAfter?.stock ?? -1);
-  const expectedStockAfter = stockBefore - buyQty;
-  push('restart_persistence_and_stock_decrement', orderReadBack.ok && Number.isFinite(stockAfter) && stockBefore > 0 && stockAfter === expectedStockAfter, 'After restart: order=' + orderReadBack.status + ', stock ' + stockBefore + '->' + stockAfter + ' (expected ' + expectedStockAfter + ')');
+    phaseState = {
+      pid: process.pid,
+      createdOrderId,
+      serverTotal,
+      expectedMinTotal,
+      stockBefore,
+      buyQty,
+      targetProductId,
+      expectedItems: Array.isArray(orderObj1?.items) ? orderObj1.items : null
+    };
+  } else {
+    // Phase 2 runs in a genuinely fresh OS process & AppContainer with zero cached JS module state.
+    const prev = cfg.phase1 || {};
+    const createdOrderId = String(prev.createdOrderId || '');
+    const stockBefore = Number(prev.stockBefore ?? 0);
+    const expectedStockAfter = stockBefore - buyQty;
+    const expectedTotal = Number(prev.serverTotal ?? 0);
+
+    const orderReadBack = createdOrderId
+      ? await fetchJsonSafe(base + ordersPath + '/' + encodeURIComponent(createdOrderId), { headers })
+      : { ok: false, status: 404, json: null };
+    const orderObj2 = orderReadBack.json?.order ?? orderReadBack.json ?? null;
+    const idMatches = Boolean(orderObj2 && String(orderObj2.id ?? '') === createdOrderId);
+    const totalMatches = Boolean(orderObj2 && Number(orderObj2.total ?? -1) === expectedTotal && expectedTotal >= Number(prev.expectedMinTotal ?? 0));
+
+    let itemsMatch = true;
+    if (orderObj2 && Array.isArray(orderObj2.items)) {
+      const targetItem = orderObj2.items.find((it) => String(it.productId ?? it.product_id ?? it.id ?? '') === targetProductId);
+      itemsMatch = Boolean(targetItem && Number(targetItem.quantity ?? targetItem.qty ?? 0) === buyQty);
+    } else if (Array.isArray(prev.expectedItems) && prev.expectedItems.length > 0) {
+      itemsMatch = false;
+    }
+
+    const prodAfter = await fetchJsonSafe(base + productsPath);
+    const afterList = Array.isArray(prodAfter.json) ? prodAfter.json : (Array.isArray(prodAfter.json?.products) ? prodAfter.json.products : []);
+    const targetAfter = afterList.find((item) => String(item.id) === targetProductId);
+    const stockAfter = Number(targetAfter?.stock ?? -1);
+    const stockPersisted = Number.isFinite(stockAfter) && stockBefore > 0 && stockAfter === expectedStockAfter;
+    const orderPersisted = Boolean(orderReadBack.ok && idMatches && totalMatches && itemsMatch);
+
+    push(
+      'restart_persistence_and_stock_decrement',
+      orderPersisted && stockPersisted,
+      'After fresh process restart (pid=' + process.pid + '): order=' + orderReadBack.status + ', idMatch=' + idMatches + ', totalMatch=' + totalMatches + ', itemsMatch=' + itemsMatch + ', stock ' + stockBefore + '->' + stockAfter + ' (expected ' + expectedStockAfter + ').',
+      orderReadBack.status
+    );
+    phaseState = { pid: process.pid };
+  }
 } catch (err) {
   diagnostics.push(String(err && err.message || err));
   push('sandbox_ecommerce_execution', false, String(err && err.message || err));
@@ -377,64 +415,115 @@ try {
   if (srv) try { await new Promise((r) => srv.close(() => r())); } catch {}
 }
 
-console.log('__DB_ECOM_RESULT__' + JSON.stringify({ checks, failedChecks, diagnostics }));
+console.log('__DB_ECOM_RESULT__' + JSON.stringify({ checks, failedChecks, diagnostics, phaseState }));
 `;
     writeFileSync(driverScriptPath, driverSource, 'utf8');
     try {
-      const sbRes = await runInWindowsSandboxAsync({
+      const commonBase = {
+        workspaceDir: cfg.workspaceDir,
+        serverArgs: cfg.serverArgs,
+        productsPath: cfg.productsPath,
+        cartPath: cfg.cartPath,
+        ordersPath: cfg.ordersPath,
+        productIdForStockTest: cfg.productIdForStockTest,
+        initialExpectedStock: cfg.initialExpectedStock,
+        purchaseQuantity: cfg.purchaseQuantity
+      };
+      const readonlyDirs = Array.from(new Set([driverDir, ...(cfg.sandbox.readonlyDirs ?? [])]));
+      const timeoutMs = Math.max(15_000, cfg.startupTimeoutMs ?? 12_000);
+
+      // Process #1: start, create order, decrement stock, exit completely (Job Object closes).
+      const sb1 = await runInWindowsSandboxAsync({
         executable: process.execPath,
         args: ['--preserve-symlinks', '--preserve-symlinks-main', driverScriptPath],
         cwd: cfg.workspaceDir,
         writableDirs: [cfg.workspaceDir],
-        readonlyDirs: Array.from(new Set([driverDir, ...(cfg.sandbox.readonlyDirs ?? [])])),
+        readonlyDirs,
         allowNetwork: false,
-        timeoutMs: Math.max(15_000, (cfg.startupTimeoutMs ?? 12_000) * 2),
+        timeoutMs,
         launcherPathOverride: cfg.sandbox.launcherPathOverride,
-        env: {
-          DEVBRIDGE_ECOM_CFG: JSON.stringify({
-            workspaceDir: cfg.workspaceDir,
-            serverArgs: cfg.serverArgs,
-            productsPath: cfg.productsPath,
-            cartPath: cfg.cartPath,
-            ordersPath: cfg.ordersPath,
-            productIdForStockTest: cfg.productIdForStockTest,
-            initialExpectedStock: cfg.initialExpectedStock,
-            purchaseQuantity: cfg.purchaseQuantity
-          })
-        }
+        env: { DEVBRIDGE_ECOM_CFG: JSON.stringify({ ...commonBase, phase: 1 }) }
       });
-      const markerIdx = sbRes.stdout.lastIndexOf('__DB_ECOM_RESULT__');
-      if (!sbRes.ok || markerIdx < 0) {
+      const idx1 = sb1.stdout.lastIndexOf('__DB_ECOM_RESULT__');
+      if (!sb1.ok || idx1 < 0) {
         return {
           passed: false,
           executionMode: 'http-integration',
-          command: `sandboxed node ${cfg.serverArgs[0]} (AppContainer)`,
-          checks: [{ checkId: 'sandbox_ecommerce_execution', passed: false, detail: `AppContainer e-commerce verification failed: ${sbRes.error ?? sbRes.stderr.slice(0, 300)}` }],
-          failedChecks: [`sandbox_ecommerce_execution: ${sbRes.error ?? 'missing result marker'}`],
-          diagnostics: [sbRes.stderr.slice(0, 500)]
+          command: `sandboxed node ${cfg.serverArgs[0]} (AppContainer 2-process)`,
+          checks: [{ checkId: 'sandbox_ecommerce_execution', passed: false, detail: `AppContainer e-commerce process #1 failed: ${sb1.error ?? sb1.stderr.slice(0, 300)}` }],
+          failedChecks: [`sandbox_ecommerce_execution: ${sb1.error ?? 'missing result marker'}`],
+          diagnostics: [sb1.stderr.slice(0, 500)]
         };
       }
-      const payload = JSON.parse(sbRes.stdout.slice(markerIdx + '__DB_ECOM_RESULT__'.length).trim()) as {
+      const p1 = JSON.parse(sb1.stdout.slice(idx1 + '__DB_ECOM_RESULT__'.length).trim()) as {
         checks: BackendCheckItem[];
         failedChecks: string[];
         diagnostics: string[];
+        phaseState: { pid?: number; createdOrderId?: string; serverTotal?: number; expectedMinTotal?: number; stockBefore?: number; buyQty?: number; targetProductId?: string; expectedItems?: unknown[] | null };
       };
+
+      const allChecks: BackendCheckItem[] = [...p1.checks];
+      const allFailed: string[] = [...p1.failedChecks];
+      const allDiags: string[] = [...p1.diagnostics];
+
+      // Process #2: genuinely fresh OS process & AppContainer profile after process #1 terminated.
+      const sb2 = await runInWindowsSandboxAsync({
+        executable: process.execPath,
+        args: ['--preserve-symlinks', '--preserve-symlinks-main', driverScriptPath],
+        cwd: cfg.workspaceDir,
+        writableDirs: [cfg.workspaceDir],
+        readonlyDirs,
+        allowNetwork: false,
+        timeoutMs,
+        launcherPathOverride: cfg.sandbox.launcherPathOverride,
+        env: { DEVBRIDGE_ECOM_CFG: JSON.stringify({ ...commonBase, phase: 2, phase1: p1.phaseState }) }
+      });
+      const idx2 = sb2.stdout.lastIndexOf('__DB_ECOM_RESULT__');
+      if (!sb2.ok || idx2 < 0) {
+        allChecks.push({ checkId: 'restart_persistence_and_stock_decrement', passed: false, detail: `AppContainer e-commerce process #2 failed: ${sb2.error ?? sb2.stderr.slice(0, 300)}` });
+        allFailed.push(`restart_persistence_and_stock_decrement: ${sb2.error ?? 'missing result marker'}`);
+        allDiags.push(sb2.stderr.slice(0, 500));
+      } else {
+        const p2 = JSON.parse(sb2.stdout.slice(idx2 + '__DB_ECOM_RESULT__'.length).trim()) as {
+          checks: BackendCheckItem[];
+          failedChecks: string[];
+          diagnostics: string[];
+          phaseState: { pid?: number };
+        };
+        allChecks.push(...p2.checks);
+        allFailed.push(...p2.failedChecks);
+        allDiags.push(...p2.diagnostics);
+        const sid1 = sb1.appContainerSid ?? '';
+        const sid2 = sb2.appContainerSid ?? '';
+        const pid1 = Number(p1.phaseState?.pid ?? 0);
+        const pid2 = Number(p2.phaseState?.pid ?? 0);
+        const distinct = Boolean(sid1 && sid2 && sid1 !== sid2 && pid1 > 0 && pid2 > 0 && pid1 !== pid2);
+        allChecks.push({
+          checkId: 'independent_restart_process_identity',
+          passed: distinct,
+          detail: distinct
+            ? `Verified two independent AppContainer OS processes (p1 pid=${pid1} sid=${sid1}, p2 pid=${pid2} sid=${sid2}).`
+            : `Process identity isolation failed (p1 pid=${pid1} sid=${sid1}, p2 pid=${pid2} sid=${sid2}).`
+        });
+        if (!distinct) allFailed.push('independent_restart_process_identity: Server lifecycle did not execute in two distinct OS processes.');
+      }
+
       if (cfg.requireDemoPaymentSafety !== false) {
         const safety = scanDemoPaymentSafety(cfg.workspaceDir, { requireDemoLabel: true });
-        payload.checks.push({
+        allChecks.push({
           checkId: 'demo_payment_safety',
           passed: safety.passed,
           detail: safety.passed ? 'Demo payment safety scan passed.' : `Demo payment safety violations: ${safety.findings.join('; ')}`
         });
-        if (!safety.passed) payload.failedChecks.push(`demo_payment_safety: ${safety.findings.join('; ')}`);
+        if (!safety.passed) allFailed.push(`demo_payment_safety: ${safety.findings.join('; ')}`);
       }
       return {
-        passed: payload.failedChecks.length === 0 && payload.checks.length > 0,
+        passed: allFailed.length === 0 && allChecks.length > 0,
         executionMode: 'http-integration',
-        command: `sandboxed node ${cfg.serverArgs[0]} (AppContainer)`,
-        checks: payload.checks,
-        failedChecks: payload.failedChecks,
-        diagnostics: payload.diagnostics
+        command: `sandboxed node ${cfg.serverArgs[0]} (AppContainer 2-process)`,
+        checks: allChecks,
+        failedChecks: allFailed,
+        diagnostics: allDiags
       };
     } finally {
       try { rmSync(driverDir, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -1348,79 +1437,89 @@ function inspectDb(dbPath, opts = {}) {
 }
 
 let srv1 = null;
-let srv2 = null;
+const phase = Number(cfg.phase || 1);
+let phaseState = { pid: process.pid };
 try {
-  // 1. Initial startup inside Windows AppContainer
-  srv1 = await startOne(cfg.dbPath);
-  const port1 = srv1.address().port;
-  const base1 = 'http://127.0.0.1:' + port1;
-  pushCheck('server_startup', true, 'Started ' + cfg.entryFile + ' inside Windows AppContainer on loopback port ' + port1 + '.');
+  if (phase === 1) {
+    // 1. Initial startup in OS process #1 inside Windows AppContainer #1
+    srv1 = await startOne(cfg.dbPath);
+    const port1 = srv1.address().port;
+    const base1 = 'http://127.0.0.1:' + port1;
+    pushCheck('server_startup', true, 'Started ' + cfg.entryFile + ' (pid=' + process.pid + ') inside Windows AppContainer on loopback port ' + port1 + '.');
 
-  // 2. Health JSON check
-  const h1 = await fetchSafe(base1 + cfg.healthPath, 'GET');
-  const h1Ok = h1.ok && h1.contentType.toLowerCase().includes('application/json') && h1.json !== null && !/<!doctype html|<html/i.test(h1.text);
-  const h1Keys = h1.json && typeof h1.json === 'object' && !Array.isArray(h1.json) ? Object.keys(h1.json) : [];
-  routeResults.push({ method: 'GET', path: cfg.healthPath, statusCode: h1.status, contentType: h1.contentType, passed: h1Ok, jsonKeys: h1Keys });
-  pushCheck('api_health_json', h1Ok, h1Ok ? 'GET ' + cfg.healthPath + ' returned HTTP ' + h1.status + ' JSON inside AppContainer.' : 'GET ' + cfg.healthPath + ' did not return valid JSON (status=' + h1.status + ').', h1.status, h1.contentType);
+    // 2. Health JSON check
+    const h1 = await fetchSafe(base1 + cfg.healthPath, 'GET');
+    const h1Ok = h1.ok && h1.contentType.toLowerCase().includes('application/json') && h1.json !== null && !/<!doctype html|<html/i.test(h1.text);
+    const h1Keys = h1.json && typeof h1.json === 'object' && !Array.isArray(h1.json) ? Object.keys(h1.json) : [];
+    routeResults.push({ method: 'GET', path: cfg.healthPath, statusCode: h1.status, contentType: h1.contentType, passed: h1Ok, jsonKeys: h1Keys });
+    pushCheck('api_health_json', h1Ok, h1Ok ? 'GET ' + cfg.healthPath + ' returned HTTP ' + h1.status + ' JSON inside AppContainer.' : 'GET ' + cfg.healthPath + ' did not return valid JSON (status=' + h1.status + ').', h1.status, h1.contentType);
 
-  // 3. Extra route probes (full parity with ordinary verifier incl. expectedArrayKey)
-  for (const rt of (cfg.routes || [])) {
-    if (rt.method !== 'GET' && rt.method !== 'HEAD') {
-      const detail = 'UNVERIFIED: Automatic probe does not safely execute mutating method ' + rt.method + ' ' + rt.path + ' without explicit fixture payload.';
-      routeResults.push({ method: rt.method, path: rt.path, statusCode: 0, contentType: '', passed: false, detail });
-      pushCheck('route:' + rt.method + ':' + rt.path, false, detail, 0, '');
-      continue;
-    }
-    const r = await fetchSafe(base1 + rt.path, rt.method);
-    const jsonOk = !rt.expectJson || (r.contentType.toLowerCase().includes('application/json') && r.json !== null && !/<!doctype html|<html/i.test(r.text));
-    const arrayShapeOk = !rt.expectedArrayKey || Boolean(
-      r.json && typeof r.json === 'object' && !Array.isArray(r.json) && Array.isArray(r.json[rt.expectedArrayKey])
-    );
-    const routeOk = r.ok && jsonOk && arrayShapeOk;
-    const detail = routeOk
-      ? 'GET ' + rt.path + ' returned HTTP ' + r.status + (rt.expectJson ? ' JSON' : '') + (rt.expectedArrayKey ? ' with "' + rt.expectedArrayKey + '" array' : '') + '.'
-      : !arrayShapeOk
-        ? 'GET ' + rt.path + ' returned HTTP ' + r.status + ' JSON, but missing required array property "' + rt.expectedArrayKey + '".'
-        : 'GET ' + rt.path + ' failed (status=' + r.status + ', contentType=' + (r.contentType || 'none') + ').';
-    const jsonKeys = r.json && typeof r.json === 'object' && !Array.isArray(r.json) ? Object.keys(r.json) : [];
-    routeResults.push({ method: rt.method, path: rt.path, statusCode: r.status, contentType: r.contentType, passed: routeOk, detail, bodyJson: r.json, jsonKeys });
-    pushCheck('route:' + rt.method + ':' + rt.path, routeOk, detail, r.status, r.contentType);
-  }
-
-  // 4. Stop server 1 cleanly
-  await new Promise((res) => srv1.close(() => res()));
-  srv1 = null;
-
-  // 5. SQLite integrity + write sentinel
-  if (cfg.requireSqliteProbe) {
-    const pre = inspectDb(cfg.dbPath, { writeSentinel: { id: cfg.sentinelId, value: cfg.sentinelVal } });
-    if (!pre.ok) {
-      pushCheck('sqlite_integrity_and_schema', false, pre.reason || 'SQLite pre-restart probe failed.');
-    } else {
-      pushCheck('sqlite_integrity_and_schema', true, 'Real SQLite DB verified (' + pre.tables.length + ' table(s)) inside AppContainer.');
-      // 6. Restart server 2 against same isolated SQLite DB
-      srv2 = await startOne(cfg.dbPath);
-      const port2 = srv2.address().port;
-      const h2 = await fetchSafe('http://127.0.0.1:' + port2 + cfg.healthPath, 'GET');
-      const h2Ok = h2.ok && h2.contentType.toLowerCase().includes('application/json') && h2.json !== null;
-      await new Promise((res) => srv2.close(() => res()));
-      srv2 = null;
-
-      const post = inspectDb(cfg.dbPath, { expectSentinel: { id: cfg.sentinelId, value: cfg.sentinelVal } });
-      const persisted = Boolean(h2Ok && post.ok && post.sentinelMatch === true);
-      pushCheck('sqlite_db_persisted_restart', persisted, persisted ? 'Real SQLite DB & sentinel record persisted across AppContainer server restart.' : ('Restart persistence failed: ' + (post.reason || 'health check failed after restart.')));
-      if (post.ok || post.tables) {
-        sqliteSchema = {
-          integrityOk: Boolean(post.ok),
-          persistedAcrossRestart: persisted,
-          sentinelMatch: post.sentinelMatch === true,
-          tables: post.tables || pre.tables || [],
-          foreignKeyTables: post.foreignKeyTables || pre.foreignKeyTables || [],
-          uniqueConstraintTables: post.uniqueConstraintTables || pre.uniqueConstraintTables || [],
-          foreignKeys: post.foreignKeys || pre.foreignKeys || [],
-          uniqueColumnSets: post.uniqueColumnSets || pre.uniqueColumnSets || []
-        };
+    // 3. Extra route probes (full parity with ordinary verifier incl. expectedArrayKey)
+    for (const rt of (cfg.routes || [])) {
+      if (rt.method !== 'GET' && rt.method !== 'HEAD') {
+        const detail = 'UNVERIFIED: Automatic probe does not safely execute mutating method ' + rt.method + ' ' + rt.path + ' without explicit fixture payload.';
+        routeResults.push({ method: rt.method, path: rt.path, statusCode: 0, contentType: '', passed: false, detail });
+        pushCheck('route:' + rt.method + ':' + rt.path, false, detail, 0, '');
+        continue;
       }
+      const r = await fetchSafe(base1 + rt.path, rt.method);
+      const jsonOk = !rt.expectJson || (r.contentType.toLowerCase().includes('application/json') && r.json !== null && !/<!doctype html|<html/i.test(r.text));
+      const arrayShapeOk = !rt.expectedArrayKey || Boolean(
+        r.json && typeof r.json === 'object' && !Array.isArray(r.json) && Array.isArray(r.json[rt.expectedArrayKey])
+      );
+      const routeOk = r.ok && jsonOk && arrayShapeOk;
+      const detail = routeOk
+        ? 'GET ' + rt.path + ' returned HTTP ' + r.status + (rt.expectJson ? ' JSON' : '') + (rt.expectedArrayKey ? ' with "' + rt.expectedArrayKey + '" array' : '') + '.'
+        : !arrayShapeOk
+          ? 'GET ' + rt.path + ' returned HTTP ' + r.status + ' JSON, but missing required array property "' + rt.expectedArrayKey + '".'
+          : 'GET ' + rt.path + ' failed (status=' + r.status + ', contentType=' + (r.contentType || 'none') + ').';
+      const jsonKeys = r.json && typeof r.json === 'object' && !Array.isArray(r.json) ? Object.keys(r.json) : [];
+      routeResults.push({ method: rt.method, path: rt.path, statusCode: r.status, contentType: r.contentType, passed: routeOk, detail, bodyJson: r.json, jsonKeys });
+      pushCheck('route:' + rt.method + ':' + rt.path, routeOk, detail, r.status, r.contentType);
+    }
+
+    // 4. Stop server 1 cleanly before writing restart sentinel
+    await new Promise((res) => srv1.close(() => res()));
+    srv1 = null;
+
+    // 5. SQLite integrity + write sentinel
+    if (cfg.requireSqliteProbe) {
+      const pre = inspectDb(cfg.dbPath, { writeSentinel: { id: cfg.sentinelId, value: cfg.sentinelVal } });
+      if (!pre.ok) {
+        pushCheck('sqlite_integrity_and_schema', false, pre.reason || 'SQLite pre-restart probe failed.');
+      } else {
+        pushCheck('sqlite_integrity_and_schema', true, 'Real SQLite DB verified (' + pre.tables.length + ' table(s)) inside AppContainer.');
+        phaseState.preOk = true;
+        phaseState.preTables = pre.tables || [];
+        phaseState.preForeignKeyTables = pre.foreignKeyTables || [];
+        phaseState.preUniqueConstraintTables = pre.uniqueConstraintTables || [];
+        phaseState.preForeignKeys = pre.foreignKeys || [];
+        phaseState.preUniqueColumnSets = pre.uniqueColumnSets || [];
+      }
+    }
+  } else {
+    // Phase 2: genuinely fresh OS process & AppContainer against same disposable SQLite DB.
+    srv1 = await startOne(cfg.dbPath);
+    const port2 = srv1.address().port;
+    const h2 = await fetchSafe('http://127.0.0.1:' + port2 + cfg.healthPath, 'GET');
+    const h2Ok = h2.ok && h2.contentType.toLowerCase().includes('application/json') && h2.json !== null;
+    await new Promise((res) => srv1.close(() => res()));
+    srv1 = null;
+
+    const post = inspectDb(cfg.dbPath, { expectSentinel: { id: cfg.sentinelId, value: cfg.sentinelVal } });
+    const persisted = Boolean(h2Ok && post.ok && post.sentinelMatch === true);
+    pushCheck('sqlite_db_persisted_restart', persisted, persisted ? 'Real SQLite DB & sentinel record persisted across fresh AppContainer OS process restart (pid=' + process.pid + ').' : ('Restart persistence failed: ' + (post.reason || 'health check failed after restart.')));
+    if (post.ok || post.tables) {
+      sqliteSchema = {
+        integrityOk: Boolean(post.ok),
+        persistedAcrossRestart: persisted,
+        sentinelMatch: post.sentinelMatch === true,
+        tables: post.tables || [],
+        foreignKeyTables: post.foreignKeyTables || [],
+        uniqueConstraintTables: post.uniqueConstraintTables || [],
+        foreignKeys: post.foreignKeys || [],
+        uniqueColumnSets: post.uniqueColumnSets || []
+      };
     }
   }
 } catch (err) {
@@ -1428,75 +1527,135 @@ try {
   pushCheck('sandbox_backend_execution', false, String(err && err.message || err));
 } finally {
   if (srv1) try { await new Promise((res) => srv1.close(() => res())); } catch {}
-  if (srv2) try { await new Promise((res) => srv2.close(() => res())); } catch {}
 }
 
-console.log('__DB_BV_RESULT__' + JSON.stringify({ checks, failedChecks, routeResults, diagnostics, sqliteSchema }));
+console.log('__DB_BV_RESULT__' + JSON.stringify({ checks, failedChecks, routeResults, diagnostics, sqliteSchema, phaseState }));
 `;
     writeFileSync(driverScriptPath, driverSource, 'utf8');
 
     try {
       const writableDirs = Array.from(new Set([options.workspaceDir, dbDir]));
       const readonlyDirs = Array.from(new Set([driverDir, ...(options.sandbox.readonlyDirs ?? [])]));
-      const sbRes = await runInWindowsSandboxAsync({
+      const baseCfg = {
+        entryAbs: entry.absolutePath,
+        entryFile: entry.file,
+        dbPath: effectiveDbPath,
+        healthPath,
+        routes: routesToProbe,
+        requireSqliteProbe: Boolean(options.requireSqliteProbe),
+        sentinelId,
+        sentinelVal
+      };
+      const timeoutMs = Math.max(15_000, options.startupTimeoutMs ?? 12_000);
+
+      // Process #1: start, probe health/routes, verify SQLite & write sentinel, exit completely.
+      const sb1 = await runInWindowsSandboxAsync({
         executable: process.execPath,
         args: ['--preserve-symlinks', '--preserve-symlinks-main', driverScriptPath],
         cwd: options.workspaceDir,
         writableDirs,
         readonlyDirs,
         allowNetwork: false,
-        timeoutMs: Math.max(15_000, (options.startupTimeoutMs ?? 12_000) * 2),
+        timeoutMs,
         launcherPathOverride: options.sandbox.launcherPathOverride,
-        env: {
-          DEVBRIDGE_BV_CFG: JSON.stringify({
-            entryAbs: entry.absolutePath,
-            entryFile: entry.file,
-            dbPath: effectiveDbPath,
-            healthPath,
-            routes: routesToProbe,
-            requireSqliteProbe: Boolean(options.requireSqliteProbe),
-            sentinelId,
-            sentinelVal
-          })
-        }
+        env: { DEVBRIDGE_BV_CFG: JSON.stringify({ ...baseCfg, phase: 1 }) }
       });
 
-      const markerIdx = sbRes.stdout.lastIndexOf('__DB_BV_RESULT__');
-      if (!sbRes.ok || markerIdx < 0) {
+      const idx1 = sb1.stdout.lastIndexOf('__DB_BV_RESULT__');
+      if (!sb1.ok || idx1 < 0) {
         return {
           passed: false,
           executionMode: 'http-integration',
-          command: `sandboxed node ${entry.file}`,
+          command: `sandboxed node ${entry.file} (AppContainer 2-process)`,
           checks: [
             {
               checkId: 'sandbox_backend_execution',
               passed: false,
-              detail: `AppContainer backend verification failed: ${sbRes.error ?? (sbRes.stderr.slice(0, 300) || 'no result marker')}`
+              detail: `AppContainer backend verification process #1 failed: ${sb1.error ?? (sb1.stderr.slice(0, 300) || 'no result marker')}`
             }
           ],
-          failedChecks: [`sandbox_backend_execution: ${sbRes.error ?? 'missing result marker'}`],
-          diagnostics: [sbRes.stderr.slice(0, 500)],
+          failedChecks: [`sandbox_backend_execution: ${sb1.error ?? 'missing result marker'}`],
+          diagnostics: [sb1.stderr.slice(0, 500)],
           routeResults: [],
           sqliteSchema: null
         };
       }
 
-      const payload = JSON.parse(sbRes.stdout.slice(markerIdx + '__DB_BV_RESULT__'.length).trim()) as {
+      const p1 = JSON.parse(sb1.stdout.slice(idx1 + '__DB_BV_RESULT__'.length).trim()) as {
         checks: BackendCheckItem[];
         failedChecks: string[];
         routeResults: ProbedRouteResult[];
         diagnostics: string[];
         sqliteSchema: SqliteSchemaSummary | null;
+        phaseState?: { pid?: number; preOk?: boolean };
       };
+
+      const allChecks: BackendCheckItem[] = [...p1.checks];
+      const allFailed: string[] = [...p1.failedChecks];
+      const allRoutes: ProbedRouteResult[] = [...p1.routeResults];
+      const allDiags: string[] = [...p1.diagnostics];
+      let finalSchema: SqliteSchemaSummary | null = p1.sqliteSchema;
+
+      // Process #2: fresh OS process & AppContainer profile for genuine restart persistence proof.
+      if (options.requireSqliteProbe && p1.phaseState?.preOk) {
+        const sb2 = await runInWindowsSandboxAsync({
+          executable: process.execPath,
+          args: ['--preserve-symlinks', '--preserve-symlinks-main', driverScriptPath],
+          cwd: options.workspaceDir,
+          writableDirs,
+          readonlyDirs,
+          allowNetwork: false,
+          timeoutMs,
+          launcherPathOverride: options.sandbox.launcherPathOverride,
+          env: { DEVBRIDGE_BV_CFG: JSON.stringify({ ...baseCfg, phase: 2 }) }
+        });
+        const idx2 = sb2.stdout.lastIndexOf('__DB_BV_RESULT__');
+        if (!sb2.ok || idx2 < 0) {
+          allChecks.push({
+            checkId: 'sqlite_db_persisted_restart',
+            passed: false,
+            detail: `AppContainer backend restart process #2 failed: ${sb2.error ?? (sb2.stderr.slice(0, 300) || 'no result marker')}`
+          });
+          allFailed.push(`sqlite_db_persisted_restart: ${sb2.error ?? 'missing result marker'}`);
+          allDiags.push(sb2.stderr.slice(0, 500));
+        } else {
+          const p2 = JSON.parse(sb2.stdout.slice(idx2 + '__DB_BV_RESULT__'.length).trim()) as {
+            checks: BackendCheckItem[];
+            failedChecks: string[];
+            diagnostics: string[];
+            sqliteSchema: SqliteSchemaSummary | null;
+            phaseState?: { pid?: number };
+          };
+          allChecks.push(...p2.checks);
+          allFailed.push(...p2.failedChecks);
+          allDiags.push(...p2.diagnostics);
+          finalSchema = p2.sqliteSchema;
+
+          const sid1 = sb1.appContainerSid ?? '';
+          const sid2 = sb2.appContainerSid ?? '';
+          const pid1 = Number(p1.phaseState?.pid ?? 0);
+          const pid2 = Number(p2.phaseState?.pid ?? 0);
+          const distinct = Boolean(sid1 && sid2 && sid1 !== sid2 && pid1 > 0 && pid2 > 0 && pid1 !== pid2);
+          allChecks.push({
+            checkId: 'independent_restart_process_identity',
+            passed: distinct,
+            detail: distinct
+              ? `Verified two independent AppContainer OS processes (p1 pid=${pid1} sid=${sid1}, p2 pid=${pid2} sid=${sid2}).`
+              : `Process identity isolation failed (p1 pid=${pid1} sid=${sid1}, p2 pid=${pid2} sid=${sid2}).`
+          });
+          if (!distinct) allFailed.push('independent_restart_process_identity: Foundation server lifecycle did not execute in two distinct OS processes.');
+        }
+      }
+
       return {
-        passed: payload.failedChecks.length === 0 && payload.checks.length > 0,
+        passed: allFailed.length === 0 && allChecks.length > 0,
         executionMode: 'http-integration',
-        command: `sandboxed node ${entry.file} (AppContainer)`,
-        checks: payload.checks,
-        failedChecks: payload.failedChecks,
-        diagnostics: payload.diagnostics,
-        routeResults: payload.routeResults,
-        sqliteSchema: payload.sqliteSchema
+        command: `sandboxed node ${entry.file} (AppContainer 2-process)`,
+        checks: allChecks,
+        failedChecks: allFailed,
+        diagnostics: allDiags,
+        routeResults: allRoutes,
+        sqliteSchema: finalSchema
       };
     } finally {
       try { rmSync(driverDir, { recursive: true, force: true }); } catch { /* ignore */ }

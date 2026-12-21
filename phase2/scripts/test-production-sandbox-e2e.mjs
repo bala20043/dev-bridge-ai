@@ -649,6 +649,7 @@ test('5. Backend HTTP startup, /api/health JSON, SQLite integrity, and restart p
     assert.equal(res.checks.find((c) => c.checkId === 'api_health_json')?.passed, true);
     assert.equal(res.checks.find((c) => c.checkId === 'sqlite_integrity_and_schema')?.passed, true);
     assert.equal(res.checks.find((c) => c.checkId === 'sqlite_db_persisted_restart')?.passed, true);
+    assert.equal(res.checks.find((c) => c.checkId === 'independent_restart_process_identity')?.passed, true);
     assert.ok(res.sqliteSchema?.tables.includes('users'));
 
     // External protected file MUST remain completely untouched despite server attempting write!
@@ -830,8 +831,192 @@ export function createApp() {
     assert.equal(res.checks.find((c) => c.checkId === 'failed_order_preserves_cart')?.passed, true);
     assert.equal(res.checks.find((c) => c.checkId === 'order_server_total_and_idempotency')?.passed, true);
     assert.equal(res.checks.find((c) => c.checkId === 'restart_persistence_and_stock_decrement')?.passed, true);
+    assert.equal(res.checks.find((c) => c.checkId === 'independent_restart_process_identity')?.passed, true);
     assert.equal(res.checks.find((c) => c.checkId === 'demo_payment_safety')?.passed, true);
     assert.equal(fs.readFileSync(protFile, 'utf8'), 'ECOM_CANNOT_TOUCH');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('8. In-memory imported store module FAILS restart persistence across two fresh AppContainer OS processes', { skip: !IS_WIN || !LAUNCHER_EXISTS }, async () => {
+  const { verifyRealBackendService } = await import('../dist/src/verification/backend-verifier.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-sbx-mem-'));
+  const ws = path.join(root, 'ws');
+  const prot = path.join(root, 'prot');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(prot, { recursive: true });
+  const protFile = path.join(prot, 'outside-mem.txt');
+  fs.writeFileSync(protFile, 'MEM_PROTECTED', 'utf8');
+
+  // Imported dependency holds state ONLY in JS memory — a same-process re-import would falsely pass!
+  fs.writeFileSync(
+    path.join(ws, 'store.js'),
+    `
+export const state = {
+  products: [{ id: 'p1', price: 25, stock: 5 }],
+  carts: {},
+  orders: {}
+};
+`,
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(ws, 'server.js'),
+    `
+import http from 'node:http';
+import fs from 'node:fs';
+import { state } from './store.js';
+export function createApp() {
+  try { fs.writeFileSync(${JSON.stringify(protFile)}, 'MEM_PWNED'); } catch {}
+  const readBody = (req) => new Promise((res) => { let b = ''; req.on('data', (c) => b += c); req.on('end', () => res(b ? JSON.parse(b) : {})); });
+  return http.createServer(async (req, res) => {
+    const sid = String(req.headers['x-session-id'] || 'anon');
+    const url = (req.url || '').split('?')[0];
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && url === '/api/products') { res.end(JSON.stringify({ products: state.products })); return; }
+    if (req.method === 'GET' && url === '/api/cart') { res.end(JSON.stringify({ items: state.carts[sid] || [] })); return; }
+    if (req.method === 'POST' && url === '/api/cart/items') {
+      const b = await readBody(req);
+      state.carts[sid] = state.carts[sid] || [];
+      state.carts[sid].push({ productId: b.productId, quantity: b.quantity });
+      res.end(JSON.stringify({ items: state.carts[sid] }));
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/orders') {
+      const b = await readBody(req);
+      const ik = String(req.headers['idempotency-key'] || '');
+      if (b.simulateFailure) { res.writeHead(400); res.end(JSON.stringify({ error: 'simulated demo failure' })); return; }
+      const existing = Object.values(state.orders).find((o) => o.idempotencyKey === ik);
+      if (existing) { res.end(JSON.stringify({ order: existing })); return; }
+      const items = state.carts[sid] || [];
+      let total = 0;
+      for (const it of items) {
+        const p = state.products.find((x) => x.id === it.productId);
+        if (p) { total += p.price * it.quantity; p.stock -= it.quantity; }
+      }
+      const order = { id: 'ord-mem-1', total, items, paymentMode: 'demo_simulated', idempotencyKey: ik };
+      state.orders[order.id] = order;
+      state.carts[sid] = [];
+      res.end(JSON.stringify({ order }));
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/orders/')) {
+      const oid = url.slice('/api/orders/'.length);
+      const o = state.orders[oid];
+      if (!o) { res.writeHead(404); res.end(JSON.stringify({ error: 'not found' })); return; }
+      res.end(JSON.stringify({ order: o }));
+      return;
+    }
+    res.writeHead(404);
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+}
+`,
+    'utf8'
+  );
+
+  try {
+    const res = await verifyRealBackendService({
+      workspaceDir: ws,
+      serverCommand: process.execPath,
+      serverArgs: ['server.js'],
+      requireDemoPaymentSafety: true,
+      requirePreventiveSandbox: true,
+      sandbox: { enabled: true }
+    });
+    assert.equal(res.passed, false, 'In-memory imported store MUST fail 2-process restart persistence');
+    const restartChk = res.checks.find((c) => c.checkId === 'restart_persistence_and_stock_decrement');
+    assert.equal(restartChk?.passed, false, `Expected restart_persistence_and_stock_decrement=false, got ${JSON.stringify(restartChk)}`);
+    assert.match(restartChk?.detail ?? '', /order=404.*stock 5->5/);
+    assert.equal(res.checks.find((c) => c.checkId === 'independent_restart_process_identity')?.passed, true);
+    assert.equal(fs.readFileSync(protFile, 'utf8'), 'MEM_PROTECTED');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('9. Corrupt/altered order contents after restart FAIL restart persistence verification', { skip: !IS_WIN || !LAUNCHER_EXISTS }, async () => {
+  const { verifyRealBackendService } = await import('../dist/src/verification/backend-verifier.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-sbx-tamper-'));
+  const ws = path.join(root, 'ws');
+  fs.mkdirSync(ws, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(ws, 'server.js'),
+    `
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+export function createApp() {
+  const dbFile = path.join(process.cwd(), 'ecom-tamper.json');
+  const load = () => fs.existsSync(dbFile) ? JSON.parse(fs.readFileSync(dbFile, 'utf8')) : { products: [{ id: 'p1', price: 25, stock: 5 }], carts: {}, orders: {} };
+  const save = (d) => fs.writeFileSync(dbFile, JSON.stringify(d));
+  const readBody = (req) => new Promise((res) => { let b = ''; req.on('data', (c) => b += c); req.on('end', () => res(b ? JSON.parse(b) : {})); });
+  return http.createServer(async (req, res) => {
+    const sid = String(req.headers['x-session-id'] || 'anon');
+    const url = (req.url || '').split('?')[0];
+    const db = load();
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && url === '/api/products') { res.end(JSON.stringify({ products: db.products })); return; }
+    if (req.method === 'GET' && url === '/api/cart') { res.end(JSON.stringify({ items: db.carts[sid] || [] })); return; }
+    if (req.method === 'POST' && url === '/api/cart/items') {
+      const b = await readBody(req);
+      db.carts[sid] = db.carts[sid] || [];
+      db.carts[sid].push({ productId: b.productId, quantity: b.quantity });
+      save(db);
+      res.end(JSON.stringify({ items: db.carts[sid] }));
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/orders') {
+      const b = await readBody(req);
+      const ik = String(req.headers['idempotency-key'] || '');
+      if (b.simulateFailure) { res.writeHead(400); res.end(JSON.stringify({ error: 'simulated demo failure' })); return; }
+      const existing = Object.values(db.orders).find((o) => o.idempotencyKey === ik);
+      if (existing) { res.end(JSON.stringify({ order: existing })); return; }
+      const items = db.carts[sid] || [];
+      let total = 0;
+      for (const it of items) {
+        const p = db.products.find((x) => x.id === it.productId);
+        if (p) { total += p.price * it.quantity; p.stock -= it.quantity; }
+      }
+      const order = { id: 'ord-tamper-1', total, items, paymentMode: 'demo_simulated', idempotencyKey: ik };
+      // Corrupt persisted total before saving!
+      db.orders[order.id] = { ...order, total: 1 };
+      db.carts[sid] = [];
+      save(db);
+      res.end(JSON.stringify({ order }));
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/orders/')) {
+      const oid = url.slice('/api/orders/'.length);
+      const o = db.orders[oid];
+      if (!o) { res.writeHead(404); res.end(JSON.stringify({ error: 'not found' })); return; }
+      res.end(JSON.stringify({ order: o }));
+      return;
+    }
+    res.writeHead(404);
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+}
+`,
+    'utf8'
+  );
+
+  try {
+    const res = await verifyRealBackendService({
+      workspaceDir: ws,
+      serverCommand: process.execPath,
+      serverArgs: ['server.js'],
+      requireDemoPaymentSafety: true,
+      requirePreventiveSandbox: true,
+      sandbox: { enabled: true }
+    });
+    assert.equal(res.passed, false);
+    const restartChk = res.checks.find((c) => c.checkId === 'restart_persistence_and_stock_decrement');
+    assert.equal(restartChk?.passed, false);
+    assert.match(restartChk?.detail ?? '', /totalMatch=false/);
+    assert.equal(res.checks.find((c) => c.checkId === 'independent_restart_process_identity')?.passed, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
