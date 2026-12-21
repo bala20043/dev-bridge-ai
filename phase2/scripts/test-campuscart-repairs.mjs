@@ -774,7 +774,10 @@ test('10c. Legacy brief without raw_features detects ID drift & unsupported mand
     assert.equal(control.pre.body.blockedByUnsupportedChecks, false);
     assert.equal(control.pre.body.canAuthorizeRecovery, false);
     assert.equal(control.auth.status, 409);
-    assert.equal(control.auth.body.code, 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE');
+    const controlCodes = (control.auth.body.blockingReasons || []).map((r) => r.code);
+    assert.ok(controlCodes.includes('SECURE_PROVIDER_EXECUTION_UNAVAILABLE'), `Expected SECURE_PROVIDER_EXECUTION_UNAVAILABLE in ${JSON.stringify(controlCodes)}`);
+    const expectedPrimary = process.platform === 'win32' ? 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE' : 'SANDBOX_UNAVAILABLE';
+    assert.equal(control.auth.body.code, expectedPrimary);
     assert.equal(control.txCalls, 0);
 
     // Drift after consent: supported preflight -> unsupported requirement added before authorize

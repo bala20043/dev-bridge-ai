@@ -89,12 +89,15 @@ export interface EvaluateExecutionReadinessInput {
   attemptNumber?: number;
   hasActiveCompetingLease?: boolean;
   hasUnreviewedSavedReport?: boolean;
+  evidenceReadOk?: boolean;
   executionMode: ReadinessExecutionMode;
   provider?: ProviderName | 'none';
   providerCheck?: ProviderVerificationResult | null;
+  incompatibleProvider?: boolean;
   manuallyDisconnected?: boolean;
   workspacePath?: string;
   workspaceAuthorized?: boolean;
+  workspaceBindingMismatch?: boolean;
   workspaceWritable?: boolean;
   briefSpec?: ProjectBriefSpec | null;
   briefValid?: boolean;
@@ -247,8 +250,30 @@ export function evaluateExecutionReadiness(
       'Inspect the completed task report instead.'
     );
   }
-  if (input.hasUnreviewedSavedReport) {
-    block('UNREVIEWED_REPORT_PENDING', 'A saved report is waiting for review and must be processed before launching another worker.', 'lifecycle', 'Review the saved report first (no new development charge).');
+  if (input.evidenceReadOk === false) {
+    block(
+      'CLOUD_EVIDENCE_READ_FAILED',
+      'Could not verify authoritative reports or reviews from the database.',
+      'lifecycle',
+      'Wait for database connectivity and select Check Readiness.'
+    );
+  }
+  if (mode === 'review') {
+    if (input.evidenceReadOk !== false && input.hasUnreviewedSavedReport === false) {
+      block(
+        'NO_REPORT_PENDING_REVIEW',
+        'There is no saved unreviewed report pending review for this task.',
+        'lifecycle',
+        'Complete a development or verification step before requesting review.'
+      );
+    }
+  } else if (input.hasUnreviewedSavedReport) {
+    block(
+      'UNREVIEWED_REPORT_PENDING',
+      'A saved report is waiting for review and must be processed before launching another worker.',
+      'lifecycle',
+      'Review the saved report first (no new development charge).'
+    );
   }
 
   // 3. Workspace authorization & writability
@@ -256,7 +281,14 @@ export function evaluateExecutionReadiness(
   const wsExists = wsPath ? fs.existsSync(wsPath) : false;
   const workspaceAuthorized = input.workspaceAuthorized !== false && Boolean(wsPath && wsExists);
   const workspaceWritable = input.workspaceWritable !== false && workspaceAuthorized;
-  if (!workspaceAuthorized) {
+  if (input.workspaceBindingMismatch) {
+    block(
+      'WORKSPACE_BINDING_MISMATCH',
+      'The locally paired workspace folder does not match this project\'s approved workspace binding.',
+      'workspace',
+      'Re-authorize the approved project folder before continuing.'
+    );
+  } else if (!workspaceAuthorized) {
     block('WORKSPACE_UNAUTHORIZED', 'The authorized project folder is missing or not approved.', 'workspace', 'Authorize a valid local project folder before continuing.');
   } else if (!workspaceWritable) {
     block('WORKSPACE_NOT_WRITABLE', 'The authorized project folder is not writable.', 'workspace', 'Check folder permissions for your user account.');
@@ -305,7 +337,14 @@ export function evaluateExecutionReadiness(
   let providerExecutionSupported = !requiresLiveProvider;
   let networkPolicyCompatible = true;
 
-  if (requiresLiveProvider && provider !== 'none') {
+  if (input.incompatibleProvider) {
+    block(
+      'INCOMPATIBLE_PROVIDER',
+      `Execution mode "${mode}" requires a live provider and cannot run with provider "none".`,
+      'provider',
+      'Select the required provider for this operation and re-run Check Readiness.'
+    );
+  } else if (requiresLiveProvider && provider !== 'none') {
     installed = Boolean(pc?.installed);
     authenticationVerified = Boolean(pc?.authVerified && pc?.authStatus === 'verified');
     authenticated = authenticationVerified;
@@ -556,11 +595,20 @@ export async function readAuthoritativeWalletBalance(
   if (raw === null || raw === undefined || raw === '') {
     return { creditBalanceReadOk: true, availableCredits: null, error: 'Wallet balance is null.' };
   }
-  const bal = Number(raw);
-  if (!Number.isFinite(bal)) {
-    return { creditBalanceReadOk: true, availableCredits: null, error: 'Wallet balance is not finite.' };
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      return { creditBalanceReadOk: false, availableCredits: null, error: 'Wallet balance must be a nonnegative safe integer.' };
+    }
+    return { creditBalanceReadOk: true, availableCredits: raw };
   }
-  return { creditBalanceReadOk: true, availableCredits: bal };
+  if (typeof raw === 'string' && /^(?:0|[1-9]\d*)$/.test(raw)) {
+    const bal = Number(raw);
+    if (!Number.isSafeInteger(bal) || bal < 0) {
+      return { creditBalanceReadOk: false, availableCredits: null, error: 'Wallet balance integer string overflowed safe range.' };
+    }
+    return { creditBalanceReadOk: true, availableCredits: bal };
+  }
+  return { creditBalanceReadOk: false, availableCredits: null, error: 'Wallet balance has an invalid non-integer schema type.' };
 }
 
 /**

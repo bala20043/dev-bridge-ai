@@ -674,3 +674,155 @@ test('6. Backend authorizeTaskRecovery independently blocks ALL unready scenario
   }
 });
 
+test('7. QA regressions: provider-none, review-control, outage, wrong-folder, strict wallet integers (1499/1500, 299/300), and zero-credit recovery.verify_existing', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-qa7-'));
+  const storeDir = path.join(root, 'store');
+  const ws = path.join(root, 'approved');
+  const otherWs = path.join(root, 'other');
+  fs.mkdirSync(storeDir, { recursive: true });
+  fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+  fs.mkdirSync(otherWs, { recursive: true });
+  fs.writeFileSync(path.join(ws, 'package.json'), JSON.stringify({ name: 'qa7-fixture', type: 'module' }), 'utf8');
+  fs.writeFileSync(path.join(ws, 'src', 'ok.js'), 'export const v = 1;\n', 'utf8');
+  fs.writeFileSync(
+    path.join(ws, 'src', 'ok.test.js'),
+    'import assert from "node:assert/strict"; import test from "node:test"; import { v } from "./ok.js"; test("v is 1", () => assert.equal(v, 1));\n',
+    'utf8'
+  );
+
+  const userId = 'u-qa7';
+  const projId = 'p-qa7';
+  const taskId = 't-qa7';
+  const raw = '- Provide GET /api/health.';
+  const briefSpec = parseProjectBrief({ projectId: projId, name: 'QA7', rawFeatures: raw, revision: 1, targetDurationMinutes: 60 });
+
+  let mode = 'control';
+  let walletBal = 5000;
+  let approvedRef = ws;
+  let hasReport = false;
+  let evidenceOutage = false;
+  let providerCalls = 0;
+
+  const mockFetch = async (url, init) => {
+    if ((init?.method || 'GET') !== 'GET') throw new Error(`Unexpected mutation: ${init?.method} ${url}`);
+    const k = new URL(String(url)).pathname.split('/').pop();
+    if (k === 'user') return Response.json({ id: userId, email: 'qa7@example.com' });
+    if (evidenceOutage && (k === 'reports' || k === 'reviews')) return new Response('offline', { status: 503 });
+    const rows = {
+      projects: [{
+        id: projId, owner_id: userId, name: 'QA7', status: 'RUNNING',
+        brief_spec: briefSpec, brief_revision: 1, raw_features: raw,
+        target_duration_minutes: 60, elapsed_seconds: 0, approved_workspace_ref: approvedRef
+      }],
+      tasks: [{
+        id: taskId, project_id: projId, owner_id: userId,
+        status: mode === 'verify-existing' ? 'BLOCKED' : 'READY_FOR_REVIEW',
+        attempt_number: 2, brief_revision: 1, requirement_ids: briefSpec.mandatoryIds,
+        target_files: ['src/ok.js', 'src/ok.test.js']
+      }],
+      reports: hasReport
+        ? [{ id: 'rep-1', task_id: taskId, owner_id: userId, project_id: projId, attempt_number: 2, brief_revision: 1, completion_status: 'READY_FOR_REVIEW' }]
+        : [],
+      reviews: mode === 'verify-existing'
+        ? [{ id: 'rev-1', report_id: 'rep-0', task_id: taskId, project_id: projId, review_decision: 'CHANGES_REQUIRED' }]
+        : [],
+      token_wallets: [{ balance: walletBal }]
+    };
+    return Response.json(rows[k] ?? []);
+  };
+
+  const core = new DevBridgeCore({
+    storeDir,
+    supabaseUrl: 'https://mock.supabase.test',
+    publishableKey: 'sb_publishable_test_key',
+    fetchFn: mockFetch,
+    allowedRoots: [root],
+    verifyProviderOverride: async (provider) => {
+      providerCalls += 1;
+      return {
+        provider, installed: true, mcpInstalled: true, mcpReachable: true,
+        authStatus: 'verified', authVerified: true, executionReady: true,
+        connected: true, ok: true, status: 'Connected'
+      };
+    }
+  });
+
+  try {
+    core.start({ requireOwnerLock: false });
+    core.stateManager.writeUserWorkspace(userId, projId, ws);
+    const auth = { transport: 'native-messaging', accessToken: 'tok-qa7' };
+
+    // Review with pending unreviewed report -> READY; without report -> NO_REPORT_PENDING_REVIEW
+    hasReport = true;
+    const revOk = await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'review' }, auth);
+    assert.equal(revOk.body.readiness.ready, true);
+    assert.equal(revOk.body.readiness.canConsumeRecoveryGrant, false);
+
+    hasReport = false;
+    const revEmpty = await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'review' }, auth);
+    assert.equal(revEmpty.body.readiness.ready, false);
+    assert.ok(revEmpty.body.readiness.blockingReasons.some((b) => b.code === 'NO_REPORT_PENDING_REVIEW'));
+
+    // Reports/reviews 503 -> CLOUD_EVIDENCE_READ_FAILED
+    evidenceOutage = true;
+    const revOut = await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'review' }, auth);
+    assert.equal(revOut.body.readiness.ready, false);
+    assert.ok(revOut.body.readiness.blockingReasons.some((b) => b.code === 'CLOUD_EVIDENCE_READ_FAILED'));
+    evidenceOutage = false;
+
+    // Planning with provider: 'none' -> INCOMPATIBLE_PROVIDER
+    const provNone = await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'planning', provider: 'none' }, auth);
+    assert.equal(provNone.body.readiness.ready, false);
+    assert.ok(provNone.body.readiness.blockingReasons.some((b) => b.code === 'INCOMPATIBLE_PROVIDER'));
+
+    // Wrong approved_workspace_ref -> WORKSPACE_BINDING_MISMATCH
+    approvedRef = otherWs;
+    const wrongWs = await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'planning' }, auth);
+    assert.equal(wrongWs.body.readiness.ready, false);
+    assert.ok(wrongWs.body.readiness.blockingReasons.some((b) => b.code === 'WORKSPACE_BINDING_MISMATCH'));
+    approvedRef = ws;
+
+    // Strict wallet integer parsing: [5000], '5000.5', ' 5000 ', -1, {} all rejected
+    for (const badBal of [[5000], '5000.5', ' 5000 ', -1, {}, true]) {
+      walletBal = badBal;
+      const rBad = await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'planning' }, auth);
+      assert.equal(rBad.body.readiness.ready, false, `Bad balance ${JSON.stringify(badBal)} must fail`);
+      assert.ok(rBad.body.readiness.blockingReasons.some((b) => b.code === 'WALLET_READ_FAILED'));
+    }
+
+    // Exact thresholds: review 299 vs 300; planning 499 vs 500; development 1499 vs 1500
+    hasReport = true;
+    walletBal = 299;
+    assert.equal((await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'review' }, auth)).body.readiness.creditBalanceSufficient, false);
+    walletBal = 300;
+    assert.equal((await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'review' }, auth)).body.readiness.creditBalanceSufficient, true);
+    walletBal = 1499;
+    assert.equal((await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'development' }, auth)).body.readiness.creditBalanceSufficient, false);
+    walletBal = 1500;
+    assert.equal((await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'development' }, auth)).body.readiness.creditBalanceSufficient, true);
+
+    // Zero-credit Verify Existing Work diagnostic (Windows AppContainer) preserves CHANGES_REQUIRED, 0 AI calls, 0 credits
+    if (IS_WIN && LAUNCHER_EXISTS) {
+      mode = 'verify-existing';
+      hasReport = false;
+      walletBal = 0;
+      const callsBefore = providerCalls;
+      const verRes = await core.dispatch('recovery.verify_existing', { projectId: projId, taskId }, auth);
+      assert.equal(verRes.status, 200, JSON.stringify(verRes.body));
+      assert.equal(verRes.body.chargedCredits, 0);
+      assert.equal(verRes.body.aiWorkersStarted, 0);
+      assert.equal(verRes.body.grantIssued, false);
+      assert.equal(verRes.body.grantConsumed, false);
+      assert.equal(verRes.body.originalWorkspaceModified, false);
+      assert.equal(verRes.body.autoAccepted, false);
+      assert.equal(verRes.body.priorReviewDecision, 'CHANGES_REQUIRED');
+      assert.equal(verRes.body.requiresIndependentReviewBeforeAcceptance, true);
+      assert.equal(verRes.body.deterministicTests?.verified, true);
+      assert.equal(providerCalls, callsBefore, 'Verify Existing Work must not invoke AI providers');
+    }
+  } finally {
+    core.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

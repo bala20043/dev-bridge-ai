@@ -2,9 +2,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { buildRecoveryScopeDigest } from '../bridge/orchestrator.js';
 import { computeRemainingProjectMs } from '../bridge/elapsed-time.js';
-import { validateWorkerCommandBudgetForTask } from '../bridge/real-engine-adapters.js';
+import {
+  runDeterministicWorkspaceVerification,
+  validateWorkerCommandBudgetForTask
+} from '../bridge/real-engine-adapters.js';
 import { probeWindowsIsolationCapability } from '../runtime/execution-policy.js';
-import '../runtime/isolation-manager.js';
+import { resolveSandboxLauncherPath } from '../runtime/isolation-manager.js';
+import {
+  cleanupIsolatedWorkspace,
+  createIsolatedWorkspaceCopy
+} from '../runtime/workspace-sandbox.js';
+import { verifyBackendFoundation } from '../verification/backend-verifier.js';
 import { evaluateExecutionReadiness } from './execution-readiness.js';
 import {
   detectUnsupportedMandatoryChecks,
@@ -1955,6 +1963,229 @@ export class RecoveryManager {
         briefRevision: confirm.briefRevision,
         briefHash: confirm.briefHash,
         restoredTasks: Number(rpcData.restoredTasks ?? 0)
+      }
+    };
+  }
+
+  /**
+   * User-triggered zero-credit diagnostic reassessment of existing workspace files.
+   * Runs purely local deterministic checks (plus HTTP foundation check when applicable)
+   * inside an isolated Windows AppContainer snapshot copy.
+   *
+   * Guarantees:
+   * - ZERO AI development or review worker calls
+   * - ZERO recovery grants issued or consumed
+   * - ZERO credits debited (no positive wallet or provider login required)
+   * - ZERO edits to original workspace files
+   * - Preserves prior CHANGES_REQUIRED reviews and historical reports honestly
+   * - Never auto-promotes task status or resumes project execution
+   */
+  public async verifyExistingWork(
+    verifiedUserId: string,
+    bearer: string,
+    body: Record<string, unknown>
+  ): Promise<CoreResponse> {
+    const projectId = String(body.projectId ?? '').trim();
+    const taskId = String(body.taskId ?? '').trim();
+    if (!bearer || !projectId || !taskId) {
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, code: 'INVALID_REQUEST', message: 'Authorization, projectId, and taskId are required.' }
+      };
+    }
+
+    const headers = { apikey: this.publishableKey, Authorization: bearer };
+    const [projRes, taskRes, repRes, revRes] = await Promise.all([
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=*`, { headers }).catch(() => null),
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&select=*`, { headers }).catch(() => null),
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=attempt_number.desc`, { headers }).catch(() => null),
+      this.fetchFn(`${this.supabaseUrl}/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=review_timestamp.desc,id.desc`, { headers }).catch(() => null)
+    ]);
+
+    const projectsRaw = projRes && projRes.ok ? await projRes.json().catch(() => null) : null;
+    const tasksRaw = taskRes && taskRes.ok ? await taskRes.json().catch(() => null) : null;
+    const reportsRaw = repRes && repRes.ok ? await repRes.json().catch(() => null) : null;
+    const reviewsRaw = revRes && revRes.ok ? await revRes.json().catch(() => null) : null;
+
+    if (
+      !projRes || !projRes.ok || !Array.isArray(projectsRaw) || projectsRaw.length !== 1 ||
+      !taskRes || !taskRes.ok || !Array.isArray(tasksRaw) || tasksRaw.length !== 1
+    ) {
+      return {
+        ok: false,
+        status: projRes && projRes.ok && taskRes && taskRes.ok ? 404 : 502,
+        body: {
+          ok: false,
+          code: projRes && projRes.ok && taskRes && taskRes.ok ? 'TASK_NOT_FOUND_OR_UNAUTHORIZED' : 'CLOUD_READ_FAILED',
+          message: 'Could not load project or task for verification-only reassessment.'
+        }
+      };
+    }
+
+    if (!repRes || !repRes.ok || !Array.isArray(reportsRaw) || !revRes || !revRes.ok || !Array.isArray(reviewsRaw)) {
+      return {
+        ok: false,
+        status: 502,
+        body: {
+          ok: false,
+          code: 'CLOUD_EVIDENCE_READ_FAILED',
+          message: 'Could not verify historical reports or reviews before reassessment.'
+        }
+      };
+    }
+
+    const project = projectsRaw[0] as Record<string, unknown>;
+    if (String(project.owner_id ?? '') !== verifiedUserId) {
+      return {
+        ok: false,
+        status: 403,
+        body: { ok: false, code: 'WRONG_ACCOUNT', message: 'Project belongs to a different account.' }
+      };
+    }
+
+    const task = tasksRaw[0] as Record<string, unknown>;
+    const wsCheck = this.workspaceManager.verifyAuthorizedRecoveryWorkspace(
+      verifiedUserId,
+      projectId,
+      project,
+      body.workspacePath
+    );
+    if (!wsCheck.ok) return wsCheck.response;
+    const wsPath = wsCheck.canonicalPath;
+
+    const isoCap = probeWindowsIsolationCapability();
+    const briefSpec =
+      project.brief_spec && typeof project.brief_spec === 'object'
+        ? (project.brief_spec as ReturnType<typeof parseProjectBrief>)
+        : null;
+    const briefEligibility = evaluateRecoveryBriefEligibility({
+      projectId,
+      project,
+      briefRevision: Math.max(1, Number(task.brief_revision ?? project.brief_revision ?? 1))
+    });
+    const readiness = evaluateExecutionReadiness({
+      userId: verifiedUserId,
+      sessionValid: true,
+      isAuthoritative: true,
+      projectId,
+      projectRequired: true,
+      projectFound: true,
+      ownershipValid: true,
+      projectStatus: typeof project.status === 'string' ? project.status : undefined,
+      remainingProjectMs: computeRemainingProjectMs(project, Date.now()),
+      taskId,
+      taskFound: true,
+      taskStatus: typeof task.status === 'string' ? task.status : undefined,
+      attemptNumber: Math.max(0, Number(task.attempt_number ?? 0)),
+      hasActiveCompetingLease: isTaskLeaseActive(task, Date.now()),
+      hasUnreviewedSavedReport: false,
+      evidenceReadOk: true,
+      executionMode: 'verification_only',
+      provider: 'none',
+      workspacePath: wsPath,
+      workspaceAuthorized: Boolean(wsPath && fs.existsSync(wsPath)),
+      briefSpec,
+      briefValid: briefEligibility.eligible,
+      requirementsResolved: briefEligibility.eligible,
+      task,
+      verificationOnlyCandidate: true,
+      requirePreventiveSandbox: true
+    });
+
+    if (!isoCap.osSandboxAvailable) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'SANDBOX_UNAVAILABLE',
+          message: 'Windows AppContainer sandbox is required for isolated verification-only reassessment.',
+          readiness,
+          chargedCredits: 0,
+          aiWorkersStarted: 0,
+          grantConsumed: false,
+          originalWorkspaceModified: false
+        }
+      };
+    }
+
+    if (!readiness.eligibleForVerificationOnly) {
+      const primary = readiness.blockingReasons[0];
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: primary?.code ?? 'VERIFICATION_ONLY_NOT_ELIGIBLE',
+          message: primary?.message ?? 'Workspace is not eligible for verification-only reassessment.',
+          blockingReasons: readiness.blockingReasons,
+          recommendedActions: readiness.recommendedActions,
+          readiness,
+          chargedCredits: 0,
+          aiWorkersStarted: 0,
+          grantConsumed: false,
+          originalWorkspaceModified: false
+        }
+      };
+    }
+
+    const latestReview = (reviewsRaw as Array<Record<string, unknown>>)[0] ?? null;
+    const launcherPath = resolveSandboxLauncherPath();
+    const copy = createIsolatedWorkspaceCopy(wsPath, { includeNodeModules: true });
+    let foundationResult: Awaited<ReturnType<typeof verifyBackendFoundation>> | null = null;
+    let deterministicResult: ReturnType<typeof runDeterministicWorkspaceVerification> | null = null;
+    const startedAt = new Date().toISOString();
+    try {
+      foundationResult = await verifyBackendFoundation({
+        workspaceDir: copy.isolatedWorkspace,
+        startupTimeoutMs: 25_000,
+        sandbox: { enabled: true, launcherPathOverride: launcherPath }
+      });
+      const existingFiles = Array.isArray(copy.copiedFiles) ? copy.copiedFiles : [];
+      deterministicResult = runDeterministicWorkspaceVerification(
+        copy.isolatedWorkspace,
+        existingFiles,
+        25_000,
+        {
+          targetFiles: Array.isArray(task.target_files) ? task.target_files.map(String) : [],
+          verificationMethod: typeof task.verification_method === 'string' ? task.verification_method : undefined,
+          acceptanceCriteria: Array.isArray(task.acceptance_criteria) ? task.acceptance_criteria.map(String) : undefined,
+          instructions: typeof task.instructions === 'string' ? task.instructions : undefined
+        },
+        { enabled: true, launcherPathOverride: launcherPath }
+      );
+    } finally {
+      cleanupIsolatedWorkspace(copy.isolatedRoot);
+    }
+    const endedAt = new Date().toISOString();
+
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        noCharge: true,
+        chargedCredits: 0,
+        zeroWorkers: true,
+        aiWorkersStarted: 0,
+        grantIssued: false,
+        grantConsumed: false,
+        originalWorkspaceModified: false,
+        autoAccepted: false,
+        projectResumed: false,
+        provenance: 'verification_only_diagnostic_appcontainer',
+        startedAt,
+        endedAt,
+        priorReviewPreserved: Boolean(latestReview),
+        priorReviewDecision: latestReview ? String(latestReview.review_decision ?? '') : null,
+        requiresIndependentReviewBeforeAcceptance: Boolean(
+          latestReview && String(latestReview.review_decision ?? '').toUpperCase() === 'CHANGES_REQUIRED'
+        ),
+        estimatedSeparateReviewCredits: 300,
+        foundationCheck: foundationResult,
+        deterministicTests: deterministicResult,
+        readiness
       }
     };
   }

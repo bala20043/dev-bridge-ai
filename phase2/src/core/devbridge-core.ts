@@ -487,14 +487,11 @@ export class DevBridgeCore {
         ]);
         const executionMode: ReadinessExecutionMode = validModes.has(rawMode) ? rawMode : 'development';
         const providerRaw = params.provider ? String(params.provider).trim() : undefined;
-        const provider: ProviderName | 'none' | undefined =
-          providerRaw === 'chatgpt' || providerRaw === 'antigravity' || providerRaw === 'none'
-            ? providerRaw
-            : undefined;
-        const requiresLive = executionMode !== 'verification_only' && provider !== 'none';
+        const incompatibleProvider = executionMode !== 'verification_only' && providerRaw === 'none';
+        const requiresLive = executionMode !== 'verification_only';
         const targetProvider: ProviderName =
-          provider === 'chatgpt' || provider === 'antigravity'
-            ? provider
+          providerRaw === 'chatgpt' || providerRaw === 'antigravity'
+            ? providerRaw
             : executionMode === 'planning' || executionMode === 'review'
               ? 'chatgpt'
               : 'antigravity';
@@ -557,6 +554,7 @@ export class DevBridgeCore {
         let attemptNumber: number | undefined;
         let hasActiveCompetingLease = false;
         let hasUnreviewedSavedReport = false;
+        let evidenceReadOk: boolean | undefined = undefined;
         if (project && ownershipValid && taskId) {
           const [taskRes, repRes, revRes] = await Promise.all([
             this.fetchFn(
@@ -564,24 +562,27 @@ export class DevBridgeCore {
               { headers }
             ).catch(() => null),
             this.fetchFn(
-              `${this.supabaseUrl}/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=attempt_number.desc&limit=5`,
+              `${this.supabaseUrl}/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=attempt_number.desc`,
               { headers }
             ).catch(() => null),
             this.fetchFn(
-              `${this.supabaseUrl}/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=review_timestamp.desc,id.desc&limit=5`,
+              `${this.supabaseUrl}/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=review_timestamp.desc,id.desc`,
               { headers }
             ).catch(() => null)
           ]);
           const taskRows = taskRes && taskRes.ok ? await taskRes.json().catch(() => null) : null;
           const repRows = repRes && repRes.ok ? await repRes.json().catch(() => null) : null;
           const revRows = revRes && revRes.ok ? await revRes.json().catch(() => null) : null;
+          evidenceReadOk =
+            Boolean(repRes && repRes.ok && Array.isArray(repRows)) &&
+            Boolean(revRes && revRes.ok && Array.isArray(revRows));
           if (Array.isArray(taskRows) && taskRows.length === 1) {
             task = taskRows[0] as Record<string, unknown>;
             taskFound = true;
             taskStatus = typeof task.status === 'string' ? task.status : undefined;
             attemptNumber = Math.max(0, Number(task.attempt_number ?? 0));
             hasActiveCompetingLease = isTaskLeaseActive(task, Date.now());
-            if (Array.isArray(repRows) && Array.isArray(revRows)) {
+            if (evidenceReadOk && Array.isArray(repRows) && Array.isArray(revRows)) {
               const reviewedIds = new Set(
                 (revRows as Array<Record<string, unknown>>).map((rv) => String(rv.report_id ?? '')).filter(Boolean)
               );
@@ -606,18 +607,27 @@ export class DevBridgeCore {
         const creditBalanceReadOk = walletRead.creditBalanceReadOk;
         const availableCredits = walletRead.availableCredits;
 
-        // 4. Authoritative local workspace authorization (NEVER trust arbitrary caller path)
-        const pairedWs = projectId ? this.stateManager.readUserWorkspaces(verified.userId)[projectId] : undefined;
-        const authorizedWsPath = pairedWs ? String(pairedWs.workspacePath ?? '').trim() : '';
+        // 4. Authoritative local workspace authorization & project approved_workspace_ref binding check
         const requestedWsPath = typeof params.workspacePath === 'string' ? params.workspacePath.trim() : '';
-        const normWs = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-        const workspaceMatches =
-          Boolean(authorizedWsPath) &&
-          (!requestedWsPath || normWs(requestedWsPath) === normWs(authorizedWsPath));
-        const workspaceAuthorized = Boolean(projectFound && ownershipValid && workspaceMatches);
+        const wsBinding =
+          project && ownershipValid
+            ? this.workspaceManager.verifyAuthorizedRecoveryWorkspace(
+                verified.userId,
+                projectId,
+                project,
+                requestedWsPath || undefined
+              )
+            : null;
+        const workspaceAuthorized = Boolean(wsBinding && wsBinding.ok);
+        const workspaceBindingMismatch = Boolean(
+          wsBinding &&
+            !wsBinding.ok &&
+            String((wsBinding.response?.body as { code?: unknown } | undefined)?.code ?? '') === 'WORKSPACE_BINDING_MISMATCH'
+        );
+        const authorizedWsPath = wsBinding && wsBinding.ok ? wsBinding.canonicalPath : '';
 
         // 5. Provider verification (zero live AI generation)
-        const providerCheck = requiresLive
+        const providerCheck = requiresLive && !incompatibleProvider
           ? await this.connectionManager.verifyProviderRespectingPreference(targetProvider, verified.userId, { explicitConnect: false })
           : null;
         const prefs = this.stateManager.readUserConnectionPrefs(verified.userId);
@@ -638,12 +648,15 @@ export class DevBridgeCore {
           attemptNumber,
           hasActiveCompetingLease,
           hasUnreviewedSavedReport,
+          evidenceReadOk,
           executionMode,
           provider: requiresLive ? targetProvider : 'none',
           providerCheck,
+          incompatibleProvider,
           manuallyDisconnected: requiresLive ? prefs[targetProvider].manuallyDisconnected : false,
           workspacePath: authorizedWsPath || requestedWsPath || undefined,
           workspaceAuthorized,
+          workspaceBindingMismatch,
           briefSpec,
           briefValid: projectFound && ownershipValid ? briefValid : false,
           requirementsResolved: projectFound && ownershipValid ? requirementsResolved : false,
@@ -662,6 +675,10 @@ export class DevBridgeCore {
             readiness: snap
           }
         };
+      }
+
+      if (typedAction === 'recovery.verify_existing') {
+        return await this.recoveryManager.verifyExistingWork(verified.userId, bearer, params);
       }
 
       return {

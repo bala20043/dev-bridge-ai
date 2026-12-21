@@ -545,6 +545,45 @@
           'Check Readiness'
         );
 
+        const btnVerifyExisting = el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-outline btn-sm',
+            onClick: async () => {
+              btnVerifyExisting.disabled = true;
+              try {
+                const token =
+                  DevBridge.AuthService && typeof DevBridge.AuthService.getAccessToken === 'function'
+                    ? await DevBridge.AuthService.getAccessToken()
+                    : null;
+                if (DevBridge.BackendService && typeof DevBridge.BackendService.verifyExistingWork === 'function') {
+                  const res = await DevBridge.BackendService.verifyExistingWork(token, {
+                    projectId: preflight.projectId,
+                    taskId,
+                    workspacePath: preflight.workspacePath || undefined
+                  });
+                  if (res && res.ok) {
+                    const fOk = res.foundationCheck && res.foundationCheck.passed;
+                    const tPassed = res.deterministicTests && res.deterministicTests.passedTests;
+                    const tFailed = res.deterministicTests && res.deterministicTests.failedTests;
+                    const msg = `Zero-credit diagnostic complete (AppContainer): foundation=${fOk ? 'PASS' : 'UNVERIFIED/FAIL'}, tests=${tPassed ?? 0} passed/${tFailed ?? 0} failed. Prior review preserved; 0 credits charged.`;
+                    readinessBox.children && Array.isArray(readinessBox.children)
+                      ? readinessBox.children.push(el('p', { className: 'text-sm', text: msg }))
+                      : readinessBox.appendChild && readinessBox.appendChild(el('p', { className: 'text-sm', text: msg }));
+                    if (toast) toast(msg, fOk ? 'success' : 'warning');
+                  } else if (toast) {
+                    toast((res && res.message) || 'Verification-only reassessment could not run.', 'warning');
+                  }
+                }
+              } finally {
+                btnVerifyExisting.disabled = false;
+              }
+            }
+          },
+          'Verify Existing Work — 0 credits'
+        );
+
         const readinessBox = el('div', { className: 'detail-block' });
         const renderReadinessBox = (snap) => {
           const nodes = [el('div', { className: 'detail-label', text: 'Execution Readiness (Zero Credits)' })];
@@ -578,6 +617,7 @@
             }
           }
           nodes.push(btnCheckReadiness);
+          nodes.push(btnVerifyExisting);
           if (typeof readinessBox.appendChild === 'function') {
             while (readinessBox.firstChild) readinessBox.removeChild(readinessBox.firstChild);
             nodes.forEach((n) => readinessBox.appendChild(n));

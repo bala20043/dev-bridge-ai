@@ -137,8 +137,9 @@ export const ALLOWED_CORE_ACTIONS = [
   'brief.reconcile.preview',
   'brief.reconcile.apply',
   'brief.reconcile.rollback',
-  // Unified Execution Readiness (1)
-  'readiness.check'
+  // Unified Execution Readiness (1) & Zero-Credit Diagnostic Reassessment (1)
+  'readiness.check',
+  'recovery.verify_existing'
 ] as const;
 
 export type CoreAction = (typeof ALLOWED_CORE_ACTIONS)[number];

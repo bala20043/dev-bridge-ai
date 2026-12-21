@@ -337,7 +337,7 @@ test('B1. Single authoritative runtime lock, project scheduler lock, and OS-nati
 });
 
 test('C1. All 23 legacy operations parity, manual disconnect persistence, replay protection, and credit constants', async () => {
-  assert.equal(ALLOWED_CORE_ACTIONS.length, 27, 'Must preserve all 23 legacy operations plus 3 brief reconciliation actions plus readiness.check');
+  assert.equal(ALLOWED_CORE_ACTIONS.length, 28, 'Must preserve all 23 legacy operations plus 3 brief reconciliation actions plus readiness.check and recovery.verify_existing');
   const cm = new CreditManager();
   assert.equal(DEVBRIDGE_CREDIT_COSTS.PLANNING, 500);
   assert.equal(DEVBRIDGE_CREDIT_COSTS.DEVELOPMENT, 1500);

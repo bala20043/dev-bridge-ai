@@ -594,16 +594,26 @@ try {
   assert.equal(preflight.missingRequirementIds.length, 0);
   assert.equal(debitCalls, 0, 'Preflight must never charge credits');
 
-  const authRes = await orch.authorizeSingleRecoveryAttempt({
-    accessToken: 'tok-owner',
-    userId: 'user-owner',
-    projectId: 'proj-rec-1',
-    task: recTask,
-    briefSpec: tsBrief,
-    workspacePath: wsWorking,
-    reason: 'Scope reconciled after review'
+  // authorizeSingleRecoveryAttempt was removed so RecoveryManager.authorizeTaskRecovery is the
+  // single authoritative recovery authorization path. Seed mock grant via RPC to test consume/replay guards.
+  assert.equal(typeof orch.authorizeSingleRecoveryAttempt, 'undefined');
+  await mockFetch('http://local/rest/v1/rpc/authorize_task_recovery_tx', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer tok-owner' },
+    body: JSON.stringify({
+      p_project_id: 'proj-rec-1',
+      p_task_id: recTask.id,
+      p_expected_version: Number(recTask.version ?? 1),
+      p_brief_revision: 1,
+      p_last_reviewed_attempt: 2,
+      p_scope_digest: preflight.scopeDigest,
+      p_reason: 'Seeded mock grant for consume/replay unit test',
+      p_idempotency_key: 'rec-seed-unit-1',
+      p_target_files: preflight.targetFiles,
+      p_approve_target_reconciliation: false,
+      p_ttl_seconds: 900
+    })
   });
-  assert.equal(authRes.ok, true);
 
   // Wrong-user consume attempt rejected (grant stays AUTHORIZED)
   const wrongUserConsume = await mockFetch('http://local/rest/v1/rpc/consume_task_recovery_grant', {

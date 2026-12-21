@@ -795,11 +795,24 @@ export class EngineOrchestrator {
     if (res.data.length === 0) {
       return { ok: true, balance: 0 };
     }
-    const rawBal = Number((res.data[0] as { balance?: number }).balance);
-    if (!Number.isFinite(rawBal)) {
-      return { ok: false, error: 'Invalid wallet balance returned from database.' };
+    if (res.data.length !== 1) {
+      return { ok: false, error: 'Ambiguous wallet rows returned from database.' };
     }
-    return { ok: true, balance: rawBal };
+    const raw = (res.data[0] as { balance?: unknown }).balance;
+    if (typeof raw === 'number') {
+      if (!Number.isSafeInteger(raw) || raw < 0) {
+        return { ok: false, error: 'Wallet balance must be a nonnegative safe integer.' };
+      }
+      return { ok: true, balance: raw };
+    }
+    if (typeof raw === 'string' && /^(?:0|[1-9]\d*)$/.test(raw)) {
+      const bal = Number(raw);
+      if (!Number.isSafeInteger(bal) || bal < 0) {
+        return { ok: false, error: 'Wallet balance integer string overflowed safe range.' };
+      }
+      return { ok: true, balance: bal };
+    }
+    return { ok: false, error: 'Invalid wallet balance schema type returned from database.' };
   }
 
   private async checkCredits(userId: string, accessToken: string): Promise<number> {
@@ -967,132 +980,6 @@ export class EngineOrchestrator {
       unsupportedMandatoryChecks,
       requiresExplicitGrant,
       recommendedAction
-    };
-  }
-
-  public async authorizeSingleRecoveryAttempt(params: {
-    accessToken: string;
-    userId: string;
-    projectId: string;
-    task: Record<string, unknown>;
-    briefSpec?: ProjectBriefSpec | null;
-    workspacePath?: string | null;
-    proposedTargetFiles?: readonly string[];
-    approveTargetReconciliation?: boolean;
-    reason: string;
-    idempotencyKey?: string;
-    ttlSeconds?: number;
-  }): Promise<{ ok: boolean; code?: string; grant?: Record<string, unknown>; task?: Record<string, unknown>; preflight: TaskRecoveryPreflightResult; message: string }> {
-    if (!params.accessToken || !params.userId) {
-      throw new DevBridgeDomainError('AUTHENTICATION_REQUIRED', 'Authenticated session required to authorize task recovery.');
-    }
-    let effectiveTask = params.task;
-    const preflight = await this.preflightTaskRecovery(params);
-    if (preflight.hasUnreviewedSavedReport) {
-      return {
-        ok: false,
-        code: 'UNREVIEWED_REPORT_EXISTS',
-        preflight,
-        message: 'A saved report is awaiting review; recover and review it before authorizing a new billable attempt.'
-      };
-    }
-    if (preflight.unsupportedMandatoryChecks && preflight.unsupportedMandatoryChecks.length > 0) {
-      return {
-        ok: false,
-        code: 'UNSUPPORTED_MANDATORY_CHECK',
-        preflight,
-        message: `Cannot authorize billable recovery: ${preflight.unsupportedMandatoryChecks.length} mandatory requirement(s) cannot be independently verified (${preflight.unsupportedMandatoryChecks.map((u) => u.requirementId).join(', ')}).`
-      };
-    }
-    if (preflight.missingRequirementIds.length > 0) {
-      return {
-        ok: false,
-        code: 'MISSING_REQUIREMENT_CONTEXT',
-        preflight,
-        message: `Cannot authorize recovery while required brief context is missing (${preflight.missingRequirementIds.length} IDs).`
-      };
-    }
-    if (
-      preflight.briefReconciliation &&
-      (!preflight.briefReconciliation.safeToApply ||
-        preflight.briefReconciliation.missingMandatoryLegacyIds.length > 0 ||
-        preflight.briefReconciliation.ambiguousLegacyIds.length > 0)
-    ) {
-      return {
-        ok: false,
-        code: 'BRIEF_RECONCILIATION_UNRESOLVED',
-        preflight,
-        message: `Cannot authorize recovery while brief reconciliation has unresolved (${preflight.briefReconciliation.missingMandatoryLegacyIds.length}) or ambiguous (${preflight.briefReconciliation.ambiguousLegacyIds.length}) mandatory requirements.`
-      };
-    }
-    if (preflight.layoutCheck && !preflight.layoutCheck.ok && preflight.layoutCheck.mode === 'unsafe_target') {
-      return {
-        ok: false,
-        code: 'UNSAFE_TARGET_PATH',
-        preflight,
-        message: preflight.layoutCheck.reason
-      };
-    }
-
-    // Single atomic DB transaction: validates targets/version and issues the recovery grant together.
-    const currentTargetsNorm = extractTaskSchedulingMeta(effectiveTask).targetFiles.slice().sort().join('|');
-    const proposedNorm = preflight.targetFiles
-      .map((f) => f.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase())
-      .filter(Boolean)
-      .sort()
-      .join('|');
-    const needsRecon = proposedNorm !== currentTargetsNorm;
-    if (needsRecon && !params.approveTargetReconciliation) {
-      return {
-        ok: false,
-        code: 'TARGET_RECONCILIATION_APPROVAL_REQUIRED',
-        preflight,
-        message: 'Proposed target files differ from current task target_files; explicit reconciliation approval is required.'
-      };
-    }
-
-    const idemKey =
-      params.idempotencyKey?.trim() ||
-      `recovery:${preflight.taskId}:r${preflight.briefRevision}:a${preflight.nextAuthorizedAttempt}:${preflight.scopeDigest.slice(0, 12)}:${Date.now().toString(36)}`;
-    const txRes = await this.rest(params.accessToken, '/rest/v1/rpc/authorize_task_recovery_tx', {
-      method: 'POST',
-      body: {
-        p_project_id: params.projectId,
-        p_task_id: preflight.taskId,
-        p_expected_version: Number(effectiveTask.version ?? 1),
-        p_brief_revision: preflight.briefRevision,
-        p_last_reviewed_attempt: preflight.currentAttempt,
-        p_scope_digest: preflight.scopeDigest,
-        p_reason: String(params.reason ?? '').trim() || 'User-authorized recovery attempt after preflight',
-        p_idempotency_key: idemKey,
-        p_target_files: preflight.targetFiles,
-        p_approve_target_reconciliation: Boolean(params.approveTargetReconciliation),
-        p_ttl_seconds: params.ttlSeconds ?? 900
-      }
-    });
-    if (!txRes.ok) {
-      const msg = String((txRes.data as { message?: string } | null)?.message ?? 'Recovery authorization rejected.');
-      return {
-        ok: false,
-        code: /TARGET_RECONCILIATION|UNSAFE_TARGET|RUNTIME_DATA_TARGET|INVALID_TARGET/i.test(msg)
-          ? 'TARGET_RECONCILIATION_FAILED'
-          : 'RECOVERY_GRANT_REJECTED',
-        preflight,
-        message: msg
-      };
-    }
-    const txPayload = (Array.isArray(txRes.data) ? txRes.data[0] : txRes.data) as {
-      grant?: Record<string, unknown>;
-      task?: Record<string, unknown>;
-    } | null;
-    const grantRow = (txPayload?.grant ?? txPayload ?? {}) as Record<string, unknown>;
-    effectiveTask = txPayload?.task ?? effectiveTask;
-    return {
-      ok: true,
-      grant: grantRow,
-      task: effectiveTask,
-      preflight,
-      message: `Authorized single recovery attempt ${preflight.nextAuthorizedAttempt} for task ${preflight.taskId}.`
     };
   }
 
