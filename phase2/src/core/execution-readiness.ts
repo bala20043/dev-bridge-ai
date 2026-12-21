@@ -160,6 +160,84 @@ export function isReadinessSnapshotFresh(
   return true;
 }
 
+export interface ProviderExecutionCapability {
+  provider: ProviderName;
+  installed: boolean;
+  version: string | null;
+  authenticated: boolean;
+  structuredOutputSupported: boolean;
+  proposalOnlySupported: boolean;
+  toolRestrictionsVerified: boolean;
+  credentialIsolationVerified: boolean;
+  sandboxAvailable: boolean;
+  productionExecutionSupported: boolean;
+  failureCode?: string;
+  failureReason?: string;
+}
+
+/**
+ * Authoritative internal capability evaluator for authenticated AI coding providers.
+ * Caller/UI/model inputs can never forge `productionExecutionSupported = true`.
+ * Currently neither codex-cli nor agy.exe provides a verified credential-isolated,
+ * proposal-only transport keeping host auth tokens strictly outside the execution boundary.
+ */
+export function evaluateProviderExecutionCapability(params: {
+  provider: ProviderName;
+  providerCheck: ProviderVerificationResult | null | undefined;
+  sandboxLauncherPathOverride?: string | null;
+}): ProviderExecutionCapability {
+  const { provider, providerCheck } = params;
+  const iso = probeWindowsIsolationCapability({
+    launcherPathOverride: params.sandboxLauncherPathOverride
+  });
+  const installed = Boolean(providerCheck?.installed);
+  const version = providerCheck?.version ? String(providerCheck.version) : null;
+  const authenticated = Boolean(providerCheck?.authVerified && providerCheck?.authStatus === 'verified');
+  const structuredOutputSupported = installed;
+  const proposalOnlySupported = false;
+  const toolRestrictionsVerified = false;
+  const credentialIsolationVerified = false;
+  const sandboxAvailable = iso.osSandboxAvailable;
+  const productionExecutionSupported =
+    installed &&
+    authenticated &&
+    proposalOnlySupported &&
+    toolRestrictionsVerified &&
+    credentialIsolationVerified &&
+    sandboxAvailable;
+
+  let failureCode: string | undefined;
+  let failureReason: string | undefined;
+  if (!installed) {
+    failureCode = 'PROVIDER_NOT_INSTALLED';
+    failureReason = `${provider === 'chatgpt' ? 'Codex CLI' : 'Antigravity CLI'} is not installed.`;
+  } else if (!authenticated) {
+    failureCode = 'PROVIDER_AUTH_MISSING';
+    failureReason = `${provider === 'chatgpt' ? 'Codex CLI' : 'Antigravity CLI'} authentication is not verified.`;
+  } else if (!sandboxAvailable) {
+    failureCode = 'SANDBOX_UNAVAILABLE';
+    failureReason = 'Windows AppContainer sandbox (devbridge-sandbox.exe) is unavailable.';
+  } else if (!productionExecutionSupported) {
+    failureCode = 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE';
+    failureReason = `${provider === 'chatgpt' ? 'Codex CLI' : 'Antigravity CLI'} does not expose a verified credential-isolated, proposal-only transport keeping host credentials outside the project execution environment.`;
+  }
+
+  return {
+    provider,
+    installed,
+    version,
+    authenticated,
+    structuredOutputSupported,
+    proposalOnlySupported,
+    toolRestrictionsVerified,
+    credentialIsolationVerified,
+    sandboxAvailable,
+    productionExecutionSupported,
+    failureCode,
+    failureReason
+  };
+}
+
 export function resolveRequiredProviderForMode(
   mode: ReadinessExecutionMode
 ): ProviderName | 'none' {

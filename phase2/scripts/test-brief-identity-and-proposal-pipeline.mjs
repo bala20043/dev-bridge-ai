@@ -55,14 +55,32 @@ function makeReviewHarness(project, report, taskOverrides = {}) {
     fetchFn: async (url, init) => {
       const u = new URL(String(url));
       const method = String(init?.method || 'GET').toUpperCase();
+      if (u.pathname.endsWith('/rpc/commit_task_review_tx')) {
+        return new Response(JSON.stringify({ code: 'PGRST202', message: 'Could not find the function' }), { status: 404 });
+      }
+      if (u.pathname.endsWith('/projects')) return Response.json([project]);
       if (u.pathname.endsWith('/reports')) return Response.json(Array.isArray(report) ? report : [report]);
       if (u.pathname.endsWith('/reviews')) {
         if (method === 'POST' || method === 'PATCH') reviewWrites++;
         return Response.json([]);
       }
-      if (u.pathname.endsWith('/tasks') && method === 'PATCH') {
-        const body = init?.body ? JSON.parse(String(init.body)) : {};
-        return Response.json([{ id: 't-1', version: 2, status: body.status || 'COMPLETED' }]);
+      if (u.pathname.endsWith('/tasks')) {
+        if (method === 'PATCH') {
+          const body = init?.body ? JSON.parse(String(init.body)) : {};
+          return Response.json([{ id: 't-1', version: 2, status: body.status || 'COMPLETED' }]);
+        }
+        return Response.json([{
+          id: 't-1',
+          project_id: 'p-1',
+          owner_id: 'u-1',
+          title: 'Task 1',
+          status: 'WAITING_FOR_REVIEW',
+          version: 1,
+          attempt_number: 2,
+          brief_revision: 2,
+          requirement_ids: ['REQ-1'],
+          ...taskOverrides
+        }]);
       }
       return Response.json([]);
     }
@@ -81,6 +99,8 @@ function makeReviewHarness(project, report, taskOverrides = {}) {
           project_id: 'p-1',
           owner_id: 'u-1',
           title: 'Task 1',
+          status: 'WAITING_FOR_REVIEW',
+          version: 1,
           attempt_number: 2,
           brief_revision: 2,
           requirement_ids: ['REQ-1'],
@@ -221,7 +241,7 @@ test('BRIEF 2: Case A (top-level hash only + wrong report hash) and Case B (conf
 
   // POSITIVE CONTROL: matching brief_hash & brief_spec.hash & valid bound report -> charged exactly once
   const caseOk = makeReviewHarness(
-    { id: 'p-1', owner_id: 'u-1', brief_revision: 2, brief_hash: HASH_A, brief_spec: { revision: 2, hash: HASH_A } },
+    { id: 'p-1', owner_id: 'u-1', status: 'RUNNING', brief_revision: 2, brief_hash: HASH_A, brief_spec: { revision: 2, hash: HASH_A } },
     makeReport()
   );
   const outOk = await caseOk.run();
@@ -374,6 +394,213 @@ test('PROPOSAL 2: validateAndPromoteProposal isolates validation, aborts on conc
     assert.deepEqual(okPromo.promotedFiles, ['a.js', 'b.js']);
     assert.equal(fs.readFileSync(path.join(ws, 'a.js'), 'utf8'), 'new-a');
     assert.equal(fs.readFileSync(path.join(ws, 'b.js'), 'utf8'), 'new-b');
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('TOCTOU 1: Active-review changes during reviewer execution yield 0 writes, 0 debits, blocked=true', async () => {
+  const scenarios = [
+    { name: 'top-level brief_hash changed', mutateProj: (p) => { p.brief_hash = HASH_B; } },
+    { name: 'nested brief_spec.hash changed', mutateProj: (p) => { p.brief_spec = { revision: 2, hash: HASH_B }; } },
+    { name: 'brief_revision changed', mutateProj: (p) => { p.brief_revision = 3; p.brief_spec = { revision: 3, hash: HASH_A }; } },
+    { name: 'project paused during review', mutateProj: (p) => { p.status = 'PAUSED'; } },
+    { name: 'task attempt changed', mutateTask: (t) => { t.attempt_number = 3; } },
+    { name: 'task lease lost', mutateTask: (t) => { t.claim_session_id = 'other-session'; } },
+    { name: 'report evidence changed', mutateRep: (r) => { r.evidence = { requirementChecks: [] }; } },
+    { name: 'duplicate simultaneous review exists', mutateRevs: () => [{ id: 'rev-dup', report_id: 'rep-1' }] },
+    { name: 'failed readback (HTTP 500)', failReadback: true }
+  ];
+
+  for (const sc of scenarios) {
+    let reviewerCalls = 0;
+    let reviewWrites = 0;
+    let debitCalls = 0;
+    let duringReview = false;
+
+    const project = { id: 'p-1', owner_id: 'u-1', status: 'RUNNING', brief_revision: 2, brief_hash: HASH_A, brief_spec: { revision: 2, hash: HASH_A } };
+    const task = { id: 't-1', project_id: 'p-1', owner_id: 'u-1', title: 'Task 1', status: 'WAITING_FOR_REVIEW', version: 1, attempt_number: 2, brief_revision: 2, claim_session_id: 'sess-1', requirement_ids: ['REQ-1'] };
+    const report = makeReport();
+    let reviews = [];
+
+    const orch = new EngineOrchestrator({
+      supabaseUrl: 'https://mock.supabase.test',
+      publishableKey: 'sb_publishable_test_key',
+      fetchFn: async (url, init) => {
+        const u = new URL(String(url));
+        const method = String(init?.method || 'GET').toUpperCase();
+        if (duringReview && sc.failReadback) return new Response('db down', { status: 500 });
+        if (u.pathname.endsWith('/rpc/commit_task_review_tx')) {
+        return new Response(JSON.stringify({ code: 'PGRST202', message: 'Could not find the function' }), { status: 404 });
+      }
+      if (u.pathname.endsWith('/projects')) return Response.json([project]);
+        if (u.pathname.endsWith('/tasks')) {
+          if (method === 'PATCH') return Response.json([{ ...task, version: 2 }]);
+          return Response.json([task]);
+        }
+        if (u.pathname.endsWith('/reports')) return Response.json([report]);
+        if (u.pathname.endsWith('/reviews')) {
+          if (method === 'POST' || method === 'PATCH') reviewWrites++;
+          return Response.json(reviews);
+        }
+        return Response.json([]);
+      }
+    });
+
+    const out = await orch.reviewSingleTask({
+      userId: 'u-1',
+      accessToken: 'tok-test',
+      projectId: 'p-1',
+      project,
+      workspacePath: os.tmpdir(),
+      task,
+      stepTimeoutMs: 5000,
+      remainingProjectMs: 60000,
+      adapters: {
+        runReviewer: async () => {
+          reviewerCalls++;
+          duringReview = true;
+          if (sc.mutateProj) sc.mutateProj(project);
+          if (sc.mutateTask) sc.mutateTask(task);
+          if (sc.mutateRep) sc.mutateRep(report);
+          if (sc.mutateRevs) reviews = sc.mutateRevs();
+          return { reviewKey: 'rk-1', reviewDecision: 'ACCEPTED', reviewSummary: 'ok', creditsUsed: 300 };
+        }
+      },
+      debitCreditsFn: async () => {
+        debitCalls++;
+        return { ok: true, balance: 4700 };
+      },
+      emitProgress: () => {}
+    });
+
+    assert.equal(out.blocked, true, `${sc.name}: must block stale review`);
+    assert.equal(reviewerCalls, 1, `${sc.name}: reviewer ran once`);
+    assert.equal(reviewWrites, 0, `${sc.name}: reviewWrites must be 0`);
+    assert.equal(debitCalls, 0, `${sc.name}: debitCalls must be 0`);
+  }
+});
+
+test('PROPOSAL 3: Production runWorker invokes proposal-pipeline, enforces capability guard, and recovers journal', async () => {
+  const { createRealEngineAdapters } = await import('../dist/src/bridge/real-engine-adapters.js');
+  const { evaluateProviderExecutionCapability } = await import('../dist/src/core/execution-readiness.js');
+  const { PROMOTION_JOURNAL_FILENAME, recoverInterruptedPromotion } = await import('../dist/src/runtime/proposal-pipeline.js');
+
+  // Capability guard cannot be forged
+  const cap = evaluateProviderExecutionCapability({
+    provider: 'antigravity',
+    providerCheck: {
+      provider: 'antigravity',
+      installed: true,
+      version: '1.6.1',
+      mcpInstalled: true,
+      mcpReachable: true,
+      authStatus: 'verified',
+      authVerified: true,
+      connected: true,
+      ok: true,
+      status: 'Connected'
+    }
+  });
+  assert.equal(cap.productionExecutionSupported, false);
+  assert.equal(cap.failureCode, 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE');
+
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-rw-prop-'));
+  try {
+    fs.writeFileSync(path.join(ws, 'app.js'), 'export const v = 1;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(ws, 'app.test.js'),
+      "import test from 'node:test'; import assert from 'node:assert/strict'; import { v } from './app.js'; test('v=2', () => assert.equal(v, 2));\n",
+      'utf8'
+    );
+
+    const adapters = createRealEngineAdapters({
+      storeDir: path.join(ws, '.store'),
+      workspaceGuard: { allowedRoots: [ws] },
+      executeProposalStep: async (pCtx) => ({
+        schemaVersion: PROPOSAL_SCHEMA_VERSION,
+        projectId: pCtx.projectId,
+        taskId: pCtx.taskId,
+        executionId: pCtx.executionId,
+        briefRevision: pCtx.briefRevision,
+        briefHash: pCtx.briefHash,
+        sourceFingerprint: pCtx.sourceFingerprint,
+        proposedFiles: [{ path: 'app.js', operation: 'write', content: 'export const v = 2;\n' }],
+        implementationSummary: 'Updated v to 2 via proposal pipeline.'
+      })
+    });
+
+    const out = await adapters.runWorker({
+      userId: 'u-1',
+      projectId: 'p-1',
+      task: {
+        id: 't-1',
+        task_key: 'T1',
+        title: 'Update v',
+        instructions: 'Set v to 2',
+        brief_revision: 1,
+        target_files: ['app.js']
+      },
+      briefSpec: { version: 2, sourceComplete: true, hash: HASH_A, revision: 1, mandatoryIds: [], requirements: [] },
+      workspacePath: ws,
+      attemptNumber: 1,
+      workspaceApproved: true,
+      stepTimeoutMs: 15000,
+      remainingProjectMs: 60000
+    });
+
+    assert.equal(out.completionStatus, 'READY_FOR_REVIEW');
+    assert.deepEqual(out.commandsExecuted, ['proposal-pipeline:validateAndPromoteProposal']);
+    assert.deepEqual(out.modifiedFiles, ['app.js']);
+    assert.equal(fs.readFileSync(path.join(ws, 'app.js'), 'utf8'), 'export const v = 2;\n');
+
+    // Simulate interrupted promotion journal recovery
+    const journal = {
+      version: 1,
+      executionId: 'crash-1',
+      createdAt: new Date().toISOString(),
+      entries: [{ relPath: 'app.js', existed: true, prevBase64: Buffer.from('export const v = 1;\n', 'utf8').toString('base64') }]
+    };
+    fs.writeFileSync(path.join(ws, PROMOTION_JOURNAL_FILENAME), JSON.stringify(journal), 'utf8');
+    const rec = recoverInterruptedPromotion(ws);
+    assert.equal(rec.recovered, true);
+    assert.deepEqual(rec.restoredFiles, ['app.js']);
+    assert.equal(fs.readFileSync(path.join(ws, 'app.js'), 'utf8'), 'export const v = 1;\n');
+    assert.equal(fs.existsSync(path.join(ws, PROMOTION_JOURNAL_FILENAME)), false);
+
+    // Reject unknown field via runWorker without modifying workspace
+    const badAdapters = createRealEngineAdapters({
+      storeDir: path.join(ws, '.store'),
+      workspaceGuard: { allowedRoots: [ws] },
+      executeProposalStep: async (pCtx) => ({
+        schemaVersion: PROPOSAL_SCHEMA_VERSION,
+        projectId: pCtx.projectId,
+        taskId: pCtx.taskId,
+        executionId: pCtx.executionId,
+        briefRevision: pCtx.briefRevision,
+        briefHash: pCtx.briefHash,
+        sourceFingerprint: pCtx.sourceFingerprint,
+        proposedFiles: [{ path: 'app.js', operation: 'write', content: 'export const v = 999;\n' }],
+        implementationSummary: 'Bad proposal',
+        injectedShell: 'whoami'
+      })
+    });
+    await assert.rejects(
+      () =>
+        badAdapters.runWorker({
+          userId: 'u-1',
+          projectId: 'p-1',
+          task: { id: 't-1', task_key: 'T1', title: 'Update v', instructions: 'x', brief_revision: 1, target_files: ['app.js'] },
+          briefSpec: { version: 2, sourceComplete: true, hash: HASH_A, revision: 1, mandatoryIds: [], requirements: [] },
+          workspacePath: ws,
+          attemptNumber: 1,
+          workspaceApproved: true,
+          stepTimeoutMs: 15000,
+          remainingProjectMs: 60000
+        }),
+      /PROPOSAL_UNKNOWN_FIELD|Unknown top-level proposal field/
+    );
+    assert.equal(fs.readFileSync(path.join(ws, 'app.js'), 'utf8'), 'export const v = 1;\n');
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }

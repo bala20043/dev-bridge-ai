@@ -1173,6 +1173,33 @@ const pgPostgrestFetch = async (url, init = {}) => {
           ]);
           return new Response(JSON.stringify(r.rows[0].res), { status: 200 });
         }
+        if (fn === 'commit_task_review_tx') {
+          const r = await pg.query(
+            `SELECT public.commit_task_review_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19) AS res`,
+            [
+              body.p_project_id,
+              body.p_task_id,
+              body.p_report_id,
+              body.p_expected_brief_revision,
+              body.p_expected_brief_hash,
+              body.p_expected_task_version,
+              body.p_expected_attempt,
+              body.p_expected_source_fingerprint ?? null,
+              body.p_expected_claim_session_id ?? null,
+              body.p_review_key,
+              body.p_idempotency_key,
+              body.p_review_summary,
+              JSON.stringify(body.p_requested_corrections ?? []),
+              body.p_review_decision,
+              body.p_next_task_status,
+              body.p_debit_idempotency_key ?? null,
+              body.p_provider_input_tokens ?? 0,
+              body.p_provider_cached_tokens ?? 0,
+              body.p_provider_output_tokens ?? 0
+            ]
+          );
+          return new Response(JSON.stringify(r.rows[0].res), { status: 200 });
+        }
         if (fn === 'debit_project_credits_safe') {
           const r = await pg.query(`SELECT public.debit_project_credits_safe($1,$2,$3,$4,$5,$6,$7) AS res`, [
             body.p_project_id,
@@ -1272,11 +1299,14 @@ const pgPostgrestFetch = async (url, init = {}) => {
 
       if (p === '/rest/v1/reports') {
         if (method === 'GET') {
+          const rid = eq('id');
           const tid = eq('task_id');
           const pid = eq('project_id');
-          const r = tid
-            ? await pg.query(`SELECT * FROM public.reports WHERE task_id = $1 AND project_id = $2 ORDER BY attempt_number DESC`, [tid, pid])
-            : await pg.query(`SELECT * FROM public.reports WHERE project_id = $1 ORDER BY submitted_at DESC`, [pid]);
+          const r = rid && tid
+            ? await pg.query(`SELECT * FROM public.reports WHERE id = $1 AND task_id = $2 AND project_id = $3 ORDER BY attempt_number DESC`, [rid, tid, pid])
+            : tid
+              ? await pg.query(`SELECT * FROM public.reports WHERE task_id = $1 AND project_id = $2 ORDER BY attempt_number DESC`, [tid, pid])
+              : await pg.query(`SELECT * FROM public.reports WHERE project_id = $1 ORDER BY submitted_at DESC`, [pid]);
           return new Response(JSON.stringify(r.rows), { status: 200 });
         }
         if (method === 'POST') {

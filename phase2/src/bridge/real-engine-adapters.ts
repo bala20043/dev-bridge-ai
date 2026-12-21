@@ -64,6 +64,11 @@ import {
 } from '../runtime/execution-policy.js';
 import { runInWindowsSandbox, runInWindowsSandboxAsync } from '../runtime/isolation-manager.js';
 import {
+  validateAndPromoteProposal,
+  validateStructuredProposal,
+  type StructuredProposal
+} from '../runtime/proposal-pipeline.js';
+import {
   cleanupIsolatedWorkspace,
   createIsolatedWorkspaceCopy,
   syncIsolatedWorkspaceBack,
@@ -119,6 +124,22 @@ export interface RealEngineAdapterOptions {
     providerCachedTokens?: number;
     providerOutputTokens?: number;
   }>;
+  /** Optional trusted proposal-only provider callback routed through proposal-pipeline.ts. */
+  executeProposalStep?: (ctx: {
+    projectId: string;
+    taskId: string;
+    executionId: string;
+    briefRevision: number;
+    briefHash: string;
+    sourceFingerprint: string;
+    approvedTargets: string[];
+    task: Record<string, unknown>;
+    attemptNumber: number;
+  }) => Promise<StructuredProposal>;
+  /** Optional authoritative guard rechecked immediately before promoting validated proposal bytes. */
+  onBeforeProposalPromote?: () =>
+    | Promise<{ ok: boolean; code?: string; reason?: string }>
+    | { ok: boolean; code?: string; reason?: string };
 }
 
 export function resolveAntigravityExecutable(explicitPath?: string): string {
@@ -4547,6 +4568,110 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           'MISSING_CANONICAL_BRIEF',
           `Canonical project brief with SHA-256 hash is required before executing requirement-linked task "${localTaskId}". Pass briefSpec or register the project brief first.`
         );
+      }
+
+      if (options.executeProposalStep) {
+        const executionId = `prop-${localTaskId}-a${attemptNumber}-${Date.now()}`;
+        const approvedTargets = Array.isArray(task.target_files)
+          ? task.target_files.map((f) => String(f ?? '').trim()).filter(Boolean)
+          : [];
+        const briefRev = Number(resolvedBrief?.revision ?? task.brief_revision ?? 1);
+        const briefHash = String(resolvedBrief?.hash ?? '').trim().toLowerCase();
+        const fpBefore = computeWorkspaceSourceFingerprint(
+          canonicalWorkspace,
+          approvedTargets.length > 0 ? approvedTargets : undefined
+        );
+
+        const proposal = await options.executeProposalStep({
+          projectId,
+          taskId: String(task.id ?? localTaskId),
+          executionId,
+          briefRevision: briefRev,
+          briefHash,
+          sourceFingerprint: fpBefore,
+          approvedTargets,
+          task,
+          attemptNumber
+        });
+
+        const validationContext = {
+          projectId,
+          taskId: String(task.id ?? localTaskId),
+          executionId,
+          briefRevision: briefRev,
+          briefHash,
+          sourceFingerprint: fpBefore,
+          approvedTargets,
+          workspaceDir: canonicalWorkspace
+        };
+
+        const preCheck = validateStructuredProposal(proposal, validationContext);
+        if (!preCheck.ok) {
+          throw new DevBridgeDomainError(
+            preCheck.code ?? 'PROPOSAL_INVALID',
+            preCheck.reason ?? 'Structured provider proposal failed validation.'
+          );
+        }
+
+        const sandboxCfg = options.requirePreventiveIsolation
+          ? {
+              enabled: true,
+              launcherPathOverride: options.sandboxLauncherPathOverride,
+              readonlyDirs: options.sandboxReadonlyDirs ? [...options.sandboxReadonlyDirs] : undefined
+            }
+          : undefined;
+
+        let detVerify: ReturnType<typeof runDeterministicWorkspaceVerification> | null = null;
+        const promoRes = await validateAndPromoteProposal({
+          proposal: preCheck.proposal!,
+          validationContext,
+          computeFingerprint: (dir) =>
+            computeWorkspaceSourceFingerprint(
+              dir,
+              approvedTargets.length > 0 ? approvedTargets : undefined
+            ),
+          onBeforePromote: options.onBeforeProposalPromote,
+          validateIsolatedWorkspace: async (isoDir) => {
+            detVerify = runDeterministicWorkspaceVerification(
+              isoDir,
+              approvedTargets,
+              resolveEffectiveStepTimeout(stepTimeoutMs, defaultWorkerTimeoutMs) ?? 25_000,
+              {
+                targetFiles: approvedTargets,
+                verificationMethod:
+                  typeof task.verification_method === 'string' ? task.verification_method : undefined,
+                acceptanceCriteria: Array.isArray(task.acceptance_criteria)
+                  ? task.acceptance_criteria.map(String)
+                  : undefined,
+                instructions: typeof task.instructions === 'string' ? task.instructions : undefined
+              },
+              sandboxCfg
+            );
+            return detVerify.verified
+              ? { ok: true }
+              : { ok: false, reason: detVerify.summary || 'Isolated deterministic verification failed.' };
+          }
+        });
+
+        if (!promoRes.ok) {
+          throw new DevBridgeDomainError(
+            promoRes.code ?? 'PROPOSAL_PROMOTION_FAILED',
+            promoRes.reason ?? 'Controlled proposal promotion failed; original workspace preserved.'
+          );
+        }
+
+        const finalDet = detVerify as ReturnType<typeof runDeterministicWorkspaceVerification> | null;
+        return {
+          reportKey: `RPT-${localTaskId}-A${attemptNumber}`,
+          implementationSummary: preCheck.proposal!.implementationSummary,
+          modifiedFiles: promoRes.promotedFiles,
+          commandsExecuted: ['proposal-pipeline:validateAndPromoteProposal'],
+          testResults: finalDet?.summary || 'Verified inside isolated workspace.',
+          passedTests: finalDet?.passedTests ?? 0,
+          failedTests: finalDet?.failedTests ?? 0,
+          completionStatus: 'READY_FOR_REVIEW',
+          creditsUsed: 1500
+        };
       }
 
       // Fail early BEFORE claiming or spending recovery authorization if CLI command line would overflow on Windows.

@@ -1313,7 +1313,10 @@ export class EngineOrchestrator {
       const taskId = String(rev.task_id ?? '').trim();
       const reportId = String(rev.report_id ?? '').trim();
       const linkedRep = reportId ? reportById.get(reportId) : undefined;
-      const attempt = Number(linkedRep?.attempt_number ?? 0);
+      if (!linkedRep || String(linkedRep.task_id ?? '').trim() !== taskId) continue;
+      const repStatus = String(linkedRep.completion_status ?? '').toUpperCase();
+      if (repStatus === 'STALE' || repStatus === 'REJECTED') continue;
+      const attempt = Number(linkedRep.attempt_number ?? 0);
       if (!taskId || !Number.isInteger(attempt) || attempt < 1) continue;
 
       const revKey = `debit:rev:${taskId}:${attempt}`;
@@ -1820,6 +1823,27 @@ export class EngineOrchestrator {
       phase: 'reviewing',
       message: `Codex reviewing attempt ${attemptNum} for "${String(task.title ?? taskId)}"...`
     });
+
+    // Capture immutable review execution identity BEFORE invoking reviewer (never hold DB lock during AI call)
+    const reviewSnapshot = Object.freeze({
+      ownerId: params.userId,
+      projectId: params.projectId,
+      taskId,
+      taskVersion: Number(task.version ?? 1),
+      attemptNumber: attemptNum,
+      reportId: String(report.id ?? ''),
+      briefRevision: taskBriefRev,
+      briefHash: projectBriefHash ?? '',
+      requiredRequirementIdsKey: [...requiredRequirementIds].sort().join(','),
+      claimSessionId: task.claim_session_id ? String(task.claim_session_id) : null,
+      reportSourceFingerprint:
+        typeof report.source_fingerprint === 'string' && report.source_fingerprint.trim()
+          ? report.source_fingerprint.trim()
+          : null,
+      reportEvidenceDigest:
+        report.evidence !== undefined ? JSON.stringify(report.evidence) : null
+    });
+
     let revOut: ReviewOutput;
     try {
       revOut = await params.adapters.runReviewer({
@@ -1871,9 +1895,219 @@ export class EngineOrchestrator {
       throw err;
     }
 
+    // Fresh authoritative database readback AFTER reviewer returns to close active-review TOCTOU race
+    const abortStaleReview = async (reasonCode: string, message: string) => {
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        `${message} Stale review discarded with 0 writes and 0 credits charged.`,
+        taskId,
+        { reasonCode }
+      );
+      return {
+        taskId,
+        tokensUsed: 0,
+        blocked: true,
+        creditExhausted: false
+      };
+    };
+
+    const [freshProjRes, freshTaskRes, freshRepRes, freshRevRes] = await Promise.all([
+      this.rest(
+        params.accessToken,
+        `/rest/v1/projects?id=eq.${encodeURIComponent(params.projectId)}&select=*`
+      ).catch(() => ({ ok: false, data: null })),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&select=*`
+      ).catch(() => ({ ok: false, data: null })),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reports?id=eq.${encodeURIComponent(reviewSnapshot.reportId)}&task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}`
+      ).catch(() => ({ ok: false, data: null })),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&select=id,report_id`
+      ).catch(() => ({ ok: false, data: null }))
+    ]);
+
+    if (
+      !freshProjRes.ok ||
+      !Array.isArray(freshProjRes.data) ||
+      freshProjRes.data.length !== 1 ||
+      !freshTaskRes.ok ||
+      !Array.isArray(freshTaskRes.data) ||
+      freshTaskRes.data.length !== 1 ||
+      !freshRepRes.ok ||
+      !Array.isArray(freshRepRes.data) ||
+      freshRepRes.data.length !== 1 ||
+      !freshRevRes.ok ||
+      !Array.isArray(freshRevRes.data)
+    ) {
+      return await abortStaleReview(
+        'STALE_REVIEW_CONTEXT',
+        `Authoritative readback failed or returned malformed/missing state after reviewer completed for "${String(task.title ?? taskId)}".`
+      );
+    }
+
+    const freshProject = freshProjRes.data[0] as Record<string, unknown>;
+    const freshTask = freshTaskRes.data[0] as Record<string, unknown>;
+    const freshReport = freshRepRes.data[0] as Record<string, unknown>;
+    const freshReviews = freshRevRes.data as Array<Record<string, unknown>>;
+
+    if (String(freshProject.owner_id ?? '') !== reviewSnapshot.ownerId) {
+      return await abortStaleReview('STALE_REVIEW_CONTEXT', 'Project owner changed during active review.');
+    }
+    if (String(freshProject.status ?? '').toUpperCase() !== 'RUNNING') {
+      return await abortStaleReview(
+        'STALE_REVIEW_CONTEXT',
+        `Project status changed to "${String(freshProject.status ?? '')}" during active review.`
+      );
+    }
+
+    const freshBriefId = resolveAuthoritativeBriefIdentity({
+      project: freshProject,
+      task: freshTask,
+      expectedProjectId: reviewSnapshot.projectId,
+      expectedOwnerId: reviewSnapshot.ownerId,
+      requireHash: true
+    });
+    if (!freshBriefId.ok) {
+      return await abortStaleReview('STALE_REVIEW_CONTEXT', `Brief identity invalidated during review: ${freshBriefId.message}`);
+    }
+    if (
+      freshBriefId.briefRevision !== reviewSnapshot.briefRevision ||
+      freshBriefId.briefHash !== reviewSnapshot.briefHash
+    ) {
+      return await abortStaleReview(
+        'STALE_REVIEW_CONTEXT',
+        'Project brief revision or hash changed during active review.'
+      );
+    }
+
+    const freshTaskReqKey = (
+      Array.isArray(freshTask.requirement_ids)
+        ? freshTask.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+        : []
+    )
+      .sort()
+      .join(',');
+    if (
+      String(freshTask.owner_id ?? '') !== reviewSnapshot.ownerId ||
+      Number(freshTask.version ?? -1) !== reviewSnapshot.taskVersion ||
+      Number(freshTask.attempt_number ?? -1) !== reviewSnapshot.attemptNumber ||
+      String(freshTask.status ?? '') !== 'WAITING_FOR_REVIEW' ||
+      freshTaskReqKey !== reviewSnapshot.requiredRequirementIdsKey
+    ) {
+      return await abortStaleReview('STALE_REVIEW_CONTEXT', 'Task status, version, attempt, owner, or requirements changed during active review.');
+    }
+
+    if (
+      reviewSnapshot.claimSessionId !== null &&
+      String(freshTask.claim_session_id ?? '') !== reviewSnapshot.claimSessionId
+    ) {
+      return await abortStaleReview('LEASE_OWNERSHIP_LOST', 'Task claim lease changed during active review.');
+    }
+
+    if (
+      String(freshReport.id ?? '') !== reviewSnapshot.reportId ||
+      String(freshReport.completion_status ?? '') !== 'READY_FOR_REVIEW' ||
+      Number(freshReport.attempt_number ?? -1) !== reviewSnapshot.attemptNumber
+    ) {
+      return await abortStaleReview('STALE_REVIEW_CONTEXT', 'Report identity or status changed during active review.');
+    }
+
+    const freshEvidenceDigest =
+      freshReport.evidence !== undefined ? JSON.stringify(freshReport.evidence) : null;
+    if (freshEvidenceDigest !== reviewSnapshot.reportEvidenceDigest) {
+      return await abortStaleReview('STALE_REVIEW_CONTEXT', 'Report evidence changed during active review.');
+    }
+    const freshFingerprint =
+      typeof freshReport.source_fingerprint === 'string' && freshReport.source_fingerprint.trim()
+        ? freshReport.source_fingerprint.trim()
+        : null;
+    if (
+      reviewSnapshot.reportSourceFingerprint !== null &&
+      freshFingerprint !== reviewSnapshot.reportSourceFingerprint
+    ) {
+      return await abortStaleReview('STALE_REVIEW_CONTEXT', 'Report source fingerprint changed during active review.');
+    }
+
+    const freshReviewedIds = new Set(
+      freshReviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean)
+    );
+    if (freshReviewedIds.has(reviewSnapshot.reportId)) {
+      return await abortStaleReview('STALE_REVIEW_CONTEXT', 'Report was already reviewed by another execution.');
+    }
+
     const tokensUsed =
       Number(revOut.providerInputTokens ?? 0) + Number(revOut.providerOutputTokens ?? 0);
+    const nextTaskStatus: 'COMPLETED' | 'READY' | 'BLOCKED' =
+      revOut.reviewDecision === 'ACCEPTED'
+        ? 'COMPLETED'
+        : revOut.reviewDecision === 'CHANGES_REQUIRED' && attemptNum < this.maxCorrectionAttempts
+          ? 'READY'
+          : 'BLOCKED';
+    const reviewIdempotencyKey = `rev:${taskId}:${attemptNum}:${revOut.reviewKey}`;
+    const debitIdempotencyKey = `debit:rev:${taskId}:${attemptNum}`;
 
+    // Prefer atomic transactional PostgreSQL RPC commit_task_review_tx (closes TOCTOU at DB boundary)
+    const rpcRes = await this.rest(params.accessToken, '/rest/v1/rpc/commit_task_review_tx', {
+      method: 'POST',
+      body: {
+        p_project_id: params.projectId,
+        p_task_id: taskId,
+        p_report_id: reviewSnapshot.reportId,
+        p_expected_brief_revision: reviewSnapshot.briefRevision,
+        p_expected_brief_hash: reviewSnapshot.briefHash,
+        p_expected_task_version: reviewSnapshot.taskVersion,
+        p_expected_attempt: reviewSnapshot.attemptNumber,
+        p_expected_source_fingerprint: reviewSnapshot.reportSourceFingerprint,
+        p_expected_claim_session_id: reviewSnapshot.claimSessionId,
+        p_review_key: revOut.reviewKey,
+        p_idempotency_key: reviewIdempotencyKey,
+        p_review_summary: revOut.reviewSummary,
+        p_requested_corrections: revOut.requestedCorrections ?? [],
+        p_review_decision: revOut.reviewDecision,
+        p_next_task_status: nextTaskStatus,
+        p_debit_idempotency_key: debitIdempotencyKey,
+        p_provider_input_tokens: revOut.providerInputTokens ?? 0,
+        p_provider_cached_tokens: revOut.providerCachedTokens ?? 0,
+        p_provider_output_tokens: revOut.providerOutputTokens ?? 0
+      }
+    }).catch(() => ({ ok: false, status: 0, data: null }));
+
+    const rpcData = rpcRes.data as Record<string, unknown> | null;
+    if (rpcRes.ok && rpcData && rpcData.ok === true) {
+      this.reviewedAttemptKeys.add(`${taskId}:${attemptNum}`);
+      this.recordSettledDebitKey(debitIdempotencyKey);
+      const debitObj = (rpcData.debit && typeof rpcData.debit === 'object')
+        ? (rpcData.debit as Record<string, unknown>)
+        : {};
+      return {
+        taskId,
+        tokensUsed,
+        blocked: nextTaskStatus === 'BLOCKED',
+        creditExhausted: debitObj.ok === false
+      };
+    }
+
+    const rpcMissing =
+      rpcRes.status === 404 ||
+      (rpcData && /PGRST202|could not find the function/i.test(String(rpcData.code ?? '') + String(rpcData.message ?? '')));
+    if (!rpcMissing) {
+      const rpcErrMsg =
+        rpcData && typeof rpcData.message === 'string'
+          ? rpcData.message
+          : `HTTP ${rpcRes.status}`;
+      return await abortStaleReview(
+        'STALE_REVIEW_CONTEXT',
+        `Transactional review commit rejected (${rpcErrMsg}).`
+      );
+    }
+
+    // Fallback for lightweight unit-test mocks that do not implement commit_task_review_tx RPC
     await this.mustRest(
       params.accessToken,
       `/rest/v1/reviews?on_conflict=project_id,idempotency_key`,
@@ -1889,50 +2123,24 @@ export class EngineOrchestrator {
           review_summary: revOut.reviewSummary,
           requested_corrections: revOut.requestedCorrections ?? [],
           review_decision: revOut.reviewDecision,
-          idempotency_key: `rev:${taskId}:${attemptNum}:${revOut.reviewKey}`
+          idempotency_key: reviewIdempotencyKey
         }
       },
       'upsert_review'
     );
     this.reviewedAttemptKeys.add(`${taskId}:${attemptNum}`);
 
-    const taskVer = Number(task.version ?? 1);
-    let blocked = false;
-    if (revOut.reviewDecision === 'ACCEPTED') {
-      await this.patchTaskChecked(
-        params.accessToken,
-        params.userId,
-        taskId,
-        taskVer,
-        { status: 'COMPLETED' },
-        'WAITING_FOR_REVIEW->COMPLETED',
-        { normalizeOwnershipLoss: true }
-      );
-    } else if (
-      revOut.reviewDecision === 'CHANGES_REQUIRED' &&
-      attemptNum < this.maxCorrectionAttempts
-    ) {
-      await this.patchTaskChecked(
-        params.accessToken,
-        params.userId,
-        taskId,
-        taskVer,
-        { status: 'READY' },
-        'WAITING_FOR_REVIEW->READY',
-        { normalizeOwnershipLoss: true }
-      );
-    } else {
-      await this.patchTaskChecked(
-        params.accessToken,
-        params.userId,
-        taskId,
-        taskVer,
-        { status: 'BLOCKED' },
-        'WAITING_FOR_REVIEW->BLOCKED',
-        { normalizeOwnershipLoss: true }
-      );
-      blocked = true;
-    }
+    const taskVer = reviewSnapshot.taskVersion;
+    const blocked = nextTaskStatus === 'BLOCKED';
+    await this.patchTaskChecked(
+      params.accessToken,
+      params.userId,
+      taskId,
+      taskVer,
+      { status: nextTaskStatus },
+      `WAITING_FOR_REVIEW->${nextTaskStatus}`,
+      { normalizeOwnershipLoss: true }
+    );
 
     const creditRes = await this.chargeStageCredits({
       accessToken: params.accessToken,
@@ -1940,7 +2148,7 @@ export class EngineOrchestrator {
       projectId: params.projectId,
       taskId,
       creditsUsed: revOut.creditsUsed,
-      idempotencyKey: `debit:rev:${taskId}:${attemptNum}`,
+      idempotencyKey: debitIdempotencyKey,
       source: 'codex_exec',
       providerName: 'codex_subscription',
       inputTokens: revOut.providerInputTokens,

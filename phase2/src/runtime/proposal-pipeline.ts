@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -9,11 +10,29 @@ export const PROPOSAL_SCHEMA_VERSION = '1.0' as const;
 export const MAX_PROPOSAL_FILES = 50;
 export const MAX_PROPOSAL_FILE_BYTES = 256 * 1024;
 export const MAX_PROPOSAL_TOTAL_BYTES = 1024 * 1024;
+export const PROMOTION_JOURNAL_FILENAME = '.devbridge-promotion-journal.json';
 
 const RESERVED_WIN_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
 const DISALLOWED_EXECUTABLE_EXT_RE = /\.(?:exe|dll|sys|msi|bat|cmd|ps1|vbs|scr|com|pif)$/i;
 const ALLOWED_DECLARATIVE_ACTIONS = new Set(['run_tests', 'verify_foundation', 'verify_http', 'verify_sqlite']);
 const SHA256_RE = /^[0-9a-f]{64}$/i;
+
+const ALLOWED_TOP_LEVEL_KEYS = new Set([
+  'schemaVersion',
+  'taskId',
+  'projectId',
+  'executionId',
+  'briefRevision',
+  'briefHash',
+  'sourceFingerprint',
+  'proposedFiles',
+  'proposedPatches',
+  'requestedActions',
+  'testPlan',
+  'implementationSummary'
+]);
+
+const ALLOWED_FILE_OP_KEYS = new Set(['path', 'operation', 'content', 'encoding']);
 
 export interface ProposedFileOperation {
   path: string;
@@ -30,6 +49,7 @@ export interface StructuredProposal {
   briefHash: string;
   sourceFingerprint: string;
   proposedFiles: ProposedFileOperation[];
+  proposedPatches?: unknown[];
   requestedActions?: string[];
   testPlan?: string[];
   implementationSummary: string;
@@ -54,6 +74,23 @@ export interface ProposalValidationResult {
   reason?: string;
   proposal?: StructuredProposal;
   normalizedFiles?: ProposedFileOperation[];
+}
+
+export interface PromotionJournalEntry {
+  relPath: string;
+  existed: boolean;
+  prevBase64: string | null;
+}
+
+export interface PromotionJournal {
+  version: 1;
+  executionId: string;
+  createdAt: string;
+  entries: PromotionJournalEntry[];
+}
+
+function sha256Buffer(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
 function normalizeRelPath(raw: string): string {
@@ -130,7 +167,8 @@ function hasSymlinkEscape(workspaceDir: string, relPath: string): boolean {
 
 /**
  * Validates an untrusted structured AI proposal against strict project, task, brief,
- * fingerprint, target, path, size, and action policies. Never executes provider commands.
+ * fingerprint, target, path, size, unknown-field, and action policies.
+ * Never executes provider commands.
  */
 export function validateStructuredProposal(
   raw: unknown,
@@ -140,6 +178,16 @@ export function validateStructuredProposal(
     return { ok: false, code: 'PROPOSAL_INVALID_SCHEMA', reason: 'Proposal must be a JSON object.' };
   }
   const p = raw as Record<string, unknown>;
+
+  for (const key of Object.keys(p)) {
+    if (!ALLOWED_TOP_LEVEL_KEYS.has(key)) {
+      return {
+        ok: false,
+        code: 'PROPOSAL_UNKNOWN_FIELD',
+        reason: `Unknown top-level proposal field rejected: "${key}".`
+      };
+    }
+  }
 
   if (p.schemaVersion !== PROPOSAL_SCHEMA_VERSION) {
     return {
@@ -209,6 +257,15 @@ export function validateStructuredProposal(
       return { ok: false, code: 'PROPOSAL_INVALID_SCHEMA', reason: 'Each proposedFiles entry must be an object.' };
     }
     const op = rawOp as Record<string, unknown>;
+    for (const k of Object.keys(op)) {
+      if (!ALLOWED_FILE_OP_KEYS.has(k)) {
+        return {
+          ok: false,
+          code: 'PROPOSAL_UNKNOWN_FIELD',
+          reason: `Unknown field rejected in proposedFiles entry: "${k}".`
+        };
+      }
+    }
     if ('encoding' in op && op.encoding !== undefined && op.encoding !== 'utf8') {
       return { ok: false, code: 'PROPOSAL_BINARY_REJECTED', reason: 'Binary or non-UTF8 payloads are not allowed.' };
     }
@@ -280,40 +337,84 @@ export function validateStructuredProposal(
   };
 }
 
+/**
+ * Recovers an interrupted promotion from a persisted journal file on disk.
+ * Safe to invoke on restart before resuming any workspace operations.
+ */
+export function recoverInterruptedPromotion(workspaceDir: string): {
+  recovered: boolean;
+  restoredFiles: string[];
+} {
+  const journalPath = path.join(workspaceDir, PROMOTION_JOURNAL_FILENAME);
+  if (!fs.existsSync(journalPath)) {
+    return { recovered: false, restoredFiles: [] };
+  }
+  const restoredFiles: string[] = [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as PromotionJournal;
+    const entries = Array.isArray(raw.entries) ? raw.entries : [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (!e || typeof e.relPath !== 'string') continue;
+      if (isUnsafeProposalPath(e.relPath).unsafe) continue;
+      const absPath = path.resolve(workspaceDir, e.relPath);
+      if (e.existed && typeof e.prevBase64 === 'string') {
+        fs.mkdirSync(path.dirname(absPath), { recursive: true });
+        fs.writeFileSync(absPath, Buffer.from(e.prevBase64, 'base64'));
+        restoredFiles.push(e.relPath);
+      } else if (!e.existed && fs.existsSync(absPath)) {
+        fs.rmSync(absPath, { force: true });
+        restoredFiles.push(e.relPath);
+      }
+    }
+  } finally {
+    fs.rmSync(journalPath, { force: true });
+  }
+  return { recovered: true, restoredFiles };
+}
+
 export interface ControlledPromotionResult {
   ok: boolean;
   code?: string;
   reason?: string;
   promotedFiles: string[];
+  promotedHashes: Record<string, string>;
   rolledBack: boolean;
 }
 
 /**
- * Applies validated proposal files into a disposable isolated copy, runs the provided
- * independent validator, rechecks the live source fingerprint against concurrent edits,
- * and promotes changes into the original workspace using a recoverable backup/rollback transaction.
+ * Applies validated proposal files into a disposable isolated copy, verifies exact bytes,
+ * runs independent validation, rechecks the live source fingerprint and optional lease/brief
+ * guard, writes a crash-recoverable journal, and promotes exact tested bytes transactionally.
  */
 export async function validateAndPromoteProposal(params: {
   proposal: StructuredProposal;
   validationContext: ProposalValidationContext;
   computeFingerprint: (dir: string) => string;
   validateIsolatedWorkspace: (isolatedWorkspace: string) => Promise<{ ok: boolean; reason?: string }>;
+  onBeforePromote?: () => Promise<{ ok: boolean; code?: string; reason?: string }> | { ok: boolean; code?: string; reason?: string };
   injectPromotionFailureAfter?: number;
 }): Promise<ControlledPromotionResult> {
   const { proposal, validationContext, computeFingerprint, validateIsolatedWorkspace } = params;
   const check = validateStructuredProposal(proposal, validationContext);
   if (!check.ok || !check.normalizedFiles) {
-    return { ok: false, code: check.code, reason: check.reason, promotedFiles: [], rolledBack: false };
+    return { ok: false, code: check.code, reason: check.reason, promotedFiles: [], promotedHashes: {}, rolledBack: false };
   }
 
+  // Recover any prior interrupted promotion before touching workspace
+  recoverInterruptedPromotion(validationContext.workspaceDir);
+
   const copy = createIsolatedWorkspaceCopy(validationContext.workspaceDir, { includeNodeModules: true });
+  const expectedHashes = new Map<string, string>();
   try {
-    // 1. Apply proposed operations strictly inside the isolated copy
+    // 1. Apply proposed operations strictly inside the isolated copy and record tested byte hashes
     for (const op of check.normalizedFiles) {
       const target = path.resolve(copy.isolatedWorkspace, op.path);
       if (op.operation === 'write') {
+        const buf = Buffer.from(op.content ?? '', 'utf8');
         fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.writeFileSync(target, op.content ?? '', 'utf8');
+        fs.writeFileSync(target, buf);
+        expectedHashes.set(op.path, sha256Buffer(buf));
       } else if (fs.existsSync(target)) {
         fs.rmSync(target, { force: true });
       }
@@ -327,11 +428,45 @@ export async function validateAndPromoteProposal(params: {
         code: 'ISOLATED_VALIDATION_FAILED',
         reason: valRes.reason ?? 'Isolated validation failed; original workspace left untouched.',
         promotedFiles: [],
+        promotedHashes: {},
         rolledBack: false
       };
     }
 
-    // 3. Recheck live original workspace fingerprint to detect concurrent user edits
+    // 3. Reverify exact bytes tested in isolated copy were not unexpectedly mutated during validation
+    for (const op of check.normalizedFiles) {
+      if (op.operation === 'write') {
+        const target = path.resolve(copy.isolatedWorkspace, op.path);
+        const expected = expectedHashes.get(op.path);
+        if (!fs.existsSync(target) || sha256Buffer(fs.readFileSync(target)) !== expected) {
+          return {
+            ok: false,
+            code: 'ISOLATED_BYTES_MUTATED',
+            reason: `File "${op.path}" changed unexpectedly during isolated validation; promotion aborted.`,
+            promotedFiles: [],
+            promotedHashes: {},
+            rolledBack: false
+          };
+        }
+      }
+    }
+
+    // 4. Optional authoritative brief/lease/approval recheck immediately before promotion
+    if (params.onBeforePromote) {
+      const guard = await params.onBeforePromote();
+      if (!guard.ok) {
+        return {
+          ok: false,
+          code: guard.code ?? 'PROMOTION_GUARD_REJECTED',
+          reason: guard.reason ?? 'Authoritative guard rejected promotion.',
+          promotedFiles: [],
+          promotedHashes: {},
+          rolledBack: false
+        };
+      }
+    }
+
+    // 5. Recheck live original workspace fingerprint to detect concurrent user edits
     const liveFp = computeFingerprint(validationContext.workspaceDir);
     if (liveFp !== validationContext.sourceFingerprint) {
       return {
@@ -339,53 +474,70 @@ export async function validateAndPromoteProposal(params: {
         code: 'CONCURRENT_WORKSPACE_EDIT',
         reason: 'Original workspace changed during isolated validation; promotion aborted to preserve user edits.',
         promotedFiles: [],
+        promotedHashes: {},
         rolledBack: false
       };
     }
 
-    // 4. Transactional promotion with byte-level backup & rollback
-    const backups: Array<{ absPath: string; existed: boolean; prevBytes: Buffer | null }> = [];
+    // 6. Persist crash-recoverable promotion journal before mutating original workspace
+    const backups: Array<{ absPath: string; relPath: string; existed: boolean; prevBytes: Buffer | null }> = [];
+    for (const op of check.normalizedFiles) {
+      const absPath = path.resolve(validationContext.workspaceDir, op.path);
+      const existed = fs.existsSync(absPath);
+      backups.push({
+        absPath,
+        relPath: op.path,
+        existed,
+        prevBytes: existed ? fs.readFileSync(absPath) : null
+      });
+    }
+    const journalPath = path.join(validationContext.workspaceDir, PROMOTION_JOURNAL_FILENAME);
+    const journal: PromotionJournal = {
+      version: 1,
+      executionId: proposal.executionId,
+      createdAt: new Date().toISOString(),
+      entries: backups.map((b) => ({
+        relPath: b.relPath,
+        existed: b.existed,
+        prevBase64: b.prevBytes ? b.prevBytes.toString('base64') : null
+      }))
+    };
+    fs.writeFileSync(journalPath, JSON.stringify(journal), 'utf8');
+
+    // 7. Transactional promotion of the exact tested bytes with rollback on error
     const promotedFiles: string[] = [];
+    const promotedHashes: Record<string, string> = {};
     try {
       for (let i = 0; i < check.normalizedFiles.length; i++) {
         const op = check.normalizedFiles[i];
-        const absPath = path.resolve(validationContext.workspaceDir, op.path);
-        const existed = fs.existsSync(absPath);
-        backups.push({ absPath, existed, prevBytes: existed ? fs.readFileSync(absPath) : null });
-
         if (params.injectPromotionFailureAfter !== undefined && i === params.injectPromotionFailureAfter) {
           throw new Error('Simulated promotion failure for rollback verification.');
         }
-
+        const absPath = backups[i].absPath;
         if (op.operation === 'write') {
+          const buf = Buffer.from(op.content ?? '', 'utf8');
+          const hash = sha256Buffer(buf);
+          if (hash !== expectedHashes.get(op.path)) {
+            throw new Error(`Byte integrity mismatch promoting "${op.path}".`);
+          }
           fs.mkdirSync(path.dirname(absPath), { recursive: true });
-          fs.writeFileSync(absPath, op.content ?? '', 'utf8');
-        } else if (existed) {
+          fs.writeFileSync(absPath, buf);
+          promotedHashes[op.path] = hash;
+        } else if (backups[i].existed) {
           fs.rmSync(absPath, { force: true });
         }
         promotedFiles.push(op.path);
       }
-      return { ok: true, promotedFiles, rolledBack: false };
+      fs.rmSync(journalPath, { force: true });
+      return { ok: true, promotedFiles, promotedHashes, rolledBack: false };
     } catch (err) {
-      // Roll back every touched file in reverse order
-      for (let i = backups.length - 1; i >= 0; i--) {
-        const b = backups[i];
-        try {
-          if (b.existed && b.prevBytes !== null) {
-            fs.mkdirSync(path.dirname(b.absPath), { recursive: true });
-            fs.writeFileSync(b.absPath, b.prevBytes);
-          } else if (!b.existed && fs.existsSync(b.absPath)) {
-            fs.rmSync(b.absPath, { force: true });
-          }
-        } catch {
-          // best-effort restore of remaining entries
-        }
-      }
+      recoverInterruptedPromotion(validationContext.workspaceDir);
       return {
         ok: false,
         code: 'PROMOTION_FAILED_ROLLED_BACK',
         reason: err instanceof Error ? err.message : String(err),
         promotedFiles: [],
+        promotedHashes: {},
         rolledBack: true
       };
     }
@@ -393,4 +545,3 @@ export async function validateAndPromoteProposal(params: {
     cleanupIsolatedWorkspace(copy.isolatedRoot);
   }
 }
-
