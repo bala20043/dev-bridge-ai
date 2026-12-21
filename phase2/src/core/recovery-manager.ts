@@ -13,7 +13,8 @@ import {
   createIsolatedWorkspaceCopy
 } from '../runtime/workspace-sandbox.js';
 import { verifyBackendFoundation } from '../verification/backend-verifier.js';
-import { evaluateExecutionReadiness } from './execution-readiness.js';
+import { computeWorkspaceSourceFingerprint } from '../verification/evidence-verifier.js';
+import { evaluateExecutionReadiness, findEligibleUnreviewedReport } from './execution-readiness.js';
 import {
   detectUnsupportedMandatoryChecks,
   parseProjectBrief,
@@ -308,14 +309,24 @@ export class RecoveryManager {
       : currentTargets;
     const briefRevision = Math.max(1, Number(task.brief_revision ?? project.brief_revision ?? 1));
     const currentAttempt = Math.max(0, Number(task.attempt_number ?? 0));
+    const projectBriefSpec =
+      project.brief_spec && typeof project.brief_spec === 'object'
+        ? (project.brief_spec as Record<string, unknown>)
+        : null;
+    const projectBriefHash =
+      projectBriefSpec && typeof projectBriefSpec.hash === 'string'
+        ? projectBriefSpec.hash.trim()
+        : undefined;
     const reviewedIds = new Set(reviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean));
-    const unreviewedSavedReport =
-      reports.find(
-        (r) =>
-          String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
-          Number(r.attempt_number ?? 0) >= Math.max(1, currentAttempt) &&
-          !reviewedIds.has(String(r.id ?? ''))
-      ) ?? null;
+    const unreviewedSavedReport = findEligibleUnreviewedReport(reports, {
+      taskId,
+      projectId,
+      ownerId: verifiedUserId,
+      currentAttempt,
+      currentBriefRevision: briefRevision,
+      currentBriefHash: projectBriefHash,
+      reviewedReportIds: reviewedIds
+    });
 
     const wsCheck = this.workspaceManager.verifyAuthorizedRecoveryWorkspace(
       verifiedUserId,
@@ -885,12 +896,21 @@ export class RecoveryManager {
       };
     }
 
+    const authBriefHash =
+      authBriefSpec && typeof authBriefSpec.hash === 'string'
+        ? authBriefSpec.hash.trim()
+        : undefined;
     const reviewedIds = new Set(authReviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean));
-    const hasUnreviewed = authReports.some(
-      (r) =>
-        String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
-        Number(r.attempt_number ?? 0) >= Math.max(1, dbAttempt) &&
-        !reviewedIds.has(String(r.id ?? ''))
+    const hasUnreviewed = Boolean(
+      findEligibleUnreviewedReport(authReports, {
+        taskId,
+        projectId,
+        ownerId: verifiedUserId,
+        currentAttempt: dbAttempt,
+        currentBriefRevision: dbBriefRev,
+        currentBriefHash: authBriefHash,
+        reviewedReportIds: reviewedIds
+      })
     );
     if (hasUnreviewed) {
       return {
@@ -2131,6 +2151,46 @@ export class RecoveryManager {
     }
 
     const latestReview = (reviewsRaw as Array<Record<string, unknown>>)[0] ?? null;
+    const targetFiles = Array.isArray(task.target_files)
+      ? task.target_files.map((f) => String(f ?? '').trim()).filter(Boolean)
+      : [];
+    const assignedReqIds = Array.isArray(task.requirement_ids)
+      ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+      : [];
+    const assignedRequirements: Array<{ id: string; text: string }> = [];
+    if (briefSpec && Array.isArray(briefSpec.requirements) && assignedReqIds.length > 0) {
+      const reqById = new Map(briefSpec.requirements.map((r) => [String(r.id), r]));
+      for (const id of assignedReqIds) {
+        const match = reqById.get(id);
+        if (match && typeof match.sourceText === 'string' && match.sourceText.trim()) {
+          assignedRequirements.push({ id, text: match.sourceText.trim() });
+        }
+      }
+    }
+    if (assignedRequirements.length === 0) {
+      const fallbackCriteria = Array.isArray(task.acceptance_criteria)
+        ? task.acceptance_criteria.map((c) => String(c ?? '').trim()).filter(Boolean)
+        : [];
+      fallbackCriteria.forEach((text, i) => {
+        assignedRequirements.push({ id: `AC-${i + 1}`, text });
+      });
+      if (assignedRequirements.length === 0 && typeof task.instructions === 'string' && task.instructions.trim()) {
+        assignedRequirements.push({ id: 'TASK-INSTRUCTIONS', text: task.instructions.trim() });
+      }
+    }
+    const combinedReqText = assignedRequirements.map((r) => r.text).join('\n');
+    const requireSqliteProbe = /\b(?:sqlite|sql\b|database|db\b|schema|tables?|foreign[\s_-]?keys?|unique(?:ness)?|persist(?:ence|ed|s)?|restart|migrat(?:ion|e)|seed)\b/i.test(
+      combinedReqText
+    );
+    const computeSafeFingerprint = (dir: string): string => {
+      try {
+        return computeWorkspaceSourceFingerprint(dir, targetFiles.length > 0 ? targetFiles : undefined);
+      } catch {
+        return computeWorkspaceSourceFingerprint(dir);
+      }
+    };
+    const sourceFingerprintBefore = computeSafeFingerprint(wsPath);
+
     const launcherPath = resolveSandboxLauncherPath();
     const copy = createIsolatedWorkspaceCopy(wsPath, { includeNodeModules: true });
     let foundationResult: Awaited<ReturnType<typeof verifyBackendFoundation>> | null = null;
@@ -2140,6 +2200,8 @@ export class RecoveryManager {
       foundationResult = await verifyBackendFoundation({
         workspaceDir: copy.isolatedWorkspace,
         startupTimeoutMs: 25_000,
+        requireSqliteProbe,
+        assignedRequirements,
         sandbox: { enabled: true, launcherPathOverride: launcherPath }
       });
       const existingFiles = Array.isArray(copy.copiedFiles) ? copy.copiedFiles : [];
@@ -2148,7 +2210,7 @@ export class RecoveryManager {
         existingFiles,
         25_000,
         {
-          targetFiles: Array.isArray(task.target_files) ? task.target_files.map(String) : [],
+          targetFiles,
           verificationMethod: typeof task.verification_method === 'string' ? task.verification_method : undefined,
           acceptanceCriteria: Array.isArray(task.acceptance_criteria) ? task.acceptance_criteria.map(String) : undefined,
           instructions: typeof task.instructions === 'string' ? task.instructions : undefined
@@ -2159,6 +2221,8 @@ export class RecoveryManager {
       cleanupIsolatedWorkspace(copy.isolatedRoot);
     }
     const endedAt = new Date().toISOString();
+    const sourceFingerprintAfter = computeSafeFingerprint(wsPath);
+    const originalWorkspaceModified = sourceFingerprintBefore !== sourceFingerprintAfter;
 
     return {
       ok: true,
@@ -2171,12 +2235,18 @@ export class RecoveryManager {
         aiWorkersStarted: 0,
         grantIssued: false,
         grantConsumed: false,
-        originalWorkspaceModified: false,
+        originalWorkspaceModified,
         autoAccepted: false,
         projectResumed: false,
         provenance: 'verification_only_diagnostic_appcontainer',
         startedAt,
         endedAt,
+        sourceFingerprint: sourceFingerprintAfter,
+        sourceFingerprintBefore,
+        sourceFingerprintAfter,
+        assignedRequirementIds: assignedRequirements.map((r) => r.id),
+        assignedRequirementsCount: assignedRequirements.length,
+        requireSqliteProbe,
         priorReviewPreserved: Boolean(latestReview),
         priorReviewDecision: latestReview ? String(latestReview.review_decision ?? '') : null,
         requiresIndependentReviewBeforeAcceptance: Boolean(

@@ -160,6 +160,134 @@ export function isReadinessSnapshotFresh(
   return true;
 }
 
+export function resolveRequiredProviderForMode(
+  mode: ReadinessExecutionMode
+): ProviderName | 'none' {
+  if (mode === 'verification_only') return 'none';
+  if (mode === 'planning' || mode === 'review') return 'chatgpt';
+  return 'antigravity';
+}
+
+export interface ReportEligibilityContext {
+  taskId: string;
+  projectId?: string;
+  ownerId?: string;
+  currentAttempt: number;
+  currentBriefRevision: number;
+  currentBriefHash?: string;
+  reviewedReportIds?: ReadonlySet<string>;
+  reviewedAttemptKeys?: ReadonlySet<string>;
+}
+
+/**
+ * Strictly validates whether a persisted report row is eligible for review of the
+ * CURRENT task attempt and brief revision. Rejects malformed rows, wrong task/project/owner,
+ * wrong attempt (past OR future), wrong brief revision, and wrong brief hash.
+ */
+export function isReportEligibleForTaskReview(
+  report: unknown,
+  ctx: ReportEligibilityContext
+): boolean {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) return false;
+  const r = report as Record<string, unknown>;
+
+  const reportId = typeof r.id === 'string' ? r.id.trim() : '';
+  if (!reportId) return false;
+
+  const taskId = typeof r.task_id === 'string' ? r.task_id.trim() : '';
+  if (!taskId || taskId !== ctx.taskId) return false;
+
+  if (ctx.projectId && r.project_id !== undefined && r.project_id !== null) {
+    if (String(r.project_id).trim() !== ctx.projectId) return false;
+  }
+  if (ctx.ownerId && r.owner_id !== undefined && r.owner_id !== null) {
+    if (String(r.owner_id).trim() !== ctx.ownerId) return false;
+  }
+
+  // Never default malformed/missing completion_status to READY_FOR_REVIEW
+  if (String(r.completion_status ?? '') !== 'READY_FOR_REVIEW') return false;
+
+  // Attempt number must be a positive safe integer matching currentAttempt EXACTLY
+  if (
+    typeof ctx.currentAttempt !== 'number' ||
+    !Number.isSafeInteger(ctx.currentAttempt) ||
+    ctx.currentAttempt < 1
+  ) {
+    return false;
+  }
+  const repAttempt = r.attempt_number;
+  if (typeof repAttempt !== 'number' || !Number.isSafeInteger(repAttempt) || repAttempt !== ctx.currentAttempt) {
+    return false;
+  }
+
+  // Already reviewed?
+  if (ctx.reviewedReportIds?.has(reportId)) return false;
+  if (ctx.reviewedAttemptKeys?.has(`${ctx.taskId}:${repAttempt}`)) return false;
+
+  // Report-level brief_revision must match currentBriefRevision exactly when present
+  if (r.brief_revision !== undefined && r.brief_revision !== null) {
+    const repRev = r.brief_revision;
+    if (typeof repRev !== 'number' || !Number.isSafeInteger(repRev) || repRev !== ctx.currentBriefRevision) {
+      return false;
+    }
+  }
+
+  // Report-level brief_hash must match currentBriefHash when both are present
+  if (ctx.currentBriefHash && r.brief_hash !== undefined && r.brief_hash !== null) {
+    if (String(r.brief_hash).trim() !== ctx.currentBriefHash) return false;
+  }
+
+  // Evidence-level requirementChecks must all match current taskId, attemptNumber, briefRevision, and briefHash
+  if (r.evidence && typeof r.evidence === 'object' && !Array.isArray(r.evidence)) {
+    const evidence = r.evidence as Record<string, unknown>;
+    if (evidence.briefRevision !== undefined && evidence.briefRevision !== null) {
+      const evRev = evidence.briefRevision;
+      if (typeof evRev !== 'number' || !Number.isSafeInteger(evRev) || evRev !== ctx.currentBriefRevision) {
+        return false;
+      }
+    }
+    if (ctx.currentBriefHash && evidence.briefHash !== undefined && evidence.briefHash !== null) {
+      if (String(evidence.briefHash).trim() !== ctx.currentBriefHash) return false;
+    }
+    if (Array.isArray(evidence.requirementChecks)) {
+      for (const rawCheck of evidence.requirementChecks) {
+        if (!rawCheck || typeof rawCheck !== 'object' || Array.isArray(rawCheck)) return false;
+        const chk = rawCheck as Record<string, unknown>;
+        if (chk.taskId !== undefined && chk.taskId !== null && String(chk.taskId).trim() !== ctx.taskId) {
+          return false;
+        }
+        if (chk.attemptNumber !== undefined && chk.attemptNumber !== null) {
+          if (typeof chk.attemptNumber !== 'number' || !Number.isSafeInteger(chk.attemptNumber) || chk.attemptNumber !== ctx.currentAttempt) {
+            return false;
+          }
+        }
+        if (chk.briefRevision !== undefined && chk.briefRevision !== null) {
+          if (typeof chk.briefRevision !== 'number' || !Number.isSafeInteger(chk.briefRevision) || chk.briefRevision !== ctx.currentBriefRevision) {
+            return false;
+          }
+        }
+        if (ctx.currentBriefHash && chk.briefHash !== undefined && chk.briefHash !== null) {
+          if (String(chk.briefHash).trim() !== ctx.currentBriefHash) return false;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
+export function findEligibleUnreviewedReport(
+  reports: ReadonlyArray<unknown>,
+  ctx: ReportEligibilityContext
+): Record<string, unknown> | null {
+  for (const r of reports) {
+    if (isReportEligibleForTaskReview(r, ctx)) {
+      return r as Record<string, unknown>;
+    }
+  }
+  return null;
+}
+
 export function estimateStageCredits(mode: ReadinessExecutionMode): number {
   switch (mode) {
     case 'planning':
@@ -193,13 +321,11 @@ export function evaluateExecutionReadiness(
 
   const mode = input.executionMode;
   const requiresLiveProvider = mode !== 'verification_only';
-  const defaultProvider: ProviderName | 'none' =
-    mode === 'verification_only'
-      ? 'none'
-      : mode === 'planning' || mode === 'review'
-        ? 'chatgpt'
-        : 'antigravity';
-  const provider = input.provider ?? defaultProvider;
+  const requiredProvider = resolveRequiredProviderForMode(mode);
+  const incompatibleProvider =
+    Boolean(input.incompatibleProvider) ||
+    (input.provider !== undefined && input.provider !== requiredProvider);
+  const provider = requiredProvider;
 
   const blockingReasons: ReadinessBlockingReason[] = [];
   const recommendedActions: string[] = [];
@@ -337,10 +463,10 @@ export function evaluateExecutionReadiness(
   let providerExecutionSupported = !requiresLiveProvider;
   let networkPolicyCompatible = true;
 
-  if (input.incompatibleProvider) {
+  if (incompatibleProvider) {
     block(
       'INCOMPATIBLE_PROVIDER',
-      `Execution mode "${mode}" requires a live provider and cannot run with provider "none".`,
+      `Execution mode "${mode}" requires provider "${requiredProvider}" and cannot run with provider "${String(input.provider ?? 'none')}".`,
       'provider',
       'Select the required provider for this operation and re-run Check Readiness.'
     );

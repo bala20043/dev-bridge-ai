@@ -31,6 +31,7 @@ import {
 import { summarizeDeduplicatedTests } from '../verification/test-identity.js';
 import { validateWorkerCommandBudgetForTask } from './real-engine-adapters.js';
 import { probeWindowsIsolationCapability } from '../runtime/execution-policy.js';
+import { findEligibleUnreviewedReport, isReportEligibleForTaskReview } from '../core/execution-readiness.js';
 import '../runtime/isolation-manager.js';
 
 export const DEFAULT_MAX_CORRECTION_ATTEMPTS = 2;
@@ -899,11 +900,16 @@ export class EngineOrchestrator {
     const reports = repRes.data as Array<Record<string, unknown>>;
     const reviews = revRes.data as Array<Record<string, unknown>>;
     const reviewedIds = new Set(reviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean));
-    const hasUnreviewedSavedReport = reports.some(
-      (r) =>
-        String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
-        Number(r.attempt_number ?? 0) >= Math.max(1, currentAttempt) &&
-        !reviewedIds.has(String(r.id ?? ''))
+    const hasUnreviewedSavedReport = Boolean(
+      findEligibleUnreviewedReport(reports, {
+        taskId,
+        projectId: params.projectId,
+        ownerId: params.userId,
+        currentAttempt,
+        currentBriefRevision: briefRevision,
+        currentBriefHash: params.briefSpec?.hash,
+        reviewedReportIds: reviewedIds
+      })
     );
     const latestReviewDecision = reviews[0] ? String(reviews[0].review_decision ?? '') || null : null;
 
@@ -1561,7 +1567,8 @@ export class EngineOrchestrator {
     userId: string,
     projectId: string,
     projectBriefRevision: number,
-    tasks: readonly Record<string, unknown>[]
+    tasks: readonly Record<string, unknown>[],
+    projectBriefHash?: string
   ): Promise<RunnableTaskSelectionOptions> {
     const authorizedRecoveryTaskIds = new Set<string>();
     const unreviewedReportTaskIds = new Set<string>();
@@ -1658,18 +1665,23 @@ export class EngineOrchestrator {
     const reviewedReportIds = new Set<string>(
       reviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean)
     );
+    const briefHashForProject = projectBriefHash?.trim() || undefined;
     for (const rep of reports) {
       const tid = String(rep.task_id ?? '');
       const t = byId.get(tid);
       if (!t) continue;
-      const rId = String(rep.id ?? '');
-      const repAttempt = Number(rep.attempt_number ?? 0);
-      const minAttempt = Math.max(1, Number(t.attempt_number ?? 0));
+      const taskAttempt = Math.max(0, Number(t.attempt_number ?? 0));
+      const taskRev = Math.max(1, Number(t.brief_revision ?? projectBriefRevision ?? 1));
       if (
-        String(rep.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
-        repAttempt >= minAttempt &&
-        !this.reviewedAttemptKeys.has(`${tid}:${repAttempt}`) &&
-        (!rId || !reviewedReportIds.has(rId))
+        isReportEligibleForTaskReview(rep, {
+          taskId: tid,
+          projectId,
+          currentAttempt: taskAttempt,
+          currentBriefRevision: taskRev,
+          currentBriefHash: briefHashForProject,
+          reviewedReportIds,
+          reviewedAttemptKeys: this.reviewedAttemptKeys
+        })
       ) {
         unreviewedReportTaskIds.add(tid);
       }
@@ -1702,15 +1714,73 @@ export class EngineOrchestrator {
   }> {
     const task = params.task;
     const taskId = String(task.id);
-    const attemptNum = Number(task.attempt_number ?? 1);
-    const repRes = await this.rest(
-      params.accessToken,
-      `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=submitted_at.desc&limit=1`
+    const attemptNum = Math.max(0, Number(task.attempt_number ?? 0));
+    const taskBriefRev = Math.max(1, Number(task.brief_revision ?? params.project?.brief_revision ?? 1));
+    const projectBriefSpec =
+      params.project?.brief_spec && typeof params.project.brief_spec === 'object'
+        ? (params.project.brief_spec as Record<string, unknown>)
+        : null;
+    const projectBriefHash =
+      projectBriefSpec && typeof projectBriefSpec.hash === 'string'
+        ? projectBriefSpec.hash.trim()
+        : undefined;
+    const [repRes, revCheckRes] = await Promise.all([
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&order=submitted_at.desc`
+      ).catch(() => ({ ok: false, data: null })),
+      this.rest(
+        params.accessToken,
+        `/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&select=report_id`
+      ).catch(() => ({ ok: false, data: null }))
+    ]);
+    if (!repRes.ok || !Array.isArray(repRes.data) || !revCheckRes.ok || !Array.isArray(revCheckRes.data)) {
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        `Could not verify reports or reviews for "${String(task.title ?? taskId)}" before review; paused safely with 0 review charges.`,
+        taskId,
+        { reasonCode: 'CLOUD_EVIDENCE_READ_FAILED' }
+      );
+      return {
+        taskId,
+        tokensUsed: 0,
+        blocked: true,
+        creditExhausted: false
+      };
+    }
+    const reviewedIds = new Set(
+      (revCheckRes.data as Array<Record<string, unknown>>)
+        .map((rv) => String(rv.report_id ?? ''))
+        .filter(Boolean)
     );
-    const report =
-      Array.isArray(repRes.data) && repRes.data[0]
-        ? (repRes.data[0] as Record<string, unknown>)
-        : { id: `rep-missing-${taskId}`, implementation_summary: '' };
+    const report = findEligibleUnreviewedReport(repRes.data, {
+      taskId,
+      projectId: params.projectId,
+      ownerId: params.userId,
+      currentAttempt: attemptNum,
+      currentBriefRevision: taskBriefRev,
+      currentBriefHash: projectBriefHash,
+      reviewedReportIds: reviewedIds,
+      reviewedAttemptKeys: this.reviewedAttemptKeys
+    });
+    if (!report) {
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        `No eligible unreviewed report matches task "${String(task.title ?? taskId)}" attempt ${attemptNum} and brief revision ${taskBriefRev}; review skipped with 0 credits charged.`,
+        taskId,
+        { reasonCode: 'NO_REPORT_PENDING_REVIEW' }
+      );
+      return {
+        taskId,
+        tokensUsed: 0,
+        blocked: true,
+        creditExhausted: false
+      };
+    }
 
     params.emitProgress({
       taskId,
@@ -1928,22 +1998,38 @@ export class EngineOrchestrator {
         .map((rv) => String(rv.report_id ?? ''))
         .filter(Boolean)
     );
-    const currentAttemptFloor = Math.max(1, currentAttempt);
-    const unreviewedPersistedReport = (dupRepCheck.data as Array<Record<string, unknown>>).find((r) => {
-      const rTaskId = String(r.task_id ?? taskId);
-      const rAttempt = Number(r.attempt_number ?? 0);
-      const rId = String(r.id ?? '');
-      const isReadyReport = String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW';
-      const matchesTargetAttempt =
-        rAttempt === nextAttempt ||
-        (rAttempt >= currentAttemptFloor && !this.reviewedAttemptKeys.has(`${taskId}:${rAttempt}`));
-      return (
-        rTaskId === taskId &&
-        isReadyReport &&
-        matchesTargetAttempt &&
-        (!rId || !reviewedReportIds.has(rId))
-      );
-    });
+    const taskBriefRev = Math.max(1, Number(task.brief_revision ?? params.project?.brief_revision ?? 1));
+    const projectBriefSpec =
+      params.project?.brief_spec && typeof params.project.brief_spec === 'object'
+        ? (params.project.brief_spec as Record<string, unknown>)
+        : null;
+    const projectBriefHash =
+      projectBriefSpec && typeof projectBriefSpec.hash === 'string'
+        ? projectBriefSpec.hash.trim()
+        : undefined;
+    const unreviewedPersistedReport =
+      findEligibleUnreviewedReport(dupRepCheck.data, {
+        taskId,
+        projectId: params.projectId,
+        ownerId: params.userId,
+        currentAttempt: nextAttempt,
+        currentBriefRevision: taskBriefRev,
+        currentBriefHash: projectBriefHash,
+        reviewedReportIds,
+        reviewedAttemptKeys: this.reviewedAttemptKeys
+      }) ??
+      (currentAttempt >= 1
+        ? findEligibleUnreviewedReport(dupRepCheck.data, {
+            taskId,
+            projectId: params.projectId,
+            ownerId: params.userId,
+            currentAttempt,
+            currentBriefRevision: taskBriefRev,
+            currentBriefHash: projectBriefHash,
+            reviewedReportIds,
+            reviewedAttemptKeys: this.reviewedAttemptKeys
+          })
+        : null);
 
     const taskStatus = String(task.status ?? '');
     let priorReviewSummary: string | undefined;

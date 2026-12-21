@@ -15,8 +15,10 @@ import { EventManager, type CoreEventListener } from './event-manager.js';
 import { ExecutionManager } from './execution-manager.js';
 import {
   evaluateExecutionReadiness,
+  findEligibleUnreviewedReport,
   isTaskLeaseActive,
   readAuthoritativeWalletBalance,
+  resolveRequiredProviderForMode,
   type ReadinessExecutionMode
 } from './execution-readiness.js';
 import { ProcessManager } from './process-manager.js';
@@ -487,14 +489,14 @@ export class DevBridgeCore {
         ]);
         const executionMode: ReadinessExecutionMode = validModes.has(rawMode) ? rawMode : 'development';
         const providerRaw = params.provider ? String(params.provider).trim() : undefined;
-        const incompatibleProvider = executionMode !== 'verification_only' && providerRaw === 'none';
+        const requiredProvider = resolveRequiredProviderForMode(executionMode);
+        const incompatibleProvider =
+          providerRaw !== undefined && providerRaw !== requiredProvider;
         const requiresLive = executionMode !== 'verification_only';
         const targetProvider: ProviderName =
-          providerRaw === 'chatgpt' || providerRaw === 'antigravity'
-            ? providerRaw
-            : executionMode === 'planning' || executionMode === 'review'
-              ? 'chatgpt'
-              : 'antigravity';
+          requiredProvider === 'chatgpt' || requiredProvider === 'antigravity'
+            ? requiredProvider
+            : 'antigravity';
 
         const projectId = typeof params.projectId === 'string' ? params.projectId.trim() : '';
         const taskId = typeof params.taskId === 'string' ? params.taskId.trim() : '';
@@ -586,11 +588,19 @@ export class DevBridgeCore {
               const reviewedIds = new Set(
                 (revRows as Array<Record<string, unknown>>).map((rv) => String(rv.report_id ?? '')).filter(Boolean)
               );
-              hasUnreviewedSavedReport = (repRows as Array<Record<string, unknown>>).some(
-                (r) =>
-                  String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
-                  Number(r.attempt_number ?? 0) >= Math.max(1, attemptNumber ?? 0) &&
-                  !reviewedIds.has(String(r.id ?? ''))
+              const taskBriefRev = Math.max(1, Number(task.brief_revision ?? project.brief_revision ?? 1));
+              const briefHash =
+                briefSpec && typeof briefSpec.hash === 'string' ? briefSpec.hash.trim() : undefined;
+              hasUnreviewedSavedReport = Boolean(
+                findEligibleUnreviewedReport(repRows, {
+                  taskId,
+                  projectId,
+                  ownerId: verified.userId,
+                  currentAttempt: attemptNumber,
+                  currentBriefRevision: taskBriefRev,
+                  currentBriefHash: briefHash,
+                  reviewedReportIds: reviewedIds
+                })
               );
             }
           } else {

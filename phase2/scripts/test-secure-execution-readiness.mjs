@@ -829,11 +829,108 @@ test('7. QA regressions: provider-none, review-control, outage, wrong-folder, st
       assert.equal(verRes.body.priorReviewDecision, 'CHANGES_REQUIRED');
       assert.equal(verRes.body.requiresIndependentReviewBeforeAcceptance, true);
       assert.equal(verRes.body.deterministicTests?.verified, true);
+      assert.equal(typeof verRes.body.sourceFingerprint, 'string');
+      assert.ok(verRes.body.sourceFingerprint.length >= 16);
+      assert.equal(verRes.body.sourceFingerprintBefore, verRes.body.sourceFingerprintAfter);
+      assert.ok(Array.isArray(verRes.body.assignedRequirementIds));
+      assert.ok(verRes.body.assignedRequirementsCount >= 1);
+      assert.equal(typeof verRes.body.requireSqliteProbe, 'boolean');
       assert.equal(providerCalls, callsBefore, 'Verify Existing Work must not invoke AI providers');
     }
   } finally {
     core.stop();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('8. Strict mode-provider enforcement and exact report attempt/brief-revision/hash checks', async () => {
+  const {
+    findEligibleUnreviewedReport,
+    isReportEligibleForTaskReview,
+    resolveRequiredProviderForMode
+  } = await import('../dist/src/core/execution-readiness.js');
+
+  assert.equal(resolveRequiredProviderForMode('planning'), 'chatgpt');
+  assert.equal(resolveRequiredProviderForMode('review'), 'chatgpt');
+  assert.equal(resolveRequiredProviderForMode('development'), 'antigravity');
+  assert.equal(resolveRequiredProviderForMode('correction'), 'antigravity');
+  assert.equal(resolveRequiredProviderForMode('billable_recovery'), 'antigravity');
+  assert.equal(resolveRequiredProviderForMode('verification_only'), 'none');
+
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-strict-prov-'));
+  try {
+    // Mismatched provider on every mode is rejected with INCOMPATIBLE_PROVIDER
+    for (const [mode, wrongProv] of [
+      ['planning', 'antigravity'],
+      ['review', 'antigravity'],
+      ['development', 'chatgpt'],
+      ['verification_only', 'chatgpt']
+    ]) {
+      const snap = evaluateExecutionReadiness({
+        userId: 'u1',
+        projectId: 'p1',
+        taskId: 't1',
+        executionMode: mode,
+        provider: wrongProv,
+        workspacePath: ws,
+        providerCheck: { ...verifiedAgy, provider: wrongProv },
+        availableCredits: 5000
+      });
+      assert.equal(snap.ready, false, `${mode} with ${wrongProv} must be rejected`);
+      assert.ok(
+        snap.blockingReasons.some((b) => b.code === 'INCOMPATIBLE_PROVIDER'),
+        `${mode} with ${wrongProv} must emit INCOMPATIBLE_PROVIDER`
+      );
+    }
+
+    // Exact report attempt, briefRevision, briefHash, owner, project, and malformed rejection
+    const ctx = {
+      taskId: 't1',
+      projectId: 'p1',
+      ownerId: 'u1',
+      currentAttempt: 2,
+      currentBriefRevision: 2,
+      currentBriefHash: 'abc123',
+      reviewedReportIds: new Set(['rep-reviewed'])
+    };
+    const validReport = {
+      id: 'rep-ok',
+      task_id: 't1',
+      project_id: 'p1',
+      owner_id: 'u1',
+      attempt_number: 2,
+      completion_status: 'READY_FOR_REVIEW',
+      evidence: {
+        requirementChecks: [
+          { requirementId: 'REQ-1', taskId: 't1', attemptNumber: 2, briefRevision: 2, briefHash: 'abc123', status: 'PASS' }
+        ]
+      }
+    };
+    assert.equal(isReportEligibleForTaskReview(validReport, ctx), true);
+    assert.equal(findEligibleUnreviewedReport([validReport], ctx)?.id, 'rep-ok');
+    // Reject malformed, already reviewed, wrong attempt (past/future), wrong briefRevision, wrong briefHash
+    assert.equal(isReportEligibleForTaskReview({}, ctx), false);
+    assert.equal(isReportEligibleForTaskReview({ ...validReport, id: 'rep-reviewed' }, ctx), false);
+    assert.equal(isReportEligibleForTaskReview({ ...validReport, attempt_number: 1 }, ctx), false);
+    assert.equal(isReportEligibleForTaskReview({ ...validReport, attempt_number: 3 }, ctx), false);
+    assert.equal(
+      isReportEligibleForTaskReview(
+        { ...validReport, evidence: { requirementChecks: [{ ...validReport.evidence.requirementChecks[0], briefRevision: 1 }] } },
+        ctx
+      ),
+      false
+    );
+    assert.equal(
+      isReportEligibleForTaskReview(
+        { ...validReport, evidence: { requirementChecks: [{ ...validReport.evidence.requirementChecks[0], briefHash: 'stale' }] } },
+        ctx
+      ),
+      false
+    );
+    assert.equal(isReportEligibleForTaskReview({ ...validReport, owner_id: 'other' }, ctx), false);
+    assert.equal(isReportEligibleForTaskReview({ ...validReport, project_id: 'other' }, ctx), false);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
   }
 });
 
