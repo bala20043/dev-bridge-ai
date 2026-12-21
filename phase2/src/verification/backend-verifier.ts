@@ -32,6 +32,8 @@ export interface BackendVerificationConfig {
   requireDemoPaymentSafety?: boolean;
   /** When true, refuse unrestricted spawn() if a loopback-capable AppContainer relay is unavailable. */
   requirePreventiveSandbox?: boolean;
+  /** When enabled, runs e-commerce HTTP + restart verification inside Windows AppContainer. */
+  sandbox?: { enabled: boolean; launcherPathOverride?: string | null; readonlyDirs?: string[] };
   startupTimeoutMs?: number;
 }
 
@@ -246,6 +248,199 @@ export async function verifyRealBackendService(
 ): Promise<BackendVerificationResult> {
   const checks: BackendCheckItem[] = [];
   const diagnostics: string[] = [];
+
+  // Protected Windows AppContainer path for e-commerce backend verification.
+  // Never falls back to unrestricted host spawn().
+  if (cfg.sandbox?.enabled || cfg.requirePreventiveSandbox) {
+    if (!cfg.sandbox?.enabled) {
+      return {
+        passed: false,
+        executionMode: 'http-integration',
+        command: `sandboxed ${cfg.serverCommand} ${cfg.serverArgs.join(' ')}`,
+        checks: [
+          {
+            checkId: 'sandbox_backend_isolation',
+            passed: false,
+            detail: 'UNSUPPORTED_MANDATORY_CHECK: Preventive Windows AppContainer sandbox is required for e-commerce backend verification.'
+          }
+        ],
+        failedChecks: ['sandbox_backend_isolation: UNSUPPORTED_MANDATORY_CHECK'],
+        diagnostics: ['Preventive Windows AppContainer sandbox unavailable; refusing unrestricted e-commerce server spawn.']
+      };
+    }
+
+    const driverDir = join(os.tmpdir(), `devbridge-sbx-ecom-${crypto.randomUUID()}`);
+    mkdirSync(driverDir, { recursive: true });
+    const driverScriptPath = join(driverDir, 'ecom-driver.mjs');
+    const driverSource = `
+import { pathToFileURL } from 'node:url';
+import path from 'node:path';
+
+const cfg = JSON.parse(process.env.DEVBRIDGE_ECOM_CFG || '{}');
+const checks = [];
+const failedChecks = [];
+const diagnostics = [];
+const push = (checkId, passed, detail, statusCode, contentType) => {
+  checks.push({ checkId, passed: Boolean(passed), detail, ...(statusCode !== undefined ? { statusCode } : {}), ...(contentType ? { contentType } : {}) });
+  if (!passed) failedChecks.push(checkId + ': ' + detail);
+};
+
+async function fetchJsonSafe(url, opts = {}) {
+  const res = await fetch(url, opts);
+  const contentType = res.headers.get('content-type') || '';
+  const text = await res.text();
+  let json = null;
+  if (contentType.toLowerCase().includes('application/json')) {
+    try { json = JSON.parse(text); } catch { json = null; }
+  }
+  return { ok: res.ok, status: res.status, contentType, text, json };
+}
+
+async function startOne() {
+  process.env.DEVBRIDGE_DISABLE_LOCAL_FALLBACK = '1';
+  process.env.DEVBRIDGE_STRICT_API = '1';
+  const entryAbs = path.resolve(cfg.workspaceDir, cfg.serverArgs[0]);
+  const mod = await import(pathToFileURL(entryAbs).href + '?v=' + Date.now() + '-' + Math.random());
+  const maybeApp = typeof mod.createApp === 'function'
+    ? mod.createApp()
+    : (mod.default && typeof mod.default === 'function' && mod.default.length === 0 ? mod.default() : (mod.app || mod.default || mod));
+  const app = typeof maybeApp?.then === 'function' ? await maybeApp : maybeApp;
+  if (!app || typeof app.listen !== 'function') {
+    throw new Error('E-commerce module does not export an HTTP app with .listen().');
+  }
+  return await new Promise((resolve, reject) => {
+    const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
+    srv.on('error', reject);
+  });
+}
+
+let srv = null;
+try {
+  const productsPath = cfg.productsPath || '/api/products';
+  const cartPath = cfg.cartPath || '/api/cart';
+  const ordersPath = cfg.ordersPath || '/api/orders';
+  const targetProductId = String(cfg.productIdForStockTest || 'p1');
+  const buyQty = Math.max(1, Number(cfg.purchaseQuantity || 2));
+  const headers = { 'x-session-id': 'verify-buyer-1', 'content-type': 'application/json' };
+
+  srv = await startOne();
+  let base = 'http://127.0.0.1:' + srv.address().port;
+  push('server_startup', true, 'Started e-commerce server inside Windows AppContainer.');
+
+  const prodRes = await fetchJsonSafe(base + productsPath);
+  const isJsonProd = prodRes.ok && prodRes.contentType.toLowerCase().includes('application/json') && prodRes.json !== null && !/<!doctype html|<html/i.test(prodRes.text);
+  const itemsList = Array.isArray(prodRes.json) ? prodRes.json : (Array.isArray(prodRes.json?.products) ? prodRes.json.products : []);
+  const targetBefore = itemsList.find((item) => String(item.id) === targetProductId);
+  const stockBefore = Number(targetBefore?.stock ?? cfg.initialExpectedStock ?? 0);
+  push('api_products_json', isJsonProd && itemsList.length > 0, isJsonProd ? ('GET ' + productsPath + ' returned JSON (' + itemsList.length + ' products; stock=' + stockBefore + ').') : ('GET ' + productsPath + ' failed JSON check.'), prodRes.status, prodRes.contentType);
+
+  const cartGet = await fetchJsonSafe(base + cartPath, { headers });
+  push('api_cart_json', cartGet.ok && cartGet.contentType.toLowerCase().includes('application/json') && cartGet.json !== null, cartGet.ok ? ('GET ' + cartPath + ' returned JSON cart state.') : ('GET ' + cartPath + ' status=' + cartGet.status), cartGet.status, cartGet.contentType);
+
+  const addRes = await fetchJsonSafe(base + cartPath + '/items', { method: 'POST', headers, body: JSON.stringify({ productId: targetProductId, quantity: buyQty, price: 0.01, unitPrice: 0.01 }) });
+  push('cart_add_item', addRes.ok && addRes.json !== null, addRes.ok ? ('Added ' + buyQty + 'x ' + targetProductId + ' to cart.') : ('Add cart item status=' + addRes.status), addRes.status, addRes.contentType);
+
+  const failOrderRes = await fetchJsonSafe(base + ordersPath, { method: 'POST', headers: { ...headers, 'idempotency-key': 'order-fail-test-1' }, body: JSON.stringify({ paymentMode: 'demo_simulated', simulateFailure: true, clientTotal: 0.01 }) });
+  const cartAfterFail = await fetchJsonSafe(base + cartPath, { headers });
+  const cartItemsAfterFail = Array.isArray(cartAfterFail.json?.items) ? cartAfterFail.json.items : [];
+  push('failed_order_preserves_cart', !failOrderRes.ok && cartAfterFail.ok && cartItemsAfterFail.length > 0, 'Intentional order failure status=' + failOrderRes.status + ', remainingCart=' + cartItemsAfterFail.length);
+
+  const idempKey = 'order-valid-idemp-1';
+  const orderRes1 = await fetchJsonSafe(base + ordersPath, { method: 'POST', headers: { ...headers, 'idempotency-key': idempKey }, body: JSON.stringify({ paymentMode: 'demo_simulated', clientTotal: 0.01 }) });
+  const orderRes2 = await fetchJsonSafe(base + ordersPath, { method: 'POST', headers: { ...headers, 'idempotency-key': idempKey }, body: JSON.stringify({ paymentMode: 'demo_simulated', clientTotal: 0.01 }) });
+  const createdOrderId = orderRes1.json?.order?.id ?? orderRes1.json?.id ?? '';
+  const serverTotal = Number(orderRes1.json?.order?.total ?? orderRes1.json?.total ?? 0);
+  const expectedMinTotal = Number(targetBefore?.price ?? 1) * buyQty;
+  const dupOrderId = orderRes2.json?.order?.id ?? orderRes2.json?.id ?? '';
+  const duplicateProtected = orderRes1.ok && Boolean(createdOrderId) && (orderRes2.status === 409 || dupOrderId === createdOrderId);
+  push('order_server_total_and_idempotency', orderRes1.ok && orderRes1.status !== 404 && serverTotal >= expectedMinTotal && duplicateProtected, 'Order status=' + orderRes1.status + ', total=' + serverTotal + ', idempSafe=' + duplicateProtected, orderRes1.status);
+
+  // Stop server #1 and restart server #2 inside AppContainer to verify real persistence.
+  await new Promise((r) => srv.close(() => r()));
+  srv = null;
+  srv = await startOne();
+  base = 'http://127.0.0.1:' + srv.address().port;
+
+  const orderReadBack = createdOrderId
+    ? await fetchJsonSafe(base + ordersPath + '/' + encodeURIComponent(String(createdOrderId)), { headers })
+    : { ok: false, status: 404 };
+  const prodAfter = await fetchJsonSafe(base + productsPath);
+  const afterList = Array.isArray(prodAfter.json) ? prodAfter.json : (Array.isArray(prodAfter.json?.products) ? prodAfter.json.products : []);
+  const targetAfter = afterList.find((item) => String(item.id) === targetProductId);
+  const stockAfter = Number(targetAfter?.stock ?? -1);
+  const expectedStockAfter = stockBefore - buyQty;
+  push('restart_persistence_and_stock_decrement', orderReadBack.ok && Number.isFinite(stockAfter) && stockBefore > 0 && stockAfter === expectedStockAfter, 'After restart: order=' + orderReadBack.status + ', stock ' + stockBefore + '->' + stockAfter + ' (expected ' + expectedStockAfter + ')');
+} catch (err) {
+  diagnostics.push(String(err && err.message || err));
+  push('sandbox_ecommerce_execution', false, String(err && err.message || err));
+} finally {
+  if (srv) try { await new Promise((r) => srv.close(() => r())); } catch {}
+}
+
+console.log('__DB_ECOM_RESULT__' + JSON.stringify({ checks, failedChecks, diagnostics }));
+`;
+    writeFileSync(driverScriptPath, driverSource, 'utf8');
+    try {
+      const sbRes = await runInWindowsSandboxAsync({
+        executable: process.execPath,
+        args: ['--preserve-symlinks', '--preserve-symlinks-main', driverScriptPath],
+        cwd: cfg.workspaceDir,
+        writableDirs: [cfg.workspaceDir],
+        readonlyDirs: Array.from(new Set([driverDir, ...(cfg.sandbox.readonlyDirs ?? [])])),
+        allowNetwork: false,
+        timeoutMs: Math.max(15_000, (cfg.startupTimeoutMs ?? 12_000) * 2),
+        launcherPathOverride: cfg.sandbox.launcherPathOverride,
+        env: {
+          DEVBRIDGE_ECOM_CFG: JSON.stringify({
+            workspaceDir: cfg.workspaceDir,
+            serverArgs: cfg.serverArgs,
+            productsPath: cfg.productsPath,
+            cartPath: cfg.cartPath,
+            ordersPath: cfg.ordersPath,
+            productIdForStockTest: cfg.productIdForStockTest,
+            initialExpectedStock: cfg.initialExpectedStock,
+            purchaseQuantity: cfg.purchaseQuantity
+          })
+        }
+      });
+      const markerIdx = sbRes.stdout.lastIndexOf('__DB_ECOM_RESULT__');
+      if (!sbRes.ok || markerIdx < 0) {
+        return {
+          passed: false,
+          executionMode: 'http-integration',
+          command: `sandboxed node ${cfg.serverArgs[0]} (AppContainer)`,
+          checks: [{ checkId: 'sandbox_ecommerce_execution', passed: false, detail: `AppContainer e-commerce verification failed: ${sbRes.error ?? sbRes.stderr.slice(0, 300)}` }],
+          failedChecks: [`sandbox_ecommerce_execution: ${sbRes.error ?? 'missing result marker'}`],
+          diagnostics: [sbRes.stderr.slice(0, 500)]
+        };
+      }
+      const payload = JSON.parse(sbRes.stdout.slice(markerIdx + '__DB_ECOM_RESULT__'.length).trim()) as {
+        checks: BackendCheckItem[];
+        failedChecks: string[];
+        diagnostics: string[];
+      };
+      if (cfg.requireDemoPaymentSafety !== false) {
+        const safety = scanDemoPaymentSafety(cfg.workspaceDir, { requireDemoLabel: true });
+        payload.checks.push({
+          checkId: 'demo_payment_safety',
+          passed: safety.passed,
+          detail: safety.passed ? 'Demo payment safety scan passed.' : `Demo payment safety violations: ${safety.findings.join('; ')}`
+        });
+        if (!safety.passed) payload.failedChecks.push(`demo_payment_safety: ${safety.findings.join('; ')}`);
+      }
+      return {
+        passed: payload.failedChecks.length === 0 && payload.checks.length > 0,
+        executionMode: 'http-integration',
+        command: `sandboxed node ${cfg.serverArgs[0]} (AppContainer)`,
+        checks: payload.checks,
+        failedChecks: payload.failedChecks,
+        diagnostics: payload.diagnostics
+      };
+    } finally {
+      try { rmSync(driverDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+
   let port = await allocateFreePort();
   let baseUrl = `http://127.0.0.1:${port}`;
   let session = await startIsolatedServer(cfg, port);
@@ -1168,14 +1363,28 @@ try {
   routeResults.push({ method: 'GET', path: cfg.healthPath, statusCode: h1.status, contentType: h1.contentType, passed: h1Ok, jsonKeys: h1Keys });
   pushCheck('api_health_json', h1Ok, h1Ok ? 'GET ' + cfg.healthPath + ' returned HTTP ' + h1.status + ' JSON inside AppContainer.' : 'GET ' + cfg.healthPath + ' did not return valid JSON (status=' + h1.status + ').', h1.status, h1.contentType);
 
-  // 3. Extra route probes
+  // 3. Extra route probes (full parity with ordinary verifier incl. expectedArrayKey)
   for (const rt of (cfg.routes || [])) {
+    if (rt.method !== 'GET' && rt.method !== 'HEAD') {
+      const detail = 'UNVERIFIED: Automatic probe does not safely execute mutating method ' + rt.method + ' ' + rt.path + ' without explicit fixture payload.';
+      routeResults.push({ method: rt.method, path: rt.path, statusCode: 0, contentType: '', passed: false, detail });
+      pushCheck('route:' + rt.method + ':' + rt.path, false, detail, 0, '');
+      continue;
+    }
     const r = await fetchSafe(base1 + rt.path, rt.method);
-    const isJson = r.contentType.toLowerCase().includes('application/json') && r.json !== null && !/<!doctype html|<html/i.test(r.text);
-    const ok = r.ok && (rt.expectJson === false || isJson);
+    const jsonOk = !rt.expectJson || (r.contentType.toLowerCase().includes('application/json') && r.json !== null && !/<!doctype html|<html/i.test(r.text));
+    const arrayShapeOk = !rt.expectedArrayKey || Boolean(
+      r.json && typeof r.json === 'object' && !Array.isArray(r.json) && Array.isArray(r.json[rt.expectedArrayKey])
+    );
+    const routeOk = r.ok && jsonOk && arrayShapeOk;
+    const detail = routeOk
+      ? 'GET ' + rt.path + ' returned HTTP ' + r.status + (rt.expectJson ? ' JSON' : '') + (rt.expectedArrayKey ? ' with "' + rt.expectedArrayKey + '" array' : '') + '.'
+      : !arrayShapeOk
+        ? 'GET ' + rt.path + ' returned HTTP ' + r.status + ' JSON, but missing required array property "' + rt.expectedArrayKey + '".'
+        : 'GET ' + rt.path + ' failed (status=' + r.status + ', contentType=' + (r.contentType || 'none') + ').';
     const jsonKeys = r.json && typeof r.json === 'object' && !Array.isArray(r.json) ? Object.keys(r.json) : [];
-    routeResults.push({ method: rt.method, path: rt.path, statusCode: r.status, contentType: r.contentType, passed: ok, jsonKeys });
-    pushCheck('route_' + rt.method.toLowerCase() + '_' + rt.path.replace(/[^a-zA-Z0-9]+/g, '_'), ok, rt.method + ' ' + rt.path + ' -> HTTP ' + r.status + ' (' + (isJson ? 'JSON' : r.contentType || 'non-JSON') + ').', r.status, r.contentType);
+    routeResults.push({ method: rt.method, path: rt.path, statusCode: r.status, contentType: r.contentType, passed: routeOk, detail, bodyJson: r.json, jsonKeys });
+    pushCheck('route:' + rt.method + ':' + rt.path, routeOk, detail, r.status, r.contentType);
   }
 
   // 4. Stop server 1 cleanly
@@ -1203,6 +1412,7 @@ try {
       if (post.ok || post.tables) {
         sqliteSchema = {
           integrityOk: Boolean(post.ok),
+          persistedAcrossRestart: persisted,
           sentinelMatch: post.sentinelMatch === true,
           tables: post.tables || pre.tables || [],
           foreignKeyTables: post.foreignKeyTables || pre.foreignKeyTables || [],

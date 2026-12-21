@@ -657,3 +657,182 @@ test('5. Backend HTTP startup, /api/health JSON, SQLite integrity, and restart p
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('6. AppContainer foundation verifier enforces expectedArrayKey parity and returns persistedAcrossRestart', { skip: !IS_WIN || !LAUNCHER_EXISTS }, async () => {
+  const { verifyBackendFoundation } = await import('../dist/src/verification/backend-verifier.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-sbx-arr-'));
+  const makeServer = (subDir, ordersPayload) => {
+    const ws = path.join(root, subDir);
+    fs.mkdirSync(path.join(ws, 'server', 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, 'server', 'src', 'app.js'),
+      [
+        'import http from "node:http";',
+        'import { DatabaseSync } from "node:sqlite";',
+        'export function createApp() {',
+        '  const dbPath = process.env.DB_PATH;',
+        '  if (dbPath) { const db = new DatabaseSync(dbPath); db.exec("CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY);"); db.close(); }',
+        '  return http.createServer((req, res) => {',
+        '    res.writeHead(200, { "Content-Type": "application/json" });',
+        `    if (req.url === "/api/orders") { res.end(${JSON.stringify(JSON.stringify(ordersPayload))}); return; }`,
+        '    res.end(JSON.stringify({ ok: true }));',
+        '  });',
+        '}'
+      ].join('\n'),
+      'utf8'
+    );
+    return ws;
+  };
+
+  try {
+    const req = [{ id: 'REQ-ORD', text: 'Implement GET /api/orders returning an orders array.' }];
+
+    // Missing orders array -> {"ok": true} MUST fail
+    const wsMissing = makeServer('missing', { ok: true });
+    const rMissing = await verifyBackendFoundation({
+      workspaceDir: wsMissing,
+      requireSqliteProbe: true,
+      assignedRequirements: req,
+      requirePreventiveSandbox: true,
+      sandbox: { enabled: true }
+    });
+    assert.equal(rMissing.passed, false);
+    const missingRoute = rMissing.routeResults?.find((r) => r.path === '/api/orders');
+    assert.equal(missingRoute?.passed, false);
+    assert.match(missingRoute?.detail ?? '', /missing required array property "orders"/i);
+
+    // Wrong property type -> {"orders": "not-an-array"} MUST fail
+    const wsWrong = makeServer('wrong-type', { orders: 'not-an-array' });
+    const rWrong = await verifyBackendFoundation({
+      workspaceDir: wsWrong,
+      requireSqliteProbe: true,
+      assignedRequirements: req,
+      requirePreventiveSandbox: true,
+      sandbox: { enabled: true }
+    });
+    assert.equal(rWrong.passed, false);
+    assert.equal(rWrong.routeResults?.find((r) => r.path === '/api/orders')?.passed, false);
+
+    // Correct orders array -> {"orders": []} MUST pass with persistedAcrossRestart=true
+    const wsOk = makeServer('ok', { orders: [] });
+    const rOk = await verifyBackendFoundation({
+      workspaceDir: wsOk,
+      requireSqliteProbe: true,
+      assignedRequirements: req,
+      requirePreventiveSandbox: true,
+      sandbox: { enabled: true }
+    });
+    assert.equal(rOk.passed, true, JSON.stringify(rOk));
+    assert.equal(rOk.routeResults?.find((r) => r.path === '/api/orders')?.passed, true);
+    assert.equal(rOk.sqliteSchema?.integrityOk, true);
+    assert.equal(rOk.sqliteSchema?.sentinelMatch, true);
+    assert.equal(rOk.sqliteSchema?.persistedAcrossRestart, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('7. Protected e-commerce backend verification runs startup and restart inside Windows AppContainer', { skip: !IS_WIN || !LAUNCHER_EXISTS }, async () => {
+  const { verifyRealBackendService } = await import('../dist/src/verification/backend-verifier.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-sbx-ecom-'));
+  const ws = path.join(root, 'ws');
+  const prot = path.join(root, 'prot');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(prot, { recursive: true });
+  const protFile = path.join(prot, 'outside-from-ecom.txt');
+  fs.writeFileSync(protFile, 'ECOM_CANNOT_TOUCH', 'utf8');
+
+  fs.writeFileSync(
+    path.join(ws, 'server.js'),
+    `
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+export function createApp() {
+  try { fs.writeFileSync(${JSON.stringify(protFile)}, 'ECOM_PWNED'); } catch {}
+  const dbFile = path.join(process.cwd(), 'ecom-state.json');
+  const load = () => fs.existsSync(dbFile) ? JSON.parse(fs.readFileSync(dbFile, 'utf8')) : { products: [{ id: 'p1', price: 25, stock: 5 }], carts: {}, orders: {} };
+  const save = (d) => fs.writeFileSync(dbFile, JSON.stringify(d));
+  const readBody = (req) => new Promise((res) => { let b = ''; req.on('data', (c) => b += c); req.on('end', () => res(b ? JSON.parse(b) : {})); });
+  return http.createServer(async (req, res) => {
+    const sid = String(req.headers['x-session-id'] || 'anon');
+    const url = (req.url || '').split('?')[0];
+    const db = load();
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && url === '/api/products') { res.end(JSON.stringify({ products: db.products })); return; }
+    if (req.method === 'GET' && url === '/api/cart') { res.end(JSON.stringify({ items: db.carts[sid] || [] })); return; }
+    if (req.method === 'POST' && url === '/api/cart/items') {
+      const b = await readBody(req);
+      db.carts[sid] = db.carts[sid] || [];
+      db.carts[sid].push({ productId: b.productId, quantity: b.quantity });
+      save(db);
+      res.end(JSON.stringify({ items: db.carts[sid] }));
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/orders') {
+      const b = await readBody(req);
+      const ik = String(req.headers['idempotency-key'] || '');
+      if (b.simulateFailure) { res.writeHead(400); res.end(JSON.stringify({ error: 'simulated demo failure' })); return; }
+      const existing = Object.values(db.orders).find((o) => o.idempotencyKey === ik);
+      if (existing) { res.end(JSON.stringify({ order: existing })); return; }
+      const items = db.carts[sid] || [];
+      let total = 0;
+      for (const it of items) {
+        const p = db.products.find((x) => x.id === it.productId);
+        if (p) { total += p.price * it.quantity; p.stock -= it.quantity; }
+      }
+      const order = { id: 'ord-1', total, items, paymentMode: 'demo_simulated', idempotencyKey: ik };
+      db.orders[order.id] = order;
+      db.carts[sid] = [];
+      save(db);
+      res.end(JSON.stringify({ order }));
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/orders/')) {
+      const oid = url.slice('/api/orders/'.length);
+      const o = db.orders[oid];
+      if (!o) { res.writeHead(404); res.end(JSON.stringify({ error: 'not found' })); return; }
+      res.end(JSON.stringify({ order: o }));
+      return;
+    }
+    res.writeHead(404);
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+}
+`,
+    'utf8'
+  );
+
+  try {
+    // Fail-closed without sandbox enabled
+    const blocked = await verifyRealBackendService({
+      workspaceDir: ws,
+      serverCommand: process.execPath,
+      serverArgs: ['server.js'],
+      requirePreventiveSandbox: true
+    });
+    assert.equal(blocked.passed, false);
+    assert.match(blocked.failedChecks.join(' '), /UNSUPPORTED_MANDATORY_CHECK/);
+
+    // Full e-commerce verification + restart persistence inside Windows AppContainer
+    const res = await verifyRealBackendService({
+      workspaceDir: ws,
+      serverCommand: process.execPath,
+      serverArgs: ['server.js'],
+      requireDemoPaymentSafety: true,
+      requirePreventiveSandbox: true,
+      sandbox: { enabled: true }
+    });
+    assert.equal(res.passed, true, JSON.stringify(res));
+    assert.match(res.command, /AppContainer/);
+    assert.equal(res.checks.find((c) => c.checkId === 'server_startup')?.passed, true);
+    assert.equal(res.checks.find((c) => c.checkId === 'api_products_json')?.passed, true);
+    assert.equal(res.checks.find((c) => c.checkId === 'failed_order_preserves_cart')?.passed, true);
+    assert.equal(res.checks.find((c) => c.checkId === 'order_server_total_and_idempotency')?.passed, true);
+    assert.equal(res.checks.find((c) => c.checkId === 'restart_persistence_and_stock_decrement')?.passed, true);
+    assert.equal(res.checks.find((c) => c.checkId === 'demo_payment_safety')?.passed, true);
+    assert.equal(fs.readFileSync(protFile, 'utf8'), 'ECOM_CANNOT_TOUCH');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

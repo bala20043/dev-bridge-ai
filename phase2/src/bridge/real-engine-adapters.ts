@@ -2962,6 +2962,7 @@ async function runRuntimeTaskVerification(params: {
         serverCommand: process.execPath,
         serverArgs: [serverEntry],
         requireDemoPaymentSafety: true,
+        sandbox: params.sandbox,
         requirePreventiveSandbox: Boolean(params.sandbox?.enabled)
       }).catch((err) => ({
         passed: false,
