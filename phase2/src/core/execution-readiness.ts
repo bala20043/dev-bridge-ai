@@ -168,6 +168,226 @@ export function resolveRequiredProviderForMode(
   return 'antigravity';
 }
 
+export type BriefIdentityErrorCode =
+  | 'INVALID_BRIEF_IDENTITY'
+  | 'MISSING_AUTHORITATIVE_BRIEF_HASH'
+  | 'INVALID_BRIEF_HASH'
+  | 'BRIEF_HASH_CONFLICT'
+  | 'STALE_BRIEF_REVISION';
+
+export interface AuthoritativeBriefIdentity {
+  ok: true;
+  projectId: string;
+  ownerId?: string;
+  briefRevision: number;
+  briefHash: string;
+  source: 'both_matched' | 'top_level_only' | 'nested_spec_only' | 'missing_optional';
+  normalizedFromUppercase: boolean;
+}
+
+export interface AuthoritativeBriefIdentityError {
+  ok: false;
+  code: BriefIdentityErrorCode;
+  message: string;
+  topLevelHash?: string | null;
+  nestedHash?: string | null;
+  projectBriefRevision?: number | null;
+  taskBriefRevision?: number | null;
+}
+
+export type BriefIdentityResult = AuthoritativeBriefIdentity | AuthoritativeBriefIdentityError;
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function parsePositiveSafeInt(v: unknown): number | null {
+  if (typeof v === 'number') {
+    return Number.isSafeInteger(v) && v >= 1 ? v : null;
+  }
+  return null;
+}
+
+/**
+ * Single authoritative resolver for project brief identity (project_id, owner_id,
+ * brief_revision, and SHA-256 brief_hash).
+ *
+ * Compares BOTH `project.brief_hash` (top-level DB column) and `project.brief_spec.hash`
+ * (nested JSON spec). Rejects conflicting hashes, malformed hashes, revision contradictions,
+ * and missing required hashes. Normalizes valid uppercase hex SHA-256 to lowercase.
+ */
+export function resolveAuthoritativeBriefIdentity(params: {
+  project: Record<string, unknown> | null | undefined;
+  task?: Record<string, unknown> | null | undefined;
+  expectedProjectId?: string;
+  expectedOwnerId?: string;
+  requireHash?: boolean;
+}): BriefIdentityResult {
+  const { project, task, expectedProjectId, expectedOwnerId, requireHash = true } = params;
+  if (!isPlainObject(project)) {
+    return {
+      ok: false,
+      code: 'INVALID_BRIEF_IDENTITY',
+      message: 'Authoritative project record is missing or malformed.'
+    };
+  }
+
+  const projectId = typeof project.id === 'string' ? project.id.trim() : '';
+  if (expectedProjectId && projectId !== expectedProjectId.trim()) {
+    return {
+      ok: false,
+      code: 'INVALID_BRIEF_IDENTITY',
+      message: `Project ID mismatch: expected "${expectedProjectId.trim()}", got "${projectId || '(missing)'}".`
+    };
+  }
+
+  const ownerId = typeof project.owner_id === 'string' ? project.owner_id.trim() : undefined;
+  if (expectedOwnerId && ownerId && ownerId !== expectedOwnerId.trim()) {
+    return {
+      ok: false,
+      code: 'INVALID_BRIEF_IDENTITY',
+      message: `Project owner mismatch for project "${projectId}".`
+    };
+  }
+
+  const specObj = isPlainObject(project.brief_spec) ? project.brief_spec : null;
+
+  // Validate brief revisions across project, brief_spec, and task
+  const hasProjRev = project.brief_revision !== undefined && project.brief_revision !== null;
+  const projectRev = hasProjRev ? parsePositiveSafeInt(project.brief_revision) : null;
+  if (hasProjRev && projectRev === null) {
+    return {
+      ok: false,
+      code: 'STALE_BRIEF_REVISION',
+      message: 'project.brief_revision must be a positive safe integer.',
+      projectBriefRevision: null
+    };
+  }
+
+  const hasSpecRev = Boolean(specObj && specObj.revision !== undefined && specObj.revision !== null);
+  const specRev = hasSpecRev ? parsePositiveSafeInt(specObj!.revision) : null;
+  if (hasSpecRev && specRev === null) {
+    return {
+      ok: false,
+      code: 'STALE_BRIEF_REVISION',
+      message: 'project.brief_spec.revision must be a positive safe integer.',
+      projectBriefRevision: projectRev
+    };
+  }
+  if (projectRev !== null && specRev !== null && specRev !== projectRev) {
+    return {
+      ok: false,
+      code: 'STALE_BRIEF_REVISION',
+      message: `project.brief_revision (${projectRev}) conflicts with project.brief_spec.revision (${specRev}).`,
+      projectBriefRevision: projectRev
+    };
+  }
+
+  const hasTaskRev = Boolean(task && task.brief_revision !== undefined && task.brief_revision !== null);
+  const taskRev = hasTaskRev ? parsePositiveSafeInt(task!.brief_revision) : null;
+  if (hasTaskRev && taskRev === null) {
+    return {
+      ok: false,
+      code: 'STALE_BRIEF_REVISION',
+      message: 'task.brief_revision must be a positive safe integer.',
+      projectBriefRevision: projectRev,
+      taskBriefRevision: null
+    };
+  }
+  const effectiveProjectRev = projectRev ?? specRev;
+  if (effectiveProjectRev !== null && taskRev !== null && taskRev !== effectiveProjectRev) {
+    return {
+      ok: false,
+      code: 'STALE_BRIEF_REVISION',
+      message: `task.brief_revision (${taskRev}) does not match authoritative project brief revision (${effectiveProjectRev}).`,
+      projectBriefRevision: effectiveProjectRev,
+      taskBriefRevision: taskRev
+    };
+  }
+
+  const briefRevision = effectiveProjectRev ?? taskRev ?? 1;
+
+  // Validate SHA-256 hashes at BOTH top-level project.brief_hash and nested project.brief_spec.hash
+  const hasTopHash = project.brief_hash !== undefined && project.brief_hash !== null;
+  const hasNestedHash = Boolean(specObj && specObj.hash !== undefined && specObj.hash !== null);
+
+  let topNorm: string | null = null;
+  let nestedNorm: string | null = null;
+  let normalizedFromUppercase = false;
+
+  if (hasTopHash) {
+    if (typeof project.brief_hash !== 'string' || !SHA256_HEX_RE.test(project.brief_hash.trim())) {
+      return {
+        ok: false,
+        code: 'INVALID_BRIEF_HASH',
+        message: 'project.brief_hash is malformed; expected a 64-character hexadecimal SHA-256 string.',
+        topLevelHash: typeof project.brief_hash === 'string' ? project.brief_hash : String(project.brief_hash)
+      };
+    }
+    const trimmed = project.brief_hash.trim();
+    if (trimmed !== trimmed.toLowerCase()) normalizedFromUppercase = true;
+    topNorm = trimmed.toLowerCase();
+  }
+
+  if (hasNestedHash) {
+    const rawNested = specObj!.hash;
+    if (typeof rawNested !== 'string' || !SHA256_HEX_RE.test(rawNested.trim())) {
+      return {
+        ok: false,
+        code: 'INVALID_BRIEF_HASH',
+        message: 'project.brief_spec.hash is malformed; expected a 64-character hexadecimal SHA-256 string.',
+        nestedHash: typeof rawNested === 'string' ? rawNested : String(rawNested)
+      };
+    }
+    const trimmed = rawNested.trim();
+    if (trimmed !== trimmed.toLowerCase()) normalizedFromUppercase = true;
+    nestedNorm = trimmed.toLowerCase();
+  }
+
+  if (topNorm && nestedNorm && topNorm !== nestedNorm) {
+    return {
+      ok: false,
+      code: 'BRIEF_HASH_CONFLICT',
+      message: `Conflicting authoritative brief hashes: project.brief_hash (${topNorm.slice(0, 12)}…) differs from project.brief_spec.hash (${nestedNorm.slice(0, 12)}…).`,
+      topLevelHash: topNorm,
+      nestedHash: nestedNorm,
+      projectBriefRevision: briefRevision
+    };
+  }
+
+  if (!topNorm && !nestedNorm) {
+    if (requireHash) {
+      return {
+        ok: false,
+        code: 'MISSING_AUTHORITATIVE_BRIEF_HASH',
+        message: 'Neither project.brief_hash nor project.brief_spec.hash is present on the authoritative project record.',
+        projectBriefRevision: briefRevision
+      };
+    }
+    return {
+      ok: true,
+      projectId,
+      ownerId,
+      briefRevision,
+      briefHash: '',
+      source: 'missing_optional',
+      normalizedFromUppercase: false
+    };
+  }
+
+  return {
+    ok: true,
+    projectId,
+    ownerId,
+    briefRevision,
+    briefHash: (topNorm ?? nestedNorm)!,
+    source: topNorm && nestedNorm ? 'both_matched' : topNorm ? 'top_level_only' : 'nested_spec_only',
+    normalizedFromUppercase
+  };
+}
+
 export interface ReportEligibilityContext {
   taskId: string;
   projectId?: string;
@@ -241,9 +461,17 @@ export function isReportEligibleForTaskReview(
     }
   }
 
-  // Report-level brief_hash must match currentBriefHash when both are present
-  if (ctx.currentBriefHash && r.brief_hash !== undefined && r.brief_hash !== null) {
-    if (String(r.brief_hash).trim() !== ctx.currentBriefHash) return false;
+  // Normalize expected brief hash for case-insensitive SHA-256 comparison
+  const expectedBriefHash =
+    typeof ctx.currentBriefHash === 'string' && ctx.currentBriefHash.trim()
+      ? ctx.currentBriefHash.trim().toLowerCase()
+      : undefined;
+
+  // Report-level brief_hash must match expectedBriefHash when both are present
+  if (expectedBriefHash && r.brief_hash !== undefined && r.brief_hash !== null) {
+    if (typeof r.brief_hash !== 'string' || r.brief_hash.trim().toLowerCase() !== expectedBriefHash) {
+      return false;
+    }
   }
 
   const requiredIds = Array.isArray(ctx.requiredRequirementIds)
@@ -266,8 +494,10 @@ export function isReportEligibleForTaskReview(
         return false;
       }
     }
-    if (ctx.currentBriefHash && evidence.briefHash !== undefined && evidence.briefHash !== null) {
-      if (String(evidence.briefHash).trim() !== ctx.currentBriefHash) return false;
+    if (expectedBriefHash && evidence.briefHash !== undefined && evidence.briefHash !== null) {
+      if (typeof evidence.briefHash !== 'string' || evidence.briefHash.trim().toLowerCase() !== expectedBriefHash) {
+        return false;
+      }
     }
 
     const hasChecksProp =
@@ -305,9 +535,9 @@ export function isReportEligibleForTaskReview(
         ) {
           return false;
         }
-        if (ctx.currentBriefHash) {
-          const chkHash = typeof chk.briefHash === 'string' ? chk.briefHash.trim() : '';
-          if (!chkHash || chkHash !== ctx.currentBriefHash) return false;
+        if (expectedBriefHash) {
+          const chkHash = typeof chk.briefHash === 'string' ? chk.briefHash.trim().toLowerCase() : '';
+          if (!chkHash || chkHash !== expectedBriefHash) return false;
         }
         coveredReqIds.add(chkReqId);
       }

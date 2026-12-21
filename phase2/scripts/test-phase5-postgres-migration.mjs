@@ -1031,7 +1031,10 @@ const pE2EId = (
     [wsE2E]
   )
 ).rows[0].id;
-await pg.query(`UPDATE public.projects SET brief_revision = 2, target_duration_minutes = 60 WHERE id = $1`, [pE2EId]);
+await pg.query(
+  `UPDATE public.projects SET brief_revision = 2, brief_hash = $2, target_duration_minutes = 60 WHERE id = $1`,
+  [pE2EId, 'c'.repeat(64)]
+);
 const tE2EId = (
   await pg.query(
     `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision, target_files)
@@ -1649,7 +1652,7 @@ const p5dId = (
     [ws5d]
   )
 ).rows[0].id;
-await pg.query(`UPDATE public.projects SET brief_revision = 2, target_duration_minutes = 60 WHERE id = $1`, [p5dId]);
+await pg.query(`UPDATE public.projects SET brief_revision = 2, brief_hash = $2, target_duration_minutes = 60 WHERE id = $1`, [p5dId, 'd'.repeat(64)]);
 const t5dIssueId = (
   await pg.query(
     `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision, target_files)
@@ -1997,7 +2000,7 @@ try {
       [ws5d]
     )
   ).rows[0].id;
-  await pg.query(`UPDATE public.projects SET status = 'PAUSED', brief_revision = 2, target_duration_minutes = 60 WHERE id = $1`, [pConcId]);
+  await pg.query(`UPDATE public.projects SET status = 'PAUSED', brief_revision = 2, brief_hash = $2, target_duration_minutes = 60 WHERE id = $1`, [pConcId, 'e'.repeat(64)]);
   const tConcId = (
     await pg.query(
       `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision, target_files)
@@ -2097,7 +2100,7 @@ try {
   ).rows[0].id;
   const walletAfterCreate5e = Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [USER_C])).rows[0].balance);
   assert.equal(walletAfterCreate5e, walletBefore5e, 'create_project_safe alone does not debit worker credits');
-  await pg.query(`UPDATE public.projects SET status = 'PAUSED', brief_revision = 2, target_duration_minutes = 60 WHERE id = $1`, [p5eId]);
+  await pg.query(`UPDATE public.projects SET status = 'PAUSED', brief_revision = 2, brief_hash = $2, target_duration_minutes = 60 WHERE id = $1`, [p5eId, 'f'.repeat(64)]);
 
   const t5eVerId = (
     await pg.query(
@@ -2407,7 +2410,7 @@ try {
         [ws5e]
       )
     ).rows[0].id;
-    await pg.query(`UPDATE public.projects SET status = 'RUNNING', brief_revision = 2, target_duration_minutes = 60 WHERE id = $1`, [pOverId]);
+    await pg.query(`UPDATE public.projects SET status = 'RUNNING', brief_revision = 2, brief_hash = $2, target_duration_minutes = 60 WHERE id = $1`, [pOverId, '1'.repeat(64)]);
     const tOverId = (
       await pg.query(
         `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, acceptance_criteria, status, idempotency_key, attempt_number, brief_revision, target_files)

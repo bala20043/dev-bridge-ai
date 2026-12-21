@@ -18,6 +18,7 @@ import {
   findEligibleUnreviewedReport,
   isTaskLeaseActive,
   readAuthoritativeWalletBalance,
+  resolveAuthoritativeBriefIdentity,
   resolveRequiredProviderForMode,
   type ReadinessExecutionMode
 } from './execution-readiness.js';
@@ -588,24 +589,34 @@ export class DevBridgeCore {
               const reviewedIds = new Set(
                 (revRows as Array<Record<string, unknown>>).map((rv) => String(rv.report_id ?? '')).filter(Boolean)
               );
-              const taskBriefRev = Math.max(1, Number(task.brief_revision ?? project.brief_revision ?? 1));
-              const briefHash =
-                briefSpec && typeof briefSpec.hash === 'string' ? briefSpec.hash.trim() : undefined;
-              const requiredRequirementIds = Array.isArray(task.requirement_ids)
-                ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
-                : [];
-              hasUnreviewedSavedReport = Boolean(
-                findEligibleUnreviewedReport(repRows, {
-                  taskId,
-                  projectId,
-                  ownerId: verified.userId,
-                  currentAttempt: attemptNumber,
-                  currentBriefRevision: taskBriefRev,
-                  currentBriefHash: briefHash,
-                  requiredRequirementIds,
-                  reviewedReportIds: reviewedIds
-                })
-              );
+              const briefIdentity = resolveAuthoritativeBriefIdentity({
+                project,
+                task,
+                expectedProjectId: projectId,
+                expectedOwnerId: verified.userId,
+                requireHash: false
+              });
+              if (!briefIdentity.ok) {
+                briefValid = false;
+                requirementsResolved = false;
+                hasUnreviewedSavedReport = false;
+              } else {
+                const requiredRequirementIds = Array.isArray(task.requirement_ids)
+                  ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+                  : [];
+                hasUnreviewedSavedReport = Boolean(
+                  findEligibleUnreviewedReport(repRows, {
+                    taskId,
+                    projectId,
+                    ownerId: verified.userId,
+                    currentAttempt: attemptNumber,
+                    currentBriefRevision: briefIdentity.briefRevision,
+                    currentBriefHash: briefIdentity.briefHash || undefined,
+                    requiredRequirementIds,
+                    reviewedReportIds: reviewedIds
+                  })
+                );
+              }
             }
           } else {
             taskFound = false;

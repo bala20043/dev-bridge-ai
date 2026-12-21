@@ -31,7 +31,11 @@ import {
 import { summarizeDeduplicatedTests } from '../verification/test-identity.js';
 import { validateWorkerCommandBudgetForTask } from './real-engine-adapters.js';
 import { probeWindowsIsolationCapability } from '../runtime/execution-policy.js';
-import { findEligibleUnreviewedReport, isReportEligibleForTaskReview } from '../core/execution-readiness.js';
+import {
+  findEligibleUnreviewedReport,
+  isReportEligibleForTaskReview,
+  resolveAuthoritativeBriefIdentity
+} from '../core/execution-readiness.js';
 import '../runtime/isolation-manager.js';
 
 export const DEFAULT_MAX_CORRECTION_ATTEMPTS = 2;
@@ -1715,15 +1719,42 @@ export class EngineOrchestrator {
     const task = params.task;
     const taskId = String(task.id);
     const attemptNum = Math.max(0, Number(task.attempt_number ?? 0));
-    const taskBriefRev = Math.max(1, Number(task.brief_revision ?? params.project?.brief_revision ?? 1));
-    const projectBriefSpec =
-      params.project?.brief_spec && typeof params.project.brief_spec === 'object'
-        ? (params.project.brief_spec as Record<string, unknown>)
-        : null;
-    const projectBriefHash =
-      projectBriefSpec && typeof projectBriefSpec.hash === 'string'
-        ? projectBriefSpec.hash.trim()
-        : undefined;
+    const requiredRequirementIds = Array.isArray(task.requirement_ids)
+      ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+      : [];
+    // Authoritatively resolve brief identity from BOTH project.brief_hash and project.brief_spec.hash
+    // BEFORE fetching reports or calling reviewer / billing.
+    const briefIdentity = params.project
+      ? resolveAuthoritativeBriefIdentity({
+          project: params.project,
+          task,
+          expectedProjectId: params.projectId,
+          expectedOwnerId: params.userId,
+          requireHash: true
+        })
+      : null;
+    if (briefIdentity && !briefIdentity.ok) {
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        `${briefIdentity.message} Review skipped with 0 credits charged.`,
+        taskId,
+        { reasonCode: briefIdentity.code }
+      );
+      return {
+        taskId,
+        tokensUsed: 0,
+        blocked: true,
+        creditExhausted: false
+      };
+    }
+    const taskBriefRev = briefIdentity && briefIdentity.ok
+      ? briefIdentity.briefRevision
+      : Math.max(1, Number(task.brief_revision ?? 1));
+    const projectBriefHash = briefIdentity && briefIdentity.ok
+      ? briefIdentity.briefHash
+      : undefined;
     const [repRes, revCheckRes] = await Promise.all([
       this.rest(
         params.accessToken,
@@ -1755,29 +1786,6 @@ export class EngineOrchestrator {
         .map((rv) => String(rv.report_id ?? ''))
         .filter(Boolean)
     );
-    const requiredRequirementIds = Array.isArray(task.requirement_ids)
-      ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
-      : [];
-    const projectBriefRev =
-      params.project && params.project.brief_revision !== undefined && params.project.brief_revision !== null
-        ? Math.max(1, Number(params.project.brief_revision))
-        : null;
-    if (projectBriefRev !== null && taskBriefRev !== projectBriefRev) {
-      await this.pauseProjectOnBlockingFailure(
-        params.accessToken,
-        params.userId,
-        params.projectId,
-        `Task "${String(task.title ?? taskId)}" brief revision ${taskBriefRev} does not match project brief revision ${projectBriefRev}; review skipped with 0 credits charged.`,
-        taskId,
-        { reasonCode: 'STALE_BRIEF_REVISION' }
-      );
-      return {
-        taskId,
-        tokensUsed: 0,
-        blocked: true,
-        creditExhausted: false
-      };
-    }
     const report = findEligibleUnreviewedReport(repRes.data, {
       taskId,
       projectId: params.projectId,
@@ -2023,15 +2031,41 @@ export class EngineOrchestrator {
         .map((rv) => String(rv.report_id ?? ''))
         .filter(Boolean)
     );
-    const taskBriefRev = Math.max(1, Number(task.brief_revision ?? params.project?.brief_revision ?? 1));
-    const projectBriefSpec =
-      params.project?.brief_spec && typeof params.project.brief_spec === 'object'
-        ? (params.project.brief_spec as Record<string, unknown>)
-        : null;
-    const projectBriefHash =
-      projectBriefSpec && typeof projectBriefSpec.hash === 'string'
-        ? projectBriefSpec.hash.trim()
-        : undefined;
+    const execBriefId = params.project
+      ? resolveAuthoritativeBriefIdentity({
+          project: params.project,
+          task,
+          expectedProjectId: params.projectId,
+          expectedOwnerId: params.userId,
+          requireHash: false
+        })
+      : null;
+    if (execBriefId && !execBriefId.ok) {
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        `${execBriefId.message} Task execution paused safely with 0 credits charged.`,
+        taskId,
+        { reasonCode: execBriefId.code }
+      );
+      return {
+        ranWorker: false,
+        blocked: true,
+        tokensUsed: 0,
+        verificationOnlyRecovery: false,
+        creditExhausted: false
+      };
+    }
+    const taskBriefRev = execBriefId && execBriefId.ok
+      ? execBriefId.briefRevision
+      : Math.max(1, Number(task.brief_revision ?? params.project?.brief_revision ?? 1));
+    const projectBriefHash = execBriefId && execBriefId.ok && execBriefId.briefHash
+      ? execBriefId.briefHash
+      : undefined;
+    const execReqIds = Array.isArray(task.requirement_ids)
+      ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+      : [];
     const unreviewedPersistedReport =
       findEligibleUnreviewedReport(dupRepCheck.data, {
         taskId,
@@ -2040,6 +2074,7 @@ export class EngineOrchestrator {
         currentAttempt: nextAttempt,
         currentBriefRevision: taskBriefRev,
         currentBriefHash: projectBriefHash,
+        requiredRequirementIds: execReqIds,
         reviewedReportIds,
         reviewedAttemptKeys: this.reviewedAttemptKeys
       }) ??
@@ -2051,6 +2086,7 @@ export class EngineOrchestrator {
             currentAttempt,
             currentBriefRevision: taskBriefRev,
             currentBriefHash: projectBriefHash,
+            requiredRequirementIds: execReqIds,
             reviewedReportIds,
             reviewedAttemptKeys: this.reviewedAttemptKeys
           })
@@ -4338,21 +4374,46 @@ export class EngineOrchestrator {
         const remainingCallBudget = Math.max(1, maxAiCalls - aiCalls);
         let recoverySets: RunnableTaskSelectionOptions;
         try {
-          const projBriefSpec =
-            project.brief_spec && typeof project.brief_spec === 'object'
-              ? (project.brief_spec as Record<string, unknown>)
-              : null;
-          const projBriefHash =
-            projBriefSpec && typeof projBriefSpec.hash === 'string'
-              ? projBriefSpec.hash.trim()
-              : undefined;
+          const schedBriefId = resolveAuthoritativeBriefIdentity({
+            project,
+            expectedProjectId: params.projectId,
+            expectedOwnerId: params.userId,
+            requireHash: false
+          });
+          if (!schedBriefId.ok) {
+            await this.pauseProjectOnBlockingFailure(
+              params.accessToken,
+              params.userId,
+              params.projectId,
+              `${schedBriefId.message} Scheduler paused safely with 0 credits charged.`,
+              undefined,
+              { reasonCode: schedBriefId.code }
+            );
+            return {
+              ok: false,
+              idle: false,
+              aiCalls,
+              tokensUsedThisCycle,
+              plannedTasks,
+              executedTasks,
+              reviewedTasks,
+              recoveredTasks,
+              parallelBatches,
+              verificationOnlyRecoveries,
+              partialTimeoutContinuations,
+              completedProject: false,
+              hasMoreRunnableWork: false,
+              pausedReason: schedBriefId.code,
+              blockedTasks
+            };
+          }
           recoverySets = await this.loadRecoveryEligibilitySets(
             params.accessToken,
             params.userId,
             params.projectId,
-            Number(project.brief_revision ?? 1),
+            schedBriefId.briefRevision,
             allTasks,
-            projBriefHash
+            schedBriefId.briefHash || undefined
           );
         } catch (readErr) {
           const readMsg =
@@ -4754,21 +4815,19 @@ export class EngineOrchestrator {
             const freshWfr = freshTasks.some((t) => String(t.status ?? '') === 'WAITING_FOR_REVIEW');
             let freshRunnable = false;
             try {
-              const freshProjBriefSpec =
-                project.brief_spec && typeof project.brief_spec === 'object'
-                  ? (project.brief_spec as Record<string, unknown>)
-                  : null;
-              const freshProjBriefHash =
-                freshProjBriefSpec && typeof freshProjBriefSpec.hash === 'string'
-                  ? freshProjBriefSpec.hash.trim()
-                  : undefined;
+              const freshBriefId = resolveAuthoritativeBriefIdentity({
+                project,
+                expectedProjectId: params.projectId,
+                expectedOwnerId: params.userId,
+                requireHash: false
+              });
               const freshRecoverySets = await this.loadRecoveryEligibilitySets(
                 params.accessToken,
                 params.userId,
                 params.projectId,
-                Number(project.brief_revision ?? 1),
+                freshBriefId.ok ? freshBriefId.briefRevision : Number(project.brief_revision ?? 1),
                 freshTasks,
-                freshProjBriefHash
+                freshBriefId.ok && freshBriefId.briefHash ? freshBriefId.briefHash : undefined
               );
               freshRunnable =
                 selectRunnableTaskBatch(freshTasks, 1, freshRecoverySets).batch.length > 0;

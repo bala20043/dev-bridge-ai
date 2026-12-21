@@ -14,7 +14,11 @@ import {
 } from '../runtime/workspace-sandbox.js';
 import { verifyBackendFoundation } from '../verification/backend-verifier.js';
 import { computeWorkspaceSourceFingerprint } from '../verification/evidence-verifier.js';
-import { evaluateExecutionReadiness, findEligibleUnreviewedReport } from './execution-readiness.js';
+import {
+  evaluateExecutionReadiness,
+  findEligibleUnreviewedReport,
+  resolveAuthoritativeBriefIdentity
+} from './execution-readiness.js';
 import {
   detectUnsupportedMandatoryChecks,
   parseProjectBrief,
@@ -309,27 +313,28 @@ export class RecoveryManager {
       : currentTargets;
     const briefRevision = Math.max(1, Number(task.brief_revision ?? project.brief_revision ?? 1));
     const currentAttempt = Math.max(0, Number(task.attempt_number ?? 0));
-    const projectBriefSpec =
-      project.brief_spec && typeof project.brief_spec === 'object'
-        ? (project.brief_spec as Record<string, unknown>)
-        : null;
-    const projectBriefHash =
-      projectBriefSpec && typeof projectBriefSpec.hash === 'string'
-        ? projectBriefSpec.hash.trim()
-        : undefined;
-    const reviewedIds = new Set(reviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean));
-    const unreviewedSavedReport = findEligibleUnreviewedReport(reports, {
-      taskId,
-      projectId,
-      ownerId: verifiedUserId,
-      currentAttempt,
-      currentBriefRevision: briefRevision,
-      currentBriefHash: projectBriefHash,
-      requiredRequirementIds: Array.isArray(task.requirement_ids)
-        ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
-        : [],
-      reviewedReportIds: reviewedIds
+    const preBriefId = resolveAuthoritativeBriefIdentity({
+      project,
+      task,
+      expectedProjectId: projectId,
+      expectedOwnerId: verifiedUserId,
+      requireHash: false
     });
+    const reviewedIds = new Set(reviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean));
+    const unreviewedSavedReport = preBriefId.ok
+      ? findEligibleUnreviewedReport(reports, {
+          taskId,
+          projectId,
+          ownerId: verifiedUserId,
+          currentAttempt,
+          currentBriefRevision: preBriefId.briefRevision,
+          currentBriefHash: preBriefId.briefHash || undefined,
+          requiredRequirementIds: Array.isArray(task.requirement_ids)
+            ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+            : [],
+          reviewedReportIds: reviewedIds
+        })
+      : null;
 
     const wsCheck = this.workspaceManager.verifyAuthorizedRecoveryWorkspace(
       verifiedUserId,
@@ -899,10 +904,26 @@ export class RecoveryManager {
       };
     }
 
-    const authBriefHash =
-      authBriefSpec && typeof authBriefSpec.hash === 'string'
-        ? authBriefSpec.hash.trim()
-        : undefined;
+    const authBriefId = resolveAuthoritativeBriefIdentity({
+      project: authProj,
+      task: authTask,
+      expectedProjectId: projectId,
+      expectedOwnerId: verifiedUserId,
+      requireHash: false
+    });
+    if (!authBriefId.ok) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: authBriefId.code,
+          message: authBriefId.message,
+          grantIssued: false,
+          chargedCredits: 0
+        }
+      };
+    }
     const reviewedIds = new Set(authReviews.map((rv) => String(rv.report_id ?? '')).filter(Boolean));
     const hasUnreviewed = Boolean(
       findEligibleUnreviewedReport(authReports, {
@@ -910,8 +931,8 @@ export class RecoveryManager {
         projectId,
         ownerId: verifiedUserId,
         currentAttempt: dbAttempt,
-        currentBriefRevision: dbBriefRev,
-        currentBriefHash: authBriefHash,
+        currentBriefRevision: authBriefId.briefRevision,
+        currentBriefHash: authBriefId.briefHash || undefined,
         requiredRequirementIds: Array.isArray(authTask.requirement_ids)
           ? authTask.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
           : [],
