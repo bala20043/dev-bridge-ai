@@ -211,12 +211,19 @@ for (const rel of [
   'extension/js/validation.js',
   'extension/js/state.js',
   'extension/js/services/auth-service.js',
+  'extension/js/services/native-messaging-service.js',
+  'extension/js/services/backend-service.js',
   'extension/js/services/connection-service.js',
   'extension/js/services/project-service.js',
   'extension/js/services/task-service.js'
 ]) {
   vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), extSandbox);
 }
+extSandbox.DevBridge.NativeMessagingService.setTransportForTests(async ({action, params}) => {
+  const response = await userAFetch('https://mock.invalid/v1/'+action.replaceAll('.','/'),
+    {method:'POST', body:JSON.stringify(params || {})});
+  return {ok:response.ok,status:response.status,body:await response.json()};
+});
 await extSandbox.DevBridge.State.init();
 extSandbox.DevBridge.State.update((d) => {
   d.auth.status = 'signed_in';

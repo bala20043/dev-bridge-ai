@@ -1,3 +1,4 @@
+import { reviewFixture } from './atomic-review-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -84,10 +85,12 @@ try {
     reviews: []
   };
 
-  const fetchFn = async (url, init = {}) => {
+  const fetchFn = async function mockServer(url, init = {}) {
     const u = String(url);
     const method = (init.method || 'GET').toUpperCase();
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    const reviewResponse = await reviewFixture(db, u, method, body, mockServer);
+    if (reviewResponse) return reviewResponse;
 
     if (u.includes('/rest/v1/token_wallets')) {
       return new Response(JSON.stringify([{ balance: db.walletBalance }]), { status: 200 });
@@ -245,6 +248,7 @@ try {
   db.project.status = 'RUNNING';
   db.tasks[0].status = 'READY';
   db.tasks[0].attempt_number = 0;
+  db.reports.length = 0; db.reviews.length = 0; // Independent retry scenario.
   const progressEvents = [];
   const budgetCapRes = await orchestrator.runProjectCycle({
     userId: 'user-1',

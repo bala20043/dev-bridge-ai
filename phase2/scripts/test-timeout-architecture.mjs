@@ -1,3 +1,4 @@
+import { reviewFixture } from './atomic-review-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -65,10 +66,12 @@ function createMockDb(initialBalance = 100000) {
 }
 
 function createBackendFetch(db) {
-  return async (url, init = {}) => {
+  return async function mockServer(url, init = {}) {
     const u = String(url);
     const method = (init.method || 'GET').toUpperCase();
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    const reviewResponse = await reviewFixture(db, u, method, body, mockServer);
+    if (reviewResponse) return reviewResponse;
 
     if (u.includes('/rest/v1/token_wallets')) {
       return new Response(
@@ -82,7 +85,7 @@ function createBackendFetch(db) {
           status: 200
         });
       }
-      const charge = Number(body.p_credits || 0);
+      const charge = Number(({plan:500,work:1500,review:300})[body.p_stage] || 0);
       if (db.walletBalance < charge) {
         return new Response(JSON.stringify({ message: 'INSUFFICIENT_DEVBRIDGE_CREDITS' }), { status: 400 });
       }
@@ -531,6 +534,7 @@ if (mode === 'hard-fail-ws') {
       id: 'task-orch-1',
       task_key: 'task_orch_1',
       project_id: 'proj-orch-resume',
+      owner_id: 'user-a',
       title: 'Generate Savoria site',
       instructions: 'Build and test Savoria site',
       status: 'READY',

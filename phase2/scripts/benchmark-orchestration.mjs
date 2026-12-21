@@ -1,3 +1,4 @@
+import { reviewFixture } from './atomic-review-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -59,10 +60,12 @@ function createBenchDb(projectId) {
 }
 
 function makeBenchFetch(db) {
-  return async (url, init = {}) => {
+  return async function mockServer(url, init = {}) {
     const u = String(url);
     const method = (init.method || 'GET').toUpperCase();
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    const reviewResponse = await reviewFixture(db, u, method, body, mockServer);
+    if (reviewResponse) return reviewResponse;
 
     if (u.includes('/rest/v1/token_wallets')) {
       return new Response(JSON.stringify([{ balance: db.walletBalance }]), { status: 200 });

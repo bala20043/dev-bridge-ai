@@ -1,3 +1,4 @@
+import { reviewFixture } from './atomic-review-fixture.mjs';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -339,6 +340,8 @@ try {
     const u = String(url);
     const method = (init.method || 'GET').toUpperCase();
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    const reviewResponse = await reviewFixture(db, u, method, body, backendFetch);
+    if (reviewResponse) return reviewResponse;
 
     if (u.includes('/auth/v1/user')) {
       return new Response(JSON.stringify({ id: 'user-conn-life', email: 'builder@example.com' }), { status: 200 });
@@ -366,9 +369,9 @@ try {
         return new Response(JSON.stringify({ ok: true, debited: 0, balance: db.walletBalance }), { status: 200 });
       }
       db.debitKeys.add(body.p_idempotency_key);
-      db.walletBalance -= body.p_credits;
+      db.walletBalance -= ({plan:500,work:1500,review:300})[body.p_stage];
       db.debits.push(body);
-      return new Response(JSON.stringify({ ok: true, debited: body.p_credits, balance: db.walletBalance }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, debited: ({plan:500,work:1500,review:300})[body.p_stage], balance: db.walletBalance }), { status: 200 });
     }
     if (u.includes('/rest/v1/projects') && method === 'GET') {
       let rows = db.projects;

@@ -1,3 +1,4 @@
+import { reviewFixture } from './atomic-review-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -115,6 +116,7 @@ function createStatefulSupabaseMock(initialProject, initialWalletBalance = 97200
         headers: { 'content-type': 'application/json' }
       });
 
+    if (table === 'rpc/commit_task_review_tx') return reviewFixture(state,u,method,body,fetchFn);
     if (table === 'rpc/claim_task_safe') {
       const task = state.tasks.find((t) => t.id === body.p_task_id);
       if (!task) return jsonRes(404, { message: 'TASK_NOT_FOUND' });

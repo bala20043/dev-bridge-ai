@@ -56,7 +56,12 @@ function makeReviewHarness(project, report, taskOverrides = {}) {
       const u = new URL(String(url));
       const method = String(init?.method || 'GET').toUpperCase();
       if (u.pathname.endsWith('/rpc/commit_task_review_tx')) {
-        return new Response(JSON.stringify({ code: 'PGRST202', message: 'Could not find the function' }), { status: 404 });
+        const body = JSON.parse(init.body);
+        assert.equal(body.p_expected_brief_hash, HASH_A);
+        assert.equal(body.p_expected_attempt, 2);
+        reviewWrites++;
+        debitCalls++;
+        return Response.json({ ok: true, reviewId: 'review-1', debit: {ok:true} });
       }
       if (u.pathname.endsWith('/projects')) return Response.json([project]);
       if (u.pathname.endsWith('/reports')) return Response.json(Array.isArray(report) ? report : [report]);
@@ -409,6 +414,10 @@ test('TOCTOU 1: Active-review changes during reviewer execution yield 0 writes, 
     { name: 'task lease lost', mutateTask: (t) => { t.claim_session_id = 'other-session'; } },
     { name: 'report evidence changed', mutateRep: (r) => { r.evidence = { requirementChecks: [] }; } },
     { name: 'duplicate simultaneous review exists', mutateRevs: () => [{ id: 'rev-dup', report_id: 'rep-1' }] },
+    { name: 'missing debit confirmation', reply: { ok: true } },
+    { name: 'negative debit confirmation', reply: { ok: true, debit: {ok:false} } },
+    { name: 'missing transaction', missingRpc: 404 },
+    { name: 'stale schema cache', missingRpc: 400 },
     { name: 'failed readback (HTTP 500)', failReadback: true }
   ];
 
@@ -416,6 +425,7 @@ test('TOCTOU 1: Active-review changes during reviewer execution yield 0 writes, 
     let reviewerCalls = 0;
     let reviewWrites = 0;
     let debitCalls = 0;
+    let commitCalls = 0;
     let duringReview = false;
 
     const project = { id: 'p-1', owner_id: 'u-1', status: 'RUNNING', brief_revision: 2, brief_hash: HASH_A, brief_spec: { revision: 2, hash: HASH_A } };
@@ -431,7 +441,9 @@ test('TOCTOU 1: Active-review changes during reviewer execution yield 0 writes, 
         const method = String(init?.method || 'GET').toUpperCase();
         if (duringReview && sc.failReadback) return new Response('db down', { status: 500 });
         if (u.pathname.endsWith('/rpc/commit_task_review_tx')) {
-        return new Response(JSON.stringify({ code: 'PGRST202', message: 'Could not find the function' }), { status: 404 });
+          commitCalls++;
+          if (sc.reply) return Response.json(sc.reply);
+          return Response.json({code:sc.missingRpc === 400 ? 'PGRST202' : 'NOT_FOUND'}, {status:sc.missingRpc ?? 404});
       }
       if (u.pathname.endsWith('/projects')) return Response.json([project]);
         if (u.pathname.endsWith('/tasks')) {
@@ -474,6 +486,7 @@ test('TOCTOU 1: Active-review changes during reviewer execution yield 0 writes, 
       emitProgress: () => {}
     });
 
+    if (sc.missingRpc || sc.reply) assert.equal(commitCalls, 1, sc.name);
     assert.equal(out.blocked, true, `${sc.name}: must block stale review`);
     assert.equal(reviewerCalls, 1, `${sc.name}: reviewer ran once`);
     assert.equal(reviewWrites, 0, `${sc.name}: reviewWrites must be 0`);
@@ -503,7 +516,7 @@ test('PROPOSAL 3: Production runWorker invokes proposal-pipeline, enforces capab
     }
   });
   assert.equal(cap.productionExecutionSupported, false);
-  assert.equal(cap.failureCode, 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE');
+  assert.equal(cap.failureCode, cap.sandboxAvailable ? 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE' : 'SANDBOX_UNAVAILABLE');
 
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-rw-prop-'));
   try {

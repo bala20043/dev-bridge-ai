@@ -1,3 +1,4 @@
+import { reviewFixture } from './atomic-review-fixture.mjs';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -200,10 +201,12 @@ try {
     finishWorkerNow = resolve;
   });
 
-  const backendFetch = async (url, init = {}) => {
+  const backendFetch = async function mockServer(url, init = {}) {
     const u = String(url);
     const method = (init.method || 'GET').toUpperCase();
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    const reviewResponse = await reviewFixture(db, u, method, body, mockServer);
+    if (reviewResponse) return reviewResponse;
 
     if (u.includes('/auth/v1/user')) {
       const auth = String((init.headers && init.headers.Authorization) || '');
@@ -267,6 +270,9 @@ try {
         );
       }
       Object.assign(db.project, body);
+      const p = db.project;
+      const { parseProjectBrief } = await import("../dist/src/verification/brief-parser.js");
+      p.brief_hash = parseProjectBrief({projectId:p.id, name:p.name, description:p.description, featuresList:p.requirements, rawFeatures:p.raw_features ?? "", languages:p.preferred_languages ?? "", instructions:p.additional_instructions ?? "", targetDurationMinutes:p.target_duration_minutes, revision:1}).hash;
       db.project.version += 1;
       if (db.project.status === 'RUNNING') {
         db.project.last_started_at = new Date().toISOString();
@@ -605,6 +611,7 @@ try {
     db.project.last_started_at = new Date().toISOString();
     db.tasks[0].status = 'READY';
     db.tasks[0].attempt_number = 0;
+  db.reports.length = 0; db.reviews.length = 0; // Independent retry scenario.
     db.reports.length = 0;
     db.reviews.length = 0;
     await assert.rejects(

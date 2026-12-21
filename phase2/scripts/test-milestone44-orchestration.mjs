@@ -1,3 +1,4 @@
+import { reviewFixture } from './atomic-review-fixture.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -36,10 +37,12 @@ const db = {
   lifetimeConsumed: 0
 };
 
-const backendFetch = async (url, init = {}) => {
+const backendFetch = async function mockServer(url, init = {}) {
   const u = String(url);
   const method = (init.method || 'GET').toUpperCase();
   const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    const reviewResponse = await reviewFixture(db, u, method, body, null);
+    if (reviewResponse) return reviewResponse;
 
   if (u.includes('/auth/v1/user')) {
     const auth = String((init.headers && init.headers.Authorization) || '');
@@ -323,6 +326,7 @@ try {
   db.projects[0].status = 'RUNNING';
   db.tasks[0].status = 'READY';
   db.tasks[0].attempt_number = 0;
+  db.reports.length = 0; db.reviews.length = 0; // Independent retry scenario.
   const boundedOrch = new EngineOrchestrator({ fetchFn: backendFetch, maxCorrectionAttempts: 2, env: { ...process.env, DEVBRIDGE_STORE_DIR: storeDir } });
   const loopRes = await boundedOrch.runProjectCycle({
     userId: 'user-a-uuid',

@@ -1,3 +1,4 @@
+import { reviewFixture } from './atomic-review-fixture.mjs';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -56,10 +57,12 @@ function createProjectDb() {
 
 const db = createProjectDb();
 
-const backendFetch = async (url, init = {}) => {
+const backendFetch = async function mockServer(url, init = {}) {
   const u = String(url);
   const method = (init.method || 'GET').toUpperCase();
   const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    const reviewResponse = await reviewFixture(db, u, method, body, mockServer);
+    if (reviewResponse) return reviewResponse;
 
   if (u.includes('/auth/v1/user')) {
     const auth = String((init.headers && init.headers.Authorization) || '');

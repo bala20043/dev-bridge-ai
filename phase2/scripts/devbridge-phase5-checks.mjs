@@ -1850,6 +1850,10 @@ test('E2E Positive Control: 1-task calculator runs real worker & tests without f
       const method = (init.method || 'GET').toUpperCase();
       const body = init.body ? JSON.parse(String(init.body)) : {};
       const tbl = u.pathname.split('/rest/v1/')[1] || '';
+      if (tbl === "rpc/commit_task_review_tx") {
+        const { reviewFixture } = await import("./atomic-review-fixture.mjs");
+        return reviewFixture(state, u, method, body, mockFetch);
+      }
       const jsonRes = (st, d) => new Response(JSON.stringify(d), { status: st, headers: { 'content-type': 'application/json' } });
 
       if (tbl === 'rpc/claim_task_safe') {

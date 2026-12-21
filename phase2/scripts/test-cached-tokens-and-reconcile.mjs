@@ -1,3 +1,4 @@
+import { reviewFixture } from './atomic-review-fixture.mjs';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -48,10 +49,12 @@ function createStrictSqlMockDb(initialBalance = 10000) {
 }
 
 function createStrictSqlFetch(db) {
-  return async (url, init = {}) => {
+  return async function mockServer(url, init = {}) {
     const u = String(url);
     const method = (init.method || 'GET').toUpperCase();
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    const reviewResponse = await reviewFixture(db, u, method, body, mockServer);
+    if (reviewResponse) return reviewResponse;
 
     if (u.includes('/auth/v1/user')) {
       return new Response(JSON.stringify({ id: '80d7f60e-7397-4460-b532-aceaa211188f', email: 'u@example.com' }), {

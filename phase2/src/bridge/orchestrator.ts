@@ -2079,7 +2079,8 @@ export class EngineOrchestrator {
     }).catch(() => ({ ok: false, status: 0, data: null }));
 
     const rpcData = rpcRes.data as Record<string, unknown> | null;
-    if (rpcRes.ok && rpcData && rpcData.ok === true) {
+    if (rpcRes.ok && rpcData?.ok === true && rpcData.debit &&
+        typeof rpcData.debit === 'object' && (rpcData.debit as Record<string,unknown>).ok === true) {
       this.reviewedAttemptKeys.add(`${taskId}:${attemptNum}`);
       this.recordSettledDebitKey(debitIdempotencyKey);
       const debitObj = (rpcData.debit && typeof rpcData.debit === 'object')
@@ -2093,71 +2094,13 @@ export class EngineOrchestrator {
       };
     }
 
-    const rpcMissing =
-      rpcRes.status === 404 ||
-      (rpcData && /PGRST202|could not find the function/i.test(String(rpcData.code ?? '') + String(rpcData.message ?? '')));
-    if (!rpcMissing) {
-      const rpcErrMsg =
-        rpcData && typeof rpcData.message === 'string'
-          ? rpcData.message
-          : `HTTP ${rpcRes.status}`;
-      return await abortStaleReview(
-        'STALE_REVIEW_CONTEXT',
-        `Transactional review commit rejected (${rpcErrMsg}).`
-      );
-    }
-
-    // Fallback for lightweight unit-test mocks that do not implement commit_task_review_tx RPC
-    await this.mustRest(
-      params.accessToken,
-      `/rest/v1/reviews?on_conflict=project_id,idempotency_key`,
-      {
-        method: 'POST',
-        prefer: 'resolution=ignore-duplicates,return=representation',
-        body: {
-          review_key: revOut.reviewKey,
-          project_id: params.projectId,
-          owner_id: params.userId,
-          task_id: taskId,
-          report_id: report.id,
-          review_summary: revOut.reviewSummary,
-          requested_corrections: revOut.requestedCorrections ?? [],
-          review_decision: revOut.reviewDecision,
-          idempotency_key: reviewIdempotencyKey
-        }
-      },
-      'upsert_review'
+    // A missing RPC is a deployment error. Never retry as three independent writes.
+    const missing = rpcRes.status === 404 || rpcData?.code === 'PGRST202';
+    return abortStaleReview(
+      missing ? 'REVIEW_COMMIT_UNAVAILABLE' : 'STALE_REVIEW_CONTEXT',
+      missing ? 'Atomic review unavailable. Check migration 20261221160000 and the schema cache.'
+              : 'Atomic commit unconfirmed. Check the saved review and ledger before retrying.'
     );
-    this.reviewedAttemptKeys.add(`${taskId}:${attemptNum}`);
-
-    const taskVer = reviewSnapshot.taskVersion;
-    const blocked = nextTaskStatus === 'BLOCKED';
-    await this.patchTaskChecked(
-      params.accessToken,
-      params.userId,
-      taskId,
-      taskVer,
-      { status: nextTaskStatus },
-      `WAITING_FOR_REVIEW->${nextTaskStatus}`,
-      { normalizeOwnershipLoss: true }
-    );
-
-    const creditRes = await this.chargeStageCredits({
-      accessToken: params.accessToken,
-      userId: params.userId,
-      projectId: params.projectId,
-      taskId,
-      creditsUsed: revOut.creditsUsed,
-      idempotencyKey: debitIdempotencyKey,
-      source: 'codex_exec',
-      providerName: 'codex_subscription',
-      inputTokens: revOut.providerInputTokens,
-      cachedTokens: revOut.providerCachedTokens,
-      outputTokens: revOut.providerOutputTokens,
-      debitCreditsFn: params.debitCreditsFn
-    });
-
-    return { taskId, tokensUsed, blocked, creditExhausted: !creditRes.ok };
   }
 
   private async executeSingleTask(params: {
