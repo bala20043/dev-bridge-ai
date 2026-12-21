@@ -721,12 +721,27 @@ test('10c. Legacy brief without raw_features detects ID drift & unsupported mand
             const b = JSON.parse(init.body);
             return Response.json({ grant: { id: 'g', status: 'AUTHORIZED', authorized_attempt: 3, scope_digest: b.p_scope_digest }, task });
           }
-          const rows = { projects: [project], tasks: [task], reports: [], reviews: [{ id: 'r', report_id: 'rep', review_decision: 'CHANGES_REQUIRED' }], task_recovery_grants: [] };
+          const rows = {
+            projects: [project],
+            tasks: [task],
+            reports: [],
+            reviews: [{ id: 'r', report_id: 'rep', review_decision: 'CHANGES_REQUIRED' }],
+            task_recovery_grants: [],
+            token_wallets: [{ balance: 5000 }]
+          };
           return Response.json(rows[k]);
         },
         stateManager: { readUserWorkspaces: () => ({ p: { workspacePath: ws } }) },
         workspaceManager: { verifyAuthorizedRecoveryWorkspace: () => ({ ok: true, canonicalPath: ws }) },
-        eventManager: {}
+        eventManager: {},
+        connectionManager: {
+          getPreferences: () => ({ antigravity: { manuallyDisconnected: false }, chatgpt: { manuallyDisconnected: false } }),
+          verifyProviderRespectingPreference: async (provider) => ({
+            provider, installed: true, mcpInstalled: true, mcpReachable: true,
+            authStatus: 'verified', authVerified: true, executionReady: true,
+            connected: true, ok: true, status: 'Connected'
+          })
+        }
       });
       const pre = await m.preflightTaskRecovery('u', 'Bearer test', { projectId: 'p', taskId: 't' });
       const auth = await m.authorizeTaskRecovery('u', 'Bearer test', {
@@ -753,11 +768,14 @@ test('10c. Legacy brief without raw_features detects ID drift & unsupported mand
     assert.equal(boundary.auth.body.code, 'UNSUPPORTED_MANDATORY_CHECK');
     assert.equal(boundary.txCalls, 0);
 
-    // Control scenario succeeds cleanly
+    // Control scenario passes brief/workspace/wallet/auth checks but honestly blocks on SECURE_PROVIDER_EXECUTION_UNAVAILABLE (0 RPC calls)
     const control = await runScenario(controlBrief);
     assert.equal(control.pre.status, 200);
-    assert.equal(control.auth.status, 200);
-    assert.equal(control.txCalls, 1);
+    assert.equal(control.pre.body.blockedByUnsupportedChecks, false);
+    assert.equal(control.pre.body.canAuthorizeRecovery, false);
+    assert.equal(control.auth.status, 409);
+    assert.equal(control.auth.body.code, 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE');
+    assert.equal(control.txCalls, 0);
 
     // Drift after consent: supported preflight -> unsupported requirement added before authorize
     let currentProj = {

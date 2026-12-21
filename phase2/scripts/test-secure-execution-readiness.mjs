@@ -475,3 +475,202 @@ test('5. End-to-end DevBridgeCore readiness.check enforces authoritative project
   }
 });
 
+test('6. Backend authorizeTaskRecovery independently blocks ALL unready scenarios with ZERO authorize_task_recovery_tx RPC calls', async () => {
+  const { RecoveryManager } = await import('../dist/src/core/recovery-manager.js');
+  const { buildRecoveryScopeDigest } = await import('../dist/src/bridge/orchestrator.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-auth-guard-'));
+  const ws = path.join(root, 'ws');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.writeFileSync(path.join(ws, 'server.js'), 'export const ok = true;\n', 'utf8');
+
+  const userId = 'u-guard';
+  const projId = 'p-guard';
+  const taskId = 't-guard';
+  const briefSpec = parseProjectBrief({
+    projectId: projId,
+    name: 'Auth Guard Test',
+    description: 'Guard test',
+    rawFeatures: '- Provide GET /api/health.',
+    revision: 1,
+    targetDurationMinutes: 60
+  });
+  const scopeDigest = buildRecoveryScopeDigest({
+    projectId: projId,
+    taskId,
+    briefRevision: 1,
+    lastReviewedAttempt: 2,
+    targetFiles: ['server.js']
+  });
+
+  async function runDirectAuthorize(opts = {}) {
+    let txCalls = 0;
+    const project = {
+      id: projId,
+      owner_id: opts.ownerId ?? userId,
+      name: 'Auth Guard Test',
+      status: opts.projectStatus ?? 'PAUSED',
+      approved_workspace_ref: ws,
+      brief_revision: 1,
+      brief_spec: briefSpec,
+      raw_features: briefSpec.rawFeatures,
+      target_duration_minutes: opts.durationMinutes ?? 60,
+      elapsed_seconds: opts.elapsedSeconds ?? 0
+    };
+    const task = {
+      id: taskId,
+      project_id: projId,
+      owner_id: userId,
+      status: opts.taskStatus ?? 'BLOCKED',
+      title: 'Foundation',
+      instructions: briefSpec.rawFeatures,
+      version: 5,
+      attempt_number: 2,
+      brief_revision: 1,
+      target_files: ['server.js'],
+      requirement_ids: briefSpec.mandatoryIds,
+      ...(opts.claimExpiry ? { claim_expiry: opts.claimExpiry, claim_session_id: 'other-sess' } : {})
+    };
+    const rm = new RecoveryManager({
+      supabaseUrl: 'https://fixture.invalid',
+      publishableKey: 'pub-test',
+      fetchFn: async (url) => {
+        const name = new URL(String(url)).pathname.split('/').pop();
+        if (name === 'authorize_task_recovery_tx') {
+          txCalls += 1;
+          return Response.json({ grant: { id: 'g-1', status: 'AUTHORIZED' }, task });
+        }
+        if (name === 'token_wallets') {
+          if (opts.walletMode === 'fail') return Response.json({ message: 'db down' }, { status: 503 });
+          if (opts.walletMode === 'null') return Response.json([{ balance: null }]);
+          return Response.json([{ balance: opts.walletBalance ?? 0 }]);
+        }
+        const table = {
+          projects: [project],
+          tasks: [task],
+          reports: opts.unreviewedReport ? [{ id: 'rep-unrev', attempt_number: 2, completion_status: 'READY_FOR_REVIEW' }] : [],
+          reviews: opts.unreviewedReport ? [] : [{ id: 'rev-1', report_id: 'rep-1', review_decision: 'CHANGES_REQUIRED' }],
+          task_recovery_grants: []
+        };
+        return Response.json(table[name] ?? []);
+      },
+      stateManager: { readUserWorkspaces: () => ({ [projId]: { workspacePath: ws } }) },
+      workspaceManager: { verifyAuthorizedRecoveryWorkspace: () => ({ ok: true, canonicalPath: ws }) },
+      eventManager: {},
+      connectionManager: opts.omitConnectionManager
+        ? undefined
+        : {
+            getPreferences: () => ({
+              antigravity: { manuallyDisconnected: Boolean(opts.manuallyDisconnected) },
+              chatgpt: { manuallyDisconnected: false }
+            }),
+            verifyProviderRespectingPreference: async (provider) => ({
+              provider,
+              installed: opts.installed !== false,
+              mcpInstalled: opts.mcpAvailable !== false,
+              mcpReachable: opts.mcpAvailable !== false,
+              authStatus: opts.authStatus ?? 'verified',
+              authVerified: (opts.authStatus ?? 'verified') === 'verified',
+              executionReady: opts.mcpAvailable !== false && (opts.authStatus ?? 'verified') === 'verified',
+              connected: !opts.manuallyDisconnected,
+              manuallyDisconnected: Boolean(opts.manuallyDisconnected),
+              ok: !opts.manuallyDisconnected && opts.mcpAvailable !== false && (opts.authStatus ?? 'verified') === 'verified',
+              status: opts.manuallyDisconnected ? 'Disconnected' : 'Connected'
+            })
+          }
+    });
+
+    const auth = await rm.authorizeTaskRecovery(userId, 'Bearer test-token', {
+      projectId: projId,
+      taskId,
+      briefRevision: 1,
+      expectedVersion: 5,
+      lastReviewedAttempt: 2,
+      scopeDigest,
+      userConfirmedBillableAttempt: true,
+      proposedTargetFiles: ['server.js'],
+      // Spoofed caller flags MUST be ignored!
+      workspaceAuthorized: true,
+      authVerified: true,
+      sufficientCredits: true,
+      providerSupportsIsolatedExecution: true
+    });
+    return { auth, txCalls };
+  }
+
+  try {
+    // Zero wallet balance (exact independent QA reproduction!)
+    const zeroBal = await runDirectAuthorize({ walletBalance: 0 });
+    assert.equal(zeroBal.auth.status, 409);
+    assert.equal(zeroBal.txCalls, 0);
+    assert.equal(zeroBal.auth.body.grantIssued, false);
+    assert.equal(zeroBal.auth.body.chargedCredits, 0);
+
+    // Wallet read failure
+    const failWallet = await runDirectAuthorize({ walletMode: 'fail' });
+    assert.equal(failWallet.auth.status, 409);
+    assert.ok(failWallet.auth.body.blockingReasons.some((r) => r.code === 'WALLET_READ_FAILED'));
+    assert.equal(failWallet.txCalls, 0);
+
+    // Null/unknown wallet balance
+    const nullWallet = await runDirectAuthorize({ walletMode: 'null' });
+    assert.equal(nullWallet.auth.status, 409);
+    assert.ok(nullWallet.auth.body.blockingReasons.some((r) => r.code === 'WALLET_BALANCE_UNKNOWN'));
+    assert.equal(nullWallet.txCalls, 0);
+
+    // Missing connectionManager / provider check
+    const noProv = await runDirectAuthorize({ omitConnectionManager: true, walletBalance: 5000 });
+    assert.equal(noProv.auth.status, 409);
+    assert.equal(noProv.txCalls, 0);
+
+    // Manually disconnected provider
+    const disc = await runDirectAuthorize({ manuallyDisconnected: true, walletBalance: 5000 });
+    assert.equal(disc.auth.status, 409);
+    assert.equal(disc.txCalls, 0);
+
+    // Missing provider auth
+    const noAuth = await runDirectAuthorize({ authStatus: 'missing', walletBalance: 5000 });
+    assert.equal(noAuth.auth.status, 409);
+    assert.equal(noAuth.txCalls, 0);
+
+    // MCP unavailable
+    const noMcp = await runDirectAuthorize({ mcpAvailable: false, walletBalance: 5000 });
+    assert.equal(noMcp.auth.status, 409);
+    assert.equal(noMcp.txCalls, 0);
+
+    // Completed project
+    const done = await runDirectAuthorize({ projectStatus: 'COMPLETED', walletBalance: 5000 });
+    assert.equal(done.auth.status, 409);
+    assert.equal(done.txCalls, 0);
+
+    // Exhausted duration
+    const expired = await runDirectAuthorize({ durationMinutes: 10, elapsedSeconds: 600, walletBalance: 5000 });
+    assert.equal(expired.auth.status, 409);
+    assert.equal(expired.txCalls, 0);
+
+    // Active competing claim via claim_expiry / claim_session_id
+    const leased = await runDirectAuthorize({
+      taskStatus: 'IN_PROGRESS',
+      claimExpiry: new Date(Date.now() + 60_000).toISOString(),
+      walletBalance: 5000
+    });
+    assert.equal(leased.auth.status, 409);
+    assert.equal(leased.auth.body.code, 'TASK_ACTIVE_LEASE_CONFLICT');
+    assert.equal(leased.txCalls, 0);
+
+    // Unreviewed saved report
+    const unrev = await runDirectAuthorize({ unreviewedReport: true, walletBalance: 5000 });
+    assert.equal(unrev.auth.status, 409);
+    assert.equal(unrev.txCalls, 0);
+
+    // Host-authenticated + funded + valid workspace still blocks when isolated coding is unsupported
+    const isoBlocked = await runDirectAuthorize({ walletBalance: 5000 });
+    assert.equal(isoBlocked.auth.status, 409);
+    assert.equal(isoBlocked.txCalls, 0);
+    assert.ok(
+      isoBlocked.auth.body.blockingReasons.some((r) => r.code === 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE')
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

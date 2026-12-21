@@ -15,6 +15,8 @@ import { EventManager, type CoreEventListener } from './event-manager.js';
 import { ExecutionManager } from './execution-manager.js';
 import {
   evaluateExecutionReadiness,
+  isTaskLeaseActive,
+  readAuthoritativeWalletBalance,
   type ReadinessExecutionMode
 } from './execution-readiness.js';
 import { ProcessManager } from './process-manager.js';
@@ -136,7 +138,8 @@ export class DevBridgeCore {
       fetchFn,
       stateManager: this.stateManager,
       workspaceManager: this.workspaceManager,
-      eventManager: this.eventManager
+      eventManager: this.eventManager,
+      connectionManager: this.connectionManager
     });
     this.runtimeManager = new RuntimeManager({
       env: baseEnv,
@@ -549,6 +552,7 @@ export class DevBridgeCore {
 
         // 2. Authoritative task, reports, reviews & active lease lookup (when taskId provided)
         let task: Record<string, unknown> | null = null;
+        let taskFound: boolean | undefined = undefined;
         let taskStatus: string | undefined;
         let attemptNumber: number | undefined;
         let hasActiveCompetingLease = false;
@@ -573,13 +577,10 @@ export class DevBridgeCore {
           const revRows = revRes && revRes.ok ? await revRes.json().catch(() => null) : null;
           if (Array.isArray(taskRows) && taskRows.length === 1) {
             task = taskRows[0] as Record<string, unknown>;
+            taskFound = true;
             taskStatus = typeof task.status === 'string' ? task.status : undefined;
             attemptNumber = Math.max(0, Number(task.attempt_number ?? 0));
-            const leaseExp = task.lease_expires_at ? Date.parse(String(task.lease_expires_at)) : NaN;
-            hasActiveCompetingLease =
-              String(task.status ?? '').toUpperCase() === 'IN_PROGRESS' &&
-              Number.isFinite(leaseExp) &&
-              leaseExp > Date.now();
+            hasActiveCompetingLease = isTaskLeaseActive(task, Date.now());
             if (Array.isArray(repRows) && Array.isArray(revRows)) {
               const reviewedIds = new Set(
                 (revRows as Array<Record<string, unknown>>).map((rv) => String(rv.report_id ?? '')).filter(Boolean)
@@ -592,35 +593,18 @@ export class DevBridgeCore {
               );
             }
           } else {
+            taskFound = false;
             requirementsResolved = false;
           }
         }
 
         // 3. Authoritative wallet balance lookup (NEVER treat missing/failed wallet as sufficient)
-        let creditBalanceReadOk = false;
-        let availableCredits: number | null = null;
-        if (executionMode === 'verification_only') {
-          creditBalanceReadOk = true;
-          availableCredits = 0;
-        } else {
-          const walletRes = await this.fetchFn(
-            `${this.supabaseUrl}/rest/v1/token_wallets?user_id=eq.${encodeURIComponent(verified.userId)}&select=balance`,
-            { headers }
-          ).catch(() => null);
-          const walletRows = walletRes && walletRes.ok ? await walletRes.json().catch(() => null) : null;
-          if (walletRes && walletRes.ok && Array.isArray(walletRows)) {
-            if (walletRows.length === 1) {
-              const bal = Number((walletRows[0] as Record<string, unknown>).balance);
-              if (Number.isFinite(bal)) {
-                creditBalanceReadOk = true;
-                availableCredits = bal;
-              }
-            } else if (walletRows.length === 0) {
-              creditBalanceReadOk = true;
-              availableCredits = 0;
-            }
-          }
-        }
+        const walletRead =
+          executionMode === 'verification_only'
+            ? { creditBalanceReadOk: true, availableCredits: 0 }
+            : await readAuthoritativeWalletBalance(this.fetchFn, this.supabaseUrl, headers, verified.userId);
+        const creditBalanceReadOk = walletRead.creditBalanceReadOk;
+        const availableCredits = walletRead.availableCredits;
 
         // 4. Authoritative local workspace authorization (NEVER trust arbitrary caller path)
         const pairedWs = projectId ? this.stateManager.readUserWorkspaces(verified.userId)[projectId] : undefined;
@@ -649,6 +633,7 @@ export class DevBridgeCore {
           projectStatus,
           remainingProjectMs,
           taskId: taskId || undefined,
+          taskFound,
           taskStatus,
           attemptNumber,
           hasActiveCompetingLease,

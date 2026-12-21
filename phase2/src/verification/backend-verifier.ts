@@ -507,7 +507,8 @@ async function startOne() {
   const maybeApp = typeof mod.createApp === 'function'
     ? mod.createApp()
     : (mod.default && typeof mod.default === 'function' && mod.default.length === 0 ? mod.default() : (mod.app || mod.default || mod));
-  const app = typeof maybeApp?.then === 'function' ? await maybeApp : maybeApp;
+  const rawApp = typeof maybeApp?.then === 'function' ? await maybeApp : maybeApp;
+  const app = rawApp && typeof rawApp.listen !== 'function' && rawApp.app && typeof rawApp.app.listen === 'function' ? rawApp.app : rawApp;
   if (!app || typeof app.listen !== 'function') {
     throw new Error('E-commerce module does not export an HTTP app with .listen().');
   }
@@ -1472,7 +1473,8 @@ export async function verifyBackendFoundation(
         `import { pathToFileURL } from 'node:url';
          const mod = await import(pathToFileURL(${JSON.stringify(entry.absolutePath)}).href);
          const maybeApp = typeof mod.createApp === 'function' ? mod.createApp() : (mod.default && typeof mod.default === 'function' && mod.default.length === 0 ? mod.default() : (mod.app || mod.default || mod));
-         const app = typeof maybeApp?.then === 'function' ? await maybeApp : maybeApp;
+         const rawApp = typeof maybeApp?.then === 'function' ? await maybeApp : maybeApp;
+  const app = rawApp && typeof rawApp.listen !== 'function' && rawApp.app && typeof rawApp.app.listen === 'function' ? rawApp.app : rawApp;
          const port = Number(process.env.PORT || 0);
          if (app && typeof app.listen === 'function') {
            app.listen(port, '127.0.0.1', () => console.log('READY:' + port));
@@ -1574,7 +1576,8 @@ async function startOne(dbPath) {
   const maybeApp = typeof mod.createApp === 'function'
     ? mod.createApp()
     : (mod.default && typeof mod.default === 'function' && mod.default.length === 0 ? mod.default() : (mod.app || mod.default || mod));
-  const app = typeof maybeApp?.then === 'function' ? await maybeApp : maybeApp;
+  const rawApp = typeof maybeApp?.then === 'function' ? await maybeApp : maybeApp;
+  const app = rawApp && typeof rawApp.listen !== 'function' && rawApp.app && typeof rawApp.app.listen === 'function' ? rawApp.app : rawApp;
   if (!app || typeof app.listen !== 'function') {
     throw new Error('Exported module does not provide an HTTP app with .listen()');
   }

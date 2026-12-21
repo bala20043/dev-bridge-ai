@@ -119,7 +119,12 @@ export function evaluateRecoveryBriefEligibility(params: {
 
   return { briefReconciliation, eligible: true };
 }
+import type { ConnectionManager } from './connection-manager.js';
 import type { EventManager } from './event-manager.js';
+import {
+  isTaskLeaseActive,
+  readAuthoritativeWalletBalance
+} from './execution-readiness.js';
 import type { StateManager } from './state-manager.js';
 import type { CoreResponse } from './types.js';
 import type { WorkspaceManager } from './workspace-manager.js';
@@ -131,6 +136,7 @@ export class RecoveryManager {
   private readonly stateManager: StateManager;
   private readonly workspaceManager: WorkspaceManager;
   private readonly eventManager: EventManager;
+  private readonly connectionManager?: ConnectionManager;
 
   public constructor(options: {
     supabaseUrl: string;
@@ -139,6 +145,7 @@ export class RecoveryManager {
     stateManager: StateManager;
     workspaceManager: WorkspaceManager;
     eventManager: EventManager;
+    connectionManager?: ConnectionManager;
   }) {
     this.supabaseUrl = options.supabaseUrl.replace(/\/+$/, '');
     this.publishableKey = options.publishableKey;
@@ -146,6 +153,7 @@ export class RecoveryManager {
     this.stateManager = options.stateManager;
     this.workspaceManager = options.workspaceManager;
     this.eventManager = options.eventManager;
+    this.connectionManager = options.connectionManager;
   }
 
   public async runRecovery(
@@ -416,27 +424,15 @@ export class RecoveryManager {
     const unsupportedMandatoryChecks = detectUnsupportedMandatoryChecks(task, briefSpec, {
       osSandboxAvailable: isolationCapability.osSandboxAvailable
     });
-    const walletRes = await this.fetchFn(
-      `${this.supabaseUrl}/rest/v1/token_wallets?user_id=eq.${encodeURIComponent(verifiedUserId)}&select=balance`,
-      { headers }
-    ).catch(() => null);
-    let creditBalanceReadOk = false;
-    let availableCredits: number | null = null;
-    if (walletRes && walletRes.ok) {
-      const wRows = await walletRes.json().catch(() => null);
-      if (Array.isArray(wRows)) {
-        if (wRows.length === 1) {
-          const bal = Number((wRows[0] as Record<string, unknown>).balance);
-          if (Number.isFinite(bal)) {
-            creditBalanceReadOk = true;
-            availableCredits = bal;
-          }
-        } else if (wRows.length === 0) {
-          creditBalanceReadOk = true;
-          availableCredits = 0;
-        }
-      }
-    }
+    const [walletRead, providerCheck] = await Promise.all([
+      readAuthoritativeWalletBalance(this.fetchFn, this.supabaseUrl, headers, verifiedUserId),
+      this.connectionManager
+        ? this.connectionManager.verifyProviderRespectingPreference('antigravity', verifiedUserId, { explicitConnect: false })
+        : Promise.resolve(null)
+    ]);
+    const manuallyDisconnected = this.connectionManager
+      ? this.connectionManager.getPreferences(verifiedUserId).antigravity.manuallyDisconnected
+      : false;
     const readiness = evaluateExecutionReadiness({
       userId: verifiedUserId,
       sessionValid: true,
@@ -448,11 +444,15 @@ export class RecoveryManager {
       projectStatus: typeof project.status === 'string' ? project.status : undefined,
       remainingProjectMs: computeRemainingProjectMs(project, Date.now()),
       taskId,
+      taskFound: true,
       taskStatus: typeof task.status === 'string' ? task.status : undefined,
       attemptNumber: currentAttempt,
+      hasActiveCompetingLease: isTaskLeaseActive(task, Date.now()),
       hasUnreviewedSavedReport: Boolean(unreviewedSavedReport),
       executionMode: 'billable_recovery',
       provider: 'antigravity',
+      providerCheck,
+      manuallyDisconnected,
       workspacePath: wsPath,
       workspaceAuthorized: Boolean(wsPath && fs.existsSync(wsPath)),
       briefSpec,
@@ -460,8 +460,8 @@ export class RecoveryManager {
       requirementsResolved: reqCtx.valid && briefEligibility.eligible,
       task,
       commandBudgetValid: commandBudget.ok,
-      creditBalanceReadOk,
-      availableCredits,
+      creditBalanceReadOk: walletRead.creditBalanceReadOk,
+      availableCredits: walletRead.availableCredits,
       requirePreventiveSandbox: true
     });
     const devbridgeFilesTag = `[devbridge:files=${proposedTargetFiles.join(',')}]`;
@@ -490,6 +490,7 @@ export class RecoveryManager {
         devbridgeFilesTag,
         isolationCapability,
         readiness,
+        canAuthorizeRecovery: readiness.canAuthorizeRecovery,
         targetReconciliationRequired,
         scopeDigest,
         hasUnreviewedSavedReport: Boolean(unreviewedSavedReport),
@@ -898,6 +899,69 @@ export class RecoveryManager {
     const idemKey =
       String(body.idempotencyKey ?? '').trim() ||
       `recovery:${taskId}:r${dbBriefRev}:a${dbAttempt + 1}:${computedScopeDigest.slice(0, 12)}:${crypto.randomUUID()}`;
+
+    // Authoritative pre-grant readiness enforcement: NEVER invoke authorize_task_recovery_tx
+    // (or reconcile target_files / bump task version) when canAuthorizeRecovery !== true.
+    const [authWalletRead, authProviderCheck] = await Promise.all([
+      readAuthoritativeWalletBalance(this.fetchFn, this.supabaseUrl, headers, verifiedUserId),
+      this.connectionManager
+        ? this.connectionManager.verifyProviderRespectingPreference('antigravity', verifiedUserId, { explicitConnect: false })
+        : Promise.resolve(null)
+    ]);
+    const authManualDisconnect = this.connectionManager
+      ? this.connectionManager.getPreferences(verifiedUserId).antigravity.manuallyDisconnected
+      : false;
+    const authReadiness = evaluateExecutionReadiness({
+      userId: verifiedUserId,
+      sessionValid: true,
+      isAuthoritative: true,
+      projectId,
+      projectRequired: true,
+      projectFound: true,
+      ownershipValid: true,
+      projectStatus: typeof authProj.status === 'string' ? authProj.status : undefined,
+      remainingProjectMs: computeRemainingProjectMs(authProj, Date.now()),
+      taskId,
+      taskFound: true,
+      taskStatus: typeof authTask.status === 'string' ? authTask.status : undefined,
+      attemptNumber: dbAttempt,
+      hasActiveCompetingLease: isTaskLeaseActive(authTask, Date.now()),
+      hasUnreviewedSavedReport: hasUnreviewed,
+      executionMode: 'billable_recovery',
+      provider: 'antigravity',
+      providerCheck: authProviderCheck,
+      manuallyDisconnected: authManualDisconnect,
+      workspacePath: wsPath,
+      workspaceAuthorized: Boolean(wsPath && fs.existsSync(wsPath)),
+      briefSpec: authBriefSpec,
+      briefValid: authBriefEligibility.eligible,
+      requirementsResolved: authBudget.contextValid && authBriefEligibility.eligible,
+      task: { ...authTask, target_files: effectiveTargets },
+      commandBudgetValid: authBudget.ok,
+      creditBalanceReadOk: authWalletRead.creditBalanceReadOk,
+      availableCredits: authWalletRead.availableCredits,
+      requirePreventiveSandbox: true
+    });
+    if (!authReadiness.canAuthorizeRecovery) {
+      const primary = authReadiness.blockingReasons[0];
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: primary?.code ?? 'EXECUTION_NOT_READY',
+          message:
+            primary?.message ??
+            'Recovery authorization blocked: execution readiness requirements are not satisfied.',
+          blockingReasons: authReadiness.blockingReasons,
+          recommendedActions: authReadiness.recommendedActions,
+          readiness: authReadiness,
+          grantIssued: false,
+          grantConsumed: false,
+          chargedCredits: 0
+        }
+      };
+    }
 
     const grantCheckRes = await this.fetchFn(
       `${this.supabaseUrl}/rest/v1/task_recovery_grants?project_id=eq.${encodeURIComponent(projectId)}&task_id=eq.${encodeURIComponent(taskId)}&select=*`,

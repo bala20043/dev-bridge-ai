@@ -84,6 +84,7 @@ export interface EvaluateExecutionReadinessInput {
   projectStatus?: string;
   remainingProjectMs?: number | null;
   taskId?: string;
+  taskFound?: boolean;
   taskStatus?: string;
   attemptNumber?: number;
   hasActiveCompetingLease?: boolean;
@@ -233,6 +234,18 @@ export function evaluateExecutionReadiness(
   }
   if (input.hasActiveCompetingLease) {
     block('TASK_ACTIVE_LEASE_CONFLICT', 'Another active execution currently owns this task lease.', 'lifecycle', 'Wait for the active task run to finish or pause safely.');
+  }
+  if (input.taskFound === false) {
+    block('TASK_NOT_FOUND', 'The requested task was not found for this project.', 'lifecycle', 'Refresh the project task list and retry.');
+  }
+  const tStatus = String(input.taskStatus ?? '').toUpperCase();
+  if (tStatus === 'COMPLETED' || tStatus === 'DONE' || tStatus === 'VERIFIED_COMPLETE' || tStatus === 'CANCELLED') {
+    block(
+      `TASK_${tStatus}`,
+      `This task is already ${tStatus.toLowerCase()} and cannot start another recovery attempt.`,
+      'lifecycle',
+      'Inspect the completed task report instead.'
+    );
   }
   if (input.hasUnreviewedSavedReport) {
     block('UNREVIEWED_REPORT_PENDING', 'A saved report is waiting for review and must be processed before launching another worker.', 'lifecycle', 'Review the saved report first (no new development charge).');
@@ -494,6 +507,80 @@ export function evaluateExecutionReadiness(
     checkedAt,
     expiresAt
   };
+}
+
+export interface AuthoritativeWalletReadResult {
+  creditBalanceReadOk: boolean;
+  availableCredits: number | null;
+  error?: string;
+}
+
+/**
+ * Shared authoritative wallet balance reader used across readiness.check,
+ * RecoveryManager (preflight + authorize), and pre-claim validation.
+ * Distinguishes empty wallet (0 credits) from failed read or null/NaN balance.
+ */
+export async function readAuthoritativeWalletBalance(
+  fetchFn: typeof fetch,
+  supabaseUrl: string,
+  headers: Record<string, string>,
+  userId: string
+): Promise<AuthoritativeWalletReadResult> {
+  const res = await fetchFn(
+    `${supabaseUrl.replace(/\/+$/, '')}/rest/v1/token_wallets?user_id=eq.${encodeURIComponent(userId)}&select=balance`,
+    { headers }
+  ).catch((err) => ({
+    ok: false,
+    status: 0,
+    json: async () => ({ message: err instanceof Error ? err.message : String(err) })
+  }));
+  if (!res || !res.ok) {
+    const errPayload = await (res as Response | null)?.json?.().catch(() => null);
+    const msg =
+      errPayload && typeof errPayload === 'object' && 'message' in errPayload
+        ? String((errPayload as { message?: unknown }).message)
+        : `HTTP ${res ? (res as Response).status : 0}`;
+    return { creditBalanceReadOk: false, availableCredits: null, error: msg };
+  }
+  const rows = await (res as Response).json().catch(() => null);
+  if (!Array.isArray(rows)) {
+    return { creditBalanceReadOk: false, availableCredits: null, error: 'Malformed wallet response.' };
+  }
+  if (rows.length === 0) {
+    return { creditBalanceReadOk: true, availableCredits: 0 };
+  }
+  if (rows.length !== 1) {
+    return { creditBalanceReadOk: false, availableCredits: null, error: 'Ambiguous wallet rows.' };
+  }
+  const raw = (rows[0] as Record<string, unknown>).balance;
+  if (raw === null || raw === undefined || raw === '') {
+    return { creditBalanceReadOk: true, availableCredits: null, error: 'Wallet balance is null.' };
+  }
+  const bal = Number(raw);
+  if (!Number.isFinite(bal)) {
+    return { creditBalanceReadOk: true, availableCredits: null, error: 'Wallet balance is not finite.' };
+  }
+  return { creditBalanceReadOk: true, availableCredits: bal };
+}
+
+/**
+ * Checks whether a database task row holds a live competing lease,
+ * honoring both `claim_expiry` / `claim_session_id` and `lease_expires_at`.
+ */
+export function isTaskLeaseActive(
+  task: Record<string, unknown> | null | undefined,
+  nowMs = Date.now(),
+  currentSessionId?: string
+): boolean {
+  if (!task || typeof task !== 'object') return false;
+  const status = String(task.status ?? '').toUpperCase();
+  if (status !== 'IN_PROGRESS' && status !== 'CLAIMED' && status !== 'RUNNING') return false;
+  const claimSession = String(task.claim_session_id ?? '').trim();
+  if (currentSessionId && claimSession && claimSession === currentSessionId) return false;
+  const rawExpiry = task.claim_expiry ?? task.lease_expires_at;
+  if (!rawExpiry) return false;
+  const expMs = Date.parse(String(rawExpiry));
+  return Number.isFinite(expMs) && expMs > nowMs;
 }
 
 /**

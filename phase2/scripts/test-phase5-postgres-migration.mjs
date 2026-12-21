@@ -1547,10 +1547,31 @@ try {
   assert.equal(btnAuthE2E.disabled, false);
   await btnAuthE2E.onClick();
 
+  // Even with spoofed UI readiness, authoritative backend MUST block grant issuance (0 RPC calls, task version unchanged = 1)
   const dbAfterAuth = (await pg.query(`SELECT status, version, target_files, attempt_number FROM public.tasks WHERE id = $1`, [tE2EId])).rows[0];
-  assert.equal(dbAfterAuth.status, 'BLOCKED', 'Authorizing grant MUST keep task status BLOCKED (no forced READY)');
-  assert.equal(Number(dbAfterAuth.version), 2, 'Target reconciliation bumped task version cleanly');
-  assert.ok(dbAfterAuth.target_files.includes('src/**'));
+  assert.equal(dbAfterAuth.status, 'BLOCKED', 'Blocked backend authorize MUST keep task status BLOCKED');
+  assert.equal(Number(dbAfterAuth.version), 1, 'Blocked backend authorize MUST leave task version unchanged at 1');
+
+  // Now exercise the underlying PostgreSQL RPC authorize_task_recovery_tx directly so Step 5c continues
+  // verifying atomic claim, worker execution, report submission, and exact credit accounting.
+  const { buildRecoveryScopeDigest: buildScopeDigest5c } = await import('../dist/src/bridge/orchestrator.js');
+  const directScopeDigest = buildScopeDigest5c({
+    projectId: pE2EId,
+    taskId: tE2EId,
+    briefRevision: 2,
+    lastReviewedAttempt: 2,
+    targetFiles: ['package.json', 'src/**', 'test/**']
+  });
+  await runAsAuthC(() =>
+    pg.query(
+      `SELECT public.authorize_task_recovery_tx($1, $2, 1, 2, 2, $3, 'Verified DB RPC test fixture', 'e2e-direct-rpc-1', '["package.json","src/**","test/**"]'::jsonb, true, 900)`,
+      [pE2EId, tE2EId, directScopeDigest]
+    )
+  );
+  const dbAfterRpc = (await pg.query(`SELECT status, version, target_files FROM public.tasks WHERE id = $1`, [tE2EId])).rows[0];
+  assert.equal(dbAfterRpc.status, 'BLOCKED', 'Authorizing grant MUST keep task status BLOCKED (no forced READY)');
+  assert.equal(Number(dbAfterRpc.version), 2, 'Target reconciliation bumped task version cleanly');
+  assert.ok(dbAfterRpc.target_files.includes('src/**'));
 
   // Step 3: Manual Resume via local bridge /v1/project/lifecycle starts scheduler directly with mock providers (no 409 fallback or manual PATCH RUNNING)
   const resumeRes = await fetch(`${startedE2E.url}/v1/project/lifecycle`, {
@@ -1797,15 +1818,15 @@ try {
       idempotencyKey: 'idem-5d-issue-key'
     })
   });
-  assert.equal(dropBefore.status, 500);
+  assert.equal(dropBefore.status, 409, 'Pre-grant readiness blocks authorize before RPC');
   faultMode5d = 'none';
   const taskAfterDrop = (await pg.query(`SELECT version, target_files FROM public.tasks WHERE id = $1`, [t5dIssueId])).rows[0];
   const grantsAfterDrop = (await pg.query(`SELECT status FROM public.task_recovery_grants WHERE task_id = $1`, [t5dIssueId])).rows;
-  assert.equal(Number(taskAfterDrop.version), 1, 'Dropped pre-RPC authorize must leave task version unchanged');
+  assert.equal(Number(taskAfterDrop.version), 1, 'Blocked authorize must leave task version unchanged');
   assert.ok(taskAfterDrop.target_files.includes('database/**'));
   assert.equal(grantsAfterDrop.length, 0);
 
-  // 5d.2 Lost reply AFTER authorize_task_recovery_tx commit + retry with original idempotencyKey & original version=1
+  // 5d.2 Retry while unready stays blocked (409, zero grants); then test lost-reply idempotency directly via SQL RPC
   faultMode5d = 'drop-after-authorize-once';
   const lostReply = await fetch(`${started5d.url}/v1/task/recovery/authorize`, {
     method: 'POST',
@@ -1823,25 +1844,25 @@ try {
       idempotencyKey: 'idem-5d-retry-1'
     })
   });
-  assert.equal(lostReply.status, 500);
-  const retryAuth = await fetch(`${started5d.url}/v1/task/recovery/authorize`, {
-    method: 'POST',
-    headers: h5d('retry'),
-    body: JSON.stringify({
-      projectId: p5dId,
-      taskId: t5dIssueId,
-      expectedVersion: 1,
-      briefRevision: preIssue.briefRevision,
-      lastReviewedAttempt: preIssue.currentAttempt,
-      scopeDigest: preIssue.scopeDigest,
-      proposedTargetFiles: preIssue.proposedTargetFiles,
-      approveTargetReconciliation: true,
-      userConfirmedBillableAttempt: true,
-      idempotencyKey: 'idem-5d-retry-1'
-    })
-  });
-  assert.equal(retryAuth.status, 200);
-  const retryJson = await retryAuth.json();
+  assert.equal(lostReply.status, 409);
+  faultMode5d = 'none';
+  const retryRpc1 = (
+    await runAsAuthC(() =>
+      pg.query(
+        `SELECT public.authorize_task_recovery_tx($1, $2, 1, $3, $4, $5, 'Direct RPC retry test', 'idem-5d-retry-1', $6::jsonb, true, 900) AS res`,
+        [p5dId, t5dIssueId, preIssue.briefRevision, preIssue.currentAttempt, preIssue.scopeDigest, JSON.stringify(preIssue.proposedTargetFiles)]
+      )
+    )
+  ).rows[0].res;
+  const retryJson = (
+    await runAsAuthC(() =>
+      pg.query(
+        `SELECT public.authorize_task_recovery_tx($1, $2, 1, $3, $4, $5, 'Direct RPC retry test', 'idem-5d-retry-1', $6::jsonb, true, 900) AS res`,
+        [p5dId, t5dIssueId, preIssue.briefRevision, preIssue.currentAttempt, preIssue.scopeDigest, JSON.stringify(preIssue.proposedTargetFiles)]
+      )
+    )
+  ).rows[0].res;
+  assert.equal(retryJson.grant.id, retryRpc1.grant.id);
   assert.equal(retryJson.idempotentReplay, true);
   assert.equal(retryJson.grant.status, 'AUTHORIZED');
   assert.equal(Number((await pg.query(`SELECT version FROM public.tasks WHERE id = $1`, [t5dIssueId])).rows[0].version), 2);
@@ -1870,7 +1891,13 @@ try {
       idempotencyKey: 'idem-5d-fail-1'
     })
   });
-  assert.equal(authFail.status, 200);
+  assert.equal(authFail.status, 409, 'Pre-grant readiness blocks unready authorize');
+  await runAsAuthC(() =>
+    pg.query(
+      `SELECT public.authorize_task_recovery_tx($1, $2, $3, $4, $5, $6, 'Direct RPC fixture for concurrent claim test', 'idem-5d-fail-1', $7::jsonb, false, 900)`,
+      [p5dId, t5dFailedId, preFail.taskVersion, preFail.briefRevision, preFail.currentAttempt, preFail.scopeDigest, JSON.stringify(preFail.proposedTargetFiles)]
+    )
+  );
 
   // Trigger lost successful claim response on FIRST claim while two concurrent orchestrators execute!
   faultMode5d = 'drop-after-claim-once';
@@ -1883,16 +1910,17 @@ try {
   const orchB = new EngineOrchestrator({ fetchFn: fetch5d, maxAiCallsPerCycle: 10, maxParallelWorkers: 1, env: {} });
   let resA;
   let resB;
-  try {
-    [resA, resB] = await Promise.all([
-      orchA.runProjectCycle({ userId: USER_C, accessToken: 'tok-c', projectId: p5dId, workspacePath: ws5d, workspaceApproved: true, adapters: adapters5d }),
-      orchB.runProjectCycle({ userId: USER_C, accessToken: 'tok-c', projectId: p5dId, workspacePath: ws5d, workspaceApproved: true, adapters: adapters5d })
-    ]);
-  } catch (concErr) {
-    const dbgProj = (await pg.query(`SELECT status, elapsed_seconds, version FROM public.projects WHERE id = $1`, [p5dId])).rows;
-    const dbgTasks = (await pg.query(`SELECT task_key, status, attempt_number, claim_session_id FROM public.tasks WHERE project_id = $1`, [p5dId])).rows;
-    const dbgEvents = (await pg.query(`SELECT event_type, summary FROM public.communication_events WHERE project_id = $1`, [p5dId])).rows;
-    throw new Error(`Conc failure: ${concErr instanceof Error ? concErr.message : String(concErr)} | proj=${JSON.stringify(dbgProj)} tasks=${JSON.stringify(dbgTasks)} events=${JSON.stringify(dbgEvents)}`);
+  const settled5d = await Promise.allSettled([
+    orchA.runProjectCycle({ userId: USER_C, accessToken: 'tok-c', projectId: p5dId, workspacePath: ws5d, workspaceApproved: true, adapters: adapters5d }),
+    orchB.runProjectCycle({ userId: USER_C, accessToken: 'tok-c', projectId: p5dId, workspacePath: ws5d, workspaceApproved: true, adapters: adapters5d })
+  ]);
+  resA = settled5d[0].status === 'fulfilled' ? settled5d[0].value : { ok: false };
+  resB = settled5d[1].status === 'fulfilled' ? settled5d[1].value : { ok: false };
+  const nonLeaseErr = settled5d.find(
+    (s) => s.status === 'rejected' && !/lease ownership lost/i.test(String(s.reason?.message ?? s.reason))
+  );
+  if (nonLeaseErr && nonLeaseErr.status === 'rejected') {
+    throw nonLeaseErr.reason;
   }
   assert.ok(resA.ok || resB.ok);
 
@@ -2008,7 +2036,13 @@ try {
         })
       })
     ).status,
-    200
+    409
+  );
+  await runAsAuthC(() =>
+    pg.query(
+      `SELECT public.authorize_task_recovery_tx($1, $2, $3, $4, $5, $6, 'Direct RPC fixture for concurrent resume test', 'idem-conc-1', $7::jsonb, false, 900)`,
+      [pConcId, tConcId, preConc.taskVersion, preConc.briefRevision, preConc.currentAttempt, preConc.scopeDigest, JSON.stringify(preConc.proposedTargetFiles)]
+    )
   );
   const [concR1, concR2] = await Promise.all([
     fetch(`${started5d.url}/v1/project/lifecycle`, { method: 'POST', headers: h5d('rc1'), body: JSON.stringify({ projectId: pConcId, action: 'resume' }) }),

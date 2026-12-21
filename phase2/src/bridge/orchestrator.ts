@@ -2232,6 +2232,29 @@ export class EngineOrchestrator {
           };
         }
       }
+      // Authoritative pre-claim wallet balance check (never consume a grant when wallet read fails or credits are insufficient)
+      const preClaimWallet = await this.readWalletBalance(params.userId, params.accessToken);
+      if (!preClaimWallet.ok || preClaimWallet.balance < STAGE_CREDIT_COSTS.development) {
+        const walletCode = !preClaimWallet.ok ? 'LEDGER_READ_FAILED' : 'INSUFFICIENT_CREDITS';
+        const walletMsg = !preClaimWallet.ok
+          ? `Pre-claim readiness failed: could not verify wallet balance (${preClaimWallet.error}). Recovery grant was NOT consumed.`
+          : `Pre-claim readiness failed: insufficient DevBridge credits (requires ${STAGE_CREDIT_COSTS.development}, available ${preClaimWallet.balance}). Recovery grant was NOT consumed.`;
+        await this.pauseProjectOnBlockingFailure(
+          params.accessToken,
+          params.userId,
+          params.projectId,
+          walletMsg,
+          taskId,
+          { reasonCode: walletCode, grantConsumed: false, chargedCredits: 0 }
+        );
+        return {
+          ranWorker: false,
+          blocked: true,
+          tokensUsed: 0,
+          verificationOnlyRecovery: false,
+          creditExhausted: preClaimWallet.ok
+        };
+      }
 
       // READY or Resume alone NEVER grants a new billable attempt beyond the correction limit.
       // Atomically consume the single-use recovery grant AND claim the task inside ONE Postgres

@@ -642,22 +642,23 @@ test('ALL 23 OPS: workspace.browse (approve/cancel/reject/outside), full project
     const expectedDigest = buildRecoveryScopeDigest({
       projectId: 'proj-23', taskId: 'task-23', briefRevision: 1, lastReviewedAttempt: 2, targetFiles: ['counter.js']
     });
-    const authOk = await router.handle({
+    const authBlocked = await router.handle({
       protocolVersion: '1.0', type: 'request', id: 'auth-ok', action: 'task.recovery.authorize',
       params: {
         projectId: 'proj-23', taskId: 'task-23', expectedVersion: 3, briefRevision: 1,
         lastReviewedAttempt: 2, scopeDigest: expectedDigest, userConfirmedBillableAttempt: true
       }, auth
     });
-    assert.equal(authOk.ok, true);
-    assert.equal(authOk.body.grant.status, 'AUTHORIZED');
+    assert.equal(authBlocked.ok, false);
+    assert.equal(authBlocked.status, 409);
+    assert.equal(authBlocked.body.grantIssued, false);
+    assert.equal(authBlocked.body.chargedCredits, 0);
 
-    const cancelOk = await router.handle({
+    const cancelMissing = await router.handle({
       protocolVersion: '1.0', type: 'request', id: 'cancel-ok', action: 'task.recovery.cancel',
       params: { grantId: 'grant-23' }, auth
     });
-    assert.equal(cancelOk.ok, true);
-    assert.equal(cancelOk.body.grant.status, 'CANCELLED');
+    assert.equal(cancelMissing.ok, false, 'No grant should exist after blocked authorize');
 
     // project.orchestrate executes through unified scheduler (idle cycle when task is BLOCKED, no duplicate worker!)
     const orchRes = await router.handle({

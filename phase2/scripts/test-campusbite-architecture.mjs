@@ -845,8 +845,8 @@ try {
     });
     assert.equal(noConsentRes.status, 400);
 
-    // Authorize WITH consent and approved target reconciliation succeeds and requires manual Resume
-    const okAuthRes = await fetch(`${baseUrl}/v1/task/recovery/authorize`, {
+    // Authorize WITH consent on an unready/non-isolated host MUST still fail closed (409, 0 grant RPC calls)
+    const blockedAuthRes = await fetch(`${baseUrl}/v1/task/recovery/authorize`, {
       method: 'POST',
       headers: pairedHeaders('auth'),
       body: JSON.stringify({
@@ -861,19 +861,11 @@ try {
         userConfirmedBillableAttempt: true
       })
     });
-    const okAuthData = await okAuthRes.json();
-    assert.equal(okAuthRes.status, 200);
-    assert.equal(okAuthData.requiresManualResume, true);
-    assert.deepEqual(bridgeTargets, ['package.json', 'src/**', 'backend/src/**']);
-
-    // Cancel grant cleanly
-    const cancelRes = await fetch(`${baseUrl}/v1/task/recovery/cancel`, {
-      method: 'POST',
-      headers: pairedHeaders('cancel'),
-      body: JSON.stringify({ grantId: okAuthData.grant.id })
-    });
-    assert.equal(cancelRes.status, 200);
-    assert.equal((await cancelRes.json()).grant.status, 'CANCELLED');
+    const blockedAuthData = await blockedAuthRes.json();
+    assert.equal(blockedAuthRes.status, 409);
+    assert.equal(blockedAuthData.grantIssued, false);
+    assert.equal(blockedAuthData.chargedCredits, 0);
+    assert.deepEqual(bridgeTargets, ['package.json', 'backend/src/**', 'database/**']);
   } finally {
     await bridge.stop();
   }
@@ -1303,16 +1295,7 @@ try {
     const authBtn1 = currentModal.footerButtons[1];
     assert.equal(authBtn1.disabled, false);
     await authBtn1.onClick();
-    assert.equal(authKeysSeen.length, 1);
-
-    uiNodes.length = 0;
-    await sandbox.DevBridge.TaskService.openRecoveryModal('t-10c', sandbox.DevBridge.UI);
-    for (const box of uiNodes.filter((n) => n.type === 'checkbox')) {
-      box.onChange({ target: { checked: true } });
-    }
-    await currentModal.footerButtons[1].onClick();
-    assert.equal(authKeysSeen.length, 2);
-    assert.notEqual(authKeysSeen[0], authKeysSeen[1], 'Fresh modal confirmation must mint a fresh consent idempotency key');
+    assert.equal(authKeysSeen.length, 0, 'Authoritative backend must reject grant issuance even if UI readiness was spoofed');
   } finally {
     await bridge10c.stop();
   }
