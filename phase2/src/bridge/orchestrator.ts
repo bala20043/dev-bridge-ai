@@ -50,6 +50,40 @@ export const STAGE_CREDIT_COSTS = {
   review: 300
 } as const;
 
+export type ReviewCommitState =
+  | 'BLOCKED_BEFORE_COMMIT'
+  | 'COMMIT_CONFIRMED'
+  | 'COMMIT_REJECTED'
+  | 'COMMIT_OUTCOME_UNKNOWN'
+  | 'COMMIT_RECONCILED';
+
+export const REVIEW_COMMIT_MESSAGES = {
+  blockedBeforeCommit:
+    'Review stopped before submission. No review credits were charged for this operation.',
+  unknownOutcome:
+    'Review confirmation was interrupted. DevBridge is checking whether the review and credits were recorded. No automatic retry will occur until confirmed.',
+  reconciled:
+    'Review and existing credit transaction confirmed. No additional credits were charged.',
+  rpcUnavailable:
+    'Atomic review unavailable. Check migration 20261221160000 and the schema cache. Review stopped before submission. No review credits were charged for this operation.'
+} as const;
+
+export interface PendingReviewReconciliation {
+  projectId: string;
+  taskId: string;
+  ownerId: string;
+  reportId: string;
+  attemptNumber: number;
+  taskVersion: number;
+  briefRevision: number;
+  briefHash: string;
+  reviewIdempotencyKey: string;
+  debitIdempotencyKey: string;
+  reviewDecision: string;
+  nextTaskStatus: 'COMPLETED' | 'READY' | 'BLOCKED';
+  recordedAt: string;
+}
+
 export interface WorkerDiagnostics {
   isTimeout: boolean;
   isDeadlineExceeded: boolean;
@@ -548,6 +582,11 @@ export class EngineOrchestrator {
   private readonly activeTaskIdsByProject = new Map<string, Set<string>>();
   private readonly settledDebitKeys = new Set<string>();
   private readonly reviewedAttemptKeys = new Set<string>();
+  private readonly pendingReviewReconciliations = new Map<string, PendingReviewReconciliation>();
+  private readonly activeReviewReconciliations = new Map<
+    string,
+    Promise<{ state: 'COMMIT_RECONCILED' | 'COMMIT_OUTCOME_UNKNOWN'; reviewId?: string; message: string }>
+  >();
   private readonly partialContinuations = new Map<
     string,
     {
@@ -1697,6 +1736,132 @@ export class EngineOrchestrator {
     return { authorizedRecoveryTaskIds, unreviewedReportTaskIds };
   }
 
+  public getPendingReviewReconciliations(projectId?: string): PendingReviewReconciliation[] {
+    const all = Array.from(this.pendingReviewReconciliations.values());
+    return projectId ? all.filter((p) => p.projectId === projectId) : all;
+  }
+
+  /**
+   * Performs bounded, authenticated read-only reconciliation against reviews, token_ledger,
+   * tasks, and reports when a commit_task_review_tx response is lost, timed out, malformed,
+   * or returns HTTP 5xx. Deduplicates concurrent calls for the same idempotency key.
+   */
+  public async reconcileReviewCommitOutcome(
+    accessToken: string,
+    pending: PendingReviewReconciliation,
+    opts?: { maxAttempts?: number; retryDelayMs?: number }
+  ): Promise<{ state: 'COMMIT_RECONCILED' | 'COMMIT_OUTCOME_UNKNOWN'; reviewId?: string; message: string }> {
+    const inflightKey = `${pending.projectId}:${pending.reviewIdempotencyKey}`;
+    const existing = this.activeReviewReconciliations.get(inflightKey);
+    if (existing) return existing;
+
+    const maxAttempts = Math.max(1, Math.min(3, opts?.maxAttempts ?? 2));
+    const retryDelayMs = Math.max(0, Math.min(500, opts?.retryDelayMs ?? 100));
+
+    const run = (async (): Promise<{
+      state: 'COMMIT_RECONCILED' | 'COMMIT_OUTCOME_UNKNOWN';
+      reviewId?: string;
+      message: string;
+    }> => {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          const [revRes, ledRes, taskRes, repRes] = await Promise.all([
+            this.rest(
+              accessToken,
+              `/rest/v1/reviews?project_id=eq.${encodeURIComponent(pending.projectId)}&idempotency_key=eq.${encodeURIComponent(pending.reviewIdempotencyKey)}`
+            ).catch(() => ({ ok: false, data: null })),
+            this.rest(
+              accessToken,
+              `/rest/v1/token_ledger?project_id=eq.${encodeURIComponent(pending.projectId)}&user_id=eq.${encodeURIComponent(pending.ownerId)}&idempotency_key=eq.${encodeURIComponent(pending.debitIdempotencyKey)}`
+            ).catch(() => ({ ok: false, data: null })),
+            this.rest(
+              accessToken,
+              `/rest/v1/tasks?id=eq.${encodeURIComponent(pending.taskId)}&project_id=eq.${encodeURIComponent(pending.projectId)}&select=*`
+            ).catch(() => ({ ok: false, data: null })),
+            this.rest(
+              accessToken,
+              `/rest/v1/reports?id=eq.${encodeURIComponent(pending.reportId)}&task_id=eq.${encodeURIComponent(pending.taskId)}&project_id=eq.${encodeURIComponent(pending.projectId)}`
+            ).catch(() => ({ ok: false, data: null }))
+          ]);
+
+          if (
+            revRes.ok &&
+            Array.isArray(revRes.data) &&
+            revRes.data.length === 1 &&
+            ledRes.ok &&
+            Array.isArray(ledRes.data) &&
+            ledRes.data.length === 1 &&
+            taskRes.ok &&
+            Array.isArray(taskRes.data) &&
+            taskRes.data.length === 1 &&
+            repRes.ok &&
+            Array.isArray(repRes.data) &&
+            repRes.data.length === 1
+          ) {
+            const rev = revRes.data[0] as Record<string, unknown>;
+            const led = ledRes.data[0] as Record<string, unknown>;
+            const taskRow = taskRes.data[0] as Record<string, unknown>;
+            const repRow = repRes.data[0] as Record<string, unknown>;
+
+            const revMatches =
+              String(rev.owner_id ?? '') === pending.ownerId &&
+              String(rev.project_id ?? '') === pending.projectId &&
+              String(rev.task_id ?? '') === pending.taskId &&
+              String(rev.report_id ?? '') === pending.reportId &&
+              String(rev.idempotency_key ?? '') === pending.reviewIdempotencyKey &&
+              String(rev.review_decision ?? '') === pending.reviewDecision;
+
+            const rawDelta = Number(led.delta_tokens ?? NaN);
+            const ledMatches =
+              String(led.idempotency_key ?? '').trim().toLowerCase() ===
+                pending.debitIdempotencyKey.toLowerCase() &&
+              Number.isFinite(rawDelta) &&
+              Math.abs(rawDelta) === STAGE_CREDIT_COSTS.review;
+
+            const repMatches =
+              String(repRow.id ?? '') === pending.reportId &&
+              String(repRow.task_id ?? '') === pending.taskId &&
+              Number(repRow.attempt_number ?? -1) === pending.attemptNumber;
+
+            const taskMatches =
+              String(taskRow.id ?? '') === pending.taskId &&
+              String(taskRow.status ?? '') === pending.nextTaskStatus &&
+              Number(taskRow.version ?? -1) >= pending.taskVersion + 1;
+
+            if (revMatches && ledMatches && repMatches && taskMatches) {
+              this.reviewedAttemptKeys.add(`${pending.taskId}:${pending.attemptNumber}`);
+              this.recordSettledDebitKey(pending.debitIdempotencyKey);
+              this.pendingReviewReconciliations.delete(inflightKey);
+              return {
+                state: 'COMMIT_RECONCILED',
+                reviewId: String(rev.id ?? ''),
+                message: REVIEW_COMMIT_MESSAGES.reconciled
+              };
+            }
+          }
+        } catch {
+          // Bounded retry on transient read failure
+        }
+        if (attempt < maxAttempts && retryDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, retryDelayMs));
+        }
+      }
+
+      this.pendingReviewReconciliations.set(inflightKey, pending);
+      return {
+        state: 'COMMIT_OUTCOME_UNKNOWN',
+        message: REVIEW_COMMIT_MESSAGES.unknownOutcome
+      };
+    })();
+
+    this.activeReviewReconciliations.set(inflightKey, run);
+    try {
+      return await run;
+    } finally {
+      this.activeReviewReconciliations.delete(inflightKey);
+    }
+  }
+
   private async reviewSingleTask(params: {
     userId: string;
     accessToken: string;
@@ -1717,11 +1882,52 @@ export class EngineOrchestrator {
     tokensUsed: number;
     blocked: boolean;
     creditExhausted: boolean;
+    reviewCommitState?: ReviewCommitState;
+    pendingReconciliation?: boolean;
     connectionPaused?: ConnectionCheckOutcome;
   }> {
     const task = params.task;
     const taskId = String(task.id);
     const attemptNum = Math.max(0, Number(task.attempt_number ?? 0));
+
+    // Check if there is an unresolved pending reconciliation for this exact task & attempt.
+    // Reconcile BEFORE invoking the AI reviewer again (zero duplicate calls or debits).
+    for (const pending of this.pendingReviewReconciliations.values()) {
+      if (
+        pending.projectId === params.projectId &&
+        pending.taskId === taskId &&
+        pending.attemptNumber === attemptNum
+      ) {
+        const rec = await this.reconcileReviewCommitOutcome(params.accessToken, pending);
+        if (rec.state === 'COMMIT_RECONCILED') {
+          params.emitProgress({ taskId, phase: 'reviewing', message: rec.message });
+          return {
+            taskId,
+            tokensUsed: 0,
+            blocked: pending.nextTaskStatus === 'BLOCKED',
+            creditExhausted: false,
+            reviewCommitState: 'COMMIT_RECONCILED',
+            pendingReconciliation: false
+          };
+        }
+        await this.pauseProjectOnBlockingFailure(
+          params.accessToken,
+          params.userId,
+          params.projectId,
+          rec.message,
+          taskId,
+          { reasonCode: 'REVIEW_COMMIT_OUTCOME_UNKNOWN' }
+        );
+        return {
+          taskId,
+          tokensUsed: 0,
+          blocked: true,
+          creditExhausted: false,
+          reviewCommitState: 'COMMIT_OUTCOME_UNKNOWN',
+          pendingReconciliation: true
+        };
+      }
+    }
     const requiredRequirementIds = Array.isArray(task.requirement_ids)
       ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
       : [];
@@ -1895,13 +2101,14 @@ export class EngineOrchestrator {
       throw err;
     }
 
-    // Fresh authoritative database readback AFTER reviewer returns to close active-review TOCTOU race
+    // Separate pre-submission rejections from post-submission uncertain outcomes.
+    // Never claim "0 credits charged" when the RPC outcome is unknown.
     const abortStaleReview = async (reasonCode: string, message: string) => {
       await this.pauseProjectOnBlockingFailure(
         params.accessToken,
         params.userId,
         params.projectId,
-        `${message} Stale review discarded with 0 writes and 0 credits charged.`,
+        `${message} ${REVIEW_COMMIT_MESSAGES.blockedBeforeCommit}`,
         taskId,
         { reasonCode }
       );
@@ -1909,7 +2116,9 @@ export class EngineOrchestrator {
         taskId,
         tokensUsed: 0,
         blocked: true,
-        creditExhausted: false
+        creditExhausted: false,
+        reviewCommitState: 'BLOCKED_BEFORE_COMMIT' as ReviewCommitState,
+        pendingReconciliation: false
       };
     };
 
@@ -2079,28 +2288,146 @@ export class EngineOrchestrator {
     }).catch(() => ({ ok: false, status: 0, data: null }));
 
     const rpcData = rpcRes.data as Record<string, unknown> | null;
-    if (rpcRes.ok && rpcData?.ok === true && rpcData.debit &&
-        typeof rpcData.debit === 'object' && (rpcData.debit as Record<string,unknown>).ok === true) {
+    const rpcDebitOk = Boolean(
+      rpcData?.debit &&
+        typeof rpcData.debit === 'object' &&
+        (rpcData.debit as Record<string, unknown>).ok === true
+    );
+    if (rpcRes.ok && rpcData?.ok === true && rpcDebitOk) {
       this.reviewedAttemptKeys.add(`${taskId}:${attemptNum}`);
       this.recordSettledDebitKey(debitIdempotencyKey);
-      const debitObj = (rpcData.debit && typeof rpcData.debit === 'object')
-        ? (rpcData.debit as Record<string, unknown>)
-        : {};
       return {
         taskId,
         tokensUsed,
         blocked: nextTaskStatus === 'BLOCKED',
-        creditExhausted: debitObj.ok === false
+        creditExhausted: false,
+        reviewCommitState: 'COMMIT_CONFIRMED',
+        pendingReconciliation: false
       };
     }
 
-    // A missing RPC is a deployment error. Never retry as three independent writes.
+    // Confirmed missing RPC (HTTP 404 or PGRST202): never fall back to independent writes.
     const missing = rpcRes.status === 404 || rpcData?.code === 'PGRST202';
-    return abortStaleReview(
-      missing ? 'REVIEW_COMMIT_UNAVAILABLE' : 'STALE_REVIEW_CONTEXT',
-      missing ? 'Atomic review unavailable. Check migration 20261221160000 and the schema cache.'
-              : 'Atomic commit unconfirmed. Check the saved review and ledger before retrying.'
+    if (missing) {
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        REVIEW_COMMIT_MESSAGES.rpcUnavailable,
+        taskId,
+        { reasonCode: 'REVIEW_COMMIT_UNAVAILABLE' }
+      );
+      return {
+        taskId,
+        tokensUsed: 0,
+        blocked: true,
+        creditExhausted: false,
+        reviewCommitState: 'BLOCKED_BEFORE_COMMIT',
+        pendingReconciliation: false
+      };
+    }
+
+    // Explicit debit failure inside RPC response (never claim 0 writes or auto-retry).
+    if (
+      rpcRes.ok &&
+      rpcData?.ok === true &&
+      rpcData.debit &&
+      typeof rpcData.debit === 'object' &&
+      (rpcData.debit as Record<string, unknown>).ok === false
+    ) {
+      const debitErr = String((rpcData.debit as Record<string, unknown>).error ?? 'INSUFFICIENT_CREDITS');
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        `Atomic review debit was rejected (${debitErr}). No automatic retry will occur.`,
+        taskId,
+        { reasonCode: 'REVIEW_DEBIT_REJECTED' }
+      );
+      return {
+        taskId,
+        tokensUsed: 0,
+        blocked: true,
+        creditExhausted: true,
+        reviewCommitState: 'COMMIT_REJECTED',
+        pendingReconciliation: false
+      };
+    }
+
+    // Explicit transactional SQL guard rejection (4xx non-404/408/429 with known error code)
+    const rpcErrText = String(rpcData?.message ?? rpcData?.code ?? '');
+    const explicitReject =
+      rpcRes.status >= 400 &&
+      rpcRes.status < 500 &&
+      rpcRes.status !== 408 &&
+      rpcRes.status !== 429 &&
+      /(STALE_REVIEW_CONTEXT|STALE_BRIEF_REVISION|BRIEF_HASH_CONFLICT|INVALID_BRIEF_HASH|LEASE_OWNERSHIP_LOST|REVIEW_IDEMPOTENCY_CONFLICT|REVIEW_DEBIT_KEY_MISMATCH|PROJECT_NOT_FOUND_OR_FORBIDDEN|TASK_NOT_FOUND_OR_FORBIDDEN|AUTHENTICATION_REQUIRED|INVALID_REVIEW_DECISION|INVALID_NEXT_TASK_STATUS)/.test(
+        rpcErrText
+      );
+    if (explicitReject) {
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        `Transactional review commit rejected (${rpcErrText}). ${REVIEW_COMMIT_MESSAGES.blockedBeforeCommit}`,
+        taskId,
+        { reasonCode: 'STALE_REVIEW_CONTEXT' }
+      );
+      return {
+        taskId,
+        tokensUsed: 0,
+        blocked: true,
+        creditExhausted: false,
+        reviewCommitState: 'COMMIT_REJECTED',
+        pendingReconciliation: false
+      };
+    }
+
+    // Lost/timed-out/HTTP-5xx/malformed/unconfirmed response: perform bounded read-only reconciliation.
+    const pending: PendingReviewReconciliation = {
+      projectId: params.projectId,
+      taskId,
+      ownerId: params.userId,
+      reportId: reviewSnapshot.reportId,
+      attemptNumber: reviewSnapshot.attemptNumber,
+      taskVersion: reviewSnapshot.taskVersion,
+      briefRevision: reviewSnapshot.briefRevision,
+      briefHash: reviewSnapshot.briefHash,
+      reviewIdempotencyKey,
+      debitIdempotencyKey,
+      reviewDecision: revOut.reviewDecision,
+      nextTaskStatus,
+      recordedAt: new Date().toISOString()
+    };
+    const reconciled = await this.reconcileReviewCommitOutcome(params.accessToken, pending);
+    if (reconciled.state === 'COMMIT_RECONCILED') {
+      params.emitProgress({ taskId, phase: 'reviewing', message: reconciled.message });
+      return {
+        taskId,
+        tokensUsed,
+        blocked: nextTaskStatus === 'BLOCKED',
+        creditExhausted: false,
+        reviewCommitState: 'COMMIT_RECONCILED',
+        pendingReconciliation: false
+      };
+    }
+
+    await this.pauseProjectOnBlockingFailure(
+      params.accessToken,
+      params.userId,
+      params.projectId,
+      reconciled.message,
+      taskId,
+      { reasonCode: 'REVIEW_COMMIT_OUTCOME_UNKNOWN' }
     );
+    return {
+      taskId,
+      tokensUsed: 0,
+      blocked: true,
+      creditExhausted: false,
+      reviewCommitState: 'COMMIT_OUTCOME_UNKNOWN',
+      pendingReconciliation: true
+    };
   }
 
   private async executeSingleTask(params: {
