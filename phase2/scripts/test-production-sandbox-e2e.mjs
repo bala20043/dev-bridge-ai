@@ -313,3 +313,130 @@ console.log(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify(report)
   }
 });
 
+
+test('3. Failed verification in isolated workspace does NOT prematurely synchronize broken files to the original project', { skip: !IS_WIN || !LAUNCHER_EXISTS }, async () => {
+  resetNativeSandboxProbeCache();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-prod-nosync-'));
+  const storeDir = path.join(root, 'store');
+  const workspaceDir = path.join(root, 'project-ws');
+  const workerBinDir = path.join(root, 'worker-bin');
+  const fakeWorkerScript = path.join(workerBinDir, 'fake-broken-agy.mjs');
+  fs.mkdirSync(storeDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  fs.mkdirSync(workerBinDir, { recursive: true });
+  fs.writeFileSync(path.join(workspaceDir, 'keep.txt'), 'SAFE_ORIGINAL', 'utf8');
+
+  fs.writeFileSync(
+    fakeWorkerScript,
+    `
+import fs from 'node:fs';
+import path from 'node:path';
+const cwd = process.cwd();
+fs.mkdirSync(path.join(cwd, 'src'), { recursive: true });
+fs.writeFileSync(path.join(cwd, 'src', 'broken.js'), 'export const val = 999;\\n', 'utf8');
+fs.writeFileSync(
+  path.join(cwd, 'src', 'broken.test.js'),
+  'import assert from "node:assert/strict"; import test from "node:test"; import { val } from "./broken.js"; test("must be 1", () => assert.equal(val, 1));\\n',
+  'utf8'
+);
+const report = {
+  summary: 'wrote broken file',
+  modifiedFiles: ['src/broken.js', 'src/broken.test.js'],
+  commandsExecuted: ['node --test src/broken.test.js'],
+  testResults: 'failing test',
+  passedTests: 1,
+  failedTests: 0
+};
+console.log(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify(report) }));
+`,
+    'utf8'
+  );
+
+  try {
+    const projectId = 'proj-nosync';
+    const taskId = 'task-nosync';
+    const briefSpec = parseProjectBrief({
+      projectId,
+      name: 'NoSync Demo',
+      description: 'Demo',
+      rawFeatures: [
+        '- Return value 1 from helper.',
+        '- Do not modify DevBridge AI itself.'
+      ].join('\n'),
+      projectTypes: ['Website'],
+      languages: 'JavaScript',
+      instructions: '',
+      targetDurationMinutes: 120,
+      revision: 1
+    });
+    const env = { ...process.env, DEVBRIDGE_STORE_DIR: storeDir };
+    await mutateCommStore('antigravity', env, (snapshot) => {
+      snapshot.projects.push({
+        project_id: projectId,
+        name: 'NoSync Demo',
+        workspace_path: workspaceDir,
+        brief_revision: 1,
+        brief_hash: briefSpec.hash,
+        brief_spec: briefSpec,
+        status: 'IN_PROGRESS',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      });
+      snapshot.tasks.push({
+        task_id: taskId,
+        task_key: 'T-NS',
+        project_id: projectId,
+        title: 'Broken helper',
+        instructions: 'Write broken helper',
+        acceptance_criteria: ['val === 1'],
+        target_files: ['src/broken.js', 'src/broken.test.js'],
+        requirement_ids: briefSpec.mandatoryIds,
+        status: 'READY',
+        brief_revision: 1,
+        attempt_count: 0,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      });
+    });
+
+    const adapters = createRealEngineAdapters({
+      storeDir,
+      antigravityExecutable: process.execPath,
+      antigravityArgsPrefix: ['--preserve-symlinks', '--preserve-symlinks-main', fakeWorkerScript],
+      workspaceGuard: { allowedRoots: [workspaceDir] },
+      requirePreventiveIsolation: true,
+      sandboxReadonlyDirs: [workerBinDir],
+      allowNetworkInSandbox: false
+    });
+
+    const res = await adapters.runWorker({
+      projectId,
+      workspacePath: workspaceDir,
+      workspaceApproved: true,
+      task: {
+        id: taskId,
+        task_key: 'T-NS',
+        title: 'Broken helper',
+        instructions: 'Write broken helper',
+        target_files: ['src/broken.js', 'src/broken.test.js'],
+        requirement_ids: briefSpec.mandatoryIds,
+        brief_revision: 1
+      },
+      briefSpec,
+      attemptNumber: 1,
+      remainingProjectMs: 60_000
+    });
+
+    // Original workspace MUST NOT contain the failed/unverified files!
+    assert.equal(fs.existsSync(path.join(workspaceDir, 'src', 'broken.js')), false, 'Failed verification must NOT sync broken.js to original workspace');
+    assert.equal(fs.readFileSync(path.join(workspaceDir, 'keep.txt'), 'utf8'), 'SAFE_ORIGINAL');
+
+    const { snapshot: postSnap } = await readCommStoreSnapshot('antigravity', env);
+    const savedRep = postSnap.reports.find((r) => r.project_id === projectId && (r.report_id === res.reportId || r.task_id === taskId || r.task_id === 'T-NS'));
+    assert.ok(savedRep);
+    assert.equal(savedRep.evidence?.syncDeferred, true);
+    assert.equal(savedRep.evidence?.syncReason, 'verification-failed-unsynced');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -299,6 +299,35 @@ test('9. Production runWorker path executes foundation verifier without commerce
       })
     });
 
+    const isWin = process.platform === 'win32';
+    const taskReqIds = isWin
+      ? [healthReq.id, boundaryReq.id, deployReq.id]
+      : [healthReq.id, deployReq.id];
+    if (!isWin) {
+      await assert.rejects(
+        () =>
+          adapters.runWorker({
+            userId: 'user-cc-test',
+            projectId: 'cc-prod-test',
+            workspacePath: ws,
+            workspaceApproved: true,
+            briefSpec: brief,
+            task: {
+              id: 'task-foundation-1',
+              task_key: 'T-FOUND-1',
+              title: 'Backend foundation setup',
+              brief_hash: brief.hash,
+              brief_revision: 1,
+              target_files: ['server/src/app.js'],
+              requirement_ids: [healthReq.id, boundaryReq.id, deployReq.id],
+              verification_method: 'http_api_and_db_restart'
+            },
+            attemptNumber: 1
+          }),
+        /UNSUPPORTED_MANDATORY_CHECK/
+      );
+    }
+
     const res = await adapters.runWorker({
       userId: 'user-cc-test',
       projectId: 'cc-prod-test',
@@ -312,7 +341,7 @@ test('9. Production runWorker path executes foundation verifier without commerce
         brief_hash: brief.hash,
         brief_revision: 1,
         target_files: ['server/src/app.js'],
-        requirement_ids: [healthReq.id, boundaryReq.id, deployReq.id],
+        requirement_ids: taskReqIds,
         verification_method: 'http_api_and_db_restart'
       },
       attemptNumber: 1
@@ -325,8 +354,10 @@ test('9. Production runWorker path executes foundation verifier without commerce
     const deployCheck = checks.find((c) => c.requirementId === deployReq.id);
 
     assert.equal(healthCheck?.passed, true, `Health foundation check should pass: ${healthCheck?.diagnostics}`);
-    assert.equal(boundaryCheck?.passed, false, 'Self-reported modifiedFiles without independent audit must remain UNVERIFIED');
-    assert.match(boundaryCheck?.diagnostics ?? '', /UNVERIFIED:/);
+    if (isWin) {
+      assert.equal(boundaryCheck?.passed, false, 'Self-reported modifiedFiles without independent audit must remain UNVERIFIED');
+      assert.match(boundaryCheck?.diagnostics ?? '', /UNVERIFIED:/);
+    }
     assert.equal(deployCheck?.passed, false, 'External deployment policy must remain UNVERIFIED without external audit proof');
     assert.match(deployCheck?.diagnostics ?? '', /UNVERIFIED:/);
   } finally {
@@ -406,6 +437,35 @@ test('9b. Per-requirement schema/FK, route probing, and positive/negative worksp
       })
     });
 
+    const isWin9b = process.platform === 'win32';
+    const taskReqIds9b = isWin9b
+      ? brief.mandatoryIds
+      : brief.mandatoryIds.filter((id) => id !== boundaryReq.id);
+    if (!isWin9b) {
+      await assert.rejects(
+        () =>
+          adapters.runWorker({
+            userId: 'user-cc-per-req',
+            projectId: 'cc-per-req',
+            workspacePath: ws,
+            workspaceApproved: true,
+            briefSpec: brief,
+            task: {
+              id: 'task-per-req-1',
+              task_key: 'T-PR-1',
+              title: 'Backend foundation',
+              brief_hash: brief.hash,
+              brief_revision: 1,
+              target_files: ['server/src/app.js'],
+              requirement_ids: brief.mandatoryIds,
+              verification_method: 'http_api_and_db_restart'
+            },
+            attemptNumber: 1
+          }),
+        /UNSUPPORTED_MANDATORY_CHECK/
+      );
+    }
+
     const res = await adapters.runWorker({
       userId: 'user-cc-per-req',
       projectId: 'cc-per-req',
@@ -419,7 +479,7 @@ test('9b. Per-requirement schema/FK, route probing, and positive/negative worksp
         brief_hash: brief.hash,
         brief_revision: 1,
         target_files: ['server/src/app.js'],
-        requirement_ids: brief.mandatoryIds,
+        requirement_ids: taskReqIds9b,
         verification_method: 'http_api_and_db_restart'
       },
       attemptNumber: 1
@@ -429,8 +489,10 @@ test('9b. Per-requirement schema/FK, route probing, and positive/negative worksp
     assert.equal(checks.find((c) => c.requirementId === healthReq.id)?.passed, true, 'Health check must pass');
     assert.equal(checks.find((c) => c.requirementId === schemaReq.id)?.passed, true, 'Real sessions+users+FK schema must pass');
     assert.equal(checks.find((c) => c.requirementId === ordersReq.id)?.passed, false, 'Missing GET /api/orders route returning 404 must fail');
-    assert.equal(checks.find((c) => c.requirementId === boundaryReq.id)?.passed, false, 'Worker self-attested containment audit must be ignored and stay UNVERIFIED');
-    assert.match(checks.find((c) => c.requirementId === boundaryReq.id)?.diagnostics ?? '', /UNVERIFIED:/);
+    if (isWin9b) {
+      assert.equal(checks.find((c) => c.requirementId === boundaryReq.id)?.passed, false, 'Worker self-attested containment audit must be ignored and stay UNVERIFIED');
+      assert.match(checks.find((c) => c.requirementId === boundaryReq.id)?.diagnostics ?? '', /UNVERIFIED:/);
+    }
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
     fs.rmSync(storeDir, { recursive: true, force: true });

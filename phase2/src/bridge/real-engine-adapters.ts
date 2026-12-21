@@ -2708,6 +2708,8 @@ async function runRuntimeTaskVerification(params: {
   remainingBudgetMs?: number | null;
   abortSignal?: AbortSignal;
   policyEvidence?: ExecutionPolicyEvidence | null;
+  /** Authoritative project workspace ID when verification executes inside an isolated temp copy. */
+  authorizedWorkspaceId?: string;
   workRes: {
     passedTests: number;
     failedTests: number;
@@ -3432,7 +3434,7 @@ async function runRuntimeTaskVerification(params: {
           attemptNumber: params.attemptNumber,
           briefRevision: params.briefRevision,
           briefHash: params.briefHash,
-          authorizedWorkspaceId: path.resolve(params.workspacePath),
+          authorizedWorkspaceId: params.authorizedWorkspaceId ?? path.resolve(params.workspacePath),
           requirePreventiveSandbox: true
         });
         if (evCheck.valid && evCheck.level === 'OS_SANDBOX_ENFORCED') {
@@ -4716,73 +4718,102 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           policyBaseline = null;
         }
         activePolicyEvidence = workRes.policyEvidence ?? null;
-        if (isoManifest) {
-          try {
+        if (policyAudit?.violated && isoManifest) {
+          cleanupIsolatedWorkspace(isoManifest.isolatedRoot);
+          isoManifest = null;
+          throw new DevBridgeDomainError(
+            'WORKSPACE_CONTAINMENT_VIOLATED',
+            `Unsafe output sync aborted: protected file(s) changed outside workspace: ${policyAudit.violatedPaths.join(', ')}`
+          );
+        }
+
+        let runtimeVer: Awaited<ReturnType<typeof runRuntimeTaskVerification>>;
+        try {
+          assertToolOk(
+            'update_status(TESTING)',
+            await client.callTool({
+              name: 'update_status',
+              arguments: {
+                project_id: projectId,
+                task_id: localTaskId,
+                status: 'TESTING',
+                note: workRes.testResults
+              }
+            })
+          );
+
+          const { snapshot: preRepSnap } = await readCommStoreSnapshot('antigravity', env);
+          const localProj = preRepSnap.projects.find((p) => p.project_id === projectId);
+          const storedBriefSpec =
+            resolvedBrief ??
+            passedBriefSpec ??
+            (localProj?.brief_spec && typeof localProj.brief_spec === 'object'
+              ? (localProj.brief_spec as unknown as ProjectBriefSpec)
+              : undefined);
+          const effectiveBriefRevision = Number(task.brief_revision ?? storedBriefSpec?.revision ?? localProj?.brief_revision ?? 1);
+          const effectiveBriefHash = String(storedBriefSpec?.hash ?? localProj?.brief_hash ?? '');
+
+          // Keep isolated workspace alive throughout runtime verification so failed/unsafe
+          // changes are NEVER prematurely synchronized into the user's real project folder.
+          runtimeVer = await runRuntimeTaskVerification({
+            workspacePath: executionWorkspace,
+            authorizedWorkspaceId: path.resolve(canonicalWorkspace),
+            task,
+            briefSpec: storedBriefSpec,
+            attemptNumber,
+            projectId,
+            briefRevision: effectiveBriefRevision,
+            briefHash: effectiveBriefHash,
+            commandsExecuted: workRes.commandsExecuted,
+            remainingBudgetMs: effectiveWorkerTimeoutMs,
+            abortSignal: abortController.signal,
+            policyEvidence: activePolicyEvidence,
+            workRes
+          });
+          if (activePolicyEvidence) {
+            runtimeVer.evidence.policyEvidence = activePolicyEvidence;
+          }
+          if (policyAudit) {
+            runtimeVer.evidence.policyAudit = policyAudit;
+            if (policyAudit.violated) {
+              runtimeVer.runtimeFailed = Math.max(1, runtimeVer.runtimeFailed + 1);
+              runtimeVer.runtimeTestResults = `${runtimeVer.runtimeTestResults}\nPOLICY VIOLATION: Protected file(s) modified outside authorized workspace: ${policyAudit.violatedPaths.join(', ')}`;
+            }
+          }
+
+          if (isoManifest) {
+            if (leaseOwnershipError) {
+              throw leaseOwnershipError;
+            }
             if (policyAudit?.violated) {
-              throw new DevBridgeDomainError(
-                'WORKSPACE_CONTAINMENT_VIOLATED',
-                `Unsafe output sync aborted: protected file(s) changed outside workspace: ${policyAudit.violatedPaths.join(', ')}`
-              );
+              runtimeVer.evidence.syncDeferred = true;
+              runtimeVer.evidence.syncReason = 'policy-violation-unsynced';
+            } else if (runtimeVer.runtimeFailed > 0) {
+              // Do NOT overwrite working project files when verification failed!
+              runtimeVer.evidence.syncDeferred = true;
+              runtimeVer.evidence.syncReason = 'verification-failed-unsynced';
+            } else {
+              const syncRes = syncIsolatedWorkspaceBack(isoManifest);
+              if (!syncRes.ok) {
+                throw new DevBridgeDomainError(
+                  syncRes.code ?? 'SYNC_FAILED',
+                  syncRes.message ?? 'Transactional isolated workspace synchronization failed.'
+                );
+              }
+              runtimeVer.evidence.syncResult = {
+                ok: true,
+                added: syncRes.added,
+                modified: syncRes.modified,
+                deleted: syncRes.deleted
+              };
+              // Recompute authoritative source fingerprint against the committed original workspace.
+              runtimeVer.sourceFingerprint = computeWorkspaceSourceFingerprint(canonicalWorkspace);
             }
-            const syncRes = syncIsolatedWorkspaceBack(isoManifest);
-            if (!syncRes.ok) {
-              throw new DevBridgeDomainError(
-                syncRes.code ?? 'SYNC_FAILED',
-                syncRes.message ?? 'Transactional isolated workspace synchronization failed.'
-              );
-            }
-          } finally {
+          }
+        } finally {
+          if (isoManifest) {
             cleanupIsolatedWorkspace(isoManifest.isolatedRoot);
             isoManifest = null;
-          }
-        }
-
-        assertToolOk(
-          'update_status(TESTING)',
-          await client.callTool({
-            name: 'update_status',
-            arguments: {
-              project_id: projectId,
-              task_id: localTaskId,
-              status: 'TESTING',
-              note: workRes.testResults
-            }
-          })
-        );
-
-        const { snapshot: preRepSnap } = await readCommStoreSnapshot('antigravity', env);
-        const localProj = preRepSnap.projects.find((p) => p.project_id === projectId);
-        const storedBriefSpec =
-          resolvedBrief ??
-          passedBriefSpec ??
-          (localProj?.brief_spec && typeof localProj.brief_spec === 'object'
-            ? (localProj.brief_spec as unknown as ProjectBriefSpec)
-            : undefined);
-        const effectiveBriefRevision = Number(task.brief_revision ?? storedBriefSpec?.revision ?? localProj?.brief_revision ?? 1);
-        const effectiveBriefHash = String(storedBriefSpec?.hash ?? localProj?.brief_hash ?? '');
-
-        const runtimeVer = await runRuntimeTaskVerification({
-          workspacePath: canonicalWorkspace,
-          task,
-          briefSpec: storedBriefSpec,
-          attemptNumber,
-          projectId,
-          briefRevision: effectiveBriefRevision,
-          briefHash: effectiveBriefHash,
-          commandsExecuted: workRes.commandsExecuted,
-          remainingBudgetMs: effectiveWorkerTimeoutMs,
-          abortSignal: abortController.signal,
-          policyEvidence: activePolicyEvidence,
-          workRes
-        });
-        if (activePolicyEvidence) {
-          runtimeVer.evidence.policyEvidence = activePolicyEvidence;
-        }
-        if (policyAudit) {
-          runtimeVer.evidence.policyAudit = policyAudit;
-          if (policyAudit.violated) {
-            runtimeVer.runtimeFailed = Math.max(1, runtimeVer.runtimeFailed + 1);
-            runtimeVer.runtimeTestResults = `${runtimeVer.runtimeTestResults}\nPOLICY VIOLATION: Protected file(s) modified outside authorized workspace: ${policyAudit.violatedPaths.join(', ')}`;
           }
         }
 
