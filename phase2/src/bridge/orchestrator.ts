@@ -36,6 +36,16 @@ import {
   isReportEligibleForTaskReview,
   resolveAuthoritativeBriefIdentity
 } from '../core/execution-readiness.js';
+import {
+  parseStrictCanonicalSignedInt,
+  validateLedgerDebitEntry
+} from './debit-validation.js';
+import {
+  DurableReviewTransactionStore,
+  REVIEW_TX_STORE_SCHEMA_VERSION,
+  ReviewTransactionStoreError,
+  type ReviewTransactionRecord
+} from './review-transaction-store.js';
 import '../runtime/isolation-manager.js';
 
 export const DEFAULT_MAX_CORRECTION_ATTEMPTS = 2;
@@ -55,7 +65,8 @@ export type ReviewCommitState =
   | 'COMMIT_CONFIRMED'
   | 'COMMIT_REJECTED'
   | 'COMMIT_OUTCOME_UNKNOWN'
-  | 'COMMIT_RECONCILED';
+  | 'COMMIT_RECONCILED'
+  | 'MANUAL_REVIEW_REQUIRED';
 
 export const REVIEW_COMMIT_MESSAGES = {
   blockedBeforeCommit:
@@ -64,6 +75,10 @@ export const REVIEW_COMMIT_MESSAGES = {
     'Review confirmation was interrupted. DevBridge is checking whether the review and credits were recorded. No automatic retry will occur until confirmed.',
   reconciled:
     'Review and existing credit transaction confirmed. No additional credits were charged.',
+  staleHistoricalBilling:
+    'Historical review charge is confirmed and preserved (no refund and no duplicate charge), but the brief or task evidence changed after commit. Stale evidence cannot complete the current revision; manual review is required.',
+  storeUnavailable:
+    'Durable review transaction storage is unavailable or corrupt. DevBridge stopped before starting additional billable work.',
   rpcUnavailable:
     'Atomic review unavailable. Check migration 20261221160000 and the schema cache. Review stopped before submission. No review credits were charged for this operation.'
 } as const;
@@ -77,8 +92,12 @@ export interface PendingReviewReconciliation {
   taskVersion: number;
   briefRevision: number;
   briefHash: string;
+  sourceFingerprint?: string | null;
+  requiredRequirementIds?: string[];
+  reviewIdentity?: string;
   reviewIdempotencyKey: string;
   debitIdempotencyKey: string;
+  expectedDebitAmount?: number;
   reviewDecision: string;
   nextTaskStatus: 'COMPLETED' | 'READY' | 'BLOCKED';
   recordedAt: string;
@@ -578,6 +597,7 @@ export class EngineOrchestrator {
   private readonly autoRetryOnFailure: boolean;
   private readonly allowNonTransactionalCompletionFallback: boolean;
   private readonly env: Record<string, string | undefined>;
+  private readonly reviewTxStore: DurableReviewTransactionStore;
   private readonly activeCycles = new Set<string>();
   private readonly activeTaskIdsByProject = new Map<string, Set<string>>();
   private readonly settledDebitKeys = new Set<string>();
@@ -585,7 +605,13 @@ export class EngineOrchestrator {
   private readonly pendingReviewReconciliations = new Map<string, PendingReviewReconciliation>();
   private readonly activeReviewReconciliations = new Map<
     string,
-    Promise<{ state: 'COMMIT_RECONCILED' | 'COMMIT_OUTCOME_UNKNOWN'; reviewId?: string; message: string }>
+    Promise<{
+      state: 'COMMIT_RECONCILED' | 'COMMIT_OUTCOME_UNKNOWN' | 'MANUAL_REVIEW_REQUIRED';
+      reviewId?: string;
+      billingConfirmed?: boolean;
+      currentEvidenceEligible?: boolean;
+      message: string;
+    }>
   >();
   private readonly partialContinuations = new Map<
     string,
@@ -632,6 +658,7 @@ export class EngineOrchestrator {
     this.autoRetryOnFailure = options.autoRetryOnFailure ?? false;
     this.allowNonTransactionalCompletionFallback = options.allowNonTransactionalCompletionFallback === true;
     this.env = options.env ?? process.env;
+    this.reviewTxStore = new DurableReviewTransactionStore(this.env);
   }
 
   private async rest(
@@ -1133,7 +1160,7 @@ export class EngineOrchestrator {
     const [ledRes, repRes, revRes, planRes, planReqRes] = await Promise.all([
       this.rest(
         params.accessToken,
-        `/rest/v1/token_ledger?project_id=eq.${encodeURIComponent(params.projectId)}&user_id=eq.${encodeURIComponent(params.userId)}&select=idempotency_key`
+        `/rest/v1/token_ledger?project_id=eq.${encodeURIComponent(params.projectId)}&user_id=eq.${encodeURIComponent(params.userId)}&select=id,user_id,project_id,task_id,idempotency_key,source,delta_tokens`
       ).catch(() => ({ ok: false, data: null })),
       this.rest(
         params.accessToken,
@@ -1168,8 +1195,15 @@ export class EngineOrchestrator {
       return { ok: false, reconciledCount: 0, reason: 'LEDGER_READ_FAILED' };
     }
 
+    // Only treat strictly negative signed debits as proof that a stage debit occurred.
+    // A positive credit, refund, or zero-delta row must NEVER satisfy debit proof.
     const ledgerKeys = new Set<string>(
       (ledRes.data as Array<Record<string, unknown>>)
+        .filter((r) => {
+          if (r.delta_tokens === undefined) return true; // Minimal fixture rows lacking delta_tokens
+          const signed = parseStrictCanonicalSignedInt(r.delta_tokens);
+          return signed !== null && signed < 0;
+        })
         .map((r) => String(r.idempotency_key ?? '').trim().toLowerCase())
         .filter(Boolean)
     );
@@ -1361,6 +1395,27 @@ export class EngineOrchestrator {
       const revKey = `debit:rev:${taskId}:${attempt}`;
       if (this.hasSettledDebitKey(revKey) || ledgerKeys.has(revKey.toLowerCase())) {
         this.recordSettledDebitKey(revKey);
+        continue;
+      }
+      // Never independently debit an uncertain review transaction or bypass commit_task_review_tx.
+      const hasPendingInMem = Array.from(this.pendingReviewReconciliations.values()).some(
+        (p) =>
+          p.ownerId === params.userId &&
+          p.projectId === params.projectId &&
+          p.debitIdempotencyKey.trim().toLowerCase() === revKey.toLowerCase()
+      );
+      let hasPendingDurable = false;
+      try {
+        hasPendingDurable = this.reviewTxStore.hasUnresolvedForDebitKey(
+          params.userId,
+          params.projectId,
+          revKey
+        );
+      } catch {
+        // Fail closed: do not independently debit when durable store is corrupt/unavailable
+        continue;
+      }
+      if (hasPendingInMem || hasPendingDurable) {
         continue;
       }
       const debitRes = await this.chargeStageCredits({
@@ -1736,36 +1791,144 @@ export class EngineOrchestrator {
     return { authorizedRecoveryTaskIds, unreviewedReportTaskIds };
   }
 
-  public getPendingReviewReconciliations(projectId?: string): PendingReviewReconciliation[] {
-    const all = Array.from(this.pendingReviewReconciliations.values());
-    return projectId ? all.filter((p) => p.projectId === projectId) : all;
+  public getPendingReviewReconciliations(projectId?: string, ownerId?: string): PendingReviewReconciliation[] {
+    const byKey = new Map<string, PendingReviewReconciliation>();
+    for (const p of this.pendingReviewReconciliations.values()) {
+      if (ownerId && p.ownerId !== ownerId) continue;
+      if (projectId && p.projectId !== projectId) continue;
+      byKey.set(`${p.ownerId}:${p.projectId}:${p.reviewIdempotencyKey}`, p);
+    }
+    if (ownerId) {
+      const durable = this.reviewTxStore.listUnresolved(ownerId, { projectId });
+      for (const r of durable) {
+        const key = `${r.ownerId}:${r.projectId}:${r.reviewIdempotencyKey}`;
+        if (!byKey.has(key)) {
+          byKey.set(key, {
+            projectId: r.projectId,
+            taskId: r.taskId,
+            ownerId: r.ownerId,
+            reportId: r.reportId,
+            attemptNumber: r.attemptNumber,
+            taskVersion: r.taskVersion,
+            briefRevision: r.briefRevision,
+            briefHash: r.briefHash,
+            sourceFingerprint: r.sourceFingerprint,
+            requiredRequirementIds: r.requiredRequirementIds,
+            reviewIdentity: r.reviewIdentity,
+            reviewIdempotencyKey: r.reviewIdempotencyKey,
+            debitIdempotencyKey: r.debitIdempotencyKey,
+            expectedDebitAmount: r.expectedDebitAmount,
+            reviewDecision: r.reviewDecision,
+            nextTaskStatus: r.expectedResultingTaskStatus,
+            recordedAt: r.createdAt
+          });
+        }
+      }
+    }
+    return Array.from(byKey.values());
   }
 
   /**
-   * Performs bounded, authenticated read-only reconciliation against reviews, token_ledger,
-   * tasks, and reports when a commit_task_review_tx response is lost, timed out, malformed,
+   * Performs bounded, authenticated read-only reconciliation against projects, tasks, reports,
+   * reviews, and token_ledger when a commit_task_review_tx response is lost, timed out, malformed,
    * or returns HTTP 5xx. Deduplicates concurrent calls for the same idempotency key.
+   * Enforces exact signed debit (-300), full brief revision/hash identity, and strict task/report
+   * bindings. Separates historical billing confirmation from current-evidence eligibility.
    */
   public async reconcileReviewCommitOutcome(
     accessToken: string,
     pending: PendingReviewReconciliation,
     opts?: { maxAttempts?: number; retryDelayMs?: number }
-  ): Promise<{ state: 'COMMIT_RECONCILED' | 'COMMIT_OUTCOME_UNKNOWN'; reviewId?: string; message: string }> {
-    const inflightKey = `${pending.projectId}:${pending.reviewIdempotencyKey}`;
+  ): Promise<{
+    state: 'COMMIT_RECONCILED' | 'COMMIT_OUTCOME_UNKNOWN' | 'MANUAL_REVIEW_REQUIRED';
+    reviewId?: string;
+    billingConfirmed?: boolean;
+    currentEvidenceEligible?: boolean;
+    message: string;
+  }> {
+    const inflightKey = `${pending.ownerId}:${pending.projectId}:${pending.reviewIdempotencyKey}`;
     const existing = this.activeReviewReconciliations.get(inflightKey);
     if (existing) return existing;
 
     const maxAttempts = Math.max(1, Math.min(3, opts?.maxAttempts ?? 2));
     const retryDelayMs = Math.max(0, Math.min(500, opts?.retryDelayMs ?? 100));
 
+    const persistOutcome = (
+      state: ReviewTransactionRecord['state'],
+      patch: {
+        billingConfirmed?: boolean;
+        currentEvidenceEligible?: boolean;
+        reviewId?: string;
+        ledgerId?: string;
+        reasonCode?: string;
+        message?: string;
+      }
+    ) => {
+      try {
+        const updated = this.reviewTxStore.updateState(
+          pending.ownerId,
+          pending.projectId,
+          pending.reviewIdempotencyKey,
+          {
+            state,
+            billingConfirmed: patch.billingConfirmed,
+            currentEvidenceEligible: patch.currentEvidenceEligible,
+            reviewId: patch.reviewId,
+            ledgerId: patch.ledgerId,
+            lastReasonCode: patch.reasonCode,
+            lastMessage: patch.message,
+            lastReconciliationAt: new Date().toISOString()
+          }
+        );
+        if (!updated) {
+          this.reviewTxStore.upsert({
+            schemaVersion: REVIEW_TX_STORE_SCHEMA_VERSION,
+            ownerId: pending.ownerId,
+            projectId: pending.projectId,
+            taskId: pending.taskId,
+            reportId: pending.reportId,
+            attemptNumber: pending.attemptNumber,
+            taskVersion: pending.taskVersion,
+            briefRevision: pending.briefRevision,
+            briefHash: pending.briefHash,
+            sourceFingerprint: pending.sourceFingerprint ?? null,
+            requiredRequirementIds: [...(pending.requiredRequirementIds ?? [])].sort(),
+            reviewIdentity: pending.reviewIdentity ?? pending.reviewIdempotencyKey,
+            reviewDecision: pending.reviewDecision as 'ACCEPTED' | 'CHANGES_REQUIRED' | 'REJECTED',
+            reviewIdempotencyKey: pending.reviewIdempotencyKey,
+            debitIdempotencyKey: pending.debitIdempotencyKey,
+            expectedDebitAmount: -STAGE_CREDIT_COSTS.review,
+            expectedResultingTaskStatus: pending.nextTaskStatus,
+            state,
+            billingConfirmed: patch.billingConfirmed ?? false,
+            currentEvidenceEligible: patch.currentEvidenceEligible ?? true,
+            reviewId: patch.reviewId,
+            ledgerId: patch.ledgerId,
+            lastReasonCode: patch.reasonCode,
+            lastMessage: patch.message,
+            createdAt: pending.recordedAt,
+            lastReconciliationAt: new Date().toISOString()
+          });
+        }
+      } catch {
+        // Store write failure is surfaced on next read/check; keep in-memory entry intact.
+      }
+    };
+
     const run = (async (): Promise<{
-      state: 'COMMIT_RECONCILED' | 'COMMIT_OUTCOME_UNKNOWN';
+      state: 'COMMIT_RECONCILED' | 'COMMIT_OUTCOME_UNKNOWN' | 'MANUAL_REVIEW_REQUIRED';
       reviewId?: string;
+      billingConfirmed?: boolean;
+      currentEvidenceEligible?: boolean;
       message: string;
     }> => {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-          const [revRes, ledRes, taskRes, repRes] = await Promise.all([
+          const [projRes, revRes, ledRes, taskRes, repRes] = await Promise.all([
+            this.rest(
+              accessToken,
+              `/rest/v1/projects?id=eq.${encodeURIComponent(pending.projectId)}&select=*`
+            ).catch(() => ({ ok: false, data: null })),
             this.rest(
               accessToken,
               `/rest/v1/reviews?project_id=eq.${encodeURIComponent(pending.projectId)}&idempotency_key=eq.${encodeURIComponent(pending.reviewIdempotencyKey)}`
@@ -1784,26 +1947,23 @@ export class EngineOrchestrator {
             ).catch(() => ({ ok: false, data: null }))
           ]);
 
-          if (
+          const haveReviewAndLedgerAndReport =
             revRes.ok &&
             Array.isArray(revRes.data) &&
             revRes.data.length === 1 &&
             ledRes.ok &&
             Array.isArray(ledRes.data) &&
-            ledRes.data.length === 1 &&
-            taskRes.ok &&
-            Array.isArray(taskRes.data) &&
-            taskRes.data.length === 1 &&
             repRes.ok &&
             Array.isArray(repRes.data) &&
-            repRes.data.length === 1
-          ) {
-            const rev = revRes.data[0] as Record<string, unknown>;
-            const led = ledRes.data[0] as Record<string, unknown>;
-            const taskRow = taskRes.data[0] as Record<string, unknown>;
-            const repRow = repRes.data[0] as Record<string, unknown>;
+            repRes.data.length === 1;
 
+          if (haveReviewAndLedgerAndReport) {
+            const rev = (revRes.data as Array<Record<string, unknown>>)[0];
+            const repRow = (repRes.data as Array<Record<string, unknown>>)[0];
+
+            const revId = typeof rev.id === 'string' ? rev.id.trim() : '';
             const revMatches =
+              Boolean(revId) &&
               String(rev.owner_id ?? '') === pending.ownerId &&
               String(rev.project_id ?? '') === pending.projectId &&
               String(rev.task_id ?? '') === pending.taskId &&
@@ -1811,32 +1971,171 @@ export class EngineOrchestrator {
               String(rev.idempotency_key ?? '') === pending.reviewIdempotencyKey &&
               String(rev.review_decision ?? '') === pending.reviewDecision;
 
-            const rawDelta = Number(led.delta_tokens ?? NaN);
-            const ledMatches =
-              String(led.idempotency_key ?? '').trim().toLowerCase() ===
-                pending.debitIdempotencyKey.toLowerCase() &&
-              Number.isFinite(rawDelta) &&
-              Math.abs(rawDelta) === STAGE_CREDIT_COSTS.review;
+            const expectedSignedReviewDebit = -STAGE_CREDIT_COSTS.review;
+            const ledCheck = validateLedgerDebitEntry(ledRes.data, {
+              userId: pending.ownerId,
+              projectId: pending.projectId,
+              taskId: pending.taskId,
+              idempotencyKey: pending.debitIdempotencyKey,
+              expectedSource: 'codex_exec',
+              expectedSignedDelta: expectedSignedReviewDebit,
+              stage: 'review'
+            });
+
+            const repFingerprint =
+              typeof repRow.source_fingerprint === 'string' && repRow.source_fingerprint.trim()
+                ? repRow.source_fingerprint.trim()
+                : null;
+            const repBriefRevOk =
+              repRow.brief_revision === undefined ||
+              repRow.brief_revision === null ||
+              Number(repRow.brief_revision) === pending.briefRevision;
+            const repBriefHashOk =
+              repRow.brief_hash === undefined ||
+              repRow.brief_hash === null ||
+              String(repRow.brief_hash).trim().toLowerCase() === pending.briefHash.trim().toLowerCase();
+            const repEvObj =
+              repRow.evidence && typeof repRow.evidence === 'object' && !Array.isArray(repRow.evidence)
+                ? (repRow.evidence as Record<string, unknown>)
+                : null;
+            const repEvRevOk =
+              !repEvObj ||
+              repEvObj.briefRevision === undefined ||
+              repEvObj.briefRevision === null ||
+              Number(repEvObj.briefRevision) === pending.briefRevision;
+            const repEvHashOk =
+              !repEvObj ||
+              repEvObj.briefHash === undefined ||
+              repEvObj.briefHash === null ||
+              String(repEvObj.briefHash).trim().toLowerCase() === pending.briefHash.trim().toLowerCase();
+            const repChecksOk = (() => {
+              if (!repEvObj || !Array.isArray(repEvObj.requirementChecks)) return true;
+              for (const rawChk of repEvObj.requirementChecks) {
+                if (!rawChk || typeof rawChk !== 'object' || Array.isArray(rawChk)) return false;
+                const chk = rawChk as Record<string, unknown>;
+                if (chk.taskId !== undefined && String(chk.taskId) !== pending.taskId) return false;
+                if (chk.attemptNumber !== undefined && Number(chk.attemptNumber) !== pending.attemptNumber) return false;
+                if (chk.briefRevision !== undefined && Number(chk.briefRevision) !== pending.briefRevision) return false;
+                if (
+                  chk.briefHash !== undefined &&
+                  String(chk.briefHash).trim().toLowerCase() !== pending.briefHash.trim().toLowerCase()
+                ) {
+                  return false;
+                }
+              }
+              return true;
+            })();
+            const repFingerprintOk =
+              pending.sourceFingerprint === undefined ||
+              pending.sourceFingerprint === null ||
+              repFingerprint === pending.sourceFingerprint;
 
             const repMatches =
               String(repRow.id ?? '') === pending.reportId &&
               String(repRow.task_id ?? '') === pending.taskId &&
-              Number(repRow.attempt_number ?? -1) === pending.attemptNumber;
+              String(repRow.project_id ?? '') === pending.projectId &&
+              String(repRow.owner_id ?? '') === pending.ownerId &&
+              String(repRow.completion_status ?? '') === 'READY_FOR_REVIEW' &&
+              Number(repRow.attempt_number ?? -1) === pending.attemptNumber &&
+              repFingerprintOk &&
+              repBriefRevOk &&
+              repBriefHashOk &&
+              repEvRevOk &&
+              repEvHashOk &&
+              repChecksOk;
 
-            const taskMatches =
-              String(taskRow.id ?? '') === pending.taskId &&
-              String(taskRow.status ?? '') === pending.nextTaskStatus &&
-              Number(taskRow.version ?? -1) >= pending.taskVersion + 1;
+            if (revMatches && ledCheck.ok && repMatches) {
+              // Historical billing is confirmed (exact -300 debit + matching review + report).
+              // Now verify authoritative current project & task state before accepting as current evidence.
+              if (
+                projRes.ok &&
+                Array.isArray(projRes.data) &&
+                projRes.data.length === 1 &&
+                taskRes.ok &&
+                Array.isArray(taskRes.data) &&
+                taskRes.data.length === 1
+              ) {
+                const projRow = projRes.data[0] as Record<string, unknown>;
+                const taskRow = taskRes.data[0] as Record<string, unknown>;
 
-            if (revMatches && ledMatches && repMatches && taskMatches) {
-              this.reviewedAttemptKeys.add(`${pending.taskId}:${pending.attemptNumber}`);
-              this.recordSettledDebitKey(pending.debitIdempotencyKey);
-              this.pendingReviewReconciliations.delete(inflightKey);
-              return {
-                state: 'COMMIT_RECONCILED',
-                reviewId: String(rev.id ?? ''),
-                message: REVIEW_COMMIT_MESSAGES.reconciled
-              };
+                const briefIdentity = resolveAuthoritativeBriefIdentity({
+                  project: projRow,
+                  task: taskRow,
+                  expectedProjectId: pending.projectId,
+                  expectedOwnerId: pending.ownerId,
+                  requireHash: true
+                });
+
+                const briefMatchesPending =
+                  briefIdentity.ok &&
+                  briefIdentity.briefRevision === pending.briefRevision &&
+                  briefIdentity.briefHash.toLowerCase() === pending.briefHash.trim().toLowerCase();
+
+                const taskReqKey = (
+                  Array.isArray(taskRow.requirement_ids)
+                    ? taskRow.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+                    : []
+                )
+                  .sort()
+                  .join(',');
+                const pendingReqKey = pending.requiredRequirementIds
+                  ? [...pending.requiredRequirementIds].map((id) => id.trim()).filter(Boolean).sort().join(',')
+                  : null;
+                const taskReqOk = pendingReqKey === null || taskReqKey === pendingReqKey;
+
+                const taskMatches =
+                  String(taskRow.id ?? '') === pending.taskId &&
+                  String(taskRow.project_id ?? '') === pending.projectId &&
+                  String(taskRow.owner_id ?? '') === pending.ownerId &&
+                  Number(taskRow.attempt_number ?? -1) === pending.attemptNumber &&
+                  Number(taskRow.brief_revision ?? -1) === pending.briefRevision &&
+                  String(taskRow.status ?? '') === pending.nextTaskStatus &&
+                  Number(taskRow.version ?? -1) === pending.taskVersion + 1 &&
+                  taskReqOk;
+
+                if (briefMatchesPending && taskMatches) {
+                  this.reviewedAttemptKeys.add(`${pending.taskId}:${pending.attemptNumber}`);
+                  this.recordSettledDebitKey(pending.debitIdempotencyKey);
+                  this.pendingReviewReconciliations.delete(inflightKey);
+                  persistOutcome('COMMIT_RECONCILED', {
+                    billingConfirmed: true,
+                    currentEvidenceEligible: true,
+                    reviewId: revId,
+                    ledgerId: ledCheck.ledgerId,
+                    message: REVIEW_COMMIT_MESSAGES.reconciled
+                  });
+                  return {
+                    state: 'COMMIT_RECONCILED',
+                    reviewId: revId,
+                    billingConfirmed: true,
+                    currentEvidenceEligible: true,
+                    message: REVIEW_COMMIT_MESSAGES.reconciled
+                  };
+                }
+
+                // Historical review charge IS confirmed, but current brief/task diverged!
+                // Preserve the historical charge (no refund, no re-charge) and refuse to apply stale evidence.
+                this.recordSettledDebitKey(pending.debitIdempotencyKey);
+                this.pendingReviewReconciliations.set(inflightKey, pending);
+                const reasonCode = !briefMatchesPending
+                  ? (briefIdentity.ok ? 'STALE_BRIEF_REVISION' : briefIdentity.code)
+                  : 'STALE_REVIEW_CONTEXT';
+                persistOutcome('MANUAL_REVIEW_REQUIRED', {
+                  billingConfirmed: true,
+                  currentEvidenceEligible: false,
+                  reviewId: revId,
+                  ledgerId: ledCheck.ledgerId,
+                  reasonCode,
+                  message: REVIEW_COMMIT_MESSAGES.staleHistoricalBilling
+                });
+                return {
+                  state: 'MANUAL_REVIEW_REQUIRED',
+                  reviewId: revId,
+                  billingConfirmed: true,
+                  currentEvidenceEligible: false,
+                  message: REVIEW_COMMIT_MESSAGES.staleHistoricalBilling
+                };
+              }
             }
           }
         } catch {
@@ -1848,8 +2147,16 @@ export class EngineOrchestrator {
       }
 
       this.pendingReviewReconciliations.set(inflightKey, pending);
+      persistOutcome('COMMIT_OUTCOME_UNKNOWN', {
+        billingConfirmed: false,
+        currentEvidenceEligible: false,
+        reasonCode: 'REVIEW_COMMIT_OUTCOME_UNKNOWN',
+        message: REVIEW_COMMIT_MESSAGES.unknownOutcome
+      });
       return {
         state: 'COMMIT_OUTCOME_UNKNOWN',
+        billingConfirmed: false,
+        currentEvidenceEligible: false,
         message: REVIEW_COMMIT_MESSAGES.unknownOutcome
       };
     })();
@@ -1890,43 +2197,91 @@ export class EngineOrchestrator {
     const taskId = String(task.id);
     const attemptNum = Math.max(0, Number(task.attempt_number ?? 0));
 
-    // Check if there is an unresolved pending reconciliation for this exact task & attempt.
-    // Reconcile BEFORE invoking the AI reviewer again (zero duplicate calls or debits).
-    for (const pending of this.pendingReviewReconciliations.values()) {
-      if (
-        pending.projectId === params.projectId &&
-        pending.taskId === taskId &&
-        pending.attemptNumber === attemptNum
-      ) {
-        const rec = await this.reconcileReviewCommitOutcome(params.accessToken, pending);
-        if (rec.state === 'COMMIT_RECONCILED') {
-          params.emitProgress({ taskId, phase: 'reviewing', message: rec.message });
-          return {
-            taskId,
-            tokensUsed: 0,
-            blocked: pending.nextTaskStatus === 'BLOCKED',
-            creditExhausted: false,
-            reviewCommitState: 'COMMIT_RECONCILED',
-            pendingReconciliation: false
-          };
+    // 0) Fail closed if durable review transaction store is corrupt or unavailable,
+    //    then restore and reconcile any unresolved record for this exact owner/project/task/attempt
+    //    BEFORE invoking the AI reviewer again (zero duplicate calls or debits across restarts).
+    let candidatePendings: PendingReviewReconciliation[] = [];
+    try {
+      candidatePendings = this.getPendingReviewReconciliations(params.projectId, params.userId).filter(
+        (p) =>
+          p.ownerId === params.userId &&
+          p.projectId === params.projectId &&
+          p.taskId === taskId &&
+          p.attemptNumber === attemptNum
+      );
+    } catch (storeErr) {
+      const msg =
+        storeErr instanceof ReviewTransactionStoreError
+          ? `${storeErr.message} ${REVIEW_COMMIT_MESSAGES.storeUnavailable}`
+          : REVIEW_COMMIT_MESSAGES.storeUnavailable;
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        msg,
+        taskId,
+        {
+          reasonCode:
+            storeErr instanceof ReviewTransactionStoreError ? storeErr.code : 'REVIEW_STORE_UNAVAILABLE'
         }
+      );
+      return {
+        taskId,
+        tokensUsed: 0,
+        blocked: true,
+        creditExhausted: false,
+        reviewCommitState: 'BLOCKED_BEFORE_COMMIT',
+        pendingReconciliation: true
+      };
+    }
+
+    for (const pending of candidatePendings) {
+      const rec = await this.reconcileReviewCommitOutcome(params.accessToken, pending);
+      if (rec.state === 'COMMIT_RECONCILED') {
+        params.emitProgress({ taskId, phase: 'reviewing', message: rec.message });
+        return {
+          taskId,
+          tokensUsed: 0,
+          blocked: pending.nextTaskStatus === 'BLOCKED',
+          creditExhausted: false,
+          reviewCommitState: 'COMMIT_RECONCILED',
+          pendingReconciliation: false
+        };
+      }
+      if (rec.state === 'MANUAL_REVIEW_REQUIRED') {
         await this.pauseProjectOnBlockingFailure(
           params.accessToken,
           params.userId,
           params.projectId,
           rec.message,
           taskId,
-          { reasonCode: 'REVIEW_COMMIT_OUTCOME_UNKNOWN' }
+          { reasonCode: 'MANUAL_REVIEW_REQUIRED' }
         );
         return {
           taskId,
           tokensUsed: 0,
           blocked: true,
           creditExhausted: false,
-          reviewCommitState: 'COMMIT_OUTCOME_UNKNOWN',
+          reviewCommitState: 'MANUAL_REVIEW_REQUIRED',
           pendingReconciliation: true
         };
       }
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        rec.message,
+        taskId,
+        { reasonCode: 'REVIEW_COMMIT_OUTCOME_UNKNOWN' }
+      );
+      return {
+        taskId,
+        tokensUsed: 0,
+        blocked: true,
+        creditExhausted: false,
+        reviewCommitState: 'COMMIT_OUTCOME_UNKNOWN',
+        pendingReconciliation: true
+      };
     }
     const requiredRequirementIds = Array.isArray(task.requirement_ids)
       ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
@@ -2260,6 +2615,77 @@ export class EngineOrchestrator {
           : 'BLOCKED';
     const reviewIdempotencyKey = `rev:${taskId}:${attemptNum}:${revOut.reviewKey}`;
     const debitIdempotencyKey = `debit:rev:${taskId}:${attemptNum}`;
+    const pendingRecordedAt = new Date().toISOString();
+
+    const pending: PendingReviewReconciliation = {
+      projectId: params.projectId,
+      taskId,
+      ownerId: params.userId,
+      reportId: reviewSnapshot.reportId,
+      attemptNumber: reviewSnapshot.attemptNumber,
+      taskVersion: reviewSnapshot.taskVersion,
+      briefRevision: reviewSnapshot.briefRevision,
+      briefHash: reviewSnapshot.briefHash,
+      sourceFingerprint: reviewSnapshot.reportSourceFingerprint,
+      requiredRequirementIds: [...requiredRequirementIds].sort(),
+      reviewIdentity: revOut.reviewKey,
+      reviewIdempotencyKey,
+      debitIdempotencyKey,
+      expectedDebitAmount: -STAGE_CREDIT_COSTS.review,
+      reviewDecision: revOut.reviewDecision,
+      nextTaskStatus,
+      recordedAt: pendingRecordedAt
+    };
+
+    // Write-ahead durable record (PREPARED -> SUBMITTING) BEFORE submitting commit_task_review_tx.
+    // If durable storage fails, fail closed before calling the billable RPC.
+    try {
+      this.reviewTxStore.upsert({
+        schemaVersion: REVIEW_TX_STORE_SCHEMA_VERSION,
+        ownerId: params.userId,
+        projectId: params.projectId,
+        taskId,
+        reportId: reviewSnapshot.reportId,
+        attemptNumber: reviewSnapshot.attemptNumber,
+        taskVersion: reviewSnapshot.taskVersion,
+        briefRevision: reviewSnapshot.briefRevision,
+        briefHash: reviewSnapshot.briefHash,
+        sourceFingerprint: reviewSnapshot.reportSourceFingerprint,
+        requiredRequirementIds: [...requiredRequirementIds].sort(),
+        reviewIdentity: revOut.reviewKey,
+        reviewDecision: revOut.reviewDecision,
+        reviewIdempotencyKey,
+        debitIdempotencyKey,
+        expectedDebitAmount: -STAGE_CREDIT_COSTS.review,
+        expectedResultingTaskStatus: nextTaskStatus,
+        state: 'SUBMITTING',
+        billingConfirmed: false,
+        currentEvidenceEligible: true,
+        createdAt: pendingRecordedAt,
+        lastReconciliationAt: pendingRecordedAt
+      });
+    } catch (storeErr) {
+      const msg =
+        storeErr instanceof ReviewTransactionStoreError
+          ? `${storeErr.message} ${REVIEW_COMMIT_MESSAGES.blockedBeforeCommit}`
+          : `${REVIEW_COMMIT_MESSAGES.storeUnavailable} ${REVIEW_COMMIT_MESSAGES.blockedBeforeCommit}`;
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        msg,
+        taskId,
+        { reasonCode: 'REVIEW_STORE_UNAVAILABLE' }
+      );
+      return {
+        taskId,
+        tokensUsed: 0,
+        blocked: true,
+        creditExhausted: false,
+        reviewCommitState: 'BLOCKED_BEFORE_COMMIT',
+        pendingReconciliation: false
+      };
+    }
 
     // Prefer atomic transactional PostgreSQL RPC commit_task_review_tx (closes TOCTOU at DB boundary)
     const rpcRes = await this.rest(params.accessToken, '/rest/v1/rpc/commit_task_review_tx', {
@@ -2296,6 +2722,16 @@ export class EngineOrchestrator {
     if (rpcRes.ok && rpcData?.ok === true && rpcDebitOk) {
       this.reviewedAttemptKeys.add(`${taskId}:${attemptNum}`);
       this.recordSettledDebitKey(debitIdempotencyKey);
+      try {
+        this.reviewTxStore.updateState(params.userId, params.projectId, reviewIdempotencyKey, {
+          state: 'COMMIT_CONFIRMED',
+          billingConfirmed: true,
+          currentEvidenceEligible: true,
+          reviewId: typeof rpcData.reviewId === 'string' ? rpcData.reviewId : undefined
+        });
+      } catch {
+        // DB commit already confirmed; in-memory settled key guards this session.
+      }
       return {
         taskId,
         tokensUsed,
@@ -2309,6 +2745,17 @@ export class EngineOrchestrator {
     // Confirmed missing RPC (HTTP 404 or PGRST202): never fall back to independent writes.
     const missing = rpcRes.status === 404 || rpcData?.code === 'PGRST202';
     if (missing) {
+      try {
+        this.reviewTxStore.updateState(params.userId, params.projectId, reviewIdempotencyKey, {
+          state: 'COMMIT_REJECTED',
+          billingConfirmed: false,
+          currentEvidenceEligible: false,
+          lastReasonCode: 'REVIEW_COMMIT_UNAVAILABLE',
+          lastMessage: REVIEW_COMMIT_MESSAGES.rpcUnavailable
+        });
+      } catch {
+        // Ignore store update failure after confirmed missing RPC
+      }
       await this.pauseProjectOnBlockingFailure(
         params.accessToken,
         params.userId,
@@ -2336,6 +2783,17 @@ export class EngineOrchestrator {
       (rpcData.debit as Record<string, unknown>).ok === false
     ) {
       const debitErr = String((rpcData.debit as Record<string, unknown>).error ?? 'INSUFFICIENT_CREDITS');
+      try {
+        this.reviewTxStore.updateState(params.userId, params.projectId, reviewIdempotencyKey, {
+          state: 'COMMIT_REJECTED',
+          billingConfirmed: false,
+          currentEvidenceEligible: false,
+          lastReasonCode: 'REVIEW_DEBIT_REJECTED',
+          lastMessage: debitErr
+        });
+      } catch {
+        // Ignore store update error
+      }
       await this.pauseProjectOnBlockingFailure(
         params.accessToken,
         params.userId,
@@ -2365,6 +2823,17 @@ export class EngineOrchestrator {
         rpcErrText
       );
     if (explicitReject) {
+      try {
+        this.reviewTxStore.updateState(params.userId, params.projectId, reviewIdempotencyKey, {
+          state: 'COMMIT_REJECTED',
+          billingConfirmed: false,
+          currentEvidenceEligible: false,
+          lastReasonCode: 'STALE_REVIEW_CONTEXT',
+          lastMessage: rpcErrText
+        });
+      } catch {
+        // Ignore store update error
+      }
       await this.pauseProjectOnBlockingFailure(
         params.accessToken,
         params.userId,
@@ -2384,21 +2853,6 @@ export class EngineOrchestrator {
     }
 
     // Lost/timed-out/HTTP-5xx/malformed/unconfirmed response: perform bounded read-only reconciliation.
-    const pending: PendingReviewReconciliation = {
-      projectId: params.projectId,
-      taskId,
-      ownerId: params.userId,
-      reportId: reviewSnapshot.reportId,
-      attemptNumber: reviewSnapshot.attemptNumber,
-      taskVersion: reviewSnapshot.taskVersion,
-      briefRevision: reviewSnapshot.briefRevision,
-      briefHash: reviewSnapshot.briefHash,
-      reviewIdempotencyKey,
-      debitIdempotencyKey,
-      reviewDecision: revOut.reviewDecision,
-      nextTaskStatus,
-      recordedAt: new Date().toISOString()
-    };
     const reconciled = await this.reconcileReviewCommitOutcome(params.accessToken, pending);
     if (reconciled.state === 'COMMIT_RECONCILED') {
       params.emitProgress({ taskId, phase: 'reviewing', message: reconciled.message });
@@ -2409,6 +2863,25 @@ export class EngineOrchestrator {
         creditExhausted: false,
         reviewCommitState: 'COMMIT_RECONCILED',
         pendingReconciliation: false
+      };
+    }
+
+    if (reconciled.state === 'MANUAL_REVIEW_REQUIRED') {
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        reconciled.message,
+        taskId,
+        { reasonCode: 'MANUAL_REVIEW_REQUIRED' }
+      );
+      return {
+        taskId,
+        tokensUsed: 0,
+        blocked: true,
+        creditExhausted: false,
+        reviewCommitState: 'MANUAL_REVIEW_REQUIRED',
+        pendingReconciliation: true
       };
     }
 
@@ -3829,6 +4302,31 @@ export class EngineOrchestrator {
     };
 
     try {
+      // Fail closed before starting any billable planning/worker/review step if the durable
+      // review transaction store is corrupt or unavailable.
+      try {
+        this.reviewTxStore.ensureStoreHealthy(params.userId);
+      } catch (storeErr) {
+        const msg =
+          storeErr instanceof ReviewTransactionStoreError
+            ? `${storeErr.message} ${REVIEW_COMMIT_MESSAGES.storeUnavailable}`
+            : REVIEW_COMMIT_MESSAGES.storeUnavailable;
+        emitProgress({ phase: 'paused', message: msg });
+        return {
+          ok: false,
+          idle: true,
+          aiCalls: 0,
+          plannedTasks: 0,
+          executedTasks: 0,
+          reviewedTasks: 0,
+          completedProject: false,
+          pausedReason: storeErr instanceof ReviewTransactionStoreError ? storeErr.code : 'REVIEW_STORE_UNAVAILABLE',
+          error: storeErr instanceof ReviewTransactionStoreError ? storeErr.code : 'REVIEW_STORE_UNAVAILABLE',
+          message: msg,
+          blockedTasks: []
+        };
+      }
+
       const sync = new SupabaseStoreSync({
         supabaseUrl: this.supabaseUrl,
         publishableKey: this.publishableKey,

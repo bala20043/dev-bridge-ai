@@ -272,14 +272,29 @@ test('5. Lost response, malformed response, DB unavailable, wrong report, missin
           report_id: REP_ID, idempotency_key: `rev:${TASK_ID}:1:REV-1`, review_decision: 'ACCEPTED'
         }]);
       }
+      if (u.pathname.endsWith('/projects')) {
+        return Response.json([{
+          id: PROJ_ID, owner_id: USER_ID, status: 'RUNNING',
+          brief_revision: 1, brief_hash: HASH_A, brief_spec: { revision: 1, hash: HASH_A }
+        }]);
+      }
       if (u.pathname.endsWith('/token_ledger')) {
-        return Response.json([{ idempotency_key: `debit:rev:${TASK_ID}:1`, delta_tokens: -300 }]);
+        return Response.json([{
+          id: 'led-ok', user_id: USER_ID, project_id: PROJ_ID, task_id: TASK_ID,
+          source: 'codex_exec', idempotency_key: `debit:rev:${TASK_ID}:1`, delta_tokens: -300
+        }]);
       }
       if (u.pathname.endsWith('/tasks')) {
-        return Response.json([{ id: TASK_ID, status: 'COMPLETED', version: 2 }]);
+        return Response.json([{
+          id: TASK_ID, project_id: PROJ_ID, owner_id: USER_ID,
+          attempt_number: 1, brief_revision: 1, status: 'COMPLETED', version: 2
+        }]);
       }
       if (u.pathname.endsWith('/reports')) {
-        return Response.json([{ id: REP_ID, task_id: TASK_ID, attempt_number: 1 }]);
+        return Response.json([{
+          id: REP_ID, task_id: TASK_ID, project_id: PROJ_ID, owner_id: USER_ID,
+          attempt_number: 1, completion_status: 'READY_FOR_REVIEW'
+        }]);
       }
       return Response.json([]);
     });

@@ -422,6 +422,8 @@ test('TOCTOU 1: Active-review changes during reviewer execution yield 0 writes, 
   ];
 
   for (const sc of scenarios) {
+    const tmpStoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-toctou-'));
+    try {
     let reviewerCalls = 0;
     let reviewWrites = 0;
     let debitCalls = 0;
@@ -436,6 +438,7 @@ test('TOCTOU 1: Active-review changes during reviewer execution yield 0 writes, 
     const orch = new EngineOrchestrator({
       supabaseUrl: 'https://mock.supabase.test',
       publishableKey: 'sb_publishable_test_key',
+      env: { ...process.env, DEVBRIDGE_STORE_DIR: tmpStoreDir },
       fetchFn: async (url, init) => {
         const u = new URL(String(url));
         const method = String(init?.method || 'GET').toUpperCase();
@@ -491,6 +494,9 @@ test('TOCTOU 1: Active-review changes during reviewer execution yield 0 writes, 
     assert.equal(reviewerCalls, 1, `${sc.name}: reviewer ran once`);
     assert.equal(reviewWrites, 0, `${sc.name}: reviewWrites must be 0`);
     assert.equal(debitCalls, 0, `${sc.name}: debitCalls must be 0`);
+    } finally {
+      fs.rmSync(tmpStoreDir, { recursive: true, force: true });
+    }
   }
 });
 
