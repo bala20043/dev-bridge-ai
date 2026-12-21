@@ -408,7 +408,7 @@ test('PACKAGED 1: Self-contained DevBridge-AI-Setup.exe + real agy login --statu
 });
 
 test('ALL 23 OPS: workspace.browse (approve/cancel/reject/outside), full project.orchestrate execution + report + credits, and recovery grant lifecycle', async () => {
-  assert.equal(ALLOWED_CORE_ACTIONS.length, 26);
+  assert.equal(ALLOWED_CORE_ACTIONS.length, 27);
 
   const root = makeTempDir('devbridge-all23-');
   const wsDir = path.join(root, 'workspace');

@@ -2160,6 +2160,40 @@ export class EngineOrchestrator {
       !unreviewedPersistedReport &&
       (nonTimeoutAttempt > this.maxCorrectionAttempts || taskStatus === 'BLOCKED' || taskStatus === 'FAILED')
     ) {
+      // Re-validate execution readiness IMMEDIATELY before calling claim_task_with_recovery_grant.
+      // If isolation/mandatory checks fail here, the authorized recovery grant stays UNCONSUMED,
+      // the task attempt is NOT incremented, and ZERO credits are charged.
+      const preClaimIsoCap = probeWindowsIsolationCapability();
+      const preClaimBriefSpec =
+        params.project?.brief_spec && typeof params.project.brief_spec === 'object'
+          ? (params.project.brief_spec as unknown as ProjectBriefSpec)
+          : undefined;
+      const preClaimUnsupported = detectUnsupportedMandatoryChecks(task, preClaimBriefSpec, {
+        osSandboxAvailable: preClaimIsoCap.osSandboxAvailable
+      });
+      if (preClaimUnsupported.length > 0) {
+        const reasonMsg = `Pre-claim readiness failed: ${preClaimUnsupported.length} mandatory requirement(s) cannot be independently verified (${preClaimUnsupported.map((u) => u.requirementId).join(', ')}). Recovery grant was NOT consumed and no credits were charged.`;
+        await this.pauseProjectOnBlockingFailure(
+          params.accessToken,
+          params.userId,
+          params.projectId,
+          reasonMsg,
+          taskId,
+          {
+            reasonCode: 'UNSUPPORTED_MANDATORY_CHECK',
+            grantConsumed: false,
+            unsupportedMandatoryChecks: preClaimUnsupported
+          }
+        );
+        return {
+          ranWorker: false,
+          blocked: true,
+          tokensUsed: 0,
+          verificationOnlyRecovery: false,
+          creditExhausted: false
+        };
+      }
+
       // READY or Resume alone NEVER grants a new billable attempt beyond the correction limit.
       // Atomically consume the single-use recovery grant AND claim the task inside ONE Postgres
       // transaction (claim_task_with_recovery_grant) so a rejected claim NEVER burns authorization.

@@ -136,7 +136,9 @@ export const ALLOWED_CORE_ACTIONS = [
   'task.recovery.cancel',
   'brief.reconcile.preview',
   'brief.reconcile.apply',
-  'brief.reconcile.rollback'
+  'brief.reconcile.rollback',
+  // Unified Execution Readiness (1)
+  'readiness.check'
 ] as const;
 
 export type CoreAction = (typeof ALLOWED_CORE_ACTIONS)[number];

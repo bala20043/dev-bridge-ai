@@ -11,6 +11,10 @@ import { ConnectionManager } from './connection-manager.js';
 import { CreditManager } from './credit-manager.js';
 import { EventManager, type CoreEventListener } from './event-manager.js';
 import { ExecutionManager } from './execution-manager.js';
+import {
+  evaluateExecutionReadiness,
+  type ReadinessExecutionMode
+} from './execution-readiness.js';
 import { ProcessManager } from './process-manager.js';
 import { RecoveryManager } from './recovery-manager.js';
 import { RuntimeManager } from './runtime-manager.js';
@@ -456,6 +460,62 @@ export class DevBridgeCore {
 
       if (typedAction === 'brief.reconcile.rollback') {
         return await this.recoveryManager.rollbackBriefReconciliation(verified.userId, bearer, params);
+      }
+
+      if (typedAction === 'readiness.check') {
+        const rawMode = String(params.executionMode ?? 'development').trim() as ReadinessExecutionMode;
+        const validModes = new Set<ReadinessExecutionMode>([
+          'planning',
+          'development',
+          'review',
+          'verification_only',
+          'billable_recovery',
+          'resume',
+          'correction',
+          'post_restart'
+        ]);
+        const executionMode: ReadinessExecutionMode = validModes.has(rawMode) ? rawMode : 'development';
+        const providerRaw = params.provider ? String(params.provider).trim() : undefined;
+        const provider: ProviderName | 'none' | undefined =
+          providerRaw === 'chatgpt' || providerRaw === 'antigravity' || providerRaw === 'none'
+            ? providerRaw
+            : undefined;
+        const requiresLive = executionMode !== 'verification_only' && provider !== 'none';
+        const targetProvider: ProviderName =
+          provider === 'chatgpt' || provider === 'antigravity'
+            ? provider
+            : executionMode === 'planning' || executionMode === 'review'
+              ? 'chatgpt'
+              : 'antigravity';
+        const providerCheck = requiresLive
+          ? await this.connectionManager.verifyProviderRespectingPreference(targetProvider, verified.userId, { explicitConnect: false })
+          : null;
+        const prefs = this.stateManager.readUserConnectionPrefs(verified.userId);
+        const wsPath = typeof params.workspacePath === 'string' ? params.workspacePath.trim() : '';
+        const snap = evaluateExecutionReadiness({
+          userId: verified.userId,
+          sessionValid: true,
+          ownershipValid: true,
+          projectId: typeof params.projectId === 'string' ? params.projectId : undefined,
+          taskId: typeof params.taskId === 'string' ? params.taskId : undefined,
+          executionMode,
+          provider: requiresLive ? targetProvider : 'none',
+          providerCheck,
+          manuallyDisconnected: requiresLive ? prefs[targetProvider].manuallyDisconnected : false,
+          workspacePath: wsPath || undefined,
+          workspaceAuthorized: Boolean(wsPath),
+          requirePreventiveSandbox: executionMode !== 'planning' && executionMode !== 'review'
+        });
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            ok: true,
+            noCharge: true,
+            zeroWorkers: true,
+            readiness: snap
+          }
+        };
       }
 
       return {

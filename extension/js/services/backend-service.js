@@ -81,7 +81,8 @@
     taskRecoveryCancel: (token, grantId) => call('task.recovery.cancel', { grantId }, token),
     briefReconcilePreview: (token, params) => call('brief.reconcile.preview', params, token),
     briefReconcileApply: (token, params) => call('brief.reconcile.apply', params, token),
-    briefReconcileRollback: (token, params) => call('brief.reconcile.rollback', params, token)
+    briefReconcileRollback: (token, params) => call('brief.reconcile.rollback', params, token),
+    checkReadiness: (token, params) => call('readiness.check', params || {}, token)
   };
 })(window);
 

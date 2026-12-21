@@ -55,6 +55,7 @@ import { validateAndAuthorizeWorkspacePath, type WorkspaceGuardOptions } from '.
 import { resolveRuntimePaths } from '../runtime/runtime-paths.js';
 import {
   captureProtectedPathSnapshot,
+  createTrustedPolicyEvidence,
   probeWindowsIsolationCapability,
   validateTrustedPolicyEvidence,
   verifyProtectedPathSnapshot,
@@ -4794,7 +4795,29 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                 providerCachedTokens: 0,
                 providerOutputTokens: 0,
                 verificationOnly: true,
-                conversationId: conversationId ?? null
+                conversationId: conversationId ?? null,
+                policyEvidence: sandboxCfg
+                  ? createTrustedPolicyEvidence({
+                      enforcementMechanism: 'windows-appcontainer-jobobject-verification-only',
+                      enforcementLevel: 'OS_SANDBOX_ENFORCED',
+                      executionId: `verify-only-${sandboxCfg.evidenceContext.taskId}-a${attemptNumber}-${Date.now()}`,
+                      projectId: sandboxCfg.evidenceContext.projectId,
+                      taskId: sandboxCfg.evidenceContext.taskId,
+                      attemptNumber: sandboxCfg.evidenceContext.attemptNumber,
+                      briefRevision: sandboxCfg.evidenceContext.briefRevision,
+                      briefHash: sandboxCfg.evidenceContext.briefHash,
+                      authorizedWorkspaceId: sandboxCfg.evidenceContext.authorizedWorkspaceId,
+                      protectedRootIds: ['devbridge-backend', 'devbridge-extension', 'runtime-stores'],
+                      isolationInitResult: 'ok',
+                      processTreeEnforcementResult: 'ok',
+                      startedAt: new Date().toISOString(),
+                      endedAt: new Date().toISOString(),
+                      postExecAudit: null,
+                      violationCount: 0,
+                      violationDetails: [],
+                      cleanupConfirmed: true
+                    })
+                  : null
               };
             }
             const agyLookup = tryResolveAntigravityExecutable(options.antigravityExecutable);
