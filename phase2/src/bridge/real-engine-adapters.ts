@@ -4378,11 +4378,22 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           verificationOnly?: boolean;
           conversationId?: string | null;
         };
+        const effectiveProtectedRoots: string[] = (() => {
+          if (Array.isArray(options.protectedRoots) && options.protectedRoots.length > 0) {
+            return options.protectedRoots;
+          }
+          const roots: string[] = [];
+          const appRoot = path.resolve(process.cwd());
+          if (appRoot && appRoot.toLowerCase() !== canonicalWorkspace.toLowerCase()) {
+            roots.push(appRoot);
+          }
+          return roots;
+        })();
         let policyBaseline =
-          Array.isArray(options.protectedRoots) && options.protectedRoots.length > 0
+          effectiveProtectedRoots.length > 0
             ? captureProtectedPathSnapshot({
                 authorizedWorkspaceRoot: canonicalWorkspace,
-                protectedRoots: options.protectedRoots
+                protectedRoots: effectiveProtectedRoots
               })
             : null;
         let policyAudit: ExecutionPolicyAuditResult | null = null;

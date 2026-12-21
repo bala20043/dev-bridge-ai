@@ -37,18 +37,80 @@ export interface ExecutionPolicyEvidence {
   evidenceProducerIdentity: 'devbridge-backend-policy-engine/1.0';
 }
 
+const TRUSTED_POLICY_EVIDENCE_OBJECTS = new WeakSet<object>();
+
+/**
+ * Mints a trusted backend-produced ExecutionPolicyEvidence object registered in a
+ * process-local WeakSet. Forged JSON objects (even copying evidenceProducerIdentity)
+ * cannot forge runtime provenance for OS_SANDBOX_ENFORCED checks.
+ */
+export function createTrustedPolicyEvidence(
+  fields: Omit<ExecutionPolicyEvidence, 'policyVersion' | 'evidenceProducerIdentity'>
+): ExecutionPolicyEvidence {
+  const ev: ExecutionPolicyEvidence = Object.freeze({
+    policyVersion: '1.0' as const,
+    ...fields,
+    evidenceProducerIdentity: 'devbridge-backend-policy-engine/1.0' as const
+  });
+  TRUSTED_POLICY_EVIDENCE_OBJECTS.add(ev);
+  return ev;
+}
+
+export function isTrustedPolicyEvidenceInstance(candidate: unknown): boolean {
+  return Boolean(candidate && typeof candidate === 'object' && TRUSTED_POLICY_EVIDENCE_OBJECTS.has(candidate as object));
+}
+
 export interface WindowsIsolationCapability {
   platform: string;
   osSandboxAvailable: boolean;
   postExecIntegrityAuditAvailable: boolean;
   enforcementLevel: TrustedEnforcementLevel;
   reason: string;
+  mechanism?: string;
+  launcherPath?: string | null;
 }
 
-export function probeWindowsIsolationCapability(): WindowsIsolationCapability {
+let _nativeProbeFn: ((opts?: { bypassCache?: boolean; launcherPathOverride?: string | null }) => {
+  osSandboxAvailable: boolean;
+  mechanism: string;
+  launcherPath: string | null;
+  reason: string;
+}) | null = null;
+
+export function registerNativeSandboxProbe(
+  fn: typeof _nativeProbeFn
+): void {
+  _nativeProbeFn = fn;
+}
+
+export function probeWindowsIsolationCapability(options?: {
+  bypassCache?: boolean;
+  launcherPathOverride?: string | null;
+}): WindowsIsolationCapability {
   const isWin = process.platform === 'win32';
-  // Same-user Node processes on Windows 11 Home cannot enforce kernel-level mandatory write prevention
-  // against arbitrary child processes/CLIs without an elevated AppContainer or separate OS user sandbox.
+  if (isWin && _nativeProbeFn) {
+    const probed = _nativeProbeFn(options);
+    if (probed.osSandboxAvailable) {
+      return {
+        platform: process.platform,
+        osSandboxAvailable: true,
+        postExecIntegrityAuditAvailable: true,
+        enforcementLevel: 'OS_SANDBOX_ENFORCED',
+        mechanism: probed.mechanism,
+        launcherPath: probed.launcherPath,
+        reason: probed.reason
+      };
+    }
+    return {
+      platform: process.platform,
+      osSandboxAvailable: false,
+      postExecIntegrityAuditAvailable: true,
+      enforcementLevel: 'POST_EXEC_INTEGRITY_AUDIT',
+      mechanism: probed.mechanism,
+      launcherPath: probed.launcherPath,
+      reason: probed.reason
+    };
+  }
   return {
     platform: process.platform,
     osSandboxAvailable: false,
@@ -99,12 +161,21 @@ export function validateTrustedPolicyEvidence(
   if (ev.isolationInitResult === 'failed' || ev.violationCount && ev.violationCount > 0 || ev.enforcementLevel === 'VIOLATION') {
     return { valid: false, reason: 'Policy evidence recorded isolation failure or violation.', level: 'VIOLATION' };
   }
-  if (expected.requirePreventiveSandbox && ev.enforcementLevel !== 'OS_SANDBOX_ENFORCED') {
-    return {
-      valid: false,
-      reason: 'UNSUPPORTED_MANDATORY_CHECK: Preventive OS sandbox enforcement (OS_SANDBOX_ENFORCED) is required; post-execution integrity audit alone cannot prove no unauthorized writes occurred.',
-      level: ev.enforcementLevel ?? 'UNSUPPORTED'
-    };
+  if (expected.requirePreventiveSandbox) {
+    if (ev.enforcementLevel !== 'OS_SANDBOX_ENFORCED') {
+      return {
+        valid: false,
+        reason: 'UNSUPPORTED_MANDATORY_CHECK: Preventive OS sandbox enforcement (OS_SANDBOX_ENFORCED) is required; post-execution integrity audit alone cannot prove no unauthorized writes occurred.',
+        level: ev.enforcementLevel ?? 'UNSUPPORTED'
+      };
+    }
+    if (!TRUSTED_POLICY_EVIDENCE_OBJECTS.has(candidate as object)) {
+      return {
+        valid: false,
+        reason: 'UNTRUSTED_POLICY_EVIDENCE: OS_SANDBOX_ENFORCED claim lacks process-local trusted runtime provenance (forged/external JSON rejected).',
+        level: 'UNVERIFIED'
+      };
+    }
   }
   return { valid: true, reason: 'Policy evidence validated.', level: ev.enforcementLevel ?? 'UNVERIFIED' };
 }

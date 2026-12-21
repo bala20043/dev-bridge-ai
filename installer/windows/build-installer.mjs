@@ -81,7 +81,7 @@ async function main() {
     path.join(PAYLOAD_DIR, 'manifests', 'com.devbridge.ai.host.template.json')
   );
 
-  console.log('5) Compiling devbridge-native-host.exe...');
+  console.log('5) Compiling devbridge-native-host.exe and devbridge-sandbox.exe...');
   const hostStubOut = path.join(PAYLOAD_DIR, 'devbridge-native-host.exe');
   execFileSync(
     CSC_PATH,
@@ -91,6 +91,19 @@ async function main() {
       '/optimize+',
       `/out:${hostStubOut}`,
       path.join(__dirname, 'DevBridgeNativeHostStub.cs')
+    ],
+    { stdio: 'inherit' }
+  );
+  const sandboxOut = path.join(PAYLOAD_DIR, 'devbridge-sandbox.exe');
+  execFileSync(
+    CSC_PATH,
+    [
+      '/nologo',
+      '/target:exe',
+      '/optimize+',
+      '/r:System.Web.Extensions.dll',
+      `/out:${sandboxOut}`,
+      path.join(__dirname, 'DevBridgeSandbox.cs')
     ],
     { stdio: 'inherit' }
   );

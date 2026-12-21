@@ -669,14 +669,24 @@ export interface UnsupportedMandatoryCheck {
   reason: string;
 }
 
+export interface ExecutionPolicyCapabilities {
+  osSandboxAvailable?: boolean;
+  networkPolicyEnforced?: boolean;
+}
+
 /**
  * Shared eligibility check detecting mandatory task requirements that the local
  * unified backend cannot independently verify right now. Prevents issuing new
  * billable recovery grants or worker claims for unverifiable checks.
+ *
+ * When genuine OS-level preventive workspace isolation (AppContainer) is verified
+ * available (`capabilities.osSandboxAvailable === true`), workspace-boundary
+ * requirements are eligible for protected execution instead of being blocked.
  */
 export function detectUnsupportedMandatoryChecks(
   task: Record<string, unknown>,
-  briefSpec?: ProjectBriefSpec | null
+  briefSpec?: ProjectBriefSpec | null,
+  capabilities?: ExecutionPolicyCapabilities
 ): UnsupportedMandatoryCheck[] {
   if (!briefSpec || !Array.isArray(briefSpec.requirements)) return [];
   const reqIds = Array.isArray(task.requirement_ids)
@@ -690,6 +700,7 @@ export function detectUnsupportedMandatoryChecks(
     if (!req || req.mandatory === false) continue;
     const text = String(req.sourceText ?? '');
     if (EXTERNAL_POLICY_CONSTRAINT_RE.test(text)) {
+      if (capabilities?.networkPolicyEnforced === true) continue;
       unsupported.push({
         requirementId: rid,
         sourceText: text,
@@ -698,6 +709,7 @@ export function detectUnsupportedMandatoryChecks(
           'UNVERIFIED: External environment policy constraint (deployment/Supabase) cannot be independently verified inside the local workspace. Task remains blocked to prevent unnecessary charges.'
       });
     } else if (WORKSPACE_BOUNDARY_CONSTRAINT_RE.test(text)) {
+      if (capabilities?.osSandboxAvailable === true) continue;
       unsupported.push({
         requirementId: rid,
         sourceText: text,
