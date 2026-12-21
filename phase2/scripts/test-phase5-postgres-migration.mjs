@@ -1523,7 +1523,23 @@ try {
   await retryClick();
   assert.ok(modalE2E, 'Retry button on BLOCKED attempt 2 task must open recovery preflight modal');
 
-  // Step 2: Approve target reconciliation + explicit consent inside modal -> calls authenticated DB RPCs
+  // Step 2: Confirm blocked/unverified readiness keeps Authorize disabled first
+  for (const box of uiNodesE2E.filter((n) => n.type === 'checkbox')) {
+    box.onChange({ target: { checked: true } });
+  }
+  assert.equal(modalE2E.footerButtons[1].disabled, true, 'Authorize must stay disabled when readiness is blocked/unverified');
+
+  // Re-open with simulated verified readiness on the test fixture to exercise DB RPC authorization & Resume
+  const origPreE2E = sbE2E.DevBridge.TaskService.preflightTaskRecovery.bind(sbE2E.DevBridge.TaskService);
+  sbE2E.DevBridge.TaskService.preflightTaskRecovery = async (tid, opts) => {
+    const res = await origPreE2E(tid, opts);
+    if (res && res.ok) {
+      return { ...res, readiness: { ...(res.readiness || {}), ready: true, canAuthorizeRecovery: true, blockingReasons: [], recommendedActions: [] } };
+    }
+    return res;
+  };
+  uiNodesE2E.length = 0;
+  await retryClick();
   for (const box of uiNodesE2E.filter((n) => n.type === 'checkbox')) {
     box.onChange({ target: { checked: true } });
   }

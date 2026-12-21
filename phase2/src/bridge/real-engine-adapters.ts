@@ -1531,6 +1531,13 @@ interface SingleSuiteRunOutcome {
   testCases: TestCaseIdentity[];
   outputSummary: string;
   errorReason?: string;
+  sandboxRunMeta?: {
+    ok: boolean;
+    timedOut: boolean;
+    exitCode: number | null;
+    cleanupConfirmed: boolean;
+    error?: string | null;
+  };
 }
 
 function runSingleTestSuiteSync(
@@ -1578,6 +1585,13 @@ function runSingleTestSuiteSync(
       timeoutMs,
       launcherPathOverride: sandbox.launcherPathOverride
     });
+    const sandboxRunMeta = {
+      ok: sbRes.ok,
+      timedOut: sbRes.timedOut,
+      exitCode: sbRes.exitCode,
+      cleanupConfirmed: Boolean(sbRes.ok && !sbRes.timedOut),
+      error: sbRes.error
+    };
     if (!sbRes.ok) {
       return {
         file: tf,
@@ -1589,7 +1603,8 @@ function runSingleTestSuiteSync(
         skipped: 0,
         testCases: [],
         outputSummary: `${tf}: sandbox execution failed (${sbRes.error ?? 'unknown error'})`,
-        errorReason: `Sandboxed test execution failed in ${tf}: ${sbRes.error ?? 'unknown error'}`
+        errorReason: `Sandboxed test execution failed in ${tf}: ${sbRes.error ?? 'unknown error'}`,
+        sandboxRunMeta
       };
     }
     const counts = parseNodeTestSummary(sbRes.stdout);
@@ -1604,7 +1619,8 @@ function runSingleTestSuiteSync(
         skipped: 0,
         testCases: [],
         outputSummary: `${tf}: no parseable TAP/test output`,
-        errorReason: `Test file ${tf} emitted no parseable TAP/node:test counts.`
+        errorReason: `Test file ${tf} emitted no parseable TAP/node:test counts.`,
+        sandboxRunMeta
       };
     }
     return {
@@ -1616,7 +1632,8 @@ function runSingleTestSuiteSync(
       failed: counts.failed,
       skipped: counts.skipped,
       testCases: counts.testCases.map((c) => ({ ...c, file: tf })),
-      outputSummary: `${tf}: ${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} skipped (AppContainer)`
+      outputSummary: `${tf}: ${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} skipped (AppContainer)`,
+      sandboxRunMeta
     };
   }
   try {
@@ -1792,7 +1809,14 @@ async function runSingleTestSuiteAsync(
       failed: counts.failed,
       skipped: counts.skipped,
       testCases: counts.testCases.map((c) => ({ ...c, file: tf })),
-      outputSummary: `${tf}: ${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} skipped (AppContainer)`
+      outputSummary: `${tf}: ${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} skipped (AppContainer)`,
+      sandboxRunMeta: {
+        ok: sbRes.ok,
+        timedOut: sbRes.timedOut,
+        exitCode: sbRes.exitCode,
+        cleanupConfirmed: Boolean(sbRes.ok && !sbRes.timedOut),
+        error: sbRes.error
+      }
     };
   }
 
@@ -2041,6 +2065,17 @@ export function runDeterministicWorkspaceVerification(
   skippedTests?: number;
   testCases?: TestCaseIdentity[];
   failureHint?: string;
+  sandboxTelemetry?: {
+    startedAt: string;
+    endedAt: string;
+    sandboxRunCount: number;
+    allRunsOk: boolean;
+    allCleanupConfirmed: boolean;
+    isolationInitResult: 'ok' | 'failed';
+    processTreeEnforcementResult: 'ok' | 'failed';
+    violationCount: number;
+    violationDetails: string[];
+  };
 } {
   const resolvedRoot = fs.realpathSync(workspacePath);
   const discovered = discoverAllAuthorizedWorkspaceFiles(resolvedRoot);
@@ -2127,9 +2162,24 @@ export function runDeterministicWorkspaceVerification(
   const unrunTestFiles: string[] = [];
   const timedOutTestFiles: string[] = [];
   const failureHints: string[] = [];
+  const sbStartedAt = new Date().toISOString();
+  let sandboxRunCount = 0;
+  let allSandboxRunsOk = true;
+  let allSandboxCleanupConfirmed = true;
+  const sandboxViolations: string[] = [];
 
   for (const tf of testFiles) {
     const res = runSingleTestSuiteSync(resolvedRoot, tf, timeoutMs, sandbox);
+    if (res.sandboxRunMeta) {
+      sandboxRunCount += 1;
+      if (!res.sandboxRunMeta.ok) {
+        allSandboxRunsOk = false;
+        sandboxViolations.push(`${tf}: ${res.sandboxRunMeta.error ?? 'sandbox_run_failed'}`);
+      }
+      if (!res.sandboxRunMeta.cleanupConfirmed) {
+        allSandboxCleanupConfirmed = false;
+      }
+    }
     if (res.ran) {
       executedTestFiles.push(tf);
       commandsExecuted.push(res.command);
@@ -2160,6 +2210,7 @@ export function runDeterministicWorkspaceVerification(
     totalSkipped === 0;
 
   if (allFilesVerified) {
+    const sbEndedAt = new Date().toISOString();
     return {
       verified: true,
       summary: `Verification-only recovery passed across all ${executedTestFiles.length} test file(s) (${appFiles.slice(0, 8).join(', ')}) without modifying code.`,
@@ -2171,7 +2222,21 @@ export function runDeterministicWorkspaceVerification(
       passedTests: totalPassed,
       failedTests: 0,
       skippedTests: 0,
-      testCases: collectedCases
+      testCases: collectedCases,
+      sandboxTelemetry:
+        sandbox?.enabled && sandboxRunCount > 0
+          ? {
+              startedAt: sbStartedAt,
+              endedAt: sbEndedAt,
+              sandboxRunCount,
+              allRunsOk: allSandboxRunsOk,
+              allCleanupConfirmed: allSandboxCleanupConfirmed,
+              isolationInitResult: allSandboxRunsOk ? 'ok' : 'failed',
+              processTreeEnforcementResult: allSandboxRunsOk && allSandboxCleanupConfirmed ? 'ok' : 'failed',
+              violationCount: sandboxViolations.length,
+              violationDetails: sandboxViolations
+            }
+          : undefined
     };
   }
   return {
@@ -4796,28 +4861,29 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                 providerOutputTokens: 0,
                 verificationOnly: true,
                 conversationId: conversationId ?? null,
-                policyEvidence: sandboxCfg
-                  ? createTrustedPolicyEvidence({
-                      enforcementMechanism: 'windows-appcontainer-jobobject-verification-only',
-                      enforcementLevel: 'OS_SANDBOX_ENFORCED',
-                      executionId: `verify-only-${sandboxCfg.evidenceContext.taskId}-a${attemptNumber}-${Date.now()}`,
-                      projectId: sandboxCfg.evidenceContext.projectId,
-                      taskId: sandboxCfg.evidenceContext.taskId,
-                      attemptNumber: sandboxCfg.evidenceContext.attemptNumber,
-                      briefRevision: sandboxCfg.evidenceContext.briefRevision,
-                      briefHash: sandboxCfg.evidenceContext.briefHash,
-                      authorizedWorkspaceId: sandboxCfg.evidenceContext.authorizedWorkspaceId,
-                      protectedRootIds: ['devbridge-backend', 'devbridge-extension', 'runtime-stores'],
-                      isolationInitResult: 'ok',
-                      processTreeEnforcementResult: 'ok',
-                      startedAt: new Date().toISOString(),
-                      endedAt: new Date().toISOString(),
-                      postExecAudit: null,
-                      violationCount: 0,
-                      violationDetails: [],
-                      cleanupConfirmed: true
-                    })
-                  : null
+                policyEvidence:
+                  sandboxCfg && precheck.sandboxTelemetry && precheck.sandboxTelemetry.sandboxRunCount > 0 && precheck.sandboxTelemetry.allRunsOk && precheck.sandboxTelemetry.allCleanupConfirmed
+                    ? createTrustedPolicyEvidence({
+                        enforcementMechanism: 'windows-appcontainer-jobobject-verification-only',
+                        enforcementLevel: 'OS_SANDBOX_ENFORCED',
+                        executionId: `verify-only-${sandboxCfg.evidenceContext.taskId}-a${attemptNumber}-${Date.now()}`,
+                        projectId: sandboxCfg.evidenceContext.projectId,
+                        taskId: sandboxCfg.evidenceContext.taskId,
+                        attemptNumber: sandboxCfg.evidenceContext.attemptNumber,
+                        briefRevision: sandboxCfg.evidenceContext.briefRevision,
+                        briefHash: sandboxCfg.evidenceContext.briefHash,
+                        authorizedWorkspaceId: sandboxCfg.evidenceContext.authorizedWorkspaceId,
+                        protectedRootIds: ['devbridge-backend', 'devbridge-extension', 'runtime-stores'],
+                        isolationInitResult: precheck.sandboxTelemetry.isolationInitResult,
+                        processTreeEnforcementResult: precheck.sandboxTelemetry.processTreeEnforcementResult,
+                        startedAt: precheck.sandboxTelemetry.startedAt,
+                        endedAt: precheck.sandboxTelemetry.endedAt,
+                        postExecAudit: null,
+                        violationCount: precheck.sandboxTelemetry.violationCount,
+                        violationDetails: precheck.sandboxTelemetry.violationDetails,
+                        cleanupConfirmed: precheck.sandboxTelemetry.allCleanupConfirmed
+                      })
+                    : null
               };
             }
             const agyLookup = tryResolveAntigravityExecutable(options.antigravityExecutable);

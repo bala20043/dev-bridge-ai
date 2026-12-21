@@ -1,3 +1,4 @@
+import { computeRemainingProjectMs } from '../bridge/elapsed-time.js';
 import { EngineOrchestrator } from '../bridge/orchestrator.js';
 import type { WorkspaceGuardOptions } from '../bridge/workspace-guard.js';
 import { createStderrLogger, type StderrLogger } from '../common/logger.js';
@@ -6,6 +7,7 @@ import {
   DEFAULT_SUPABASE_PUBLISHABLE_KEY,
   DEFAULT_SUPABASE_URL
 } from '../storage/supabase-store-sync.js';
+import { parseProjectBrief } from '../verification/brief-parser.js';
 import { ApprovalManager } from './approval-manager.js';
 import { ConnectionManager } from './connection-manager.js';
 import { CreditManager } from './credit-manager.js';
@@ -16,7 +18,7 @@ import {
   type ReadinessExecutionMode
 } from './execution-readiness.js';
 import { ProcessManager } from './process-manager.js';
-import { RecoveryManager } from './recovery-manager.js';
+import { evaluateRecoveryBriefEligibility, RecoveryManager } from './recovery-manager.js';
 import { RuntimeManager } from './runtime-manager.js';
 import { Scheduler } from './scheduler.js';
 import { SessionManager } from './session-manager.js';
@@ -56,11 +58,17 @@ export class DevBridgeCore {
   public readonly runtimeManager: RuntimeManager;
   private readonly logger: StderrLogger;
   private readonly orchestrator: EngineOrchestrator;
+  private readonly supabaseUrl: string;
+  private readonly publishableKey: string;
+  private readonly fetchFn: typeof fetch;
 
   public constructor(options: DevBridgeCoreOptions = {}) {
     const supabaseUrl = (options.supabaseUrl ?? DEFAULT_SUPABASE_URL).replace(/\/+$/, '');
     const publishableKey = options.publishableKey ?? DEFAULT_SUPABASE_PUBLISHABLE_KEY;
     const fetchFn = options.fetchFn ?? globalThis.fetch;
+    this.supabaseUrl = supabaseUrl;
+    this.publishableKey = publishableKey;
+    this.fetchFn = fetchFn;
     const workspaceGuard: WorkspaceGuardOptions =
       options.workspaceGuard ?? (options.allowedRoots ? { allowedRoots: options.allowedRoots } : {});
     const baseEnv = options.storeDir
@@ -487,23 +495,176 @@ export class DevBridgeCore {
             : executionMode === 'planning' || executionMode === 'review'
               ? 'chatgpt'
               : 'antigravity';
+
+        const projectId = typeof params.projectId === 'string' ? params.projectId.trim() : '';
+        const taskId = typeof params.taskId === 'string' ? params.taskId.trim() : '';
+        const headers = { apikey: this.publishableKey, Authorization: bearer };
+
+        // 1. Authoritative project lookup (NEVER assume missing project is valid)
+        let projectFound: boolean | undefined = undefined;
+        let ownershipValid = false;
+        let project: Record<string, unknown> | null = null;
+        let projectStatus: string | undefined;
+        let remainingProjectMs: number | null | undefined;
+        let briefSpec: ReturnType<typeof parseProjectBrief> | null = null;
+        let briefValid = false;
+        let requirementsResolved = false;
+
+        if (!projectId) {
+          projectFound = false;
+          ownershipValid = false;
+        } else {
+          const projRes = await this.fetchFn(
+            `${this.supabaseUrl}/rest/v1/projects?id=eq.${encodeURIComponent(projectId)}&select=*`,
+            { headers }
+          ).catch(() => null);
+          const projRows = projRes && projRes.ok ? await projRes.json().catch(() => null) : null;
+          if (!projRes || !projRes.ok || !Array.isArray(projRows) || projRows.length !== 1) {
+            projectFound = false;
+            ownershipValid = false;
+          } else {
+            project = projRows[0] as Record<string, unknown>;
+            const rowProjectId = String(project.id ?? '');
+            const rowOwnerId = String(project.owner_id ?? '');
+            projectFound = rowProjectId === projectId;
+            ownershipValid = projectFound && rowOwnerId === verified.userId;
+            projectStatus = typeof project.status === 'string' ? project.status : undefined;
+            remainingProjectMs = computeRemainingProjectMs(project, Date.now());
+            const briefRev = Math.max(1, Number(project.brief_revision ?? 1));
+            briefSpec =
+              project.brief_spec && typeof project.brief_spec === 'object'
+                ? (project.brief_spec as ReturnType<typeof parseProjectBrief>)
+                : null;
+            if (ownershipValid) {
+              const briefElig = evaluateRecoveryBriefEligibility({
+                projectId,
+                project,
+                briefRevision: briefRev
+              });
+              briefValid = briefElig.eligible;
+              requirementsResolved = briefElig.eligible;
+            }
+          }
+        }
+
+        // 2. Authoritative task, reports, reviews & active lease lookup (when taskId provided)
+        let task: Record<string, unknown> | null = null;
+        let taskStatus: string | undefined;
+        let attemptNumber: number | undefined;
+        let hasActiveCompetingLease = false;
+        let hasUnreviewedSavedReport = false;
+        if (project && ownershipValid && taskId) {
+          const [taskRes, repRes, revRes] = await Promise.all([
+            this.fetchFn(
+              `${this.supabaseUrl}/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&select=*`,
+              { headers }
+            ).catch(() => null),
+            this.fetchFn(
+              `${this.supabaseUrl}/rest/v1/reports?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=attempt_number.desc&limit=5`,
+              { headers }
+            ).catch(() => null),
+            this.fetchFn(
+              `${this.supabaseUrl}/rest/v1/reviews?task_id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(projectId)}&order=review_timestamp.desc,id.desc&limit=5`,
+              { headers }
+            ).catch(() => null)
+          ]);
+          const taskRows = taskRes && taskRes.ok ? await taskRes.json().catch(() => null) : null;
+          const repRows = repRes && repRes.ok ? await repRes.json().catch(() => null) : null;
+          const revRows = revRes && revRes.ok ? await revRes.json().catch(() => null) : null;
+          if (Array.isArray(taskRows) && taskRows.length === 1) {
+            task = taskRows[0] as Record<string, unknown>;
+            taskStatus = typeof task.status === 'string' ? task.status : undefined;
+            attemptNumber = Math.max(0, Number(task.attempt_number ?? 0));
+            const leaseExp = task.lease_expires_at ? Date.parse(String(task.lease_expires_at)) : NaN;
+            hasActiveCompetingLease =
+              String(task.status ?? '').toUpperCase() === 'IN_PROGRESS' &&
+              Number.isFinite(leaseExp) &&
+              leaseExp > Date.now();
+            if (Array.isArray(repRows) && Array.isArray(revRows)) {
+              const reviewedIds = new Set(
+                (revRows as Array<Record<string, unknown>>).map((rv) => String(rv.report_id ?? '')).filter(Boolean)
+              );
+              hasUnreviewedSavedReport = (repRows as Array<Record<string, unknown>>).some(
+                (r) =>
+                  String(r.completion_status ?? 'READY_FOR_REVIEW') === 'READY_FOR_REVIEW' &&
+                  Number(r.attempt_number ?? 0) >= Math.max(1, attemptNumber ?? 0) &&
+                  !reviewedIds.has(String(r.id ?? ''))
+              );
+            }
+          } else {
+            requirementsResolved = false;
+          }
+        }
+
+        // 3. Authoritative wallet balance lookup (NEVER treat missing/failed wallet as sufficient)
+        let creditBalanceReadOk = false;
+        let availableCredits: number | null = null;
+        if (executionMode === 'verification_only') {
+          creditBalanceReadOk = true;
+          availableCredits = 0;
+        } else {
+          const walletRes = await this.fetchFn(
+            `${this.supabaseUrl}/rest/v1/token_wallets?user_id=eq.${encodeURIComponent(verified.userId)}&select=balance`,
+            { headers }
+          ).catch(() => null);
+          const walletRows = walletRes && walletRes.ok ? await walletRes.json().catch(() => null) : null;
+          if (walletRes && walletRes.ok && Array.isArray(walletRows)) {
+            if (walletRows.length === 1) {
+              const bal = Number((walletRows[0] as Record<string, unknown>).balance);
+              if (Number.isFinite(bal)) {
+                creditBalanceReadOk = true;
+                availableCredits = bal;
+              }
+            } else if (walletRows.length === 0) {
+              creditBalanceReadOk = true;
+              availableCredits = 0;
+            }
+          }
+        }
+
+        // 4. Authoritative local workspace authorization (NEVER trust arbitrary caller path)
+        const pairedWs = projectId ? this.stateManager.readUserWorkspaces(verified.userId)[projectId] : undefined;
+        const authorizedWsPath = pairedWs ? String(pairedWs.workspacePath ?? '').trim() : '';
+        const requestedWsPath = typeof params.workspacePath === 'string' ? params.workspacePath.trim() : '';
+        const normWs = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        const workspaceMatches =
+          Boolean(authorizedWsPath) &&
+          (!requestedWsPath || normWs(requestedWsPath) === normWs(authorizedWsPath));
+        const workspaceAuthorized = Boolean(projectFound && ownershipValid && workspaceMatches);
+
+        // 5. Provider verification (zero live AI generation)
         const providerCheck = requiresLive
           ? await this.connectionManager.verifyProviderRespectingPreference(targetProvider, verified.userId, { explicitConnect: false })
           : null;
         const prefs = this.stateManager.readUserConnectionPrefs(verified.userId);
-        const wsPath = typeof params.workspacePath === 'string' ? params.workspacePath.trim() : '';
+
         const snap = evaluateExecutionReadiness({
           userId: verified.userId,
           sessionValid: true,
-          ownershipValid: true,
-          projectId: typeof params.projectId === 'string' ? params.projectId : undefined,
-          taskId: typeof params.taskId === 'string' ? params.taskId : undefined,
+          isAuthoritative: true,
+          projectId: projectId || undefined,
+          projectRequired: true,
+          projectFound,
+          ownershipValid,
+          projectStatus,
+          remainingProjectMs,
+          taskId: taskId || undefined,
+          taskStatus,
+          attemptNumber,
+          hasActiveCompetingLease,
+          hasUnreviewedSavedReport,
           executionMode,
           provider: requiresLive ? targetProvider : 'none',
           providerCheck,
           manuallyDisconnected: requiresLive ? prefs[targetProvider].manuallyDisconnected : false,
-          workspacePath: wsPath || undefined,
-          workspaceAuthorized: Boolean(wsPath),
+          workspacePath: authorizedWsPath || requestedWsPath || undefined,
+          workspaceAuthorized,
+          briefSpec,
+          briefValid: projectFound && ownershipValid ? briefValid : false,
+          requirementsResolved: projectFound && ownershipValid ? requirementsResolved : false,
+          task,
+          creditBalanceReadOk,
+          availableCredits,
           requirePreventiveSandbox: executionMode !== 'planning' && executionMode !== 'review'
         });
         return {

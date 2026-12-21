@@ -2161,8 +2161,9 @@ export class EngineOrchestrator {
       (nonTimeoutAttempt > this.maxCorrectionAttempts || taskStatus === 'BLOCKED' || taskStatus === 'FAILED')
     ) {
       // Re-validate execution readiness IMMEDIATELY before calling claim_task_with_recovery_grant.
-      // If isolation/mandatory checks fail here, the authorized recovery grant stays UNCONSUMED,
-      // the task attempt is NOT incremented, and ZERO credits are charged.
+      // If isolation, lifecycle, duration, workspace, wallet, or mandatory checks fail here,
+      // the authorized recovery grant stays UNCONSUMED, the task attempt is NOT incremented,
+      // and ZERO credits are charged.
       const preClaimIsoCap = probeWindowsIsolationCapability();
       const preClaimBriefSpec =
         params.project?.brief_spec && typeof params.project.brief_spec === 'object'
@@ -2192,6 +2193,44 @@ export class EngineOrchestrator {
           verificationOnlyRecovery: false,
           creditExhausted: false
         };
+      }
+      if (params.project) {
+        const pStatus = String(params.project.status ?? '').toUpperCase();
+        if (pStatus === 'COMPLETED' || pStatus === 'VERIFIED_COMPLETE' || pStatus === 'CANCELLED') {
+          await this.pauseProjectOnBlockingFailure(
+            params.accessToken,
+            params.userId,
+            params.projectId,
+            `Pre-claim readiness failed: project is ${pStatus.toLowerCase()}. Recovery grant was NOT consumed.`,
+            taskId,
+            { reasonCode: `PROJECT_${pStatus}`, grantConsumed: false }
+          );
+          return {
+            ranWorker: false,
+            blocked: true,
+            tokensUsed: 0,
+            verificationOnlyRecovery: false,
+            creditExhausted: false
+          };
+        }
+        const remMs = computeRemainingProjectMs(params.project, Date.now());
+        if (remMs !== null && remMs <= 0) {
+          await this.pauseProjectOnBlockingFailure(
+            params.accessToken,
+            params.userId,
+            params.projectId,
+            'Pre-claim readiness failed: selected project development duration has elapsed. Recovery grant was NOT consumed.',
+            taskId,
+            { reasonCode: 'PROJECT_TIME_EXHAUSTED', grantConsumed: false }
+          );
+          return {
+            ranWorker: false,
+            blocked: true,
+            tokensUsed: 0,
+            verificationOnlyRecovery: false,
+            creditExhausted: false
+          };
+        }
       }
 
       // READY or Resume alone NEVER grants a new billable attempt beyond the correction limit.

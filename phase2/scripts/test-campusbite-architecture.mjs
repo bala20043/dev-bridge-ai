@@ -1278,7 +1278,25 @@ try {
     assert.equal(badDataPre.status, 400);
     assert.equal((await badDataPre.json()).code, 'RUNTIME_DATA_TARGET_FORBIDDEN');
 
-    // Double-clicking inside modal sends same idempotency key; re-opening modal mints a FRESH key
+    // Double-clicking inside modal sends same idempotency key; re-opening modal mints a FRESH key.
+    // First confirm blocked/unverified readiness honestly keeps Authorize disabled.
+    for (const box of uiNodes.filter((n) => n.type === 'checkbox')) {
+      box.onChange({ target: { checked: true } });
+    }
+    const authBtnBlocked = currentModal.footerButtons[1];
+    assert.equal(authBtnBlocked.disabled, true, 'Authorize must stay disabled when readiness is blocked or unverified');
+
+    // Now simulate verified readiness on the test modal fixture to verify idempotency key minting.
+    const origPreflightFn = sandbox.DevBridge.TaskService.preflightTaskRecovery.bind(sandbox.DevBridge.TaskService);
+    sandbox.DevBridge.TaskService.preflightTaskRecovery = async (tid, opts) => {
+      const res = await origPreflightFn(tid, opts);
+      if (res && res.ok) {
+        return { ...res, readiness: { ...(res.readiness || {}), ready: true, canAuthorizeRecovery: true, blockingReasons: [], recommendedActions: [] } };
+      }
+      return res;
+    };
+    uiNodes.length = 0;
+    await sandbox.DevBridge.TaskService.openRecoveryModal('t-10c', sandbox.DevBridge.UI);
     for (const box of uiNodes.filter((n) => n.type === 'checkbox')) {
       box.onChange({ target: { checked: true } });
     }

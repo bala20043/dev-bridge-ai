@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+const { DevBridgeCore } = await import('../dist/src/core/devbridge-core.js');
 const {
   ExecutionReadinessCache,
   computeReadinessBindingDigest,
@@ -301,9 +302,175 @@ test('4. Verification-only recovery inside Windows AppContainer mints trusted OS
     assert.ok(savedRep);
     assert.equal(savedRep.evidence?.policyEvidence?.enforcementLevel, 'OS_SANDBOX_ENFORCED');
     assert.equal(savedRep.evidence?.policyEvidence?.enforcementMechanism, 'windows-appcontainer-jobobject-verification-only');
+    assert.equal(savedRep.evidence?.policyEvidence?.cleanupConfirmed, true);
+    assert.ok(Date.parse(savedRep.evidence?.policyEvidence?.endedAt) >= Date.parse(savedRep.evidence?.policyEvidence?.startedAt));
     const boundaryCheck = (savedRep.evidence?.requirementChecks ?? []).find((c) => c.requirementId === boundaryReq.id);
     assert.equal(boundaryCheck?.passed, true, `Boundary requirement must verify via AppContainer verification-only evidence: ${boundaryCheck?.diagnostics}`);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('5. End-to-end DevBridgeCore readiness.check enforces authoritative project, owner, workspace, wallet, and lifecycle checks', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-core-readiness-'));
+  const storeDir = path.join(root, 'store');
+  const ws = path.join(root, 'ws');
+  const otherWs = path.join(root, 'other-ws');
+  fs.mkdirSync(storeDir, { recursive: true });
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(otherWs, { recursive: true });
+
+  const userId = 'user-auth-1';
+  const projId = 'proj-auth-1';
+  const briefSpec = parseProjectBrief({
+    projectId: projId,
+    name: 'Auth Ready Test',
+    description: 'Authoritative test',
+    rawFeatures: '- Provide GET /api/health.',
+    revision: 1,
+    targetDurationMinutes: 60
+  });
+
+  let walletMode = 'ok';
+  let projectOwner = userId;
+  let projectStatus = 'PAUSED';
+  let projectExists = true;
+
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/auth/v1/user')) {
+      return new Response(JSON.stringify({ id: userId, email: 'tester@example.com' }), { status: 200 });
+    }
+    if (u.includes('/rest/v1/projects?')) {
+      if (!projectExists || u.includes('nonexistent')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            id: projId,
+            owner_id: projectOwner,
+            name: 'Auth Ready Test',
+            status: projectStatus,
+            brief_revision: 1,
+            brief_spec: briefSpec,
+            raw_features: '- Provide GET /api/health.',
+            target_duration_minutes: 60,
+            elapsed_seconds: 0
+          }
+        ]),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/rest/v1/token_wallets?')) {
+      if (walletMode === 'fail') {
+        return new Response(JSON.stringify({ message: 'DB unavailable' }), { status: 503 });
+      }
+      if (walletMode === 'null') {
+        return new Response(JSON.stringify([{ balance: null }]), { status: 200 });
+      }
+      if (walletMode === 'low') {
+        return new Response(JSON.stringify([{ balance: 100 }]), { status: 200 });
+      }
+      return new Response(JSON.stringify([{ balance: 5000 }]), { status: 200 });
+    }
+    return new Response(JSON.stringify([]), { status: 200 });
+  };
+
+  const core = new DevBridgeCore({
+    storeDir,
+    supabaseUrl: 'https://mock.supabase.test',
+    publishableKey: 'sb_publishable_test_key',
+    fetchFn: mockFetch,
+    allowedRoots: [root],
+    verifyProviderOverride: async (provider) => ({
+      provider,
+      installed: true,
+      mcpInstalled: true,
+      mcpReachable: true,
+      authStatus: 'verified',
+      authVerified: true,
+      executionReady: true,
+      connected: true,
+      ok: true,
+      status: 'Connected'
+    })
+  });
+
+  try {
+    core.start({ requireOwnerLock: false });
+    const auth = { transport: 'native-messaging', accessToken: 'tok-test' };
+
+    // 5a. Nonexistent project -> blocked, NEVER ready or grant-eligible
+    const rMissing = await core.dispatch('readiness.check', { projectId: 'nonexistent', executionMode: 'development' }, auth);
+    assert.equal(rMissing.body.readiness.ready, false);
+    assert.equal(rMissing.body.readiness.workspaceAuthorized, false);
+    assert.equal(rMissing.body.readiness.canConsumeRecoveryGrant, false);
+    assert.ok(rMissing.body.readiness.blockingReasons.some((b) => b.code === 'PROJECT_NOT_FOUND'));
+
+    // 5b. Wrong owner -> ACCOUNT_MISMATCH
+    projectOwner = 'different-user';
+    const rOwner = await core.dispatch('readiness.check', { projectId: projId, executionMode: 'development' }, auth);
+    assert.equal(rOwner.body.readiness.ready, false);
+    assert.ok(rOwner.body.readiness.blockingReasons.some((b) => b.code === 'ACCOUNT_MISMATCH'));
+    projectOwner = userId;
+
+    // 5c. Unauthorized workspace (not saved in stateManager for this project)
+    const rUnauthWs = await core.dispatch(
+      'readiness.check',
+      { projectId: projId, workspacePath: otherWs, executionMode: 'development' },
+      auth
+    );
+    assert.equal(rUnauthWs.body.readiness.workspaceAuthorized, false);
+    assert.equal(rUnauthWs.body.readiness.ready, false);
+
+    // Authorize ws legitimately in stateManager
+    core.stateManager.writeUserWorkspace(userId, projId, ws);
+
+    // 5d. Wallet read failure -> WALLET_READ_FAILED
+    walletMode = 'fail';
+    const rWalletFail = await core.dispatch('readiness.check', { projectId: projId, executionMode: 'development' }, auth);
+    assert.equal(rWalletFail.body.readiness.creditBalanceAvailable, false);
+    assert.equal(rWalletFail.body.readiness.creditBalanceSufficient, false);
+    assert.ok(rWalletFail.body.readiness.blockingReasons.some((b) => b.code === 'WALLET_READ_FAILED'));
+
+    // 5e. Unknown/null wallet balance -> blocks billable readiness
+    walletMode = 'null';
+    const rWalletNull = await core.dispatch('readiness.check', { projectId: projId, executionMode: 'development' }, auth);
+    assert.equal(rWalletNull.body.readiness.creditBalanceSufficient, false);
+    assert.equal(rWalletNull.body.readiness.ready, false);
+
+    // 5f. Insufficient credits -> INSUFFICIENT_CREDITS
+    walletMode = 'low';
+    const rWalletLow = await core.dispatch('readiness.check', { projectId: projId, executionMode: 'development' }, auth);
+    assert.equal(rWalletLow.body.readiness.creditBalanceSufficient, false);
+    assert.ok(rWalletLow.body.readiness.blockingReasons.some((b) => b.code === 'INSUFFICIENT_CREDITS'));
+
+    // 5g. Completed project -> PROJECT_COMPLETED
+    walletMode = 'ok';
+    projectStatus = 'COMPLETED';
+    const rDone = await core.dispatch('readiness.check', { projectId: projId, executionMode: 'development' }, auth);
+    assert.equal(rDone.body.readiness.ready, false);
+    assert.ok(rDone.body.readiness.blockingReasons.some((b) => b.code === 'PROJECT_COMPLETED'));
+
+    // 5h. Planning readiness must NEVER authorize consuming a development recovery grant
+    projectStatus = 'PAUSED';
+    const rPlan = await core.dispatch('readiness.check', { projectId: projId, executionMode: 'planning', provider: 'chatgpt' }, auth);
+    assert.equal(rPlan.body.readiness.ready, true);
+    assert.equal(rPlan.body.readiness.canConsumeRecoveryGrant, false);
+    assert.equal(rPlan.body.readiness.canAuthorizeRecovery, false);
+
+    // 5i. Valid project + workspace + wallet + host-signed-in CLI in development mode still blocks isolated coding honestly
+    const rDev = await core.dispatch('readiness.check', { projectId: projId, executionMode: 'development', provider: 'antigravity' }, auth);
+    assert.equal(rDev.body.readiness.ready, false);
+    assert.equal(rDev.body.readiness.isAuthoritative, true);
+    assert.equal(rDev.body.readiness.workspaceAuthorized, true);
+    assert.equal(rDev.body.readiness.creditBalanceSufficient, true);
+    assert.equal(rDev.body.readiness.providerExecutionSupported, false);
+    assert.equal(rDev.body.readiness.canConsumeRecoveryGrant, false);
+    assert.ok(rDev.body.readiness.blockingReasons.some((b) => b.code === 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE'));
+  } finally {
+    core.stop();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

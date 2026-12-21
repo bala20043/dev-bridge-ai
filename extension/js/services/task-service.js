@@ -430,13 +430,16 @@
         const unsupportedChecks = Array.isArray(preflight.unsupportedMandatoryChecks)
           ? preflight.unsupportedMandatoryChecks
           : [];
+        let readinessSnap = preflight.readiness || null;
+        const readinessBlocked = () => Boolean(readinessSnap && readinessSnap.canAuthorizeRecovery === false);
         const blockedByPreflight =
           preflight.hasUnreviewedSavedReport ||
           cmdBad ||
           missingReqs.length > 0 ||
           unresolvedLayout ||
           unresolvedBriefReconciliation ||
-          unsupportedChecks.length > 0;
+          unsupportedChecks.length > 0 ||
+          readinessBlocked();
 
         const targetInput = el('textarea', {
           rows: 3,
@@ -487,10 +490,102 @@
 
         const syncBtn = () => {
           btnAuthorize.disabled =
-            blockedByPreflight ||
+            preflight.hasUnreviewedSavedReport ||
+            cmdBad ||
+            missingReqs.length > 0 ||
+            unresolvedLayout ||
+            unresolvedBriefReconciliation ||
+            unsupportedChecks.length > 0 ||
+            readinessBlocked() ||
             !consentBillable ||
             (Boolean(preflight.targetReconciliationRequired) && !approveReconcile);
         };
+
+        const btnCheckReadiness = el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-outline btn-sm',
+            onClick: async () => {
+              btnCheckReadiness.disabled = true;
+              try {
+                const token =
+                  DevBridge.AuthService && typeof DevBridge.AuthService.getAccessToken === 'function'
+                    ? await DevBridge.AuthService.getAccessToken()
+                    : null;
+                if (DevBridge.BackendService && typeof DevBridge.BackendService.checkReadiness === 'function') {
+                  const res = await DevBridge.BackendService.checkReadiness(token, {
+                    projectId: preflight.projectId,
+                    taskId,
+                    executionMode: 'billable_recovery',
+                    provider: 'antigravity',
+                    workspacePath: preflight.workspacePath || undefined
+                  });
+                  if (res && res.ok && res.readiness) {
+                    readinessSnap = res.readiness;
+                    renderReadinessBox(readinessSnap);
+                    syncBtn();
+                    if (toast) {
+                      toast(
+                        readinessSnap.ready
+                          ? 'Execution readiness verified (0 credits charged).'
+                          : 'Readiness blocked — see details before authorizing.',
+                        readinessSnap.ready ? 'success' : 'warning'
+                      );
+                    }
+                  } else if (toast) {
+                    toast((res && res.message) || 'Could not check readiness.', 'error');
+                  }
+                }
+              } finally {
+                btnCheckReadiness.disabled = false;
+              }
+            }
+          },
+          'Check Readiness'
+        );
+
+        const readinessBox = el('div', { className: 'detail-block' });
+        const renderReadinessBox = (snap) => {
+          const nodes = [el('div', { className: 'detail-label', text: 'Execution Readiness (Zero Credits)' })];
+          if (!snap) {
+            nodes.push(el('p', { className: 'text-sm text-secondary', text: 'Click Check Readiness to verify authentication, MCP, Windows protection, and credits.' }));
+          } else {
+            const rows = [
+              `Account auth: ${snap.authenticationVerified ? 'Verified' : snap.authenticated ? 'Unverified' : 'Not verified'}`,
+              `MCP available: ${snap.mcpConfigured && snap.mcpReachable ? 'Yes' : 'No'}`,
+              `Windows protection (AppContainer): ${snap.sandboxAvailable ? 'Available' : 'Unavailable'}`,
+              `Secure isolated coding: ${snap.providerExecutionSupported ? 'Ready' : 'Blocked'}`,
+              `Verification-only recovery: ${snap.eligibleForVerificationOnly ? 'Eligible (0 dev credits)' : 'Check required'}`,
+              `Estimated credits: ${snap.estimatedDevBridgeCredits ?? 0} (charged now: 0)`
+            ];
+            rows.forEach((line) => nodes.push(el('p', { className: 'text-sm', text: line })));
+            if (Array.isArray(snap.blockingReasons) && snap.blockingReasons.length > 0) {
+              nodes.push(
+                el('p', {
+                  className: 'text-sm text-error',
+                  text: `Blocking: ${snap.blockingReasons.map((r) => `${r.code}: ${r.message}`).join(' | ')}`
+                })
+              );
+            }
+            if (Array.isArray(snap.recommendedActions) && snap.recommendedActions.length > 0) {
+              nodes.push(
+                el('p', {
+                  className: 'text-sm text-secondary',
+                  text: `Recommended: ${snap.recommendedActions[0]}`
+                })
+              );
+            }
+          }
+          nodes.push(btnCheckReadiness);
+          if (typeof readinessBox.appendChild === 'function') {
+            while (readinessBox.firstChild) readinessBox.removeChild(readinessBox.firstChild);
+            nodes.forEach((n) => readinessBox.appendChild(n));
+          } else if (Array.isArray(readinessBox.children)) {
+            readinessBox.children = nodes;
+          }
+        };
+        renderReadinessBox(readinessSnap);
 
         const btnRerunPreflight = el(
           'button',
@@ -518,6 +613,7 @@
             className: 'text-sm text-secondary',
             text: `Task ${taskId} · Status: ${preflight.currentStatus} · Attempt ${preflight.currentAttempt} · Brief rev ${preflight.briefRevision} (No charge, zero workers run during preflight.)`
           }),
+          readinessBox,
           preflight.hasUnreviewedSavedReport
             ? el('div', { className: 'banner banner-warning', role: 'alert' }, [
                 el('strong', { text: 'Saved unreviewed report found' }),

@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { buildRecoveryScopeDigest } from '../bridge/orchestrator.js';
+import { computeRemainingProjectMs } from '../bridge/elapsed-time.js';
 import { validateWorkerCommandBudgetForTask } from '../bridge/real-engine-adapters.js';
 import { probeWindowsIsolationCapability } from '../runtime/execution-policy.js';
 import '../runtime/isolation-manager.js';
+import { evaluateExecutionReadiness } from './execution-readiness.js';
 import {
   detectUnsupportedMandatoryChecks,
   parseProjectBrief,
@@ -414,6 +416,54 @@ export class RecoveryManager {
     const unsupportedMandatoryChecks = detectUnsupportedMandatoryChecks(task, briefSpec, {
       osSandboxAvailable: isolationCapability.osSandboxAvailable
     });
+    const walletRes = await this.fetchFn(
+      `${this.supabaseUrl}/rest/v1/token_wallets?user_id=eq.${encodeURIComponent(verifiedUserId)}&select=balance`,
+      { headers }
+    ).catch(() => null);
+    let creditBalanceReadOk = false;
+    let availableCredits: number | null = null;
+    if (walletRes && walletRes.ok) {
+      const wRows = await walletRes.json().catch(() => null);
+      if (Array.isArray(wRows)) {
+        if (wRows.length === 1) {
+          const bal = Number((wRows[0] as Record<string, unknown>).balance);
+          if (Number.isFinite(bal)) {
+            creditBalanceReadOk = true;
+            availableCredits = bal;
+          }
+        } else if (wRows.length === 0) {
+          creditBalanceReadOk = true;
+          availableCredits = 0;
+        }
+      }
+    }
+    const readiness = evaluateExecutionReadiness({
+      userId: verifiedUserId,
+      sessionValid: true,
+      isAuthoritative: true,
+      projectId,
+      projectRequired: true,
+      projectFound: true,
+      ownershipValid: true,
+      projectStatus: typeof project.status === 'string' ? project.status : undefined,
+      remainingProjectMs: computeRemainingProjectMs(project, Date.now()),
+      taskId,
+      taskStatus: typeof task.status === 'string' ? task.status : undefined,
+      attemptNumber: currentAttempt,
+      hasUnreviewedSavedReport: Boolean(unreviewedSavedReport),
+      executionMode: 'billable_recovery',
+      provider: 'antigravity',
+      workspacePath: wsPath,
+      workspaceAuthorized: Boolean(wsPath && fs.existsSync(wsPath)),
+      briefSpec,
+      briefValid: briefEligibility.eligible,
+      requirementsResolved: reqCtx.valid && briefEligibility.eligible,
+      task,
+      commandBudgetValid: commandBudget.ok,
+      creditBalanceReadOk,
+      availableCredits,
+      requirePreventiveSandbox: true
+    });
     const devbridgeFilesTag = `[devbridge:files=${proposedTargetFiles.join(',')}]`;
     const normCurrent = currentTargets.map((f) => f.replace(/\\/g, '/')).filter(Boolean);
     const normProposed = proposedTargetFiles.map((f) => f.replace(/\\/g, '/')).filter(Boolean);
@@ -439,6 +489,7 @@ export class RecoveryManager {
         proposedTargetFiles,
         devbridgeFilesTag,
         isolationCapability,
+        readiness,
         targetReconciliationRequired,
         scopeDigest,
         hasUnreviewedSavedReport: Boolean(unreviewedSavedReport),
@@ -669,6 +720,32 @@ export class RecoveryManager {
           code: 'UNSUPPORTED_MANDATORY_CHECK',
           message: `Cannot authorize billable recovery: ${authUnsupported.length} mandatory requirement(s) cannot be independently verified (${authUnsupported.map((u) => u.requirementId).join(', ')}).`,
           unsupportedMandatoryChecks: authUnsupported
+        }
+      };
+    }
+
+    // Check authoritative project lifecycle and duration before issuing any recovery grant.
+    const authProjectStatus = String(authProj.status ?? '').toUpperCase();
+    if (authProjectStatus === 'COMPLETED' || authProjectStatus === 'VERIFIED_COMPLETE' || authProjectStatus === 'CANCELLED') {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: `PROJECT_${authProjectStatus}`,
+          message: `Cannot authorize recovery: project is ${authProjectStatus.toLowerCase()}.`
+        }
+      };
+    }
+    const authRemainingMs = computeRemainingProjectMs(authProj, Date.now());
+    if (authRemainingMs !== null && authRemainingMs <= 0) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          code: 'PROJECT_TIME_EXHAUSTED',
+          message: 'Cannot authorize recovery: the selected project development duration has elapsed.'
         }
       };
     }

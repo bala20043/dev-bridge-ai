@@ -38,6 +38,7 @@ export interface ReadinessBlockingReason {
 
 export interface ExecutionReadinessSnapshot {
   ready: boolean;
+  isAuthoritative: boolean;
   provider: ProviderName | 'none';
   executionMode: ReadinessExecutionMode;
   installed: boolean;
@@ -76,7 +77,10 @@ export interface EvaluateExecutionReadinessInput {
   userId?: string;
   sessionValid?: boolean;
   ownershipValid?: boolean;
+  isAuthoritative?: boolean;
   projectId?: string;
+  projectRequired?: boolean;
+  projectFound?: boolean;
   projectStatus?: string;
   remainingProjectMs?: number | null;
   taskId?: string;
@@ -200,9 +204,15 @@ export function evaluateExecutionReadiness(
     if (action && !recommendedActions.includes(action)) recommendedActions.push(action);
   };
 
-  // 1. Session & ownership
+  // 1. Session, project existence & ownership
   if (input.sessionValid === false) {
     block('SESSION_INVALID', 'Your DevBridge session has expired. Please sign in again.', 'auth', 'Sign in to DevBridge again.');
+  }
+  if (input.projectRequired && !String(input.projectId ?? '').trim()) {
+    block('PROJECT_REQUIRED', 'A valid projectId is required to check execution readiness.', 'lifecycle', 'Select a project before checking readiness.');
+  }
+  if (input.projectFound === false) {
+    block('PROJECT_NOT_FOUND', 'The requested project was not found or is not accessible to this account.', 'lifecycle', 'Verify the project ID and signed-in account.');
   }
   if (input.ownershipValid === false) {
     block('ACCOUNT_MISMATCH', 'Project ownership could not be verified for the signed-in account.', 'auth', 'Switch to the account that owns this project.');
@@ -384,27 +394,35 @@ export function evaluateExecutionReadiness(
 
   // 8. Credit wallet checks (zero debit!)
   const estimatedDevBridgeCredits = estimateStageCredits(mode);
-  const creditBalanceAvailable = input.creditBalanceReadOk !== false;
+  const creditBalanceAvailable = input.creditBalanceReadOk === true;
   const available = typeof input.availableCredits === 'number' && Number.isFinite(input.availableCredits)
     ? input.availableCredits
     : null;
   const creditBalanceSufficient =
     estimatedDevBridgeCredits === 0
       ? true
-      : creditBalanceAvailable && (available === null || available >= estimatedDevBridgeCredits);
+      : creditBalanceAvailable && available !== null && available >= estimatedDevBridgeCredits;
 
   if (estimatedDevBridgeCredits > 0 && !creditBalanceAvailable) {
     block('WALLET_READ_FAILED', 'DevBridge could not verify your credit balance right now.', 'credits', 'Wait for database connectivity and select Check Readiness.');
+  } else if (estimatedDevBridgeCredits > 0 && available === null) {
+    block('WALLET_BALANCE_UNKNOWN', 'Your DevBridge credit balance is missing or unreadable. Billable readiness is blocked.', 'credits', 'Refresh your wallet balance and select Check Readiness.');
   } else if (estimatedDevBridgeCredits > 0 && !creditBalanceSufficient) {
     block(
       'INSUFFICIENT_CREDITS',
-      `Insufficient DevBridge credits for ${mode} (requires ${estimatedDevBridgeCredits}, available ${available ?? 0}).`,
+      `Insufficient DevBridge credits for ${mode} (requires ${estimatedDevBridgeCredits}, available ${available}).`,
       'credits',
       'Add credits or check if verification-only recovery (0 development credits) is eligible.'
     );
   }
 
   // 9. Determine verification-only eligibility independent of live AI provider
+  const isDevelopmentRecoveryMode =
+    mode === 'development' ||
+    mode === 'billable_recovery' ||
+    mode === 'correction' ||
+    mode === 'resume' ||
+    mode === 'post_restart';
   const eligibleForVerificationOnly = Boolean(
     input.verificationOnlyCandidate &&
       workspaceAuthorized &&
@@ -414,15 +432,18 @@ export function evaluateExecutionReadiness(
       verificationSupported &&
       input.sessionValid !== false &&
       input.ownershipValid !== false &&
+      input.projectFound !== false &&
       !input.hasActiveCompetingLease
   );
 
   const ready = blockingReasons.length === 0;
   const canStartExecution = ready;
+  // Planning, review, and verification-only readiness must NEVER authorize consuming a development recovery grant.
   const canAuthorizeRecovery =
-    blockingReasons.every((r) => r.code === 'UNREVIEWED_REPORT_PENDING' ? false : true) &&
-    ready;
-  const canConsumeRecoveryGrant = ready && requiresLiveProvider;
+    ready &&
+    isDevelopmentRecoveryMode &&
+    !blockingReasons.some((r) => r.code === 'UNREVIEWED_REPORT_PENDING');
+  const canConsumeRecoveryGrant = ready && requiresLiveProvider && isDevelopmentRecoveryMode;
 
   const bindingDigest = computeReadinessBindingDigest({
     userId: input.userId,
@@ -439,6 +460,7 @@ export function evaluateExecutionReadiness(
 
   return {
     ready,
+    isAuthoritative: input.isAuthoritative === true,
     provider,
     executionMode: mode,
     installed,
