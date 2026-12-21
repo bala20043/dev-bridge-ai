@@ -61,7 +61,7 @@ import {
   type ExecutionPolicyAuditResult,
   type ExecutionPolicyEvidence
 } from '../runtime/execution-policy.js';
-import { runInWindowsSandboxAsync } from '../runtime/isolation-manager.js';
+import { runInWindowsSandbox, runInWindowsSandboxAsync } from '../runtime/isolation-manager.js';
 import {
   cleanupIsolatedWorkspace,
   createIsolatedWorkspaceCopy,
@@ -1535,7 +1535,8 @@ interface SingleSuiteRunOutcome {
 function runSingleTestSuiteSync(
   resolvedRoot: string,
   tf: string,
-  timeoutMs: number
+  timeoutMs: number,
+  sandbox?: { enabled: boolean; launcherPathOverride?: string | null; readonlyDirs?: string[] }
 ): SingleSuiteRunOutcome {
   const spec = resolveFrameworkTestCommand(resolvedRoot, tf);
   if (!spec.supported || !spec.command || !spec.args) {
@@ -1555,6 +1556,68 @@ function runSingleTestSuiteSync(
   const cleanTestEnv = { ...process.env };
   delete cleanTestEnv.NODE_TEST_CONTEXT;
   delete cleanTestEnv.NODE_CHANNEL_FD;
+  if (sandbox?.enabled) {
+    const isNodeExe = path.basename(spec.command).toLowerCase() === 'node.exe' || path.basename(spec.command).toLowerCase() === 'node';
+    const hasTestFlag = spec.args.includes('--test');
+    const sbArgs = isNodeExe
+      ? [
+          '--preserve-symlinks',
+          '--preserve-symlinks-main',
+          ...(hasTestFlag && !spec.args.some((a) => a.startsWith('--test-isolation')) ? ['--test-isolation=none'] : []),
+          ...spec.args
+        ]
+      : spec.args;
+    const sbRes = runInWindowsSandbox({
+      executable: spec.command,
+      args: sbArgs,
+      cwd: resolvedRoot,
+      writableDirs: [resolvedRoot],
+      readonlyDirs: sandbox.readonlyDirs,
+      allowNetwork: false,
+      timeoutMs,
+      launcherPathOverride: sandbox.launcherPathOverride
+    });
+    if (!sbRes.ok) {
+      return {
+        file: tf,
+        command: spec.displayCmd,
+        ran: false,
+        timedOut: sbRes.timedOut,
+        passed: 0,
+        failed: 1,
+        skipped: 0,
+        testCases: [],
+        outputSummary: `${tf}: sandbox execution failed (${sbRes.error ?? 'unknown error'})`,
+        errorReason: `Sandboxed test execution failed in ${tf}: ${sbRes.error ?? 'unknown error'}`
+      };
+    }
+    const counts = parseNodeTestSummary(sbRes.stdout);
+    if (!counts) {
+      return {
+        file: tf,
+        command: spec.displayCmd,
+        ran: true,
+        timedOut: sbRes.timedOut,
+        passed: 0,
+        failed: 1,
+        skipped: 0,
+        testCases: [],
+        outputSummary: `${tf}: no parseable TAP/test output`,
+        errorReason: `Test file ${tf} emitted no parseable TAP/node:test counts.`
+      };
+    }
+    return {
+      file: tf,
+      command: spec.displayCmd,
+      ran: true,
+      timedOut: sbRes.timedOut,
+      passed: counts.passed,
+      failed: counts.failed,
+      skipped: counts.skipped,
+      testCases: counts.testCases.map((c) => ({ ...c, file: tf })),
+      outputSummary: `${tf}: ${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} skipped (AppContainer)`
+    };
+  }
   try {
     const stdout = execFileSync(spec.command, spec.args, {
       cwd: resolvedRoot,
@@ -1628,7 +1691,8 @@ async function runSingleTestSuiteAsync(
   resolvedRoot: string,
   tf: string,
   timeoutMs: number,
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  sandbox?: { enabled: boolean; launcherPathOverride?: string | null; readonlyDirs?: string[] }
 ): Promise<SingleSuiteRunOutcome> {
   const spec = resolveFrameworkTestCommand(resolvedRoot, tf);
   if (!spec.supported || !spec.command || !spec.args) {
@@ -1663,6 +1727,73 @@ async function runSingleTestSuiteAsync(
   const cleanTestEnv = { ...process.env };
   delete cleanTestEnv.NODE_TEST_CONTEXT;
   delete cleanTestEnv.NODE_CHANNEL_FD;
+
+  if (sandbox?.enabled) {
+    const isNodeExe =
+      path.basename(spec.command!).toLowerCase() === 'node.exe' ||
+      path.basename(spec.command!).toLowerCase() === 'node';
+    const hasTestFlag = spec.args!.includes('--test');
+    const sbArgs = isNodeExe
+      ? [
+          '--preserve-symlinks',
+          '--preserve-symlinks-main',
+          ...(hasTestFlag && !spec.args!.some((a) => a.startsWith('--test-isolation')) ? ['--test-isolation=none'] : []),
+          ...spec.args!
+        ]
+      : spec.args!;
+    const sbRes = await runInWindowsSandboxAsync({
+      executable: spec.command!,
+      args: sbArgs,
+      cwd: resolvedRoot,
+      writableDirs: [resolvedRoot],
+      readonlyDirs: sandbox.readonlyDirs,
+      allowNetwork: false,
+      timeoutMs: Math.max(1000, timeoutMs),
+      abortSignal,
+      launcherPathOverride: sandbox.launcherPathOverride
+    });
+    if (!sbRes.ok) {
+      return {
+        file: tf,
+        command: spec.displayCmd,
+        ran: false,
+        timedOut: sbRes.timedOut,
+        passed: 0,
+        failed: 1,
+        skipped: 0,
+        testCases: [],
+        outputSummary: `${tf}: sandbox execution failed (${sbRes.error ?? 'unknown error'})`,
+        errorReason: `Sandboxed test execution failed in ${tf}: ${sbRes.error ?? 'unknown error'}`
+      };
+    }
+    const counts = parseNodeTestSummary(sbRes.stdout);
+    if (!counts) {
+      const detail = (sbRes.stderr || sbRes.stdout || 'no parseable TAP/test output').trim().slice(0, 160);
+      return {
+        file: tf,
+        command: spec.displayCmd,
+        ran: true,
+        timedOut: sbRes.timedOut,
+        passed: 0,
+        failed: 1,
+        skipped: 0,
+        testCases: [],
+        outputSummary: `${tf} failed (${detail})`,
+        errorReason: `Tests failed or produced unparseable output in ${tf}: ${detail}`
+      };
+    }
+    return {
+      file: tf,
+      command: spec.displayCmd,
+      ran: true,
+      timedOut: sbRes.timedOut,
+      passed: counts.passed,
+      failed: counts.failed,
+      skipped: counts.skipped,
+      testCases: counts.testCases.map((c) => ({ ...c, file: tf })),
+      outputSummary: `${tf}: ${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} skipped (AppContainer)`
+    };
+  }
 
   return await new Promise<SingleSuiteRunOutcome>((resolvePromise) => {
     const child = spawn(spec.command!, spec.args!, {
@@ -1786,6 +1917,7 @@ async function runAllWorkspaceTestSuitesAsync(params: {
   overallBudgetMs: number;
   concurrency?: number;
   abortSignal?: AbortSignal;
+  sandbox?: { enabled: boolean; launcherPathOverride?: string | null; readonlyDirs?: string[] };
 }): Promise<{
   executedTestFiles: string[];
   unrunTestFiles: string[];
@@ -1824,7 +1956,13 @@ async function runAllWorkspaceTestSuitesAsync(params: {
         continue;
       }
       const suiteBudget = Math.min(params.perSuiteTimeoutMs, remainingMs);
-      outcomes[idx] = await runSingleTestSuiteAsync(params.resolvedRoot, tf, suiteBudget, params.abortSignal);
+      outcomes[idx] = await runSingleTestSuiteAsync(
+        params.resolvedRoot,
+        tf,
+        suiteBudget,
+        params.abortSignal,
+        params.sandbox
+      );
     }
   };
 
@@ -2082,6 +2220,7 @@ function extractCandidateObjectKeys(rawCode: string): string[] {
 async function runIsolatedCaseSensitivitySearchProbe(params: {
   workspacePath: string;
   candidateFiles: Array<{ relTestFile: string; rawTestFile: string; preferredFns: string[] }>;
+  sandbox?: { enabled: boolean; launcherPathOverride?: string | null; readonlyDirs?: string[] };
 }): Promise<{ status: 'passed' | 'failed' | 'unavailable'; fnName?: string; reason?: string }> {
   let canonicalRoot: string;
   try {
@@ -2223,20 +2362,50 @@ async function runIsolatedCaseSensitivitySearchProbe(params: {
       if (!fs.statSync(realTarget).isFile() || resolvedTargets.has(realTarget)) continue;
       resolvedTargets.add(realTarget);
 
-      const res = await new Promise<{ status: 'passed' | 'failed' | 'unavailable'; fnName?: string; reason?: string }>((resolve) => {
-        const child = spawn(process.execPath, ['--input-type=module', '-e', probeScript], {
-          cwd: canonicalRoot,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: {
-            PATH: process.env.PATH ?? '',
-            ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
-            DEVBRIDGE_SEARCH_PROBE_SPEC: JSON.stringify({
-              moduleUrl: pathToFileURL(realTarget).href,
-              preferredFns: cand.preferredFns,
-              candidateKeys
-            })
-          }
-        });
+      const probeSpecJson = JSON.stringify({
+        moduleUrl: pathToFileURL(realTarget).href,
+        preferredFns: cand.preferredFns,
+        candidateKeys
+      });
+      const res = params.sandbox?.enabled
+        ? await (async () => {
+            const sbRes = await runInWindowsSandboxAsync({
+              executable: process.execPath,
+              args: ['--preserve-symlinks', '--preserve-symlinks-main', '--input-type=module', '-e', probeScript],
+              cwd: canonicalRoot,
+              writableDirs: [canonicalRoot],
+              readonlyDirs: params.sandbox?.readonlyDirs,
+              allowNetwork: false,
+              timeoutMs: 8000,
+              launcherPathOverride: params.sandbox?.launcherPathOverride,
+              env: { DEVBRIDGE_SEARCH_PROBE_SPEC: probeSpecJson }
+            });
+            if (!sbRes.ok) {
+              return { status: 'unavailable' as const, reason: `Sandboxed module probe failed: ${sbRes.error ?? 'unknown error'}` };
+            }
+            const lines = sbRes.stdout.trim().split(/\r?\n/).filter(Boolean);
+            for (let i = lines.length - 1; i >= 0; i -= 1) {
+              try {
+                const parsed = JSON.parse(lines[i]) as { status?: string; fnName?: string; reason?: string };
+                if (parsed.status === 'passed' || parsed.status === 'failed' || parsed.status === 'unavailable') {
+                  return { status: parsed.status as 'passed' | 'failed' | 'unavailable', fnName: parsed.fnName, reason: parsed.reason };
+                }
+              } catch {
+                // ignore non-json
+              }
+            }
+            return { status: 'unavailable' as const, reason: 'No JSON result from sandboxed module probe.' };
+          })()
+        : await new Promise<{ status: 'passed' | 'failed' | 'unavailable'; fnName?: string; reason?: string }>((resolve) => {
+            const child = spawn(process.execPath, ['--input-type=module', '-e', probeScript], {
+              cwd: canonicalRoot,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              env: {
+                PATH: process.env.PATH ?? '',
+                ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+                DEVBRIDGE_SEARCH_PROBE_SPEC: probeSpecJson
+              }
+            });
         let stdout = '';
         let settled = false;
         const timer = setTimeout(() => {
@@ -2710,6 +2879,8 @@ async function runRuntimeTaskVerification(params: {
   policyEvidence?: ExecutionPolicyEvidence | null;
   /** Authoritative project workspace ID when verification executes inside an isolated temp copy. */
   authorizedWorkspaceId?: string;
+  /** Optional Windows AppContainer sandbox config for generated test & probe subprocesses. */
+  sandbox?: { enabled: boolean; launcherPathOverride?: string | null; readonlyDirs?: string[] };
   workRes: {
     passedTests: number;
     failedTests: number;
@@ -2758,7 +2929,8 @@ async function runRuntimeTaskVerification(params: {
     perSuiteTimeoutMs: 15_000,
     overallBudgetMs,
     concurrency: 4,
-    abortSignal: params.abortSignal
+    abortSignal: params.abortSignal,
+    sandbox: params.sandbox
   });
 
   const collectedCases: TestCaseIdentity[] = [...suiteRun.testCases];
@@ -3036,6 +3208,7 @@ async function runRuntimeTaskVerification(params: {
           if (byFile.size > 0) {
             const probeResult = await runIsolatedCaseSensitivitySearchProbe({
               workspacePath: params.workspacePath,
+              sandbox: params.sandbox,
               candidateFiles: Array.from(byFile.entries()).map(([relTestFile, info]) => ({
                 relTestFile,
                 rawTestFile: info.rawTestFile,
@@ -4758,6 +4931,13 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           runtimeVer = await runRuntimeTaskVerification({
             workspacePath: executionWorkspace,
             authorizedWorkspaceId: path.resolve(canonicalWorkspace),
+            sandbox: requireSandbox
+              ? {
+                  enabled: true,
+                  launcherPathOverride: options.sandboxLauncherPathOverride,
+                  readonlyDirs: options.sandboxReadonlyDirs ? [...options.sandboxReadonlyDirs] : undefined
+                }
+              : undefined,
             task,
             briefSpec: storedBriefSpec,
             attemptNumber,

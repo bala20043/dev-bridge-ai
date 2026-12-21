@@ -324,7 +324,7 @@ test('9. Production runWorker path executes foundation verifier without commerce
             },
             attemptNumber: 1
           }),
-        /UNSUPPORTED_MANDATORY_CHECK/
+        { code: 'UNSUPPORTED_MANDATORY_CHECK' }
       );
     }
 
@@ -462,7 +462,7 @@ test('9b. Per-requirement schema/FK, route probing, and positive/negative worksp
             },
             attemptNumber: 1
           }),
-        /UNSUPPORTED_MANDATORY_CHECK/
+        { code: 'UNSUPPORTED_MANDATORY_CHECK' }
       );
     }
 

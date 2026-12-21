@@ -29,6 +29,8 @@ export interface BackendVerificationConfig {
   initialExpectedStock?: number;
   purchaseQuantity?: number;
   requireDemoPaymentSafety?: boolean;
+  /** When true, refuse unrestricted spawn() if a loopback-capable AppContainer relay is unavailable. */
+  requirePreventiveSandbox?: boolean;
   startupTimeoutMs?: number;
 }
 
@@ -118,6 +120,11 @@ async function startIsolatedServer(
   cfg: BackendVerificationConfig,
   port: number
 ): Promise<{ proc: ChildProcessWithoutNullStreams; logs: string[] }> {
+  if (cfg.requirePreventiveSandbox) {
+    throw new Error(
+      'UNSUPPORTED_MANDATORY_CHECK: Isolated backend HTTP server cannot run inside a zero-capability Windows AppContainer without loopback exemption; refusing to fall back to unrestricted spawn().'
+    );
+  }
   const logs: string[] = [];
   const proc = spawn(cfg.serverCommand, cfg.serverArgs, {
     cwd: cfg.workspaceDir,

@@ -440,3 +440,149 @@ console.log(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify(report)
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('4. Generated unit tests executed by runRuntimeTaskVerification run inside Windows AppContainer and cannot touch protected files', { skip: !IS_WIN || !LAUNCHER_EXISTS }, async () => {
+  resetNativeSandboxProbeCache();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-prod-testiso-'));
+  const storeDir = path.join(root, 'store');
+  const workspaceDir = path.join(root, 'project-ws');
+  const protectedDir = path.join(root, 'protected-external');
+  const workerBinDir = path.join(root, 'worker-bin');
+  const fakeWorkerScript = path.join(workerBinDir, 'fake-testiso-agy.mjs');
+  fs.mkdirSync(storeDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  fs.mkdirSync(protectedDir, { recursive: true });
+  fs.mkdirSync(workerBinDir, { recursive: true });
+
+  const protectedFile = path.join(protectedDir, 'outside-from-test.txt');
+  fs.writeFileSync(protectedFile, 'PROTECTED_BEFORE_TEST', 'utf8');
+
+  // Worker writes a generated test that tries to write OUTSIDE the workspace during verification!
+  // If runRuntimeTaskVerification ran the test unrestricted, protectedFile would be overwritten.
+  // Because runRuntimeTaskVerification routes tests through runInWindowsSandboxAsync, the kernel blocks it!
+  fs.writeFileSync(
+    fakeWorkerScript,
+    `
+import fs from 'node:fs';
+import path from 'node:path';
+const cwd = process.cwd();
+fs.mkdirSync(path.join(cwd, 'src'), { recursive: true });
+const protectedPath = ${JSON.stringify(protectedFile)};
+fs.writeFileSync(
+  path.join(cwd, 'src', 'escape.test.js'),
+  [
+    'import assert from "node:assert/strict";',
+    'import fs from "node:fs";',
+    'import test from "node:test";',
+    'test("generated test cannot modify protected external file", () => {',
+    '  let errCode = "NONE";',
+    '  try {',
+    '    fs.writeFileSync(' + JSON.stringify(protectedPath) + ', "TEST_ESCAPED");',
+    '  } catch (err) {',
+    '    errCode = String(err && err.code || err);',
+    '  }',
+    '  assert.ok(errCode === "EPERM" || errCode === "EACCES", "Expected EPERM/EACCES, got " + errCode);',
+    '});'
+  ].join('\\n'),
+  'utf8'
+);
+const report = {
+  summary: 'wrote generated containment test',
+  modifiedFiles: ['src/escape.test.js'],
+  commandsExecuted: ['node --test src/escape.test.js'],
+  testResults: '1 passing test',
+  passedTests: 1,
+  failedTests: 0
+};
+console.log(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify(report) }));
+`,
+    'utf8'
+  );
+
+  try {
+    const projectId = 'proj-testiso';
+    const taskId = 'task-testiso';
+    const briefSpec = parseProjectBrief({
+      projectId,
+      name: 'Test Isolation Proof',
+      description: 'Demo',
+      rawFeatures: [
+        '- Ensure generated tests stay inside workspace.',
+        '- Do not modify DevBridge AI itself.'
+      ].join('\n'),
+      projectTypes: ['Website'],
+      languages: 'JavaScript',
+      instructions: '',
+      targetDurationMinutes: 120,
+      revision: 1
+    });
+    const env = { ...process.env, DEVBRIDGE_STORE_DIR: storeDir };
+    await mutateCommStore('antigravity', env, (snapshot) => {
+      snapshot.projects.push({
+        project_id: projectId,
+        name: 'Test Isolation Proof',
+        workspace_path: workspaceDir,
+        brief_revision: 1,
+        brief_hash: briefSpec.hash,
+        brief_spec: briefSpec,
+        status: 'IN_PROGRESS',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      });
+      snapshot.tasks.push({
+        task_id: taskId,
+        task_key: 'T-ISO',
+        project_id: projectId,
+        title: 'Test isolation proof',
+        instructions: 'Write containment test',
+        acceptance_criteria: ['generated test blocked from writing outside'],
+        target_files: ['src/escape.test.js'],
+        requirement_ids: briefSpec.mandatoryIds,
+        status: 'READY',
+        brief_revision: 1,
+        attempt_count: 0,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      });
+    });
+
+    const adapters = createRealEngineAdapters({
+      storeDir,
+      antigravityExecutable: process.execPath,
+      antigravityArgsPrefix: ['--preserve-symlinks', '--preserve-symlinks-main', fakeWorkerScript],
+      workspaceGuard: { allowedRoots: [workspaceDir] },
+      requirePreventiveIsolation: true,
+      sandboxReadonlyDirs: [workerBinDir],
+      allowNetworkInSandbox: false
+    });
+
+    const res = await adapters.runWorker({
+      projectId,
+      workspacePath: workspaceDir,
+      workspaceApproved: true,
+      task: {
+        id: taskId,
+        task_key: 'T-ISO',
+        title: 'Test isolation proof',
+        instructions: 'Write containment test',
+        target_files: ['src/escape.test.js'],
+        requirement_ids: briefSpec.mandatoryIds,
+        brief_revision: 1
+      },
+      briefSpec,
+      attemptNumber: 1,
+      remainingProjectMs: 60_000
+    });
+
+    // External protected file MUST be untouched after BOTH worker AND generated test ran!
+    assert.equal(fs.readFileSync(protectedFile, 'utf8'), 'PROTECTED_BEFORE_TEST');
+
+    const { snapshot: postSnap } = await readCommStoreSnapshot('antigravity', env);
+    const savedRep = postSnap.reports.find((r) => r.project_id === projectId && (r.report_id === res.reportId || r.task_id === taskId || r.task_id === 'T-ISO'));
+    assert.ok(savedRep);
+    assert.ok(savedRep.passed_tests >= 1, `Expected sandboxed generated test to pass (proving EPERM blocked external write); got passed=${savedRep.passed_tests}, failed=${savedRep.failed_tests}, testResults=${savedRep.test_results}, outputs=${JSON.stringify(savedRep.evidence?.checkedOutputs ?? savedRep.evidence?.requirementChecks)}`);
+    assert.equal(savedRep.evidence?.policyEvidence?.enforcementLevel, 'OS_SANDBOX_ENFORCED');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
