@@ -934,3 +934,171 @@ test('8. Strict mode-provider enforcement and exact report attempt/brief-revisio
   }
 });
 
+test('9. Paid review strictly blocks missing/empty/unbound/mismatched evidence with 0 reviewer calls, 0 writes, and 0 debits', async () => {
+  const { isReportEligibleForTaskReview } = await import('../dist/src/core/execution-readiness.js');
+  const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
+
+  const validHash = 'h'.repeat(64);
+  const reqCtx = {
+    taskId: 't-rev',
+    projectId: 'p-rev',
+    ownerId: 'u-rev',
+    currentAttempt: 2,
+    currentBriefRevision: 2,
+    currentBriefHash: validHash,
+    requiredRequirementIds: ['REQ-1'],
+    requireBoundEvidence: true,
+    reviewedReportIds: new Set()
+  };
+
+  const validCheck = {
+    requirementId: 'REQ-1',
+    taskId: 't-rev',
+    attemptNumber: 2,
+    briefRevision: 2,
+    briefHash: validHash,
+    status: 'PASS'
+  };
+  const validRep = {
+    id: 'rep-valid',
+    task_id: 't-rev',
+    project_id: 'p-rev',
+    owner_id: 'u-rev',
+    attempt_number: 2,
+    completion_status: 'READY_FOR_REVIEW',
+    evidence: { requirementChecks: [validCheck] }
+  };
+
+  assert.equal(isReportEligibleForTaskReview(validRep, reqCtx), true);
+  // Missing evidence, empty checks, missing mandatory binding fields, uncovered req, mismatched hash
+  assert.equal(isReportEligibleForTaskReview({ ...validRep, evidence: undefined }, reqCtx), false);
+  assert.equal(isReportEligibleForTaskReview({ ...validRep, evidence: {} }, reqCtx), false);
+  assert.equal(isReportEligibleForTaskReview({ ...validRep, evidence: { requirementChecks: [] } }, reqCtx), false);
+  assert.equal(
+    isReportEligibleForTaskReview({ ...validRep, evidence: { requirementChecks: [{ ...validCheck, requirementId: '' }] } }, reqCtx),
+    false
+  );
+  assert.equal(
+    isReportEligibleForTaskReview({ ...validRep, evidence: { requirementChecks: [{ ...validCheck, taskId: undefined }] } }, reqCtx),
+    false
+  );
+  assert.equal(
+    isReportEligibleForTaskReview({ ...validRep, evidence: { requirementChecks: [{ ...validCheck, attemptNumber: undefined }] } }, reqCtx),
+    false
+  );
+  assert.equal(
+    isReportEligibleForTaskReview({ ...validRep, evidence: { requirementChecks: [{ ...validCheck, briefRevision: undefined }] } }, reqCtx),
+    false
+  );
+  assert.equal(
+    isReportEligibleForTaskReview({ ...validRep, evidence: { requirementChecks: [{ ...validCheck, briefHash: undefined }] } }, reqCtx),
+    false
+  );
+  assert.equal(
+    isReportEligibleForTaskReview({ ...validRep, evidence: { requirementChecks: [{ ...validCheck, requirementId: 'REQ-OTHER' }] } }, reqCtx),
+    false
+  );
+
+  // Verify EngineOrchestrator.reviewSingleTask produces 0 reviewer calls, 0 review writes, 0 debits
+  const badCases = [
+    { name: 'missing evidence', report: { ...validRep, evidence: undefined } },
+    { name: 'empty requirementChecks', report: { ...validRep, evidence: { requirementChecks: [] } } },
+    { name: 'missing briefHash', report: { ...validRep, evidence: { requirementChecks: [{ ...validCheck, briefHash: undefined }] } } },
+    { name: 'mismatched briefHash', report: { ...validRep, evidence: { requirementChecks: [{ ...validCheck, briefHash: 'wrong' }] } } }
+  ];
+
+  for (const tc of badCases) {
+    let reviewerCalls = 0;
+    let reviewWrites = 0;
+    let debitCalls = 0;
+
+    const orch = new EngineOrchestrator({
+      supabaseUrl: 'https://mock.supabase.test',
+      publishableKey: 'sb_publishable_test_key',
+      fetchFn: async (url, init) => {
+        const u = new URL(String(url));
+        const method = String(init?.method || 'GET').toUpperCase();
+        if (u.pathname.endsWith('/reports')) return Response.json([tc.report]);
+        if (u.pathname.endsWith('/reviews')) {
+          if (method === 'POST' || method === 'PATCH') reviewWrites++;
+          return Response.json([]);
+        }
+        return Response.json([]);
+      }
+    });
+
+    const out = await orch.reviewSingleTask({
+      userId: 'u-rev',
+      accessToken: 'tok-test',
+      projectId: 'p-rev',
+      project: { id: 'p-rev', owner_id: 'u-rev', brief_revision: 2, brief_spec: { hash: validHash } },
+      workspacePath: os.tmpdir(),
+      task: { id: 't-rev', project_id: 'p-rev', owner_id: 'u-rev', title: 'T', attempt_number: 2, brief_revision: 2, requirement_ids: ['REQ-1'] },
+      stepTimeoutMs: 5000,
+      remainingProjectMs: 60000,
+      adapters: {
+        runReviewer: async () => {
+          reviewerCalls++;
+          return { reviewKey: 'rk', reviewDecision: 'ACCEPTED', reviewSummary: 'ok', creditsUsed: 300 };
+        }
+      },
+      debitCreditsFn: async () => {
+        debitCalls++;
+        return { ok: true, balance: 4700 };
+      },
+      emitProgress: () => {}
+    });
+
+    assert.equal(out.blocked, true, `${tc.name} must block review`);
+    assert.equal(reviewerCalls, 0, `${tc.name}: reviewerCalls must be 0`);
+    assert.equal(reviewWrites, 0, `${tc.name}: reviewWrites must be 0`);
+    assert.equal(debitCalls, 0, `${tc.name}: debitCalls must be 0`);
+  }
+
+  // Also test stale brief revision between project (rev 3) and task (rev 2)
+  {
+    let reviewerCalls = 0;
+    let reviewWrites = 0;
+    let debitCalls = 0;
+    const orch = new EngineOrchestrator({
+      supabaseUrl: 'https://mock.supabase.test',
+      publishableKey: 'sb_publishable_test_key',
+      fetchFn: async (url, init) => {
+        const u = new URL(String(url));
+        const method = String(init?.method || 'GET').toUpperCase();
+        if (u.pathname.endsWith('/reports')) return Response.json([validRep]);
+        if (u.pathname.endsWith('/reviews')) {
+          if (method === 'POST' || method === 'PATCH') reviewWrites++;
+          return Response.json([]);
+        }
+        return Response.json([]);
+      }
+    });
+    const out = await orch.reviewSingleTask({
+      userId: 'u-rev',
+      accessToken: 'tok-test',
+      projectId: 'p-rev',
+      project: { id: 'p-rev', owner_id: 'u-rev', brief_revision: 3, brief_spec: { hash: validHash } },
+      workspacePath: os.tmpdir(),
+      task: { id: 't-rev', project_id: 'p-rev', owner_id: 'u-rev', title: 'T', attempt_number: 2, brief_revision: 2, requirement_ids: ['REQ-1'] },
+      stepTimeoutMs: 5000,
+      remainingProjectMs: 60000,
+      adapters: {
+        runReviewer: async () => {
+          reviewerCalls++;
+          return { reviewKey: 'rk', reviewDecision: 'ACCEPTED', reviewSummary: 'ok', creditsUsed: 300 };
+        }
+      },
+      debitCreditsFn: async () => {
+        debitCalls++;
+        return { ok: true, balance: 4700 };
+      },
+      emitProgress: () => {}
+    });
+    assert.equal(out.blocked, true, 'project/task brief_revision mismatch must block review');
+    assert.equal(reviewerCalls, 0);
+    assert.equal(reviewWrites, 0);
+    assert.equal(debitCalls, 0);
+  }
+});
+

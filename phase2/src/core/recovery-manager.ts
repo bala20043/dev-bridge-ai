@@ -325,6 +325,9 @@ export class RecoveryManager {
       currentAttempt,
       currentBriefRevision: briefRevision,
       currentBriefHash: projectBriefHash,
+      requiredRequirementIds: Array.isArray(task.requirement_ids)
+        ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+        : [],
       reviewedReportIds: reviewedIds
     });
 
@@ -909,6 +912,9 @@ export class RecoveryManager {
         currentAttempt: dbAttempt,
         currentBriefRevision: dbBriefRev,
         currentBriefHash: authBriefHash,
+        requiredRequirementIds: Array.isArray(authTask.requirement_ids)
+          ? authTask.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+          : [],
         reviewedReportIds: reviewedIds
       })
     );

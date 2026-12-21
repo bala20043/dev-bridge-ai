@@ -591,6 +591,9 @@ export class DevBridgeCore {
               const taskBriefRev = Math.max(1, Number(task.brief_revision ?? project.brief_revision ?? 1));
               const briefHash =
                 briefSpec && typeof briefSpec.hash === 'string' ? briefSpec.hash.trim() : undefined;
+              const requiredRequirementIds = Array.isArray(task.requirement_ids)
+                ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+                : [];
               hasUnreviewedSavedReport = Boolean(
                 findEligibleUnreviewedReport(repRows, {
                   taskId,
@@ -599,6 +602,7 @@ export class DevBridgeCore {
                   currentAttempt: attemptNumber,
                   currentBriefRevision: taskBriefRev,
                   currentBriefHash: briefHash,
+                  requiredRequirementIds,
                   reviewedReportIds: reviewedIds
                 })
               );

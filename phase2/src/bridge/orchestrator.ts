@@ -1755,6 +1755,29 @@ export class EngineOrchestrator {
         .map((rv) => String(rv.report_id ?? ''))
         .filter(Boolean)
     );
+    const requiredRequirementIds = Array.isArray(task.requirement_ids)
+      ? task.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+      : [];
+    const projectBriefRev =
+      params.project && params.project.brief_revision !== undefined && params.project.brief_revision !== null
+        ? Math.max(1, Number(params.project.brief_revision))
+        : null;
+    if (projectBriefRev !== null && taskBriefRev !== projectBriefRev) {
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        `Task "${String(task.title ?? taskId)}" brief revision ${taskBriefRev} does not match project brief revision ${projectBriefRev}; review skipped with 0 credits charged.`,
+        taskId,
+        { reasonCode: 'STALE_BRIEF_REVISION' }
+      );
+      return {
+        taskId,
+        tokensUsed: 0,
+        blocked: true,
+        creditExhausted: false
+      };
+    }
     const report = findEligibleUnreviewedReport(repRes.data, {
       taskId,
       projectId: params.projectId,
@@ -1762,6 +1785,8 @@ export class EngineOrchestrator {
       currentAttempt: attemptNum,
       currentBriefRevision: taskBriefRev,
       currentBriefHash: projectBriefHash,
+      requiredRequirementIds,
+      requireBoundEvidence: true,
       reviewedReportIds: reviewedIds,
       reviewedAttemptKeys: this.reviewedAttemptKeys
     });
@@ -4133,6 +4158,7 @@ export class EngineOrchestrator {
                 userId: params.userId,
                 accessToken: params.accessToken,
                 projectId: params.projectId,
+                project,
                 workspacePath: params.workspacePath,
                 task,
                 stepTimeoutMs: reviewBudget.allocatedMs,
@@ -4312,12 +4338,21 @@ export class EngineOrchestrator {
         const remainingCallBudget = Math.max(1, maxAiCalls - aiCalls);
         let recoverySets: RunnableTaskSelectionOptions;
         try {
+          const projBriefSpec =
+            project.brief_spec && typeof project.brief_spec === 'object'
+              ? (project.brief_spec as Record<string, unknown>)
+              : null;
+          const projBriefHash =
+            projBriefSpec && typeof projBriefSpec.hash === 'string'
+              ? projBriefSpec.hash.trim()
+              : undefined;
           recoverySets = await this.loadRecoveryEligibilitySets(
             params.accessToken,
             params.userId,
             params.projectId,
             Number(project.brief_revision ?? 1),
-            allTasks
+            allTasks,
+            projBriefHash
           );
         } catch (readErr) {
           const readMsg =
@@ -4719,12 +4754,21 @@ export class EngineOrchestrator {
             const freshWfr = freshTasks.some((t) => String(t.status ?? '') === 'WAITING_FOR_REVIEW');
             let freshRunnable = false;
             try {
+              const freshProjBriefSpec =
+                project.brief_spec && typeof project.brief_spec === 'object'
+                  ? (project.brief_spec as Record<string, unknown>)
+                  : null;
+              const freshProjBriefHash =
+                freshProjBriefSpec && typeof freshProjBriefSpec.hash === 'string'
+                  ? freshProjBriefSpec.hash.trim()
+                  : undefined;
               const freshRecoverySets = await this.loadRecoveryEligibilitySets(
                 params.accessToken,
                 params.userId,
                 params.projectId,
                 Number(project.brief_revision ?? 1),
-                freshTasks
+                freshTasks,
+                freshProjBriefHash
               );
               freshRunnable =
                 selectRunnableTaskBatch(freshTasks, 1, freshRecoverySets).batch.length > 0;

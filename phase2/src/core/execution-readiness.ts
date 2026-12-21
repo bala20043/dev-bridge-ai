@@ -175,6 +175,13 @@ export interface ReportEligibilityContext {
   currentAttempt: number;
   currentBriefRevision: number;
   currentBriefHash?: string;
+  requiredRequirementIds?: ReadonlyArray<string>;
+  /**
+   * When true (required for paid review execution and billing eligibility),
+   * requirement-linked tasks MUST carry non-empty evidence.requirementChecks
+   * with all mandatory binding fields present and matching.
+   */
+  requireBoundEvidence?: boolean;
   reviewedReportIds?: ReadonlySet<string>;
   reviewedAttemptKeys?: ReadonlySet<string>;
 }
@@ -182,7 +189,9 @@ export interface ReportEligibilityContext {
 /**
  * Strictly validates whether a persisted report row is eligible for review of the
  * CURRENT task attempt and brief revision. Rejects malformed rows, wrong task/project/owner,
- * wrong attempt (past OR future), wrong brief revision, and wrong brief hash.
+ * wrong attempt (past OR future), wrong brief revision, wrong brief hash, and
+ * (when requireBoundEvidence is set or evidence is present) missing/empty/unbound/mismatched
+ * requirementChecks.
  */
 export function isReportEligibleForTaskReview(
   report: unknown,
@@ -237,8 +246,19 @@ export function isReportEligibleForTaskReview(
     if (String(r.brief_hash).trim() !== ctx.currentBriefHash) return false;
   }
 
-  // Evidence-level requirementChecks must all match current taskId, attemptNumber, briefRevision, and briefHash
-  if (r.evidence && typeof r.evidence === 'object' && !Array.isArray(r.evidence)) {
+  const requiredIds = Array.isArray(ctx.requiredRequirementIds)
+    ? ctx.requiredRequirementIds.map((id) => String(id ?? '').trim()).filter(Boolean)
+    : [];
+  const hasEvidenceProp = Object.prototype.hasOwnProperty.call(r, 'evidence') && r.evidence !== undefined;
+
+  if (ctx.requireBoundEvidence && requiredIds.length > 0 && !hasEvidenceProp) {
+    return false;
+  }
+
+  if (hasEvidenceProp) {
+    if (!r.evidence || typeof r.evidence !== 'object' || Array.isArray(r.evidence)) {
+      return false;
+    }
     const evidence = r.evidence as Record<string, unknown>;
     if (evidence.briefRevision !== undefined && evidence.briefRevision !== null) {
       const evRev = evidence.briefRevision;
@@ -249,25 +269,51 @@ export function isReportEligibleForTaskReview(
     if (ctx.currentBriefHash && evidence.briefHash !== undefined && evidence.briefHash !== null) {
       if (String(evidence.briefHash).trim() !== ctx.currentBriefHash) return false;
     }
-    if (Array.isArray(evidence.requirementChecks)) {
+
+    const hasChecksProp =
+      Object.prototype.hasOwnProperty.call(evidence, 'requirementChecks') &&
+      evidence.requirementChecks !== undefined;
+
+    if (ctx.requireBoundEvidence && requiredIds.length > 0 && !hasChecksProp) {
+      return false;
+    }
+
+    if (hasChecksProp) {
+      if (!Array.isArray(evidence.requirementChecks)) return false;
+      if (requiredIds.length > 0 && evidence.requirementChecks.length === 0) return false;
+      const coveredReqIds = new Set<string>();
       for (const rawCheck of evidence.requirementChecks) {
         if (!rawCheck || typeof rawCheck !== 'object' || Array.isArray(rawCheck)) return false;
         const chk = rawCheck as Record<string, unknown>;
-        if (chk.taskId !== undefined && chk.taskId !== null && String(chk.taskId).trim() !== ctx.taskId) {
+        const chkReqId = typeof chk.requirementId === 'string' ? chk.requirementId.trim() : '';
+        if (!chkReqId) return false;
+        const chkTaskId = typeof chk.taskId === 'string' ? chk.taskId.trim() : '';
+        if (!chkTaskId || chkTaskId !== ctx.taskId) return false;
+        const chkAttempt = chk.attemptNumber;
+        if (
+          typeof chkAttempt !== 'number' ||
+          !Number.isSafeInteger(chkAttempt) ||
+          chkAttempt !== ctx.currentAttempt
+        ) {
           return false;
         }
-        if (chk.attemptNumber !== undefined && chk.attemptNumber !== null) {
-          if (typeof chk.attemptNumber !== 'number' || !Number.isSafeInteger(chk.attemptNumber) || chk.attemptNumber !== ctx.currentAttempt) {
-            return false;
-          }
+        const chkRev = chk.briefRevision;
+        if (
+          typeof chkRev !== 'number' ||
+          !Number.isSafeInteger(chkRev) ||
+          chkRev !== ctx.currentBriefRevision
+        ) {
+          return false;
         }
-        if (chk.briefRevision !== undefined && chk.briefRevision !== null) {
-          if (typeof chk.briefRevision !== 'number' || !Number.isSafeInteger(chk.briefRevision) || chk.briefRevision !== ctx.currentBriefRevision) {
-            return false;
-          }
+        if (ctx.currentBriefHash) {
+          const chkHash = typeof chk.briefHash === 'string' ? chk.briefHash.trim() : '';
+          if (!chkHash || chkHash !== ctx.currentBriefHash) return false;
         }
-        if (ctx.currentBriefHash && chk.briefHash !== undefined && chk.briefHash !== null) {
-          if (String(chk.briefHash).trim() !== ctx.currentBriefHash) return false;
+        coveredReqIds.add(chkReqId);
+      }
+      if (requiredIds.length > 0) {
+        for (const reqId of requiredIds) {
+          if (!coveredReqIds.has(reqId)) return false;
         }
       }
     }
