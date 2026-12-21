@@ -782,12 +782,19 @@ test('7. QA regressions: provider-none, review-control, outage, wrong-folder, st
     assert.ok(wrongWs.body.readiness.blockingReasons.some((b) => b.code === 'WORKSPACE_BINDING_MISMATCH'));
     approvedRef = ws;
 
-    // Strict wallet integer parsing: [5000], '5000.5', ' 5000 ', -1, {} all rejected
+    // Strict wallet integer parsing: [5000], '5000.5', ' 5000 ', -1, {}, true rejected as WALLET_READ_FAILED;
+    // null and '' rejected as WALLET_BALANCE_UNKNOWN (never coerced to 0 or valid balance).
     for (const badBal of [[5000], '5000.5', ' 5000 ', -1, {}, true]) {
       walletBal = badBal;
       const rBad = await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'planning' }, auth);
       assert.equal(rBad.body.readiness.ready, false, `Bad balance ${JSON.stringify(badBal)} must fail`);
       assert.ok(rBad.body.readiness.blockingReasons.some((b) => b.code === 'WALLET_READ_FAILED'));
+    }
+    for (const nullBal of [null, '']) {
+      walletBal = nullBal;
+      const rNull = await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'planning' }, auth);
+      assert.equal(rNull.body.readiness.ready, false, `Null/empty balance ${JSON.stringify(nullBal)} must fail`);
+      assert.ok(rNull.body.readiness.blockingReasons.some((b) => b.code === 'WALLET_BALANCE_UNKNOWN'));
     }
 
     // Exact thresholds: review 299 vs 300; planning 499 vs 500; development 1499 vs 1500
@@ -796,6 +803,10 @@ test('7. QA regressions: provider-none, review-control, outage, wrong-folder, st
     assert.equal((await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'review' }, auth)).body.readiness.creditBalanceSufficient, false);
     walletBal = 300;
     assert.equal((await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'review' }, auth)).body.readiness.creditBalanceSufficient, true);
+    walletBal = 499;
+    assert.equal((await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'planning' }, auth)).body.readiness.creditBalanceSufficient, false);
+    walletBal = 500;
+    assert.equal((await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'planning' }, auth)).body.readiness.creditBalanceSufficient, true);
     walletBal = 1499;
     assert.equal((await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'development' }, auth)).body.readiness.creditBalanceSufficient, false);
     walletBal = 1500;

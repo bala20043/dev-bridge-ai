@@ -658,7 +658,7 @@ function buildNovaXSyntheticBrief() {
      db.exec(\`
        CREATE TABLE IF NOT EXISTS products (id TEXT PRIMARY KEY, name TEXT, category TEXT, price REAL, stock INTEGER);
        CREATE TABLE IF NOT EXISTS cart_items (session_id TEXT, product_id TEXT, qty INTEGER, PRIMARY KEY(session_id, product_id));
-       CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, session_id TEXT, idempotency_key TEXT UNIQUE, total REAL);
+       CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, session_id TEXT, idempotency_key TEXT UNIQUE, total REAL, items_json TEXT);
      \`);
      const cnt = db.prepare('SELECT COUNT(*) AS c FROM products').get().c;
      if (cnt === 0) {
@@ -700,7 +700,11 @@ function buildNovaXSyntheticBrief() {
          const idemp = String(req.headers['idempotency-key'] || '');
          if (idemp) {
            const existing = db.prepare('SELECT * FROM orders WHERE idempotency_key=?').get(idemp);
-           if (existing) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ order: existing, idempotent: true })); }
+           if (existing) {
+             const existingItems = existing.items_json ? JSON.parse(existing.items_json) : [];
+             res.writeHead(200, { 'content-type': 'application/json' });
+             return res.end(JSON.stringify({ order: { id: existing.id, session_id: existing.session_id, total: existing.total, items: existingItems }, idempotent: true }));
+           }
          }
          if (b.simulateFailure) {
            res.writeHead(400, { 'content-type': 'application/json' });
@@ -717,11 +721,12 @@ function buildNovaXSyntheticBrief() {
              total += it.price * it.qty;
            }
            const oid = 'ord-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
-           db.prepare('INSERT INTO orders (id, session_id, idempotency_key, total) VALUES (?, ?, ?, ?)').run(oid, sid, idemp || oid, total);
+           const orderItems = items.map((it) => ({ product_id: it.product_id, qty: it.qty, price: it.price }));
+           db.prepare('INSERT INTO orders (id, session_id, idempotency_key, total, items_json) VALUES (?, ?, ?, ?, ?)').run(oid, sid, idemp || oid, total, JSON.stringify(orderItems));
            db.prepare('DELETE FROM cart_items WHERE session_id=?').run(sid);
            db.exec('COMMIT');
            res.writeHead(201, { 'content-type': 'application/json' });
-           return res.end(JSON.stringify({ order: { id: oid, total } }));
+           return res.end(JSON.stringify({ order: { id: oid, total, items: orderItems } }));
          } catch (err) {
            db.exec('ROLLBACK');
            res.writeHead(409, { 'content-type': 'application/json' });
@@ -732,8 +737,9 @@ function buildNovaXSyntheticBrief() {
          const oid = u.pathname.slice('/api/orders/'.length);
          const ord = db.prepare('SELECT * FROM orders WHERE id=?').get(oid);
          if (!ord) { res.writeHead(404, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: 'Not found' })); }
+         const ordItems = ord.items_json ? JSON.parse(ord.items_json) : [];
          res.writeHead(200, { 'content-type': 'application/json' });
-         return res.end(JSON.stringify({ order: ord }));
+         return res.end(JSON.stringify({ order: { id: ord.id, session_id: ord.session_id, total: ord.total, items: ordItems } }));
        }
        if (req.method === 'GET' && u.pathname === '/api/admin/summary') {
          if (req.headers['x-role'] !== 'admin') { res.writeHead(403, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: 'Forbidden' })); }
