@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -33,6 +33,7 @@ export interface SandboxExecutionOptions {
   maxActiveProcesses?: number;
   env?: Record<string, string>;
   launcherPathOverride?: string | null;
+  abortSignal?: AbortSignal;
   /** Optional metadata to attach trusted backend-generated ExecutionPolicyEvidence. */
   evidenceContext?: {
     executionId?: string;
@@ -291,6 +292,192 @@ export function runInWindowsSandbox(opts: SandboxExecutionOptions): SandboxExecu
     }
 
     const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const ok = parsed.ok === true && parsed.enforcementLevel === 'OS_SANDBOX_ENFORCED';
+    const endedAt = String(parsed.endedAt ?? new Date().toISOString());
+    const enforcementLevel: TrustedEnforcementLevel = ok ? 'OS_SANDBOX_ENFORCED' : 'UNSUPPORTED';
+
+    const evidence = opts.evidenceContext
+      ? createTrustedPolicyEvidence({
+          enforcementMechanism: String(parsed.mechanism ?? 'windows-appcontainer-jobobject'),
+          enforcementLevel,
+          executionId,
+          projectId: opts.evidenceContext.projectId,
+          taskId: opts.evidenceContext.taskId,
+          attemptNumber: opts.evidenceContext.attemptNumber,
+          briefRevision: opts.evidenceContext.briefRevision,
+          briefHash: opts.evidenceContext.briefHash,
+          authorizedWorkspaceId: opts.evidenceContext.authorizedWorkspaceId,
+          protectedRootIds: opts.evidenceContext.protectedRootIds ?? ['devbridge-backend', 'devbridge-extension', 'runtime-stores'],
+          isolationInitResult: ok ? 'ok' : 'failed',
+          processTreeEnforcementResult: parsed.jobObjectEnforced === true ? 'ok' : 'failed',
+          startedAt: String(parsed.startedAt ?? startedAt),
+          endedAt,
+          postExecAudit: null,
+          violationCount: ok ? 0 : 1,
+          violationDetails: ok ? [] : [String(parsed.error ?? 'Sandbox init failed')],
+          cleanupConfirmed: parsed.cleanupOk === true
+        })
+      : null;
+
+    return {
+      ok,
+      exitCode: Number(parsed.exitCode ?? 1),
+      timedOut: parsed.timedOut === true,
+      stdout: String(parsed.stdout ?? ''),
+      stderr: String(parsed.stderr ?? ''),
+      profileName: parsed.profileName ? String(parsed.profileName) : null,
+      appContainerSid: parsed.appContainerSid ? String(parsed.appContainerSid) : null,
+      enforcementLevel,
+      mechanism: String(parsed.mechanism ?? 'windows-appcontainer-jobobject'),
+      jobObjectEnforced: parsed.jobObjectEnforced === true,
+      processTreeKilledOnClose: parsed.processTreeKilledOnClose === true,
+      networkAllowed: parsed.networkAllowed === true,
+      startedAt: String(parsed.startedAt ?? startedAt),
+      endedAt,
+      cleanupOk: parsed.cleanupOk === true,
+      error: parsed.error ? String(parsed.error) : null,
+      evidence
+    };
+  } finally {
+    try {
+      fs.rmSync(metaDir, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup errors
+    }
+  }
+}
+
+/**
+ * Non-blocking async variant of runInWindowsSandbox() using child_process.spawn().
+ * Never blocks the Node.js event loop, supports AbortSignal cancellation (killing
+ * the launcher and Job Object), and mints process-local trusted ExecutionPolicyEvidence.
+ */
+export async function runInWindowsSandboxAsync(opts: SandboxExecutionOptions): Promise<SandboxExecutionResult> {
+  const startedAt = new Date().toISOString();
+  const launcherPath = resolveSandboxLauncherPath(opts.launcherPathOverride);
+  if (!launcherPath) {
+    return {
+      ok: false,
+      exitCode: 1,
+      timedOut: false,
+      stdout: '',
+      stderr: '',
+      profileName: null,
+      appContainerSid: null,
+      enforcementLevel: 'UNSUPPORTED',
+      mechanism: 'windows-appcontainer-missing-launcher',
+      jobObjectEnforced: false,
+      processTreeKilledOnClose: false,
+      networkAllowed: Boolean(opts.allowNetwork),
+      startedAt,
+      endedAt: new Date().toISOString(),
+      cleanupOk: true,
+      error: 'Native Windows sandbox launcher (devbridge-sandbox.exe) not found.',
+      evidence: null
+    };
+  }
+
+  const executionId = opts.evidenceContext?.executionId ?? `sbx-${randomUUID()}`;
+  const metaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-sbx-meta-'));
+  const cfgPath = path.join(metaDir, 'cfg.json');
+  try {
+    const rt = ensureUserOwnedRuntimeDir(opts.executable, metaDir);
+    const readonlyDirs = Array.from(new Set([rt.readonlyDir, ...(opts.readonlyDirs ?? [])]));
+    const cfg = {
+      profileName: `DevBridge.Sbx.${randomUUID().replace(/-/g, '')}`,
+      executable: rt.sandboxExecutable,
+      args: opts.args,
+      cwd: path.resolve(opts.cwd),
+      writableDirs: opts.writableDirs.map((d) => path.resolve(d)),
+      readonlyDirs: readonlyDirs.map((d) => path.resolve(d)),
+      allowNetwork: Boolean(opts.allowNetwork),
+      timeoutMs: opts.timeoutMs ?? 60_000,
+      maxActiveProcesses: opts.maxActiveProcesses ?? 32,
+      env: opts.env ?? {}
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+
+    const raw = await new Promise<{ stdout: string; stderr: string; aborted: boolean }>((resolve) => {
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      let aborted = false;
+
+      const child = spawn(launcherPath, ['exec', '--config', cfgPath], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+
+      const onAbort = () => {
+        if (settled) return;
+        aborted = true;
+        try {
+          if (child.pid && process.platform === 'win32') {
+            execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+          } else {
+            child.kill('SIGTERM');
+          }
+        } catch {
+          try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        }
+      };
+
+      const killTimer = setTimeout(() => {
+        onAbort();
+      }, (opts.timeoutMs ?? 60_000) + 15_000);
+      killTimer.unref?.();
+
+      if (opts.abortSignal) {
+        if (opts.abortSignal.aborted) onAbort();
+        else opts.abortSignal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      child.stdout?.on('data', (chunk) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr?.on('data', (chunk) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        opts.abortSignal?.removeEventListener('abort', onAbort);
+        stderr += `\n${err.message}`;
+        resolve({ stdout: stdout.trim(), stderr, aborted });
+      });
+      child.on('close', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        opts.abortSignal?.removeEventListener('abort', onAbort);
+        resolve({ stdout: stdout.trim(), stderr, aborted });
+      });
+    });
+
+    if (!raw.stdout) {
+      return {
+        ok: false,
+        exitCode: raw.aborted ? 124 : 1,
+        timedOut: raw.aborted,
+        stdout: '',
+        stderr: raw.stderr,
+        profileName: cfg.profileName,
+        appContainerSid: null,
+        enforcementLevel: 'UNSUPPORTED',
+        mechanism: 'windows-appcontainer-jobobject',
+        jobObjectEnforced: false,
+        processTreeKilledOnClose: false,
+        networkAllowed: Boolean(opts.allowNetwork),
+        startedAt,
+        endedAt: new Date().toISOString(),
+        cleanupOk: true,
+        error: raw.aborted ? 'Sandboxed execution aborted or timed out.' : 'Sandbox launcher produced no output.',
+        evidence: null
+      };
+    }
+
+    const parsed = JSON.parse(raw.stdout) as Record<string, unknown>;
     const ok = parsed.ok === true && parsed.enforcementLevel === 'OS_SANDBOX_ENFORCED';
     const endedAt = String(parsed.endedAt ?? new Date().toISOString());
     const enforcementLevel: TrustedEnforcementLevel = ok ? 'OS_SANDBOX_ENFORCED' : 'UNSUPPORTED';

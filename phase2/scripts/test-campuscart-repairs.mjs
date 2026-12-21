@@ -624,7 +624,7 @@ test('10c. Legacy brief without raw_features detects ID drift & unsupported mand
     const boundaryBrief = parseProjectBrief({
       name: 'Demo',
       description: '',
-      rawFeatures: 'Implement GET /api/health returning JSON.\n- Do not modify DevBridge AI itself.',
+      rawFeatures: 'Implement GET /api/health returning JSON.\n- Do not deploy publicly.',
       revision: 1,
       targetDurationMinutes: 120
     });

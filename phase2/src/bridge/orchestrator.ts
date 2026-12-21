@@ -30,6 +30,8 @@ import {
 } from '../verification/index.js';
 import { summarizeDeduplicatedTests } from '../verification/test-identity.js';
 import { validateWorkerCommandBudgetForTask } from './real-engine-adapters.js';
+import { probeWindowsIsolationCapability } from '../runtime/execution-policy.js';
+import '../runtime/isolation-manager.js';
 
 export const DEFAULT_MAX_CORRECTION_ATTEMPTS = 2;
 export const DEFAULT_MAX_TIMEOUT_CONTINUATIONS = 3;
@@ -909,7 +911,10 @@ export class EngineOrchestrator {
       params.briefSpec && legacyCandidate && legacyCandidate.length > 0
         ? reconcileBriefVersions(legacyCandidate, params.briefSpec)
         : null;
-    const unsupportedMandatoryChecks = detectUnsupportedMandatoryChecks(params.task, params.briefSpec);
+    const isolationCapability = probeWindowsIsolationCapability();
+    const unsupportedMandatoryChecks = detectUnsupportedMandatoryChecks(params.task, params.briefSpec, {
+      osSandboxAvailable: isolationCapability.osSandboxAvailable
+    });
 
     const layoutCheck =
       params.workspacePath && targetFiles.length > 0

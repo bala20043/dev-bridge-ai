@@ -55,9 +55,19 @@ import { validateAndAuthorizeWorkspacePath, type WorkspaceGuardOptions } from '.
 import { resolveRuntimePaths } from '../runtime/runtime-paths.js';
 import {
   captureProtectedPathSnapshot,
+  probeWindowsIsolationCapability,
+  validateTrustedPolicyEvidence,
   verifyProtectedPathSnapshot,
-  type ExecutionPolicyAuditResult
+  type ExecutionPolicyAuditResult,
+  type ExecutionPolicyEvidence
 } from '../runtime/execution-policy.js';
+import { runInWindowsSandboxAsync } from '../runtime/isolation-manager.js';
+import {
+  cleanupIsolatedWorkspace,
+  createIsolatedWorkspaceCopy,
+  syncIsolatedWorkspaceBack,
+  type IsolatedWorkspaceManifest
+} from '../runtime/workspace-sandbox.js';
 
 function getMcpServerConfig(env: Record<string, string | undefined> = process.env): {
   command: string;
@@ -84,6 +94,14 @@ export interface RealEngineAdapterOptions {
   workspaceGuard?: WorkspaceGuardOptions;
   /** Optional protected roots monitored via independent SHA-256 pre/post integrity audit during worker execution. */
   protectedRoots?: readonly string[];
+  /** Force Windows AppContainer preventive workspace isolation for worker execution (fail-closed if unavailable). */
+  requirePreventiveIsolation?: boolean;
+  /** Allow outbound network inside sandboxed worker (default: false / zero AppContainer capabilities). */
+  allowNetworkInSandbox?: boolean;
+  /** Optional explicit override path for devbridge-sandbox.exe (tests/diagnostics). */
+  sandboxLauncherPathOverride?: string | null;
+  /** Optional approved read-only directories exposed inside the Windows AppContainer. */
+  sandboxReadonlyDirs?: readonly string[];
   debitCredits?: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
   executeWorkspaceStep?: (ctx: {
     workspacePath: string;
@@ -2689,6 +2707,7 @@ async function runRuntimeTaskVerification(params: {
   commandsExecuted: string[];
   remainingBudgetMs?: number | null;
   abortSignal?: AbortSignal;
+  policyEvidence?: ExecutionPolicyEvidence | null;
   workRes: {
     passedTests: number;
     failedTests: number;
@@ -3405,12 +3424,33 @@ async function runRuntimeTaskVerification(params: {
       } else if (isWorkspaceBoundaryConstraint) {
         // Worker-returned flags (e.g., workspaceContainmentAudit.verified=true / source='worker-assertion')
         // are strictly self-attestation and MUST NEVER certify workspace confinement.
-        reqPassed = false;
-        missingCapabilities = ['policy-audit-unverified'];
-        diagnostics =
-          modified.length === 0
-            ? 'UNVERIFIED: Empty self-reported modifiedFiles does not establish workspace confinement; independently enforced sandbox/OS containment audit evidence is required.'
-            : 'UNVERIFIED: Worker self-attestation is ignored; independently enforced sandbox/OS containment audit evidence is required for this attempt.';
+        // Only genuine process-local backend-minted OS_SANDBOX_ENFORCED evidence bound to this
+        // exact project, task, attempt, brief revision, brief hash, and workspace can pass!
+        const evCheck = validateTrustedPolicyEvidence(params.policyEvidence ?? null, {
+          projectId: params.projectId,
+          taskId: localTaskId,
+          attemptNumber: params.attemptNumber,
+          briefRevision: params.briefRevision,
+          briefHash: params.briefHash,
+          authorizedWorkspaceId: path.resolve(params.workspacePath),
+          requirePreventiveSandbox: true
+        });
+        if (evCheck.valid && evCheck.level === 'OS_SANDBOX_ENFORCED') {
+          reqPassed = true;
+          matchedTestIds = ['os-sandbox::windows-appcontainer-jobobject'];
+          outputsForReq = [
+            `Verified by Windows AppContainer + Job Object preventive isolation (${params.policyEvidence?.enforcementMechanism ?? 'windows-appcontainer-jobobject'}, executionId=${params.policyEvidence?.executionId ?? 'unknown'}).`
+          ];
+          diagnostics = 'Preventive OS-level workspace isolation (OS_SANDBOX_ENFORCED) verified with trusted runtime provenance.';
+        } else {
+          reqPassed = false;
+          missingCapabilities = [
+            evCheck.level === 'VIOLATION' ? 'workspace-containment-violated' : 'policy-audit-unverified'
+          ];
+          diagnostics = /^UNVERIFIED:/i.test(evCheck.reason)
+            ? evCheck.reason
+            : `UNVERIFIED: ${evCheck.reason}`;
+        }
       } else if (isSecretConstraint && sourceFiles.length > 0) {
         reqPassed = true;
         matchedTestIds = ['static-check::secret-scan'];
@@ -3568,6 +3608,22 @@ async function runAntigravityCliStep(params: {
   logger: ReturnType<typeof createStderrLogger>;
   onProcessSpawned?: ProcessSpawnTracker;
   onProgress?: (event: WorkerProgressEvent) => void;
+  abortSignal?: AbortSignal;
+  sandbox?: {
+    enabled: boolean;
+    writableDirs: string[];
+    readonlyDirs?: string[];
+    allowNetwork?: boolean;
+    launcherPathOverride?: string | null;
+    evidenceContext: {
+      projectId: string;
+      taskId: string;
+      attemptNumber: number;
+      briefRevision: number;
+      briefHash: string;
+      authorizedWorkspaceId: string;
+    };
+  };
 }): Promise<{
   summary: string;
   modifiedFiles: string[];
@@ -3579,6 +3635,7 @@ async function runAntigravityCliStep(params: {
   providerCachedTokens: number;
   providerOutputTokens: number;
   conversationId?: string | null;
+  policyEvidence?: ExecutionPolicyEvidence | null;
 }> {
   const title = String(params.task.title ?? 'Implement task');
   const instructions = String(params.task.instructions ?? 'Implement and test in workspace.');
@@ -3650,18 +3707,49 @@ async function runAntigravityCliStep(params: {
     existingFilesCount: existingFiles.length
   });
 
-  const { stdout, stderr, exitCode, nodeTimedOut, elapsedMs } = await new Promise<{
-    stdout: string;
-    stderr: string;
-    exitCode: number | null;
-    nodeTimedOut: boolean;
-    elapsedMs: number;
-  }>((resolve, reject) => {
-    const child = spawn(params.agyExe, args, {
-      cwd: params.workspacePath,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true
-    });
+  let capturedPolicyEvidence: ExecutionPolicyEvidence | null = null;
+  const { stdout, stderr, exitCode, nodeTimedOut, elapsedMs } = params.sandbox?.enabled
+    ? await (async () => {
+        const startedAt = Date.now();
+        const sbRes = await runInWindowsSandboxAsync({
+          executable: params.agyExe,
+          args,
+          cwd: params.workspacePath,
+          writableDirs: params.sandbox!.writableDirs,
+          readonlyDirs: params.sandbox!.readonlyDirs,
+          allowNetwork: Boolean(params.sandbox!.allowNetwork),
+          timeoutMs: params.timeoutMs && params.timeoutMs > 0 ? params.timeoutMs : 60_000,
+          launcherPathOverride: params.sandbox!.launcherPathOverride,
+          abortSignal: params.abortSignal,
+          evidenceContext: params.sandbox!.evidenceContext
+        });
+        capturedPolicyEvidence = sbRes.evidence;
+        if (!sbRes.ok) {
+          throw new DevBridgeDomainError(
+            'UNSUPPORTED_MANDATORY_CHECK',
+            `Preventive Windows AppContainer sandbox failed to initialize or execute: ${sbRes.error ?? 'unknown error'}`
+          );
+        }
+        return {
+          stdout: sbRes.stdout,
+          stderr: sbRes.stderr,
+          exitCode: sbRes.exitCode,
+          nodeTimedOut: sbRes.timedOut,
+          elapsedMs: Date.now() - startedAt
+        };
+      })()
+    : await new Promise<{
+        stdout: string;
+        stderr: string;
+        exitCode: number | null;
+        nodeTimedOut: boolean;
+        elapsedMs: number;
+      }>((resolve, reject) => {
+        const child = spawn(params.agyExe, args, {
+          cwd: params.workspacePath,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true
+        });
 
     const unregister = params.onProcessSpawned?.({
       id: `agy-${Date.now()}-${child.pid ?? 'unknown'}`,
@@ -3873,7 +3961,8 @@ async function runAntigravityCliStep(params: {
           providerInputTokens: normalizedUsage.inputTokens,
           providerCachedTokens: normalizedUsage.cachedTokens,
           providerOutputTokens: normalizedUsage.outputTokens,
-          conversationId: capturedConversationId
+          conversationId: capturedConversationId,
+          policyEvidence: capturedPolicyEvidence
         };
       }
     }
@@ -3943,7 +4032,8 @@ async function runAntigravityCliStep(params: {
     providerInputTokens: normalizedUsage.inputTokens,
     providerCachedTokens: normalizedUsage.cachedTokens,
     providerOutputTokens: normalizedUsage.outputTokens,
-    conversationId: capturedConversationId
+    conversationId: capturedConversationId,
+    policyEvidence: capturedPolicyEvidence
   };
 }
 
@@ -4241,6 +4331,37 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         }
       }
 
+      const preLaunchTaskRec = task as Record<string, unknown>;
+      const preLaunchReqIds = Array.isArray(preLaunchTaskRec.requirement_ids)
+        ? (preLaunchTaskRec.requirement_ids as unknown[]).map((x) => String(x ?? '').trim()).filter(Boolean)
+        : [];
+      const preLaunchHasBoundaryReq = Boolean(
+        resolvedBrief &&
+          preLaunchReqIds.some((rid) => {
+            const r = resolvedBrief.requirements.find((item) => item.id === rid);
+            return (
+              r &&
+              r.mandatory !== false &&
+              /\b(?:do not modify devbridge|never modify devbridge|unrelated project folders?)\b/i.test(
+                String(r.sourceText ?? '')
+              )
+            );
+          })
+      );
+      const requireSandbox = Boolean(options.requirePreventiveIsolation || preLaunchHasBoundaryReq);
+      if (requireSandbox) {
+        // Fail closed BEFORE claiming any task lease, consuming any grant, or launching any worker!
+        const isoCap = probeWindowsIsolationCapability({
+          launcherPathOverride: options.sandboxLauncherPathOverride
+        });
+        if (!isoCap.osSandboxAvailable) {
+          throw new DevBridgeDomainError(
+            'UNSUPPORTED_MANDATORY_CHECK',
+            `Preventive Windows AppContainer isolation is required but unavailable: ${isoCap.reason}`
+          );
+        }
+      }
+
       await ensureLocalTaskReadyForWorker(
         options.storeDir,
         userId,
@@ -4377,7 +4498,15 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           providerOutputTokens?: number;
           verificationOnly?: boolean;
           conversationId?: string | null;
+          policyEvidence?: ExecutionPolicyEvidence | null;
         };
+        let isoManifest: IsolatedWorkspaceManifest | null = null;
+        let executionWorkspace = canonicalWorkspace;
+        let activePolicyEvidence: ExecutionPolicyEvidence | null = null;
+        if (requireSandbox) {
+          isoManifest = createIsolatedWorkspaceCopy(canonicalWorkspace);
+          executionWorkspace = isoManifest.isolatedWorkspace;
+        }
         const effectiveProtectedRoots: string[] = (() => {
           if (Array.isArray(options.protectedRoots) && options.protectedRoots.length > 0) {
             return options.protectedRoots;
@@ -4407,12 +4536,12 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           const executeStepPromise = (async () => {
             if (options.executeWorkspaceStep) {
               return await options.executeWorkspaceStep({
-                workspacePath: canonicalWorkspace,
+                workspacePath: executionWorkspace,
                 task,
                 attemptNumber
               });
             }
-            const existingFiles = discoverAllAuthorizedWorkspaceFiles(canonicalWorkspace).allFiles;
+            const existingFiles = discoverAllAuthorizedWorkspaceFiles(executionWorkspace).allFiles;
             const taskRec = task as Record<string, unknown>;
             const taskCorrections = Array.isArray(taskRec.requested_corrections)
               ? (taskRec.requested_corrections as unknown[]).filter((c) => String(c ?? '').trim().length > 0)
@@ -4426,7 +4555,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
             const precheck =
               allowPrecheck && existingFiles.length > 0 && attemptNumber > 1
                 ? runDeterministicWorkspaceVerification(
-                    canonicalWorkspace,
+                    executionWorkspace,
                     existingFiles,
                     15_000,
                     buildTaskVerificationMeta(task)
@@ -4467,13 +4596,32 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
               isValidConversationId(conversationId)
                 ? conversationId.trim()
                 : null;
+            const workerBriefRevision = Number(task.brief_revision ?? resolvedBrief?.revision ?? 1);
+            const workerBriefHash = String(resolvedBrief?.hash ?? '');
+            const sandboxCfg = requireSandbox && isoManifest
+              ? {
+                  enabled: true,
+                  writableDirs: [isoManifest.isolatedWorkspace],
+                  readonlyDirs: options.sandboxReadonlyDirs ? [...options.sandboxReadonlyDirs] : undefined,
+                  allowNetwork: Boolean(options.allowNetworkInSandbox),
+                  launcherPathOverride: options.sandboxLauncherPathOverride,
+                  evidenceContext: {
+                    projectId,
+                    taskId: String(task.id ?? task.task_id ?? task.task_key ?? localTaskId),
+                    attemptNumber,
+                    briefRevision: workerBriefRevision,
+                    briefHash: workerBriefHash,
+                    authorizedWorkspaceId: path.resolve(canonicalWorkspace)
+                  }
+                }
+              : undefined;
             try {
               return await runAntigravityCliStep({
                 agyExe,
                 agyArgsPrefix: options.antigravityArgsPrefix,
                 projectId,
                 taskId: String(task.id ?? localTaskId),
-                workspacePath: canonicalWorkspace,
+                workspacePath: executionWorkspace,
                 task,
                 briefSpec: resolvedBrief,
                 attemptNumber,
@@ -4485,13 +4633,16 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                 divideRecommended,
                 logger,
                 onProcessSpawned: trackedOnProcessSpawned,
-                onProgress
+                onProgress,
+                abortSignal: abortController.signal,
+                sandbox: sandboxCfg
               });
             } catch (cliErr) {
               const msg = cliErr instanceof Error ? cliErr.message : String(cliErr);
               if (
                 safeConvId &&
                 !(cliErr instanceof WorkerPartialTimeoutError) &&
+                !(cliErr instanceof DevBridgeDomainError && cliErr.code === 'UNSUPPORTED_MANDATORY_CHECK') &&
                 /conversation|session|not found|invalid.*flag|unknown flag/i.test(msg)
               ) {
                 logger.warn('antigravity_conversation_resume_fallback', {
@@ -4504,7 +4655,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                   agyArgsPrefix: options.antigravityArgsPrefix,
                   projectId,
                   taskId: String(task.id ?? localTaskId),
-                  workspacePath: canonicalWorkspace,
+                  workspacePath: executionWorkspace,
                   task,
                   briefSpec: resolvedBrief,
                   attemptNumber,
@@ -4516,7 +4667,9 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
                   divideRecommended,
                   logger,
                   onProcessSpawned: trackedOnProcessSpawned,
-                  onProgress
+                  onProgress,
+                  abortSignal: abortController.signal,
+                  sandbox: sandboxCfg
                 });
               }
               throw cliErr;
@@ -4524,6 +4677,10 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           })();
           workRes = await Promise.race([executeStepPromise, leaseAbortPromise]);
         } catch (workerErr) {
+          if (isoManifest) {
+            cleanupIsolatedWorkspace(isoManifest.isolatedRoot);
+            isoManifest = null;
+          }
           if (leaseTimer) {
             clearInterval(leaseTimer);
             leaseTimer = null;
@@ -4557,6 +4714,27 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         if (policyBaseline) {
           policyAudit = verifyProtectedPathSnapshot(policyBaseline);
           policyBaseline = null;
+        }
+        activePolicyEvidence = workRes.policyEvidence ?? null;
+        if (isoManifest) {
+          try {
+            if (policyAudit?.violated) {
+              throw new DevBridgeDomainError(
+                'WORKSPACE_CONTAINMENT_VIOLATED',
+                `Unsafe output sync aborted: protected file(s) changed outside workspace: ${policyAudit.violatedPaths.join(', ')}`
+              );
+            }
+            const syncRes = syncIsolatedWorkspaceBack(isoManifest);
+            if (!syncRes.ok) {
+              throw new DevBridgeDomainError(
+                syncRes.code ?? 'SYNC_FAILED',
+                syncRes.message ?? 'Transactional isolated workspace synchronization failed.'
+              );
+            }
+          } finally {
+            cleanupIsolatedWorkspace(isoManifest.isolatedRoot);
+            isoManifest = null;
+          }
         }
 
         assertToolOk(
@@ -4594,8 +4772,12 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           commandsExecuted: workRes.commandsExecuted,
           remainingBudgetMs: effectiveWorkerTimeoutMs,
           abortSignal: abortController.signal,
+          policyEvidence: activePolicyEvidence,
           workRes
         });
+        if (activePolicyEvidence) {
+          runtimeVer.evidence.policyEvidence = activePolicyEvidence;
+        }
         if (policyAudit) {
           runtimeVer.evidence.policyAudit = policyAudit;
           if (policyAudit.violated) {

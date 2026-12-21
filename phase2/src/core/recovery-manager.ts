@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { buildRecoveryScopeDigest } from '../bridge/orchestrator.js';
 import { validateWorkerCommandBudgetForTask } from '../bridge/real-engine-adapters.js';
+import { probeWindowsIsolationCapability } from '../runtime/execution-policy.js';
+import '../runtime/isolation-manager.js';
 import {
   detectUnsupportedMandatoryChecks,
   parseProjectBrief,
@@ -408,7 +410,10 @@ export class RecoveryManager {
       explicitLegacyRequirements: explicitLegacyReqs
     });
     const briefReconciliation = briefEligibility.briefReconciliation;
-    const unsupportedMandatoryChecks = detectUnsupportedMandatoryChecks(task, briefSpec);
+    const isolationCapability = probeWindowsIsolationCapability();
+    const unsupportedMandatoryChecks = detectUnsupportedMandatoryChecks(task, briefSpec, {
+      osSandboxAvailable: isolationCapability.osSandboxAvailable
+    });
     const devbridgeFilesTag = `[devbridge:files=${proposedTargetFiles.join(',')}]`;
     const normCurrent = currentTargets.map((f) => f.replace(/\\/g, '/')).filter(Boolean);
     const normProposed = proposedTargetFiles.map((f) => f.replace(/\\/g, '/')).filter(Boolean);
@@ -433,6 +438,7 @@ export class RecoveryManager {
         currentTargetFiles: currentTargets,
         proposedTargetFiles,
         devbridgeFilesTag,
+        isolationCapability,
         targetReconciliationRequired,
         scopeDigest,
         hasUnreviewedSavedReport: Boolean(unreviewedSavedReport),
@@ -650,7 +656,10 @@ export class RecoveryManager {
       authProj.brief_spec && typeof authProj.brief_spec === 'object'
         ? (authProj.brief_spec as ReturnType<typeof parseProjectBrief>)
         : null;
-    const authUnsupported = detectUnsupportedMandatoryChecks(authTask, unsupportedBriefSpec);
+    const authIsolationCap = probeWindowsIsolationCapability();
+    const authUnsupported = detectUnsupportedMandatoryChecks(authTask, unsupportedBriefSpec, {
+      osSandboxAvailable: authIsolationCap.osSandboxAvailable
+    });
     if (authUnsupported.length > 0) {
       return {
         ok: false,
