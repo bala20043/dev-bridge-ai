@@ -240,6 +240,120 @@ export function scanDemoPaymentSafety(
   };
 }
 
+export interface OrderIntegrityResult {
+  ok: boolean;
+  itemsOk: boolean;
+  totalOk: boolean;
+  subtotalCents: number;
+  expectedTotalCents: number;
+  actualTotalCents: number | null;
+  reason: string;
+}
+
+function toCentsStrict(val: unknown): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return null;
+  return Math.round(n * 100);
+}
+
+function validateOrderIntegrity(
+  orderObj: Record<string, unknown> | null | undefined,
+  expectedProductId: string,
+  expectedQty: number,
+  expectedUnitPrice: number
+): OrderIntegrityResult {
+  const unitCents = toCentsStrict(expectedUnitPrice);
+  const expectedSubtotalCents = unitCents !== null && unitCents >= 0 ? unitCents * expectedQty : -1;
+  if (!orderObj || typeof orderObj !== 'object') {
+    return { ok: false, itemsOk: false, totalOk: false, subtotalCents: expectedSubtotalCents, expectedTotalCents: expectedSubtotalCents, actualTotalCents: null, reason: 'Order object missing.' };
+  }
+
+  // 1. Validate complete purchased-item collection (reject missing, empty, extra, duplicate-mismatch, bad qty).
+  const rawItems = orderObj.items;
+  let itemsOk = false;
+  let itemReason = '';
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    itemReason = 'Order items evidence missing or empty.';
+  } else {
+    const agg = new Map<string, number>();
+    let badLine = '';
+    for (const line of rawItems) {
+      if (!line || typeof line !== 'object') {
+        badLine = 'Non-object item entry.';
+        break;
+      }
+      const rec = line as Record<string, unknown>;
+      const pid = String(rec.productId ?? rec.product_id ?? rec.sku ?? rec.id ?? '').trim();
+      const qty = Number(rec.quantity ?? rec.qty ?? NaN);
+      if (!pid || !Number.isInteger(qty) || qty <= 0) {
+        badLine = `Invalid item line (productId="${pid}", qty=${String(rec.quantity ?? rec.qty)}).`;
+        break;
+      }
+      agg.set(pid, (agg.get(pid) ?? 0) + qty);
+    }
+    if (badLine) {
+      itemReason = badLine;
+    } else if (agg.size !== 1 || !agg.has(expectedProductId)) {
+      itemReason = `Unexpected/missing product(s) in order items: found [${Array.from(agg.keys()).join(', ')}], expected ["${expectedProductId}"].`;
+    } else if (agg.get(expectedProductId) !== expectedQty) {
+      itemReason = `Order quantity mismatch for "${expectedProductId}": found ${agg.get(expectedProductId)}, expected ${expectedQty}.`;
+    } else {
+      itemsOk = true;
+    }
+  }
+
+  // 2. Validate exact server-calculated monetary total in integer cents.
+  const actualTotalCents = toCentsStrict(orderObj.total);
+  const readAdj = (keys: string[]): { ok: boolean; cents: number } => {
+    for (const k of keys) {
+      if (k in orderObj && orderObj[k] !== undefined && orderObj[k] !== null) {
+        const c = toCentsStrict(orderObj[k]);
+        if (c === null || c < 0) return { ok: false, cents: 0 };
+        return { ok: true, cents: c };
+      }
+    }
+    return { ok: true, cents: 0 };
+  };
+  const tax = readAdj(['tax', 'taxAmount', 'tax_amount']);
+  const shipping = readAdj(['shipping', 'shippingAmount', 'shipping_amount']);
+  const fee = readAdj(['fee', 'fees', 'serviceFee', 'service_fee']);
+  const discount = readAdj(['discount', 'discountAmount', 'discount_amount']);
+  const subtotalProvided = 'subtotal' in orderObj && orderObj.subtotal !== undefined && orderObj.subtotal !== null
+    ? toCentsStrict(orderObj.subtotal)
+    : null;
+
+  const expectedTotalCents =
+    expectedSubtotalCents >= 0
+      ? expectedSubtotalCents + tax.cents + shipping.cents + fee.cents - discount.cents
+      : -1;
+
+  let totalOk = false;
+  let totalReason = '';
+  if (expectedSubtotalCents < 0) {
+    totalReason = 'Invalid expected unit price.';
+  } else if (!tax.ok || !shipping.ok || !fee.ok || !discount.ok) {
+    totalReason = 'Invalid negative or non-numeric monetary adjustment field.';
+  } else if (subtotalProvided !== null && subtotalProvided !== expectedSubtotalCents) {
+    totalReason = `Order subtotal mismatch: got ${subtotalProvided}c, expected ${expectedSubtotalCents}c.`;
+  } else if (expectedTotalCents < 0 || actualTotalCents === null || actualTotalCents !== expectedTotalCents) {
+    totalReason = `Order total mismatch: got ${actualTotalCents === null ? 'missing' : `${actualTotalCents}c`}, expected ${expectedTotalCents}c (subtotal=${expectedSubtotalCents}c, tax=${tax.cents}c, shipping=${shipping.cents}c, fee=${fee.cents}c, discount=${discount.cents}c).`;
+  } else {
+    totalOk = true;
+  }
+
+  const reasons = [itemsOk ? '' : itemReason, totalOk ? '' : totalReason].filter(Boolean);
+  return {
+    ok: itemsOk && totalOk,
+    itemsOk,
+    totalOk,
+    subtotalCents: expectedSubtotalCents,
+    expectedTotalCents,
+    actualTotalCents,
+    reason: reasons.join(' ')
+  };
+}
+
 /**
  * Runs an independent HTTP + process-restart + concurrency + RBAC verification against an isolated backend process.
  */
@@ -272,9 +386,97 @@ export async function verifyRealBackendService(
     const driverDir = join(os.tmpdir(), `devbridge-sbx-ecom-${crypto.randomUUID()}`);
     mkdirSync(driverDir, { recursive: true });
     const driverScriptPath = join(driverDir, 'ecom-driver.mjs');
+const ORDER_INTEGRITY_HELPERS_JS = `
+function toCentsStrict(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return null;
+  return Math.round(n * 100);
+}
+function validateOrderIntegrity(orderObj, expectedProductId, expectedQty, expectedUnitPrice) {
+  const unitCents = toCentsStrict(expectedUnitPrice);
+  const expectedSubtotalCents = unitCents !== null && unitCents >= 0 ? unitCents * expectedQty : -1;
+  if (!orderObj || typeof orderObj !== 'object') {
+    return { ok: false, itemsOk: false, totalOk: false, subtotalCents: expectedSubtotalCents, expectedTotalCents: expectedSubtotalCents, actualTotalCents: null, reason: 'Order object missing.' };
+  }
+  const rawItems = orderObj.items;
+  let itemsOk = false;
+  let itemReason = '';
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    itemReason = 'Order items evidence missing or empty.';
+  } else {
+    const agg = new Map();
+    let badLine = '';
+    for (const line of rawItems) {
+      if (!line || typeof line !== 'object') { badLine = 'Non-object item entry.'; break; }
+      const pid = String(line.productId ?? line.product_id ?? line.sku ?? line.id ?? '').trim();
+      const qty = Number(line.quantity ?? line.qty ?? NaN);
+      if (!pid || !Number.isInteger(qty) || qty <= 0) {
+        badLine = 'Invalid item line (productId="' + pid + '", qty=' + String(line.quantity ?? line.qty) + ').';
+        break;
+      }
+      agg.set(pid, (agg.get(pid) ?? 0) + qty);
+    }
+    if (badLine) {
+      itemReason = badLine;
+    } else if (agg.size !== 1 || !agg.has(expectedProductId)) {
+      itemReason = 'Unexpected/missing product(s) in order items: found [' + Array.from(agg.keys()).join(', ') + '], expected ["' + expectedProductId + '"].';
+    } else if (agg.get(expectedProductId) !== expectedQty) {
+      itemReason = 'Order quantity mismatch for "' + expectedProductId + '": found ' + agg.get(expectedProductId) + ', expected ' + expectedQty + '.';
+    } else {
+      itemsOk = true;
+    }
+  }
+  const actualTotalCents = toCentsStrict(orderObj.total);
+  const readAdj = (keys) => {
+    for (const k of keys) {
+      if (k in orderObj && orderObj[k] !== undefined && orderObj[k] !== null) {
+        const c = toCentsStrict(orderObj[k]);
+        if (c === null || c < 0) return { ok: false, cents: 0 };
+        return { ok: true, cents: c };
+      }
+    }
+    return { ok: true, cents: 0 };
+  };
+  const tax = readAdj(['tax', 'taxAmount', 'tax_amount']);
+  const shipping = readAdj(['shipping', 'shippingAmount', 'shipping_amount']);
+  const fee = readAdj(['fee', 'fees', 'serviceFee', 'service_fee']);
+  const discount = readAdj(['discount', 'discountAmount', 'discount_amount']);
+  const subtotalProvided = ('subtotal' in orderObj && orderObj.subtotal !== undefined && orderObj.subtotal !== null)
+    ? toCentsStrict(orderObj.subtotal)
+    : null;
+  const expectedTotalCents = expectedSubtotalCents >= 0
+    ? expectedSubtotalCents + tax.cents + shipping.cents + fee.cents - discount.cents
+    : -1;
+  let totalOk = false;
+  let totalReason = '';
+  if (expectedSubtotalCents < 0) {
+    totalReason = 'Invalid expected unit price.';
+  } else if (!tax.ok || !shipping.ok || !fee.ok || !discount.ok) {
+    totalReason = 'Invalid negative or non-numeric monetary adjustment field.';
+  } else if (subtotalProvided !== null && subtotalProvided !== expectedSubtotalCents) {
+    totalReason = 'Order subtotal mismatch: got ' + subtotalProvided + 'c, expected ' + expectedSubtotalCents + 'c.';
+  } else if (expectedTotalCents < 0 || actualTotalCents === null || actualTotalCents !== expectedTotalCents) {
+    totalReason = 'Order total mismatch: got ' + (actualTotalCents === null ? 'missing' : actualTotalCents + 'c') + ', expected ' + expectedTotalCents + 'c (subtotal=' + expectedSubtotalCents + 'c, tax=' + tax.cents + 'c, shipping=' + shipping.cents + 'c, fee=' + fee.cents + 'c, discount=' + discount.cents + 'c).';
+  } else {
+    totalOk = true;
+  }
+  return {
+    ok: itemsOk && totalOk,
+    itemsOk,
+    totalOk,
+    subtotalCents: expectedSubtotalCents,
+    expectedTotalCents,
+    actualTotalCents,
+    reason: [itemsOk ? '' : itemReason, totalOk ? '' : totalReason].filter(Boolean).join(' ')
+  };
+}
+`;
+
     const driverSource = `
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
+` + ORDER_INTEGRITY_HELPERS_JS + `
 
 const cfg = JSON.parse(process.env.DEVBRIDGE_ECOM_CFG || '{}');
 const phase = Number(cfg.phase || 1);
@@ -354,21 +556,26 @@ try {
     const orderRes2 = await fetchJsonSafe(base + ordersPath, { method: 'POST', headers: { ...headers, 'idempotency-key': idempKey }, body: JSON.stringify({ paymentMode: 'demo_simulated', clientTotal: 0.01 }) });
     const orderObj1 = orderRes1.json?.order ?? orderRes1.json ?? {};
     const createdOrderId = String(orderObj1?.id ?? '');
+    const targetUnitPrice = Number(targetBefore?.price ?? NaN);
     const serverTotal = Number(orderObj1?.total ?? 0);
-    const expectedMinTotal = Number(targetBefore?.price ?? 1) * buyQty;
     const dupOrderId = String(orderRes2.json?.order?.id ?? orderRes2.json?.id ?? '');
     const duplicateProtected = orderRes1.ok && Boolean(createdOrderId) && (orderRes2.status === 409 || dupOrderId === createdOrderId);
-    push('order_server_total_and_idempotency', orderRes1.ok && orderRes1.status !== 404 && serverTotal >= expectedMinTotal && duplicateProtected, 'Order status=' + orderRes1.status + ', total=' + serverTotal + ', idempSafe=' + duplicateProtected, orderRes1.status);
+    const createIntegrity = validateOrderIntegrity(orderObj1, targetProductId, buyQty, targetUnitPrice);
+    push(
+      'order_server_total_and_idempotency',
+      orderRes1.ok && orderRes1.status !== 404 && createIntegrity.ok && duplicateProtected,
+      'Order status=' + orderRes1.status + ', total=' + serverTotal + ', itemsOk=' + createIntegrity.itemsOk + ', totalOk=' + createIntegrity.totalOk + ', idempSafe=' + duplicateProtected + (createIntegrity.reason ? ' (' + createIntegrity.reason + ')' : ''),
+      orderRes1.status
+    );
 
     phaseState = {
       pid: process.pid,
       createdOrderId,
-      serverTotal,
-      expectedMinTotal,
+      serverTotalCents: createIntegrity.actualTotalCents,
+      targetUnitPrice,
       stockBefore,
       buyQty,
-      targetProductId,
-      expectedItems: Array.isArray(orderObj1?.items) ? orderObj1.items : null
+      targetProductId
     };
   } else {
     // Phase 2 runs in a genuinely fresh OS process & AppContainer with zero cached JS module state.
@@ -376,22 +583,18 @@ try {
     const createdOrderId = String(prev.createdOrderId || '');
     const stockBefore = Number(prev.stockBefore ?? 0);
     const expectedStockAfter = stockBefore - buyQty;
-    const expectedTotal = Number(prev.serverTotal ?? 0);
+    const prevTotalCents = Number(prev.serverTotalCents ?? NaN);
+    const targetUnitPrice = Number(prev.targetUnitPrice ?? NaN);
 
     const orderReadBack = createdOrderId
       ? await fetchJsonSafe(base + ordersPath + '/' + encodeURIComponent(createdOrderId), { headers })
       : { ok: false, status: 404, json: null };
     const orderObj2 = orderReadBack.json?.order ?? orderReadBack.json ?? null;
     const idMatches = Boolean(orderObj2 && String(orderObj2.id ?? '') === createdOrderId);
-    const totalMatches = Boolean(orderObj2 && Number(orderObj2.total ?? -1) === expectedTotal && expectedTotal >= Number(prev.expectedMinTotal ?? 0));
-
-    let itemsMatch = true;
-    if (orderObj2 && Array.isArray(orderObj2.items)) {
-      const targetItem = orderObj2.items.find((it) => String(it.productId ?? it.product_id ?? it.id ?? '') === targetProductId);
-      itemsMatch = Boolean(targetItem && Number(targetItem.quantity ?? targetItem.qty ?? 0) === buyQty);
-    } else if (Array.isArray(prev.expectedItems) && prev.expectedItems.length > 0) {
-      itemsMatch = false;
-    }
+    const readIntegrity = validateOrderIntegrity(orderObj2, targetProductId, buyQty, targetUnitPrice);
+    const totalMatchesPhase1 = Boolean(Number.isFinite(prevTotalCents) && readIntegrity.actualTotalCents !== null && readIntegrity.actualTotalCents === prevTotalCents);
+    const totalMatches = Boolean(readIntegrity.totalOk && totalMatchesPhase1);
+    const itemsMatch = readIntegrity.itemsOk;
 
     const prodAfter = await fetchJsonSafe(base + productsPath);
     const afterList = Array.isArray(prodAfter.json) ? prodAfter.json : (Array.isArray(prodAfter.json?.products) ? prodAfter.json.products : []);
@@ -403,7 +606,7 @@ try {
     push(
       'restart_persistence_and_stock_decrement',
       orderPersisted && stockPersisted,
-      'After fresh process restart (pid=' + process.pid + '): order=' + orderReadBack.status + ', idMatch=' + idMatches + ', totalMatch=' + totalMatches + ', itemsMatch=' + itemsMatch + ', stock ' + stockBefore + '->' + stockAfter + ' (expected ' + expectedStockAfter + ').',
+      'After fresh process restart (pid=' + process.pid + '): order=' + orderReadBack.status + ', idMatch=' + idMatches + ', totalMatch=' + totalMatches + ', itemsMatch=' + itemsMatch + ', stock ' + stockBefore + '->' + stockAfter + ' (expected ' + expectedStockAfter + ')' + (readIntegrity.reason ? ' (' + readIntegrity.reason + ')' : '') + '.',
       orderReadBack.status
     );
     phaseState = { pid: process.pid };
@@ -626,24 +829,26 @@ console.log('__DB_ECOM_RESULT__' + JSON.stringify({ checks, failedChecks, diagno
       headers: { ...cartSessionHeader, 'idempotency-key': idempKey },
       body: JSON.stringify({ paymentMode: 'demo_simulated', clientTotal: 0.01 })
     });
-    const createdOrderId = orderRes1.json?.order?.id ?? orderRes1.json?.id ?? '';
-    const serverTotal = Number(orderRes1.json?.order?.total ?? orderRes1.json?.total ?? 0);
-    const expectedMinTotal = Number(targetBefore?.price ?? 1) * buyQty;
-    const dupOrderId = orderRes2.json?.order?.id ?? orderRes2.json?.id ?? '';
+    const orderObj1 = (orderRes1.json?.order ?? orderRes1.json ?? {}) as Record<string, unknown>;
+    const createdOrderId = String(orderObj1.id ?? '');
+    const serverTotal = Number(orderObj1.total ?? 0);
+    const targetUnitPrice = Number(targetBefore?.price ?? NaN);
+    const dupOrderId = String(orderRes2.json?.order?.id ?? orderRes2.json?.id ?? '');
     const duplicateProtected =
       orderRes1.ok &&
       Boolean(createdOrderId) &&
       (orderRes2.status === 409 || dupOrderId === createdOrderId);
+    const createIntegrity = validateOrderIntegrity(orderObj1, targetProductId, buyQty, targetUnitPrice);
 
     checks.push({
       checkId: 'order_server_total_and_idempotency',
       passed:
         orderRes1.ok &&
         orderRes1.status !== 404 &&
-        serverTotal >= expectedMinTotal &&
+        createIntegrity.ok &&
         duplicateProtected,
       statusCode: orderRes1.status,
-      detail: `Order POST status=${orderRes1.status}, serverTotal=${serverTotal}, expected>=${expectedMinTotal}, idempotencySafe=${duplicateProtected}.`
+      detail: `Order POST status=${orderRes1.status}, serverTotal=${serverTotal}, itemsOk=${createIntegrity.itemsOk}, totalOk=${createIntegrity.totalOk}, idempotencySafe=${duplicateProtected}${createIntegrity.reason ? ` (${createIntegrity.reason})` : ''}.`
     });
 
     // 6. Restart isolated server process and read back order + decremented SQLite/DB stock
@@ -657,6 +862,13 @@ console.log('__DB_ECOM_RESULT__' + JSON.stringify({ checks, failedChecks, diagno
           headers: cartSessionHeader
         })
       : { ok: false, status: 404, contentType: '', text: '', json: null };
+    const orderObj2 = (orderReadBack.json?.order ?? orderReadBack.json ?? null) as Record<string, unknown> | null;
+    const idMatches = Boolean(orderObj2 && String(orderObj2.id ?? '') === createdOrderId);
+    const readIntegrity = validateOrderIntegrity(orderObj2, targetProductId, buyQty, targetUnitPrice);
+    const totalMatchesPhase1 =
+      createIntegrity.actualTotalCents !== null &&
+      readIntegrity.actualTotalCents !== null &&
+      readIntegrity.actualTotalCents === createIntegrity.actualTotalCents;
     const prodAfterRestart = await fetchJsonSafe(`${baseUrl}${productsPath}`);
     const afterList: any[] = Array.isArray(prodAfterRestart.json)
       ? prodAfterRestart.json
@@ -671,11 +883,14 @@ console.log('__DB_ECOM_RESULT__' + JSON.stringify({ checks, failedChecks, diagno
       checkId: 'restart_persistence_and_stock_decrement',
       passed:
         orderReadBack.ok &&
+        idMatches &&
+        readIntegrity.ok &&
+        totalMatchesPhase1 &&
         Number.isFinite(stockAfter) &&
         stockBefore > 0 &&
         stockAfter === expectedStockAfter,
       statusCode: orderReadBack.status,
-      detail: `After restart: orderReadBack=${orderReadBack.status}, stock ${stockBefore} -> ${stockAfter} (expected ${expectedStockAfter}).`
+      detail: `After restart: orderReadBack=${orderReadBack.status}, idMatch=${idMatches}, itemsOk=${readIntegrity.itemsOk}, totalOk=${readIntegrity.totalOk && totalMatchesPhase1}, stock ${stockBefore} -> ${stockAfter} (expected ${expectedStockAfter})${readIntegrity.reason ? ` (${readIntegrity.reason})` : ''}.`
     });
 
     // 7. Concurrent last-unit race check

@@ -1021,3 +1021,126 @@ export function createApp() {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('10. Order integrity matrix inside AppContainer: rejects extra item, omitted items, unexplained overcharge; accepts documented tax/shipping/discount', { skip: !IS_WIN || !LAUNCHER_EXISTS }, async () => {
+  const { verifyRealBackendService } = await import('../dist/src/verification/backend-verifier.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-sbx-ordint-'));
+
+  const runCase = async (caseName, mode) => {
+    const ws = path.join(root, caseName);
+    fs.mkdirSync(ws, { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, 'server.js'),
+      `
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+const MODE = ${JSON.stringify(mode)};
+export function createApp() {
+  const dbFile = path.join(process.cwd(), 'state.json');
+  const load = () => fs.existsSync(dbFile) ? JSON.parse(fs.readFileSync(dbFile, 'utf8')) : { products: [{ id: 'p1', price: 25, stock: 5 }], carts: {}, orders: {} };
+  const save = (d) => fs.writeFileSync(dbFile, JSON.stringify(d));
+  const readBody = (req) => new Promise((res) => { let b = ''; req.on('data', (c) => b += c); req.on('end', () => res(b ? JSON.parse(b) : {})); });
+  return http.createServer(async (req, res) => {
+    const sid = String(req.headers['x-session-id'] || 'anon');
+    const url = (req.url || '').split('?')[0];
+    const db = load();
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && url === '/api/products') { res.end(JSON.stringify({ products: db.products })); return; }
+    if (req.method === 'GET' && url === '/api/cart') { res.end(JSON.stringify({ items: db.carts[sid] || [] })); return; }
+    if (req.method === 'POST' && url === '/api/cart/items') {
+      const b = await readBody(req);
+      db.carts[sid] = db.carts[sid] || [];
+      db.carts[sid].push({ productId: b.productId, quantity: b.quantity });
+      save(db);
+      res.end(JSON.stringify({ items: db.carts[sid] }));
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/orders') {
+      const b = await readBody(req);
+      const ik = String(req.headers['idempotency-key'] || '');
+      if (b.simulateFailure) { res.writeHead(400); res.end(JSON.stringify({ error: 'simulated demo failure' })); return; }
+      const existing = Object.values(db.orders).find((o) => o.idempotencyKey === ik);
+      if (existing) { res.end(JSON.stringify({ order: existing })); return; }
+      const items = db.carts[sid] || [];
+      let subtotal = 0;
+      for (const it of items) {
+        const p = db.products.find((x) => x.id === it.productId);
+        if (p) { subtotal += p.price * it.quantity; p.stock -= it.quantity; }
+      }
+      let order = { id: 'ord-' + MODE, total: subtotal, items, paymentMode: 'demo_simulated', idempotencyKey: ik };
+      let persisted = order;
+      if (MODE === 'extra-item') {
+        persisted = { ...order, items: [...items, { productId: 'unexpected-sku', quantity: 1 }] };
+      } else if (MODE === 'omitted-items') {
+        order = { id: 'ord-' + MODE, total: subtotal, paymentMode: 'demo_simulated', idempotencyKey: ik };
+        persisted = order;
+      } else if (MODE === 'overcharge') {
+        order = { ...order, total: 100 };
+        persisted = order;
+      } else if (MODE === 'documented-adjustments') {
+        order = { ...order, subtotal: 50, tax: 5, shipping: 10, discount: 7, total: 58 };
+        persisted = order;
+      }
+      db.orders[order.id] = persisted;
+      db.carts[sid] = [];
+      save(db);
+      res.end(JSON.stringify({ order }));
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/api/orders/')) {
+      const oid = url.slice('/api/orders/'.length);
+      const o = db.orders[oid];
+      if (!o) { res.writeHead(404); res.end(JSON.stringify({ error: 'not found' })); return; }
+      res.end(JSON.stringify({ order: o }));
+      return;
+    }
+    res.writeHead(404);
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+}
+`,
+      'utf8'
+    );
+    return await verifyRealBackendService({
+      workspaceDir: ws,
+      serverCommand: process.execPath,
+      serverArgs: ['server.js'],
+      requireDemoPaymentSafety: true,
+      requirePreventiveSandbox: true,
+      sandbox: { enabled: true }
+    });
+  };
+
+  try {
+    // 1. Unexpected extra product after restart -> FAIL
+    const extraRes = await runCase('extra', 'extra-item');
+    assert.equal(extraRes.passed, false);
+    const extraChk = extraRes.checks.find((c) => c.checkId === 'restart_persistence_and_stock_decrement');
+    assert.equal(extraChk?.passed, false);
+    assert.match(extraChk?.detail ?? '', /Unexpected\/missing product.*unexpected-sku/);
+
+    // 2. Omitted items on both creation and readback -> FAIL
+    const omitRes = await runCase('omit', 'omitted-items');
+    assert.equal(omitRes.passed, false);
+    assert.equal(omitRes.checks.find((c) => c.checkId === 'order_server_total_and_idempotency')?.passed, false);
+    assert.match(omitRes.checks.find((c) => c.checkId === 'order_server_total_and_idempotency')?.detail ?? '', /missing or empty/i);
+    assert.equal(omitRes.checks.find((c) => c.checkId === 'restart_persistence_and_stock_decrement')?.passed, false);
+
+    // 3. Unexplained overcharge (price 25 * qty 2 = 50, returned 100) -> FAIL
+    const overRes = await runCase('over', 'overcharge');
+    assert.equal(overRes.passed, false);
+    const overCreate = overRes.checks.find((c) => c.checkId === 'order_server_total_and_idempotency');
+    assert.equal(overCreate?.passed, false);
+    assert.match(overCreate?.detail ?? '', /10000c.*5000c/);
+
+    // 4. Legitimate documented tax (+5), shipping (+10), discount (-7) => 58 -> PASS
+    const adjRes = await runCase('adj', 'documented-adjustments');
+    assert.equal(adjRes.passed, true, JSON.stringify(adjRes));
+    assert.equal(adjRes.checks.find((c) => c.checkId === 'order_server_total_and_idempotency')?.passed, true);
+    assert.equal(adjRes.checks.find((c) => c.checkId === 'restart_persistence_and_stock_decrement')?.passed, true);
+    assert.equal(adjRes.checks.find((c) => c.checkId === 'independent_restart_process_identity')?.passed, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
