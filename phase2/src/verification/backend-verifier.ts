@@ -1,10 +1,11 @@
 import { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import os from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { runInWindowsSandboxAsync } from '../runtime/isolation-manager.js';
 
 export interface BackendCheckItem {
   checkId: string;
@@ -581,6 +582,10 @@ export interface FoundationVerificationOptions {
   assignedRequirements?: ReadonlyArray<{ id: string; text: string }>;
   /** Optional explicit HTTP routes to probe beyond healthPath. */
   extraRoutes?: ReadonlyArray<{ method: string; path: string; expectJson?: boolean }>;
+  /** When enabled, runs both startup and restart HTTP + SQLite probes inside Windows AppContainer. */
+  sandbox?: { enabled: boolean; launcherPathOverride?: string | null; readonlyDirs?: string[] };
+  /** When true, refuse unrestricted spawn() when preventive sandbox is unavailable. */
+  requirePreventiveSandbox?: boolean;
 }
 
 export interface ExtractedRouteExpectation {
@@ -1009,6 +1014,285 @@ export async function verifyBackendFoundation(
   for (const req of options.assignedRequirements ?? []) {
     for (const extracted of extractHttpRoutesFromRequirement(req.text)) {
       addProbeRoute(extracted.method, extracted.path, extracted.expectJson, extracted.expectedArrayKey);
+    }
+  }
+
+  // Protected Windows AppContainer path: run startup, HTTP route probes, SQLite integrity,
+  // sentinel write, restart, and persistence verification ENTIRELY inside the zero-capability
+  // AppContainer (never falling back to unrestricted host spawn()).
+  if (options.sandbox?.enabled || options.requirePreventiveSandbox) {
+    if (!options.sandbox?.enabled) {
+      return {
+        passed: false,
+        executionMode: 'http-integration',
+        command: `sandboxed node ${entry.file}`,
+        checks: [
+          {
+            checkId: 'sandbox_backend_isolation',
+            passed: false,
+            detail: 'UNSUPPORTED_MANDATORY_CHECK: Preventive Windows AppContainer sandbox is required for backend HTTP verification.'
+          }
+        ],
+        failedChecks: ['sandbox_backend_isolation: UNSUPPORTED_MANDATORY_CHECK'],
+        diagnostics: ['Preventive Windows AppContainer sandbox unavailable; refusing unrestricted backend server spawn.'],
+        routeResults: [],
+        sqliteSchema: null
+      };
+    }
+
+    const driverDir = join(os.tmpdir(), `devbridge-sbx-bv-${crypto.randomUUID()}`);
+    mkdirSync(driverDir, { recursive: true });
+    const dbDir = ownedDir ?? (tempDbPath ? dirname(tempDbPath) : driverDir);
+    const effectiveDbPath = tempDbPath ?? join(dbDir, 'isolated.sqlite');
+    const driverScriptPath = join(driverDir, 'bv-driver.mjs');
+    const sentinelId = `sbx-probe-${crypto.randomUUID()}`;
+    const sentinelVal = `persisted-${crypto.randomUUID()}`;
+
+    const driverSource = `
+import http from 'node:http';
+import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+
+const cfg = JSON.parse(process.env.DEVBRIDGE_BV_CFG || '{}');
+const checks = [];
+const failedChecks = [];
+const routeResults = [];
+const diagnostics = [];
+let sqliteSchema = null;
+
+function pushCheck(checkId, passed, detail, statusCode, contentType) {
+  checks.push({ checkId, passed: Boolean(passed), detail, ...(statusCode !== undefined ? { statusCode } : {}), ...(contentType ? { contentType } : {}) });
+  if (!passed) failedChecks.push(checkId + ': ' + detail);
+}
+
+async function startOne(dbPath) {
+  process.env.DB_PATH = dbPath;
+  process.env.SQLITE_PATH = dbPath;
+  process.env.DATABASE_PATH = dbPath;
+  process.env.DATABASE_URL = 'sqlite:' + dbPath;
+  const mod = await import(pathToFileURL(cfg.entryAbs).href + '?v=' + Date.now() + '-' + Math.random());
+  const maybeApp = typeof mod.createApp === 'function'
+    ? mod.createApp()
+    : (mod.default && typeof mod.default === 'function' && mod.default.length === 0 ? mod.default() : (mod.app || mod.default || mod));
+  const app = typeof maybeApp?.then === 'function' ? await maybeApp : maybeApp;
+  if (!app || typeof app.listen !== 'function') {
+    throw new Error('Exported module does not provide an HTTP app with .listen()');
+  }
+  const server = await new Promise((resolve, reject) => {
+    const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
+    srv.on('error', reject);
+  });
+  return server;
+}
+
+async function fetchSafe(url, method = 'GET') {
+  const res = await fetch(url, { method });
+  const contentType = res.headers.get('content-type') || '';
+  const text = await res.text();
+  let json = null;
+  if (contentType.toLowerCase().includes('application/json')) {
+    try { json = JSON.parse(text); } catch { json = null; }
+  }
+  return { ok: res.ok, status: res.status, contentType, text, json };
+}
+
+function inspectDb(dbPath, opts = {}) {
+  if (!fs.existsSync(dbPath) || fs.statSync(dbPath).size < 100) {
+    return { ok: false, reason: 'SQLite file missing or too small.' };
+  }
+  const hdr = fs.readFileSync(dbPath).subarray(0, 16).toString('utf8');
+  if (hdr !== 'SQLite format 3\\0') {
+    return { ok: false, reason: 'Invalid SQLite magic header.' };
+  }
+  const db = new DatabaseSync(dbPath);
+  try {
+    const integ = db.prepare('PRAGMA integrity_check').get();
+    if (!integ || String(integ.integrity_check || '').toLowerCase() !== 'ok') {
+      return { ok: false, reason: 'PRAGMA integrity_check failed.' };
+    }
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name <> '_devbridge_restart_probe' ORDER BY name").all().map((r) => String(r.name));
+    const foreignKeys = [];
+    const uniqueColumnSets = [];
+    const foreignKeyTables = [];
+    const uniqueConstraintTables = [];
+    for (const tbl of tables) {
+      const fks = db.prepare('PRAGMA foreign_key_list("' + tbl.replace(/"/g, '""') + '")').all();
+      if (fks.length > 0) {
+        foreignKeyTables.push(tbl);
+        for (const fk of fks) foreignKeys.push({ fromTable: tbl.toLowerCase(), fromColumn: String(fk.from ?? '').toLowerCase(), toTable: String(fk.table ?? '').toLowerCase(), toColumn: String(fk.to ?? '').toLowerCase() });
+      }
+      const idxs = db.prepare('PRAGMA index_list("' + tbl.replace(/"/g, '""') + '")').all();
+      let hasUnique = false;
+      for (const idx of idxs) {
+        if (Number(idx.unique) === 1) {
+          hasUnique = true;
+          const cols = db.prepare('PRAGMA index_info("' + String(idx.name).replace(/"/g, '""') + '")').all().map((c) => String(c.name)).sort();
+          uniqueColumnSets.push({ table: tbl.toLowerCase(), columns: cols, origin: String(idx.origin ?? 'u') });
+        }
+      }
+      if (hasUnique) uniqueConstraintTables.push(tbl);
+    }
+    if (opts.writeSentinel) {
+      db.exec('CREATE TABLE IF NOT EXISTS _devbridge_restart_probe (id TEXT PRIMARY KEY, value TEXT NOT NULL);');
+      db.prepare('INSERT OR REPLACE INTO _devbridge_restart_probe (id, value) VALUES (?, ?)').run(opts.writeSentinel.id, opts.writeSentinel.value);
+    }
+    let sentinelMatch = undefined;
+    if (opts.expectSentinel) {
+      const row = db.prepare('SELECT value FROM _devbridge_restart_probe WHERE id = ?').get(opts.expectSentinel.id);
+      sentinelMatch = Boolean(row && row.value === opts.expectSentinel.value);
+      db.exec('DROP TABLE IF EXISTS _devbridge_restart_probe;');
+      if (!sentinelMatch) {
+        return { ok: false, reason: 'Restart sentinel record lost or mutated.', tables, foreignKeyTables, uniqueConstraintTables, foreignKeys, uniqueColumnSets, sentinelMatch: false };
+      }
+    }
+    return { ok: true, tables, foreignKeyTables, uniqueConstraintTables, foreignKeys, uniqueColumnSets, sentinelMatch };
+  } finally {
+    db.close();
+  }
+}
+
+let srv1 = null;
+let srv2 = null;
+try {
+  // 1. Initial startup inside Windows AppContainer
+  srv1 = await startOne(cfg.dbPath);
+  const port1 = srv1.address().port;
+  const base1 = 'http://127.0.0.1:' + port1;
+  pushCheck('server_startup', true, 'Started ' + cfg.entryFile + ' inside Windows AppContainer on loopback port ' + port1 + '.');
+
+  // 2. Health JSON check
+  const h1 = await fetchSafe(base1 + cfg.healthPath, 'GET');
+  const h1Ok = h1.ok && h1.contentType.toLowerCase().includes('application/json') && h1.json !== null && !/<!doctype html|<html/i.test(h1.text);
+  const h1Keys = h1.json && typeof h1.json === 'object' && !Array.isArray(h1.json) ? Object.keys(h1.json) : [];
+  routeResults.push({ method: 'GET', path: cfg.healthPath, statusCode: h1.status, contentType: h1.contentType, passed: h1Ok, jsonKeys: h1Keys });
+  pushCheck('api_health_json', h1Ok, h1Ok ? 'GET ' + cfg.healthPath + ' returned HTTP ' + h1.status + ' JSON inside AppContainer.' : 'GET ' + cfg.healthPath + ' did not return valid JSON (status=' + h1.status + ').', h1.status, h1.contentType);
+
+  // 3. Extra route probes
+  for (const rt of (cfg.routes || [])) {
+    const r = await fetchSafe(base1 + rt.path, rt.method);
+    const isJson = r.contentType.toLowerCase().includes('application/json') && r.json !== null && !/<!doctype html|<html/i.test(r.text);
+    const ok = r.ok && (rt.expectJson === false || isJson);
+    const jsonKeys = r.json && typeof r.json === 'object' && !Array.isArray(r.json) ? Object.keys(r.json) : [];
+    routeResults.push({ method: rt.method, path: rt.path, statusCode: r.status, contentType: r.contentType, passed: ok, jsonKeys });
+    pushCheck('route_' + rt.method.toLowerCase() + '_' + rt.path.replace(/[^a-zA-Z0-9]+/g, '_'), ok, rt.method + ' ' + rt.path + ' -> HTTP ' + r.status + ' (' + (isJson ? 'JSON' : r.contentType || 'non-JSON') + ').', r.status, r.contentType);
+  }
+
+  // 4. Stop server 1 cleanly
+  await new Promise((res) => srv1.close(() => res()));
+  srv1 = null;
+
+  // 5. SQLite integrity + write sentinel
+  if (cfg.requireSqliteProbe) {
+    const pre = inspectDb(cfg.dbPath, { writeSentinel: { id: cfg.sentinelId, value: cfg.sentinelVal } });
+    if (!pre.ok) {
+      pushCheck('sqlite_integrity_and_schema', false, pre.reason || 'SQLite pre-restart probe failed.');
+    } else {
+      pushCheck('sqlite_integrity_and_schema', true, 'Real SQLite DB verified (' + pre.tables.length + ' table(s)) inside AppContainer.');
+      // 6. Restart server 2 against same isolated SQLite DB
+      srv2 = await startOne(cfg.dbPath);
+      const port2 = srv2.address().port;
+      const h2 = await fetchSafe('http://127.0.0.1:' + port2 + cfg.healthPath, 'GET');
+      const h2Ok = h2.ok && h2.contentType.toLowerCase().includes('application/json') && h2.json !== null;
+      await new Promise((res) => srv2.close(() => res()));
+      srv2 = null;
+
+      const post = inspectDb(cfg.dbPath, { expectSentinel: { id: cfg.sentinelId, value: cfg.sentinelVal } });
+      const persisted = Boolean(h2Ok && post.ok && post.sentinelMatch === true);
+      pushCheck('sqlite_db_persisted_restart', persisted, persisted ? 'Real SQLite DB & sentinel record persisted across AppContainer server restart.' : ('Restart persistence failed: ' + (post.reason || 'health check failed after restart.')));
+      if (post.ok || post.tables) {
+        sqliteSchema = {
+          integrityOk: Boolean(post.ok),
+          sentinelMatch: post.sentinelMatch === true,
+          tables: post.tables || pre.tables || [],
+          foreignKeyTables: post.foreignKeyTables || pre.foreignKeyTables || [],
+          uniqueConstraintTables: post.uniqueConstraintTables || pre.uniqueConstraintTables || [],
+          foreignKeys: post.foreignKeys || pre.foreignKeys || [],
+          uniqueColumnSets: post.uniqueColumnSets || pre.uniqueColumnSets || []
+        };
+      }
+    }
+  }
+} catch (err) {
+  diagnostics.push(String(err && err.message || err));
+  pushCheck('sandbox_backend_execution', false, String(err && err.message || err));
+} finally {
+  if (srv1) try { await new Promise((res) => srv1.close(() => res())); } catch {}
+  if (srv2) try { await new Promise((res) => srv2.close(() => res())); } catch {}
+}
+
+console.log('__DB_BV_RESULT__' + JSON.stringify({ checks, failedChecks, routeResults, diagnostics, sqliteSchema }));
+`;
+    writeFileSync(driverScriptPath, driverSource, 'utf8');
+
+    try {
+      const writableDirs = Array.from(new Set([options.workspaceDir, dbDir]));
+      const readonlyDirs = Array.from(new Set([driverDir, ...(options.sandbox.readonlyDirs ?? [])]));
+      const sbRes = await runInWindowsSandboxAsync({
+        executable: process.execPath,
+        args: ['--preserve-symlinks', '--preserve-symlinks-main', driverScriptPath],
+        cwd: options.workspaceDir,
+        writableDirs,
+        readonlyDirs,
+        allowNetwork: false,
+        timeoutMs: Math.max(15_000, (options.startupTimeoutMs ?? 12_000) * 2),
+        launcherPathOverride: options.sandbox.launcherPathOverride,
+        env: {
+          DEVBRIDGE_BV_CFG: JSON.stringify({
+            entryAbs: entry.absolutePath,
+            entryFile: entry.file,
+            dbPath: effectiveDbPath,
+            healthPath,
+            routes: routesToProbe,
+            requireSqliteProbe: Boolean(options.requireSqliteProbe),
+            sentinelId,
+            sentinelVal
+          })
+        }
+      });
+
+      const markerIdx = sbRes.stdout.lastIndexOf('__DB_BV_RESULT__');
+      if (!sbRes.ok || markerIdx < 0) {
+        return {
+          passed: false,
+          executionMode: 'http-integration',
+          command: `sandboxed node ${entry.file}`,
+          checks: [
+            {
+              checkId: 'sandbox_backend_execution',
+              passed: false,
+              detail: `AppContainer backend verification failed: ${sbRes.error ?? (sbRes.stderr.slice(0, 300) || 'no result marker')}`
+            }
+          ],
+          failedChecks: [`sandbox_backend_execution: ${sbRes.error ?? 'missing result marker'}`],
+          diagnostics: [sbRes.stderr.slice(0, 500)],
+          routeResults: [],
+          sqliteSchema: null
+        };
+      }
+
+      const payload = JSON.parse(sbRes.stdout.slice(markerIdx + '__DB_BV_RESULT__'.length).trim()) as {
+        checks: BackendCheckItem[];
+        failedChecks: string[];
+        routeResults: ProbedRouteResult[];
+        diagnostics: string[];
+        sqliteSchema: SqliteSchemaSummary | null;
+      };
+      return {
+        passed: payload.failedChecks.length === 0 && payload.checks.length > 0,
+        executionMode: 'http-integration',
+        command: `sandboxed node ${entry.file} (AppContainer)`,
+        checks: payload.checks,
+        failedChecks: payload.failedChecks,
+        diagnostics: payload.diagnostics,
+        routeResults: payload.routeResults,
+        sqliteSchema: payload.sqliteSchema
+      };
+    } finally {
+      try { rmSync(driverDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      if (ownedDir) {
+        try { rmSync(ownedDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
     }
   }
 

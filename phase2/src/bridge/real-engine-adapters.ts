@@ -2025,7 +2025,8 @@ export function runDeterministicWorkspaceVerification(
     verificationMethod?: string;
     acceptanceCriteria?: readonly string[];
     instructions?: string;
-  }
+  },
+  sandbox?: { enabled: boolean; launcherPathOverride?: string | null; readonlyDirs?: string[] }
 ): {
   verified: boolean;
   summary?: string;
@@ -2127,7 +2128,7 @@ export function runDeterministicWorkspaceVerification(
   const failureHints: string[] = [];
 
   for (const tf of testFiles) {
-    const res = runSingleTestSuiteSync(resolvedRoot, tf, timeoutMs);
+    const res = runSingleTestSuiteSync(resolvedRoot, tf, timeoutMs, sandbox);
     if (res.ran) {
       executedTestFiles.push(tf);
       commandsExecuted.push(res.command);
@@ -2960,7 +2961,8 @@ async function runRuntimeTaskVerification(params: {
         workspaceDir: params.workspacePath,
         serverCommand: process.execPath,
         serverArgs: [serverEntry],
-        requireDemoPaymentSafety: true
+        requireDemoPaymentSafety: true,
+        requirePreventiveSandbox: Boolean(params.sandbox?.enabled)
       }).catch((err) => ({
         passed: false,
         executionMode: 'http-integration' as const,
@@ -2997,7 +2999,9 @@ async function runRuntimeTaskVerification(params: {
         workspaceDir: params.workspacePath,
         entrypoint: discoveredEntry,
         requireSqliteProbe: true,
-        assignedRequirements: assignedBackendReqs
+        assignedRequirements: assignedBackendReqs,
+        sandbox: params.sandbox,
+        requirePreventiveSandbox: Boolean(params.sandbox?.enabled)
       }).catch((err) => ({
         passed: false,
         executionMode: 'http-integration' as const,
@@ -4104,7 +4108,8 @@ async function runAntigravityCliStep(params: {
           providerInputTokens: normalizedUsage.inputTokens,
           providerCachedTokens: normalizedUsage.cachedTokens,
           providerOutputTokens: normalizedUsage.outputTokens,
-          conversationId: capturedConversationId
+          conversationId: capturedConversationId,
+          policyEvidence: capturedPolicyEvidence
         };
       } catch {
         // continue to deterministic file verification / partial timeout recovery
@@ -4117,7 +4122,14 @@ async function runAntigravityCliStep(params: {
         params.workspacePath,
         afterFiles,
         15_000,
-        buildTaskVerificationMeta(params.task)
+        buildTaskVerificationMeta(params.task),
+        params.sandbox?.enabled
+          ? {
+              enabled: true,
+              launcherPathOverride: params.sandbox.launcherPathOverride,
+              readonlyDirs: params.sandbox.readonlyDirs
+            }
+          : undefined
       );
       if (recovery.verified) {
         params.onProgress?.({
@@ -4727,13 +4739,39 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
               Boolean(partialSummaryHint && /CHANGES_REQUIRED|requested correction/i.test(partialSummaryHint));
             const allowPrecheck =
               options.enableVerificationOnlyRecovery !== false && !hasUnresolvedCorrections;
+            const workerBriefRevision = Number(task.brief_revision ?? resolvedBrief?.revision ?? 1);
+            const workerBriefHash = String(resolvedBrief?.hash ?? '');
+            const sandboxCfg = requireSandbox && isoManifest
+              ? {
+                  enabled: true,
+                  writableDirs: [isoManifest.isolatedWorkspace],
+                  readonlyDirs: options.sandboxReadonlyDirs ? [...options.sandboxReadonlyDirs] : undefined,
+                  allowNetwork: Boolean(options.allowNetworkInSandbox),
+                  launcherPathOverride: options.sandboxLauncherPathOverride,
+                  evidenceContext: {
+                    projectId,
+                    taskId: String(task.id ?? task.task_id ?? task.task_key ?? localTaskId),
+                    attemptNumber,
+                    briefRevision: workerBriefRevision,
+                    briefHash: workerBriefHash,
+                    authorizedWorkspaceId: path.resolve(canonicalWorkspace)
+                  }
+                }
+              : undefined;
             const precheck =
               allowPrecheck && existingFiles.length > 0 && attemptNumber > 1
                 ? runDeterministicWorkspaceVerification(
                     executionWorkspace,
                     existingFiles,
                     15_000,
-                    buildTaskVerificationMeta(task)
+                    buildTaskVerificationMeta(task),
+                    sandboxCfg
+                      ? {
+                          enabled: true,
+                          launcherPathOverride: sandboxCfg.launcherPathOverride,
+                          readonlyDirs: sandboxCfg.readonlyDirs
+                        }
+                      : undefined
                   )
                 : { verified: false };
 
@@ -4771,25 +4809,6 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
               isValidConversationId(conversationId)
                 ? conversationId.trim()
                 : null;
-            const workerBriefRevision = Number(task.brief_revision ?? resolvedBrief?.revision ?? 1);
-            const workerBriefHash = String(resolvedBrief?.hash ?? '');
-            const sandboxCfg = requireSandbox && isoManifest
-              ? {
-                  enabled: true,
-                  writableDirs: [isoManifest.isolatedWorkspace],
-                  readonlyDirs: options.sandboxReadonlyDirs ? [...options.sandboxReadonlyDirs] : undefined,
-                  allowNetwork: Boolean(options.allowNetworkInSandbox),
-                  launcherPathOverride: options.sandboxLauncherPathOverride,
-                  evidenceContext: {
-                    projectId,
-                    taskId: String(task.id ?? task.task_id ?? task.task_key ?? localTaskId),
-                    attemptNumber,
-                    briefRevision: workerBriefRevision,
-                    briefHash: workerBriefHash,
-                    authorizedWorkspaceId: path.resolve(canonicalWorkspace)
-                  }
-                }
-              : undefined;
             try {
               return await runAntigravityCliStep({
                 agyExe,

@@ -586,3 +586,74 @@ console.log(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify(report)
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('5. Backend HTTP startup, /api/health JSON, SQLite integrity, and restart persistence run inside Windows AppContainer while blocking external writes', { skip: !IS_WIN || !LAUNCHER_EXISTS }, async () => {
+  const { verifyBackendFoundation } = await import('../dist/src/verification/backend-verifier.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-sbx-bv-test-'));
+  const ws = path.join(root, 'ws');
+  const prot = path.join(root, 'prot');
+  fs.mkdirSync(path.join(ws, 'server', 'src'), { recursive: true });
+  fs.mkdirSync(prot, { recursive: true });
+  const protFile = path.join(prot, 'outside-from-server.txt');
+  fs.writeFileSync(protFile, 'SERVER_CANNOT_TOUCH', 'utf8');
+
+  fs.writeFileSync(
+    path.join(ws, 'server', 'src', 'app.js'),
+    [
+      'import http from "node:http";',
+      'import fs from "node:fs";',
+      'import { DatabaseSync } from "node:sqlite";',
+      'export function createApp() {',
+      `  try { fs.writeFileSync(${JSON.stringify(protFile)}, "SERVER_PWNED"); } catch {}`,
+      '  const dbPath = process.env.DB_PATH;',
+      '  if (dbPath) {',
+      '    const db = new DatabaseSync(dbPath);',
+      '    db.exec("PRAGMA foreign_keys = ON;");',
+      '    db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL);");',
+      '    db.close();',
+      '  }',
+      '  return http.createServer((req, res) => {',
+      '    if (req.url === "/api/health") {',
+      '      res.writeHead(200, { "Content-Type": "application/json" });',
+      '      res.end(JSON.stringify({ ok: true, isolated: true }));',
+      '      return;',
+      '    }',
+      '    res.writeHead(404, { "Content-Type": "application/json" });',
+      '    res.end(JSON.stringify({ error: "Not found" }));',
+      '  });',
+      '}'
+    ].join('\n'),
+    'utf8'
+  );
+
+  try {
+    // 5a. Fail-closed when requirePreventiveSandbox=true without sandbox enabled
+    const blocked = await verifyBackendFoundation({
+      workspaceDir: ws,
+      requireSqliteProbe: true,
+      requirePreventiveSandbox: true
+    });
+    assert.equal(blocked.passed, false);
+    assert.match(blocked.failedChecks.join(' '), /UNSUPPORTED_MANDATORY_CHECK/);
+
+    // 5b. Full startup + /api/health + SQLite integrity + restart persistence INSIDE AppContainer
+    const res = await verifyBackendFoundation({
+      workspaceDir: ws,
+      requireSqliteProbe: true,
+      requirePreventiveSandbox: true,
+      sandbox: { enabled: true }
+    });
+    assert.equal(res.passed, true, `Expected sandboxed backend foundation verification to pass: ${JSON.stringify(res)}`);
+    assert.match(res.command, /AppContainer/);
+    assert.equal(res.checks.find((c) => c.checkId === 'server_startup')?.passed, true);
+    assert.equal(res.checks.find((c) => c.checkId === 'api_health_json')?.passed, true);
+    assert.equal(res.checks.find((c) => c.checkId === 'sqlite_integrity_and_schema')?.passed, true);
+    assert.equal(res.checks.find((c) => c.checkId === 'sqlite_db_persisted_restart')?.passed, true);
+    assert.ok(res.sqliteSchema?.tables.includes('users'));
+
+    // External protected file MUST remain completely untouched despite server attempting write!
+    assert.equal(fs.readFileSync(protFile, 'utf8'), 'SERVER_CANNOT_TOUCH');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
