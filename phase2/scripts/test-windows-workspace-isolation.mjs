@@ -18,7 +18,11 @@ test('1. Windows isolation capability honestly reports POST_EXEC_INTEGRITY_AUDIT
   assert.equal(cap.osSandboxAvailable, false);
   assert.equal(cap.postExecIntegrityAuditAvailable, true);
   assert.equal(cap.enforcementLevel, 'POST_EXEC_INTEGRITY_AUDIT');
-  assert.match(cap.reason, /AppContainer|separate OS user/i);
+  if (process.platform === 'win32') {
+    assert.match(cap.reason, /AppContainer|separate OS user/i);
+  } else {
+    assert.match(cap.reason, /preventive OS sandbox is not configured/i);
+  }
 });
 
 test('2. validateTrustedPolicyEvidence rejects forged, mismatched, expired, and audit-only evidence when prevention is required', () => {

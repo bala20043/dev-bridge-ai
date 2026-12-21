@@ -1253,7 +1253,7 @@ export class RecoveryManager {
     headers: Record<string, string>;
     expectedRevision: number;
     expectedHash: string;
-    expectedTasks: ReadonlyArray<{ taskId: string; requirementIds: readonly string[] }>;
+    expectedTasks: ReadonlyArray<{ taskId: string; requirementIds: readonly string[]; expectedRevision?: number }>;
     originalIdempotencyKey?: string;
     operation: 'apply' | 'rollback';
   }): Promise<
@@ -1578,13 +1578,14 @@ export class RecoveryManager {
             }
           };
         }
-        if (Number(dbTask.brief_revision ?? 0) !== params.expectedRevision) {
+        const expTaskRevision = expTask.expectedRevision ?? params.expectedRevision;
+        if (Number(dbTask.brief_revision ?? 0) !== expTaskRevision) {
           return {
             ok: false,
             response: {
               ok: false,
               status: 409,
-              body: { ok: false, code: 'AUTHORITATIVE_REVISION_MISMATCH', message: `Task ${expTask.taskId} revision (${dbTask.brief_revision}) does not match expected revision ${params.expectedRevision}.` }
+              body: { ok: false, code: 'AUTHORITATIVE_REVISION_MISMATCH', message: `Task ${expTask.taskId} revision (${dbTask.brief_revision}) does not match expected revision ${expTaskRevision}.` }
             }
           };
         }
@@ -1645,29 +1646,41 @@ export class RecoveryManager {
     });
     const rpcData = (await rpcRes.json().catch(() => ({}))) as Record<string, unknown>;
     if (!rpcRes.ok) {
+      const errMsg = String(rpcData.message ?? 'Transactional rollback failed.');
+      const mappedCode = (() => {
+        if (/STALE_ROLLBACK_REPLAY/i.test(errMsg)) return 'STALE_ROLLBACK_REPLAY';
+        if (/INTERVENING_PROJECT_MODIFICATION/i.test(errMsg)) return 'INTERVENING_PROJECT_MODIFICATION';
+        if (/INTERVENING_TASK_MODIFICATION/i.test(errMsg)) return 'INTERVENING_TASK_MODIFICATION';
+        if (/STALE_BRIEF_REVISION/i.test(errMsg)) return 'STALE_BRIEF_REVISION';
+        return String(rpcData.code ?? 'RECONCILIATION_ROLLBACK_FAILED');
+      })();
+      const isConflict =
+        mappedCode === 'STALE_ROLLBACK_REPLAY' ||
+        mappedCode === 'INTERVENING_PROJECT_MODIFICATION' ||
+        mappedCode === 'INTERVENING_TASK_MODIFICATION' ||
+        mappedCode === 'STALE_BRIEF_REVISION';
       return {
         ok: false,
-        status: rpcRes.status >= 400 ? rpcRes.status : 409,
+        status: isConflict ? 409 : rpcRes.status >= 400 ? rpcRes.status : 409,
         body: {
           ok: false,
-          code: String(
-            rpcData.code ??
-              (/INTERVENING_TASK_MODIFICATION/i.test(String(rpcData.message ?? ''))
-                ? 'INTERVENING_TASK_MODIFICATION'
-                : 'RECONCILIATION_ROLLBACK_FAILED')
-          ),
-          message: String(rpcData.message ?? 'Transactional rollback failed.')
+          code: mappedCode,
+          message: errMsg
         }
       };
     }
 
     const expectedRev = Number(rpcData.briefRevision ?? 0);
     const expectedHash = typeof rpcData.briefHash === 'string' ? rpcData.briefHash.trim().toLowerCase() : '';
+    const rpcSnapshotId = typeof rpcData.snapshotId === 'string' ? rpcData.snapshotId.trim() : '';
+    const rpcProjectId = typeof rpcData.projectId === 'string' ? rpcData.projectId.trim() : '';
     const rollbackRpcOk =
       rpcData &&
       typeof rpcData === 'object' &&
       rpcData.ok === true &&
       rpcData.rolledBack === true &&
+      rpcSnapshotId === snapshotId &&
+      rpcProjectId === projectId &&
       Number.isInteger(expectedRev) &&
       expectedRev >= 1 &&
       /^[0-9a-f]{64}$/.test(expectedHash);
@@ -1684,13 +1697,94 @@ export class RecoveryManager {
       };
     }
 
+    // Confirm authoritative snapshot identity, owner, ROLLED_BACK status, and affected task prior bindings.
+    let expectedTasks: Array<{ taskId: string; requirementIds: readonly string[]; expectedRevision?: number }> = [];
+    try {
+      const snapRes = await this.fetchFn(
+        `${this.supabaseUrl}/rest/v1/brief_reconciliation_snapshots?id=eq.${encodeURIComponent(snapshotId)}&project_id=eq.${encodeURIComponent(projectId)}&select=id,project_id,owner_id,status,previous_brief_revision,previous_brief_hash,task_snapshots`,
+        { headers }
+      );
+      if (!snapRes.ok) {
+        return {
+          ok: false,
+          status: 503,
+          body: {
+            ok: false,
+            code: 'RECONCILIATION_CONFIRMATION_PENDING',
+            confirmationPending: true,
+            noCharge: true,
+            zeroWorkers: true,
+            requiresManualResume: true,
+            message: 'Changes may have been saved, but DevBridge could not confirm the database result. Check status before retrying.'
+          }
+        };
+      }
+      const snapRows = (await snapRes.json().catch(() => null)) as unknown;
+      if (!Array.isArray(snapRows) || snapRows.length !== 1) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            code: 'AUTHORITATIVE_READBACK_INVALID',
+            message: `Rollback confirmation failed: expected exactly 1 snapshot row for ${snapshotId}.`
+          }
+        };
+      }
+      const snapRow = snapRows[0] as Record<string, unknown>;
+      if (
+        String(snapRow.id ?? '') !== snapshotId ||
+        String(snapRow.project_id ?? '') !== projectId ||
+        String(snapRow.owner_id ?? '') !== verifiedUserId ||
+        String(snapRow.status ?? '') !== 'ROLLED_BACK' ||
+        Number(snapRow.previous_brief_revision ?? 0) !== expectedRev ||
+        String(snapRow.previous_brief_hash ?? '').trim().toLowerCase() !== expectedHash
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            code: 'STALE_ROLLBACK_REPLAY',
+            message: 'Rollback confirmation failed: snapshot identity or restored brief bindings no longer match.'
+          }
+        };
+      }
+      if (Array.isArray(snapRow.task_snapshots)) {
+        expectedTasks = (snapRow.task_snapshots as Array<Record<string, unknown>>).map((entry) => ({
+          taskId: String(entry.taskId ?? '').trim(),
+          requirementIds: Array.isArray(entry.previousRequirementIds)
+            ? (entry.previousRequirementIds as unknown[]).map((x) => String(x ?? '').trim())
+            : [],
+          expectedRevision:
+            typeof entry.previousBriefRevision === 'number' && Number.isInteger(entry.previousBriefRevision)
+              ? entry.previousBriefRevision
+              : expectedRev
+        }));
+      }
+    } catch {
+      return {
+        ok: false,
+        status: 503,
+        body: {
+          ok: false,
+          code: 'RECONCILIATION_CONFIRMATION_PENDING',
+          confirmationPending: true,
+          noCharge: true,
+          zeroWorkers: true,
+          requiresManualResume: true,
+          message: 'Changes may have been saved, but DevBridge could not confirm the database result. Check status before retrying.'
+        }
+      };
+    }
+
     const confirm = await this.confirmAuthoritativeReconciliationState({
       verifiedUserId,
       projectId,
       headers,
       expectedRevision: expectedRev,
       expectedHash,
-      expectedTasks: [],
+      expectedTasks,
       operation: 'rollback'
     });
     if (!confirm.ok) {
@@ -1705,7 +1799,7 @@ export class RecoveryManager {
         noCharge: true,
         confirmed: true,
         rolledBack: true,
-        snapshotId: rpcData.snapshotId ?? snapshotId,
+        snapshotId,
         idempotentReplay: Boolean(rpcData.idempotentReplay),
         projectId,
         briefRevision: confirm.briefRevision,

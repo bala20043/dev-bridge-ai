@@ -210,6 +210,13 @@ test('3. Transactional brief reconciliation: UI Approve click -> BackendService 
           const r = await pg.query('SELECT * FROM public.tasks WHERE project_id = $1', [projId]);
           return Response.json(r.rows);
         }
+        if (k === 'brief_reconciliation_snapshots') {
+          const idParam = new URL(url).searchParams.get('id')?.replace(/^eq\./, '');
+          const r = idParam
+            ? await pg.query('SELECT * FROM public.brief_reconciliation_snapshots WHERE id = $1 AND project_id = $2', [idParam, projId])
+            : await pg.query('SELECT * FROM public.brief_reconciliation_snapshots WHERE project_id = $1', [projId]);
+          return Response.json(r.rows);
+        }
         if (k === 'apply_brief_reconciliation_tx') {
           const b = JSON.parse(String(init.body));
           try {
