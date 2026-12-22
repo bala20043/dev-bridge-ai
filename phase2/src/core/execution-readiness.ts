@@ -8,6 +8,10 @@ import {
   type ProjectBriefSpec,
   type UnsupportedMandatoryCheck
 } from '../verification/brief-parser.js';
+import {
+  evaluateProviderRuntimeCapabilities,
+  type ProviderCliHelpProbe
+} from './provider-capabilities.js';
 import type { ProviderName, ProviderVerificationResult } from './types.js';
 
 export type ReadinessExecutionMode =
@@ -55,6 +59,14 @@ export interface ExecutionReadinessSnapshot {
   interactiveDevelopmentAvailable: boolean;
   automaticDevelopmentAvailable: boolean;
   verificationOnlyAvailable: boolean;
+  windowsTerminalSandboxSupported: boolean;
+  readinessLabel:
+    | 'Login Required'
+    | 'Connected'
+    | 'Sandbox Available'
+    | 'Secure Execution Ready'
+    | 'Approval Required'
+    | 'Secure Execution Unavailable';
   networkPolicyCompatible: boolean;
   briefValid: boolean;
   requirementsResolved: boolean;
@@ -174,83 +186,67 @@ export interface ProviderExecutionCapability {
   toolRestrictionsVerified: boolean;
   credentialIsolationVerified: boolean;
   sandboxAvailable: boolean;
+  windowsTerminalSandboxSupported: boolean;
+  workspaceContainmentVerified: boolean;
   interactiveMcpSupported: boolean;
   productionExecutionSupported: boolean;
+  readinessLabel:
+    | 'Login Required'
+    | 'Connected'
+    | 'Sandbox Available'
+    | 'Secure Execution Ready'
+    | 'Approval Required'
+    | 'Secure Execution Unavailable';
+  bindingDigest: string;
   investigatedTransports: string[];
   failureCode?: string;
   failureReason?: string;
 }
 
 /**
- * Authoritative internal capability evaluator for authenticated AI coding providers.
+ * Authoritative internal capability evaluator for authenticated AI providers.
+ * Delegates to evidence-based runtime capability detection bound to executable,
+ * version, effective config, OS build, and Windows AppContainer availability.
  * Caller/UI/model inputs can never forge `productionExecutionSupported = true`.
- * Neither codex-cli nor agy.exe (even with --print, --sandbox, --mode plan, --json-schema,
- * --no-server, or acp) exposes a verified credential-isolated, proposal-only transport
- * keeping host auth tokens strictly outside the project execution boundary.
  */
 export function evaluateProviderExecutionCapability(params: {
   provider: ProviderName;
   providerCheck: ProviderVerificationResult | null | undefined;
+  executablePath?: string | null;
+  configDigest?: string;
+  workspaceAuthorized?: boolean;
   sandboxLauncherPathOverride?: string | null;
+  cliProbeOverride?: ProviderCliHelpProbe | null;
 }): ProviderExecutionCapability {
-  const { provider, providerCheck } = params;
-  const iso = probeWindowsIsolationCapability({
-    launcherPathOverride: params.sandboxLauncherPathOverride
+  const report = evaluateProviderRuntimeCapabilities({
+    provider: params.provider,
+    providerCheck: params.providerCheck,
+    executablePath: params.executablePath,
+    configDigest: params.configDigest,
+    workspaceAuthorized: params.workspaceAuthorized,
+    sandboxLauncherPathOverride: params.sandboxLauncherPathOverride,
+    cliProbeOverride: params.cliProbeOverride
   });
-  const installed = Boolean(providerCheck?.installed);
-  const version = providerCheck?.version ? String(providerCheck.version) : null;
-  const authenticated = Boolean(providerCheck?.authVerified && providerCheck?.authStatus === 'verified');
-  const mcpReachable = Boolean(providerCheck?.mcpInstalled && providerCheck?.mcpReachable);
-  const structuredOutputSupported = installed;
-  const proposalOnlySupported = false;
-  const toolRestrictionsVerified = false;
-  const credentialIsolationVerified = false;
-  const sandboxAvailable = iso.osSandboxAvailable;
-  const interactiveMcpSupported = installed && authenticated && mcpReachable;
-  const productionExecutionSupported =
-    installed &&
-    authenticated &&
-    proposalOnlySupported &&
-    toolRestrictionsVerified &&
-    credentialIsolationVerified &&
-    sandboxAvailable;
-
-  const investigatedTransports =
-    provider === 'antigravity'
-      ? ['agy --print/--mode plan/--sandbox/--json-schema', 'agy acp --stdio', 'antigravity-mcp-9-tool']
-      : ['codex exec --sandbox', 'chatgpt-mcp-10-tool'];
-
-  let failureCode: string | undefined;
-  let failureReason: string | undefined;
-  if (!installed) {
-    failureCode = 'PROVIDER_NOT_INSTALLED';
-    failureReason = `${provider === 'chatgpt' ? 'Codex CLI' : 'Antigravity CLI'} is not installed.`;
-  } else if (!authenticated) {
-    failureCode = 'PROVIDER_AUTH_MISSING';
-    failureReason = `${provider === 'chatgpt' ? 'Codex CLI' : 'Antigravity CLI'} authentication is not verified.`;
-  } else if (!sandboxAvailable) {
-    failureCode = 'SANDBOX_UNAVAILABLE';
-    failureReason = 'Windows AppContainer sandbox (devbridge-sandbox.exe) is unavailable.';
-  } else if (!productionExecutionSupported) {
-    failureCode = 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE';
-    failureReason = `${provider === 'chatgpt' ? 'Codex CLI' : 'Antigravity CLI'} does not expose a verified credential-isolated, proposal-only transport keeping host credentials outside the project execution environment.`;
-  }
 
   return {
-    provider,
-    installed,
-    version,
-    authenticated,
-    structuredOutputSupported,
-    proposalOnlySupported,
-    toolRestrictionsVerified,
-    credentialIsolationVerified,
-    sandboxAvailable,
-    interactiveMcpSupported,
-    productionExecutionSupported,
-    investigatedTransports,
-    failureCode,
-    failureReason
+    provider: report.provider,
+    installed: report.installed,
+    version: report.version,
+    authenticated: report.authenticated,
+    structuredOutputSupported: report.structuredOutputSupported,
+    proposalOnlySupported: report.proposalOnlySupported,
+    toolRestrictionsVerified: report.toolRestrictionsVerified,
+    credentialIsolationVerified: report.credentialIsolationVerified,
+    sandboxAvailable: report.sandboxAvailable,
+    windowsTerminalSandboxSupported: report.windowsTerminalSandboxSupported,
+    workspaceContainmentVerified: report.workspaceContainmentVerified,
+    interactiveMcpSupported: report.interactiveMcpSupported,
+    productionExecutionSupported: report.productionExecutionSupported,
+    readinessLabel: report.readinessLabel,
+    bindingDigest: report.bindingDigest,
+    investigatedTransports: report.investigatedTransports,
+    failureCode: report.failureCode,
+    failureReason: report.failureReason
   };
 }
 
@@ -1332,9 +1328,11 @@ export function evaluateExecutionReadiness(
       : evaluateProviderExecutionCapability({
           provider,
           providerCheck: input.providerCheck,
+          workspaceAuthorized,
           sandboxLauncherPathOverride: input.sandboxLauncherPathOverride
         });
   const secureProposalTransportSupported = Boolean(capEval?.productionExecutionSupported);
+  const windowsTerminalSandboxSupported = Boolean(capEval?.windowsTerminalSandboxSupported);
   const interactiveDevelopmentAvailable = Boolean(
     provider !== 'none' &&
       installed &&
@@ -1348,6 +1346,16 @@ export function evaluateExecutionReadiness(
     providerExecutionSupported &&
       (secureProposalTransportSupported || input.providerSupportsIsolatedExecution === true)
   );
+  const readinessLabel: ExecutionReadinessSnapshot['readinessLabel'] =
+    provider === 'none'
+      ? sandboxAvailable
+        ? 'Sandbox Available'
+        : 'Secure Execution Unavailable'
+      : capEval
+        ? ready
+          ? 'Secure Execution Ready'
+          : capEval.readinessLabel
+        : 'Login Required';
 
   const bindingDigest = computeReadinessBindingDigest({
     userId: input.userId,
@@ -1381,6 +1389,8 @@ export function evaluateExecutionReadiness(
     interactiveDevelopmentAvailable,
     automaticDevelopmentAvailable,
     verificationOnlyAvailable: eligibleForVerificationOnly,
+    windowsTerminalSandboxSupported,
+    readinessLabel,
     networkPolicyCompatible,
     briefValid,
     requirementsResolved,
