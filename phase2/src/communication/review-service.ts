@@ -92,33 +92,177 @@ export function submitReview(
 
     let nextStatus: TaskStatus;
     if (parsed.review_decision === 'ACCEPTED') {
+      if (report.attempt_number !== task.attempt_number) {
+        throw new DevBridgeDomainError(
+          'INVALID_REVIEW_EVIDENCE',
+          `Report attempt_number (${report.attempt_number}) does not match current task attempt_number (${task.attempt_number}).`
+        );
+      }
+
       const taskReqIds = Array.isArray((task as unknown as Record<string, unknown>).requirement_ids)
         ? ((task as unknown as Record<string, unknown>).requirement_ids as unknown[])
             .map((id) => String(id ?? '').trim())
             .filter(Boolean)
         : [];
+      const expectedReqSet = new Set(taskReqIds);
       const repEvidence = report.evidence as Record<string, unknown> | undefined;
-      const repChecks = repEvidence && Array.isArray(repEvidence.requirementChecks)
-        ? repEvidence.requirementChecks
-        : null;
-      if (taskReqIds.length > 0 && (!repChecks || repChecks.length === 0)) {
-        throw new DevBridgeDomainError(
-          'INVALID_REVIEW_EVIDENCE',
-          'Cannot accept review for requirement-linked task when requirementChecks evidence is missing or empty.'
-        );
+      const repChecks =
+        repEvidence && typeof repEvidence === 'object' && !Array.isArray(repEvidence) && Array.isArray(repEvidence.requirementChecks)
+          ? repEvidence.requirementChecks
+          : null;
+
+      if (taskReqIds.length > 0) {
+        if (!repEvidence || typeof repEvidence !== 'object' || Array.isArray(repEvidence)) {
+          throw new DevBridgeDomainError(
+            'INVALID_REVIEW_EVIDENCE',
+            'Cannot accept review for requirement-linked task when report.evidence is missing.'
+          );
+        }
+        if (!repChecks || repChecks.length === 0) {
+          throw new DevBridgeDomainError(
+            'INVALID_REVIEW_EVIDENCE',
+            'Cannot accept review for requirement-linked task when requirementChecks evidence is missing or empty.'
+          );
+        }
       }
+
+      const expectedBriefRev =
+        typeof task.brief_revision === 'number'
+          ? task.brief_revision
+          : typeof project.brief_revision === 'number'
+            ? project.brief_revision
+            : undefined;
+      const rawProjHash =
+        typeof project.brief_hash === 'string' && project.brief_hash.trim()
+          ? project.brief_hash.trim().toLowerCase()
+          : project.brief_spec &&
+              typeof project.brief_spec === 'object' &&
+              typeof (project.brief_spec as Record<string, unknown>).hash === 'string'
+            ? String((project.brief_spec as Record<string, unknown>).hash).trim().toLowerCase()
+            : undefined;
+      const expectedSourceFp =
+        typeof report.source_fingerprint === 'string' && report.source_fingerprint.trim()
+          ? report.source_fingerprint.trim()
+          : undefined;
+
+      if (repEvidence && typeof repEvidence === 'object' && !Array.isArray(repEvidence)) {
+        if (
+          expectedBriefRev !== undefined &&
+          repEvidence.briefRevision !== undefined &&
+          repEvidence.briefRevision !== expectedBriefRev
+        ) {
+          throw new DevBridgeDomainError(
+            'INVALID_REVIEW_EVIDENCE',
+            `Report evidence briefRevision (${String(repEvidence.briefRevision)}) does not match authoritative brief revision (${expectedBriefRev}).`
+          );
+        }
+        if (
+          rawProjHash &&
+          typeof repEvidence.briefHash === 'string' &&
+          repEvidence.briefHash.trim().toLowerCase() !== rawProjHash
+        ) {
+          throw new DevBridgeDomainError(
+            'INVALID_REVIEW_EVIDENCE',
+            'Report evidence briefHash does not match authoritative project brief hash.'
+          );
+        }
+      }
+
       if (repChecks) {
+        const observedReqIds = new Set<string>();
         for (const rawChk of repChecks) {
           if (!rawChk || typeof rawChk !== 'object' || Array.isArray(rawChk)) {
             throw new DevBridgeDomainError('INVALID_REVIEW_EVIDENCE', 'Malformed requirementChecks entry.');
           }
-          const norm = normalizeRequirementCheckResult(rawChk as Record<string, unknown>);
+          const chk = rawChk as Record<string, unknown>;
+          const reqId = typeof chk.requirementId === 'string' ? chk.requirementId.trim() : '';
+          if (!reqId) {
+            throw new DevBridgeDomainError(
+              'INVALID_REVIEW_EVIDENCE',
+              'requirementChecks entry is missing requirementId.'
+            );
+          }
+          if (expectedReqSet.size > 0 && !expectedReqSet.has(reqId)) {
+            throw new DevBridgeDomainError(
+              'INVALID_REVIEW_EVIDENCE',
+              `requirementChecks contains unrelated or unknown requirementId "${reqId}".`
+            );
+          }
+          if (observedReqIds.has(reqId)) {
+            throw new DevBridgeDomainError(
+              'INVALID_REVIEW_EVIDENCE',
+              `Duplicate requirementChecks entry for requirementId "${reqId}".`
+            );
+          }
+
+          if (taskReqIds.length > 0 || 'taskId' in chk) {
+            const chkTaskId = typeof chk.taskId === 'string' ? chk.taskId.trim() : '';
+            if (!chkTaskId || chkTaskId !== task.task_id) {
+              throw new DevBridgeDomainError(
+                'INVALID_REVIEW_EVIDENCE',
+                `requirementChecks "${reqId}" has missing or mismatched taskId.`
+              );
+            }
+          }
+          if (taskReqIds.length > 0 || 'attemptNumber' in chk) {
+            if (
+              typeof chk.attemptNumber !== 'number' ||
+              !Number.isSafeInteger(chk.attemptNumber) ||
+              chk.attemptNumber !== task.attempt_number
+            ) {
+              throw new DevBridgeDomainError(
+                'INVALID_REVIEW_EVIDENCE',
+                `requirementChecks "${reqId}" has missing or mismatched attemptNumber.`
+              );
+            }
+          }
+          if (expectedBriefRev !== undefined && (taskReqIds.length > 0 || 'briefRevision' in chk)) {
+            if (
+              typeof chk.briefRevision !== 'number' ||
+              !Number.isSafeInteger(chk.briefRevision) ||
+              chk.briefRevision !== expectedBriefRev
+            ) {
+              throw new DevBridgeDomainError(
+                'INVALID_REVIEW_EVIDENCE',
+                `requirementChecks "${reqId}" has missing or stale briefRevision.`
+              );
+            }
+          }
+          if (rawProjHash && (taskReqIds.length > 0 || 'briefHash' in chk)) {
+            const chkHash = typeof chk.briefHash === 'string' ? chk.briefHash.trim().toLowerCase() : '';
+            if (!chkHash || chkHash !== rawProjHash) {
+              throw new DevBridgeDomainError(
+                'INVALID_REVIEW_EVIDENCE',
+                `requirementChecks "${reqId}" has missing or mismatched briefHash.`
+              );
+            }
+          }
+          if (expectedSourceFp && 'sourceFingerprint' in chk && chk.sourceFingerprint !== undefined) {
+            if (typeof chk.sourceFingerprint !== 'string' || chk.sourceFingerprint.trim() !== expectedSourceFp) {
+              throw new DevBridgeDomainError(
+                'INVALID_REVIEW_EVIDENCE',
+                `requirementChecks "${reqId}" has mismatched sourceFingerprint.`
+              );
+            }
+          }
+
+          const norm = normalizeRequirementCheckResult(chk);
           if (!norm.ok || norm.status !== 'PASS') {
             throw new DevBridgeDomainError(
               'INVALID_REVIEW_EVIDENCE',
               norm.ok
-                ? `Cannot accept review when requirement check status is ${norm.status}.`
+                ? `Cannot accept review when requirement "${reqId}" check status is ${norm.status}.`
                 : norm.reason
+            );
+          }
+          observedReqIds.add(reqId);
+        }
+
+        for (const reqId of expectedReqSet) {
+          if (!observedReqIds.has(reqId)) {
+            throw new DevBridgeDomainError(
+              'INVALID_REVIEW_EVIDENCE',
+              `Incomplete requirement coverage: missing PASS check for "${reqId}".`
             );
           }
         }

@@ -1412,3 +1412,398 @@ test('TASK1-GATE: reviewSingleTask blocks ACCEPTED on failed, UNVERIFIED, missin
     }
   }
 });
+
+// =====================================================================
+// MCP COMMUNICATION SERVICE: submitReview() REQUIREMENT COVERAGE MATRIX
+// =====================================================================
+
+const DIST_COMM_PROJ = path.resolve(__dirname, '..', 'dist', 'src', 'communication', 'project-service.js');
+const DIST_COMM_PLAN = path.resolve(__dirname, '..', 'dist', 'src', 'communication', 'plan-service.js');
+const DIST_COMM_TASK = path.resolve(__dirname, '..', 'dist', 'src', 'communication', 'task-service.js');
+const DIST_COMM_REP = path.resolve(__dirname, '..', 'dist', 'src', 'communication', 'report-service.js');
+const DIST_COMM_REV = path.resolve(__dirname, '..', 'dist', 'src', 'communication', 'review-service.js');
+const DIST_SHARED_STORE = path.resolve(__dirname, '..', 'dist', 'src', 'storage', 'shared-store.js');
+
+const { registerAuthorizedProject } = await import(`file:///${DIST_COMM_PROJ.replace(/\\/g, '/')}`);
+const { submitPlan } = await import(`file:///${DIST_COMM_PLAN.replace(/\\/g, '/')}`);
+const { createTask, claimTask, updateTaskStatus } = await import(`file:///${DIST_COMM_TASK.replace(/\\/g, '/')}`);
+const { submitReport } = await import(`file:///${DIST_COMM_REP.replace(/\\/g, '/')}`);
+const { submitReview } = await import(`file:///${DIST_COMM_REV.replace(/\\/g, '/')}`);
+const { readCommStoreSnapshot, mutateCommStore } = await import(`file:///${DIST_SHARED_STORE.replace(/\\/g, '/')}`);
+
+function setupMcpReviewFixture(opts = {}) {
+  const storeDir = makeTempStoreDir('devbridge-mcp-cov-');
+  const env = { ...process.env, DEVBRIDGE_STORE_DIR: storeDir };
+  const projId = opts.projectId ?? 'proj-mcp-cov';
+  const reqIds = opts.requirementIds ?? ['REQ-1', 'REQ-2'];
+
+  registerAuthorizedProject(
+    {
+      project_id: projId,
+      project_name: 'MCP Coverage Test',
+      project_description: 'Verify submitReview requirement coverage',
+      requirements: reqIds.length ? reqIds : ['General task'],
+      approved_workspace_ref: 'phase2/test-workspace/mcp-cov-test',
+      brief_revision: 1,
+      brief_hash: HASH_A,
+      brief_spec: { revision: 1, hash: HASH_A }
+    },
+    env
+  );
+
+  const planId = submitPlan('chatgpt', { project_id: projId, title: 'Plan', summary: 'Plan', steps: ['Step 1'] }, env).plan.plan_id;
+  const created = createTask(
+    'chatgpt',
+    {
+      project_id: projId,
+      plan_id: planId,
+      title: 'Implement features',
+      instructions: 'Implement and test',
+      acceptance_criteria: ['All pass'],
+      ...(reqIds.length ? { requirement_ids: reqIds } : {}),
+      brief_revision: 1
+    },
+    env
+  );
+  const taskId = created.task.task_id;
+  claimTask('antigravity', 'sess-ag-1', { project_id: projId, task_id: taskId }, env);
+  updateTaskStatus('antigravity', 'sess-ag-1', { project_id: projId, task_id: taskId, status: 'IN_PROGRESS' }, env);
+  updateTaskStatus('antigravity', 'sess-ag-1', { project_id: projId, task_id: taskId, status: 'TESTING' }, env);
+
+  const repRes = submitReport(
+    'antigravity',
+    'sess-ag-1',
+    {
+      project_id: projId,
+      task_id: taskId,
+      implementation_summary: 'Implemented',
+      test_results: 'Executed',
+      passed_tests: opts.passedTests ?? 1,
+      failed_tests: opts.failedTests ?? 0,
+      completion_status: 'READY_FOR_REVIEW',
+      ...(opts.sourceFingerprint ? { source_fingerprint: opts.sourceFingerprint } : {}),
+      ...(opts.evidence !== undefined ? { evidence: opts.evidence } : {})
+    },
+    env
+  );
+
+  return { storeDir, env, projId, taskId, reportId: repRes.report.report_id };
+}
+
+function makeMcpCheck(taskId, reqId, extra = {}) {
+  return {
+    requirementId: reqId,
+    taskId,
+    attemptNumber: 1,
+    briefRevision: 1,
+    briefHash: HASH_A,
+    sourceFingerprint: 'f'.repeat(16),
+    executionMode: 'node-test',
+    command: 'node --test',
+    exitCode: 0,
+    passed: true,
+    timestamp: new Date().toISOString(),
+    ...extra
+  };
+}
+
+test('MCP-COVERAGE: submitReview enforces complete requirement coverage, bindings, and preserves history on failure', () => {
+  // Positive control 1: REQ-1 and REQ-2 both PASS -> COMPLETED
+  {
+    const storeDir = makeTempStoreDir('devbridge-mcp-pos-');
+    const env = { ...process.env, DEVBRIDGE_STORE_DIR: storeDir };
+    try {
+      registerAuthorizedProject({
+        project_id: 'p-pos',
+        project_name: 'Pos',
+        project_description: 'Pos',
+        requirements: ['REQ-1', 'REQ-2'],
+        approved_workspace_ref: 'phase2/test-workspace/mcp-cov-test',
+        brief_revision: 1,
+        brief_hash: HASH_A
+      }, env);
+      const planIdPos = submitPlan('chatgpt', { project_id: 'p-pos', title: 'Plan', summary: 'Plan', steps: ['Step 1'] }, env).plan.plan_id;
+      const t = createTask('chatgpt', {
+        project_id: 'p-pos',
+        plan_id: planIdPos,
+        title: 'Task',
+        instructions: 'Do',
+        acceptance_criteria: ['Pass'],
+        requirement_ids: ['REQ-1', 'REQ-2'],
+        brief_revision: 1
+      }, env).task;
+      claimTask('antigravity', 's1', { project_id: 'p-pos', task_id: t.task_id }, env);
+      updateTaskStatus('antigravity', 's1', { project_id: 'p-pos', task_id: t.task_id, status: 'IN_PROGRESS' }, env);
+      updateTaskStatus('antigravity', 's1', { project_id: 'p-pos', task_id: t.task_id, status: 'TESTING' }, env);
+      const rep = submitReport('antigravity', 's1', {
+        project_id: 'p-pos',
+        task_id: t.task_id,
+        implementation_summary: 'Done',
+        test_results: '2 passed',
+        passed_tests: 2,
+        failed_tests: 0,
+        completion_status: 'READY_FOR_REVIEW',
+        evidence: {
+          briefRevision: 1,
+          briefHash: HASH_A,
+          requirementChecks: [
+            makeMcpCheck(t.task_id, 'REQ-1'),
+            makeMcpCheck(t.task_id, 'REQ-2')
+          ]
+        }
+      }, env).report;
+      const rev = submitReview('chatgpt', {
+        project_id: 'p-pos',
+        task_id: t.task_id,
+        report_id: rep.report_id,
+        review_decision: 'ACCEPTED',
+        review_summary: 'All passed'
+      }, env);
+      assert.equal(rev.task.status, 'COMPLETED');
+      assert.equal(rev.review.review_decision, 'ACCEPTED');
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+
+  // Negative cases 2-11 & 14: all must throw INVALID_REVIEW_EVIDENCE and leave task/reviews/events unchanged
+  const blockedCases = [
+    {
+      name: '2. REQ-OTHER only (original reproduction)',
+      makeEv: (tid) => ({ briefRevision: 1, briefHash: HASH_A, requirementChecks: [makeMcpCheck(tid, 'REQ-OTHER')] })
+    },
+    {
+      name: '3. REQ-1 only (incomplete coverage)',
+      makeEv: (tid) => ({ briefRevision: 1, briefHash: HASH_A, requirementChecks: [makeMcpCheck(tid, 'REQ-1')] })
+    },
+    {
+      name: '4. REQ-1 PASS and REQ-2 FAIL',
+      makeEv: (tid) => ({
+        briefRevision: 1,
+        briefHash: HASH_A,
+        requirementChecks: [
+          makeMcpCheck(tid, 'REQ-1'),
+          makeMcpCheck(tid, 'REQ-2', { passed: false, exitCode: 1 })
+        ]
+      })
+    },
+    {
+      name: '5. REQ-1 PASS and REQ-2 UNVERIFIED',
+      directStorePatch: (rep, tid) => {
+        rep.evidence = {
+          briefRevision: 1,
+          briefHash: HASH_A,
+          requirementChecks: [
+            makeMcpCheck(tid, 'REQ-1'),
+            { requirementId: 'REQ-2', taskId: tid, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'UNVERIFIED' }
+          ]
+        };
+      },
+      makeEv: (tid) => ({
+        briefRevision: 1,
+        briefHash: HASH_A,
+        requirementChecks: [makeMcpCheck(tid, 'REQ-1'), makeMcpCheck(tid, 'REQ-2')]
+      })
+    },
+    {
+      name: '6. Missing requirementChecks',
+      makeEv: () => ({ briefRevision: 1, briefHash: HASH_A })
+    },
+    {
+      name: '7. Empty requirementChecks',
+      makeEv: () => ({ briefRevision: 1, briefHash: HASH_A, requirementChecks: [] })
+    },
+    {
+      name: '8. Duplicate contradictory checks for REQ-1',
+      makeEv: (tid) => ({
+        briefRevision: 1,
+        briefHash: HASH_A,
+        requirementChecks: [
+          makeMcpCheck(tid, 'REQ-1'),
+          makeMcpCheck(tid, 'REQ-1', { passed: false, exitCode: 1 }),
+          makeMcpCheck(tid, 'REQ-2')
+        ]
+      })
+    },
+    {
+      name: '9. Wrong taskId in check',
+      makeEv: (tid) => ({
+        briefRevision: 1,
+        briefHash: HASH_A,
+        requirementChecks: [
+          makeMcpCheck(tid, 'REQ-1', { taskId: 'wrong-task-id' }),
+          makeMcpCheck(tid, 'REQ-2')
+        ]
+      })
+    },
+    {
+      name: '10. Wrong attemptNumber in check',
+      makeEv: (tid) => ({
+        briefRevision: 1,
+        briefHash: HASH_A,
+        requirementChecks: [
+          makeMcpCheck(tid, 'REQ-1', { attemptNumber: 2 }),
+          makeMcpCheck(tid, 'REQ-2')
+        ]
+      })
+    },
+    {
+      name: '11. Stale brief binding (briefRevision=0 / wrong briefHash)',
+      makeEv: (tid) => ({
+        briefRevision: 1,
+        briefHash: HASH_A,
+        requirementChecks: [
+          makeMcpCheck(tid, 'REQ-1', { briefHash: HASH_B }),
+          makeMcpCheck(tid, 'REQ-2')
+        ]
+      })
+    }
+  ];
+
+  for (const c of blockedCases) {
+    const storeDir = makeTempStoreDir('devbridge-mcp-neg-');
+    const env = { ...process.env, DEVBRIDGE_STORE_DIR: storeDir };
+    try {
+      registerAuthorizedProject({
+        project_id: 'p-neg',
+        project_name: 'Neg',
+        project_description: 'Neg',
+        requirements: ['REQ-1', 'REQ-2'],
+        approved_workspace_ref: 'phase2/test-workspace/mcp-cov-test',
+        brief_revision: 1,
+        brief_hash: HASH_A
+      }, env);
+      const planIdNeg = submitPlan('chatgpt', { project_id: 'p-neg', title: 'Plan', summary: 'Plan', steps: ['Step 1'] }, env).plan.plan_id;
+      const t = createTask('chatgpt', {
+        project_id: 'p-neg',
+        plan_id: planIdNeg,
+        title: 'Task',
+        instructions: 'Do',
+        acceptance_criteria: ['Pass'],
+        requirement_ids: ['REQ-1', 'REQ-2'],
+        brief_revision: 1
+      }, env).task;
+      claimTask('antigravity', 's1', { project_id: 'p-neg', task_id: t.task_id }, env);
+      updateTaskStatus('antigravity', 's1', { project_id: 'p-neg', task_id: t.task_id, status: 'IN_PROGRESS' }, env);
+      updateTaskStatus('antigravity', 's1', { project_id: 'p-neg', task_id: t.task_id, status: 'TESTING' }, env);
+      const rep = submitReport('antigravity', 's1', {
+        project_id: 'p-neg',
+        task_id: t.task_id,
+        implementation_summary: 'Done',
+        test_results: '1 passed',
+        passed_tests: 1,
+        failed_tests: 0,
+        completion_status: 'READY_FOR_REVIEW',
+        evidence: c.makeEv(t.task_id)
+      }, env).report;
+      if (c.directStorePatch) {
+        mutateCommStore('antigravity', env, (snap, markDirty) => {
+          const targetRep = snap.reports.find((r) => r.report_id === rep.report_id);
+          if (targetRep) c.directStorePatch(targetRep, t.task_id);
+          markDirty('reports');
+        });
+      }
+
+      const beforeSnap = readCommStoreSnapshot('chatgpt', env).snapshot;
+      const beforeEvents = beforeSnap.events.length;
+
+      assert.throws(
+        () =>
+          submitReview('chatgpt', {
+            project_id: 'p-neg',
+            task_id: t.task_id,
+            report_id: rep.report_id,
+            review_decision: 'ACCEPTED',
+            review_summary: 'Should reject'
+          }, env),
+        (err) => err && err.code === 'INVALID_REVIEW_EVIDENCE',
+        `Expected INVALID_REVIEW_EVIDENCE for ${c.name}`
+      );
+
+      // 14. Verify task status, review history, and events remain unchanged
+      const afterSnap = readCommStoreSnapshot('chatgpt', env).snapshot;
+      const afterTask = afterSnap.tasks.find((x) => x.task_id === t.task_id);
+      assert.equal(afterTask.status, 'WAITING_FOR_REVIEW', `${c.name}: task status must stay WAITING_FOR_REVIEW`);
+      assert.equal(afterSnap.reviews.length, 0, `${c.name}: no review created`);
+      assert.equal(afterSnap.events.length, beforeEvents, `${c.name}: no completion event created`);
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+
+  // 12. Valid CHANGES_REQUIRED with failed checks -> preserved (READY)
+  {
+    const storeDir = makeTempStoreDir('devbridge-mcp-cr-');
+    const env = { ...process.env, DEVBRIDGE_STORE_DIR: storeDir };
+    try {
+      registerAuthorizedProject({
+        project_id: 'p-cr',
+        project_name: 'CR',
+        project_description: 'CR',
+        requirements: ['REQ-1', 'REQ-2'],
+        approved_workspace_ref: 'phase2/test-workspace/mcp-cov-test',
+        brief_revision: 1,
+        brief_hash: HASH_A
+      }, env);
+      const planIdCr = submitPlan('chatgpt', { project_id: 'p-cr', title: 'Plan', summary: 'Plan', steps: ['Step 1'] }, env).plan.plan_id;
+      const t = createTask('chatgpt', {
+        project_id: 'p-cr',
+        plan_id: planIdCr,
+        title: 'Task',
+        instructions: 'Do',
+        acceptance_criteria: ['Pass'],
+        requirement_ids: ['REQ-1', 'REQ-2'],
+        brief_revision: 1
+      }, env).task;
+      claimTask('antigravity', 's1', { project_id: 'p-cr', task_id: t.task_id }, env);
+      updateTaskStatus('antigravity', 's1', { project_id: 'p-cr', task_id: t.task_id, status: 'IN_PROGRESS' }, env);
+      updateTaskStatus('antigravity', 's1', { project_id: 'p-cr', task_id: t.task_id, status: 'TESTING' }, env);
+      const rep = submitReport('antigravity', 's1', {
+        project_id: 'p-cr',
+        task_id: t.task_id,
+        implementation_summary: 'Partial',
+        test_results: '1 failed',
+        passed_tests: 1,
+        failed_tests: 1,
+        completion_status: 'READY_FOR_REVIEW',
+        evidence: {
+          briefRevision: 1,
+          briefHash: HASH_A,
+          requirementChecks: [
+            makeMcpCheck(t.task_id, 'REQ-1'),
+            makeMcpCheck(t.task_id, 'REQ-2', { passed: false, exitCode: 1 })
+          ]
+        }
+      }, env).report;
+      const rev = submitReview('chatgpt', {
+        project_id: 'p-cr',
+        task_id: t.task_id,
+        report_id: rep.report_id,
+        review_decision: 'CHANGES_REQUIRED',
+        review_summary: 'Fix REQ-2',
+        requested_corrections: ['Fix REQ-2']
+      }, env);
+      assert.equal(rev.task.status, 'READY');
+      assert.equal(rev.review.review_decision, 'CHANGES_REQUIRED');
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+
+  // 13. Legitimate legacy task without assigned requirement IDs -> preserved (COMPLETED)
+  {
+    const fx = setupMcpReviewFixture({ requirementIds: [] });
+    try {
+      const rev = submitReview('chatgpt', {
+        project_id: fx.projId,
+        task_id: fx.taskId,
+        report_id: fx.reportId,
+        review_decision: 'ACCEPTED',
+        review_summary: 'Legacy task accepted'
+      }, fx.env);
+      assert.equal(rev.task.status, 'COMPLETED');
+    } finally {
+      fs.rmSync(fx.storeDir, { recursive: true, force: true });
+    }
+  }
+});
