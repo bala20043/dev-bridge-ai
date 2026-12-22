@@ -1,3 +1,4 @@
+import { assertSecureCliExecution } from '../core/provider-capabilities.js';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -3904,6 +3905,7 @@ async function runAntigravityCliStep(params: {
   conversationId?: string | null;
   policyEvidence?: ExecutionPolicyEvidence | null;
 }> {
+  assertSecureCliExecution('antigravity');
   const title = String(params.task.title ?? 'Implement task');
   const instructions = String(params.task.instructions ?? 'Implement and test in workspace.');
   const requirementContext = buildWorkerRequirementContext(params.task, params.briefSpec);
@@ -4380,6 +4382,10 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
   };
 
   return {
+    assertAutomaticExecutionAllowed() {
+      assertSecureCliExecution('chatgpt');
+      assertSecureCliExecution('antigravity');
+    },
     async runPlanner({
       userId,
       projectId,
@@ -4389,6 +4395,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       workspacePath,
       stepTimeoutMs
     }): Promise<PlannerOutput> {
+      assertSecureCliExecution('chatgpt');
       const canonicalWorkspace = validateAndAuthorizeWorkspacePath(workspacePath, options.workspaceGuard);
       const effectiveBrief =
         briefSpec ??
@@ -5298,6 +5305,7 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       workspacePath,
       stepTimeoutMs
     }): Promise<ReviewOutput> {
+      assertSecureCliExecution('chatgpt');
       const localTaskId = String(task.task_key ?? task.id);
       const localReportId = String(report.report_key ?? report.id);
       const attemptNum = Number(task.attempt_number ?? 1);

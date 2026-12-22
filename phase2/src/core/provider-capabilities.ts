@@ -2,6 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
+import { buildCodexSpawnSpec } from '../watcher/codex-exec-helper.js';
+import { DevBridgeDomainError } from '../communication/schemas.js';
 import { probeWindowsIsolationCapability } from '../runtime/execution-policy.js';
 import type { ProviderName, ProviderVerificationResult } from './types.js';
 
@@ -53,6 +55,10 @@ export interface ProviderRuntimeCapabilityReport {
   failureReason?: string;
 }
 
+// Local metadata only. A symbol survives object spread but is never accepted
+// from JSON or serialized in Native Messaging connection details.
+export const localCliPath = Symbol('DevBridge local CLI path');
+
 const probeCache = new Map<string, ProviderCliHelpProbe>();
 
 export function parseWindowsBuildNumber(release = os.release()): number {
@@ -61,16 +67,18 @@ export function parseWindowsBuildNumber(release = os.release()): number {
   return Number.isFinite(build) ? build : 0;
 }
 
-function safeSpawnHelp(cmd: string, args: string[]): { ok: boolean; stdout: string } {
+function safeSpawnHelp(cmd: string, args: string[], provider: ProviderName): { ok: boolean; stdout: string } {
   try {
-    const res = spawnSync(cmd, args, {
+    const spec = provider === 'chatgpt' ? buildCodexSpawnSpec(cmd, args) : null;
+    const res = spawnSync(spec?.command ?? cmd, spec?.args ?? args, {
+      windowsVerbatimArguments: spec?.windowsVerbatimArguments,
       encoding: 'utf8',
       timeout: 8_000,
       windowsHide: true,
-      shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd)
+      shell: false
     });
     const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
-    return { ok: res.status === 0 || combined.includes('Usage:'), stdout: combined };
+    return { ok: !res.error && res.status === 0 && !res.signal && combined.trim().length > 0, stdout: combined };
   } catch {
     return { ok: false, stdout: '' };
   }
@@ -92,20 +100,26 @@ export function probeProviderCliCapabilities(params: {
   const cfgDigest = params.configDigest ?? '';
   const osBuild = parseWindowsBuildNumber();
   const windows24H2OrLater = process.platform === 'win32' && osBuild >= 26100;
+  // Invalidate stale help after a CLI is replaced, removed or made inaccessible.
+  let identity = '';
+  try {
+    const stat = fs.statSync(exe, { bigint: true });
+    if (stat.isFile()) identity = [fs.realpathSync(exe), stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join('|');
+  } catch { /* An unavailable executable has no capabilities. */ }
 
-  const cacheKey = `${params.provider}|${exe.toLowerCase()}|${ver ?? ''}|${cfgDigest}|${osBuild}`;
+  const cacheKey = JSON.stringify([params.provider, identity, ver, cfgDigest, osBuild]);
   if (!params.bypassCache) {
     const hit = probeCache.get(cacheKey);
-    if (hit) return hit;
+    if (identity && hit && Date.now() - Date.parse(hit.probedAt) < 15_000) return structuredClone(hit);
   }
 
   let helpText = '';
   let helpInspected = false;
-  if (exe && fs.existsSync(exe)) {
+  if (identity) {
     const helpArgs = params.provider === 'chatgpt' ? ['exec', '--help'] : ['--help'];
-    const res = safeSpawnHelp(exe, helpArgs);
+    const res = safeSpawnHelp(exe, helpArgs, params.provider);
     helpInspected = res.ok;
-    helpText = res.stdout;
+    helpText = res.ok ? res.stdout : '';
   }
 
   const probe: ProviderCliHelpProbe = {
@@ -132,7 +146,7 @@ export function probeProviderCliCapabilities(params: {
       hasSettingsOverride:
         params.provider === 'antigravity' && /--settings\b/i.test(helpText),
       hasToolAllowlist:
-        params.provider === 'chatgpt' && /--disable\b/.test(helpText) && /--config\b|-c\b/.test(helpText)
+        params.provider === 'chatgpt' && /\benabled_tools\b/.test(helpText)
     },
     osBuildNumber: osBuild,
     windows24H2OrLater,
@@ -140,7 +154,12 @@ export function probeProviderCliCapabilities(params: {
     probedAt: new Date().toISOString()
   };
 
-  probeCache.set(cacheKey, probe);
+  if (probe.helpInspected) {
+    if (probeCache.size >= 32) probeCache.clear();
+    probeCache.set(cacheKey, structuredClone(probe));
+  } else {
+    probeCache.delete(cacheKey);
+  }
   return probe;
 }
 
@@ -148,11 +167,28 @@ export function clearProviderCapabilityCache(): void {
   probeCache.clear();
 }
 
-/**
- * Computes an evidence-based, non-forgeable capability report for a provider.
- * Never hardcodes `productionExecutionSupported = true`; requires verified
- * proposal-only enforcement, tool restrictions, and credential isolation.
- */
+// CLI help describes syntax only. Neither current launcher independently attests
+// the active process's write, tool and credential restrictions. Keep this policy
+// shared with the launch boundary. Do not accept attestations from request data.
+function cliEnforcement(provider: ProviderName) {
+  const name = provider === 'chatgpt' ? 'Codex' : 'Antigravity';
+  return {
+    proposalOnlySupported: false,
+    toolRestrictionsVerified: false,
+    credentialIsolationVerified: false,
+    workspaceContainmentVerified: false,
+    reason: `${name} automatic execution requires verified tool, workspace and credential isolation. Use interactive MCP with approval or verify existing work.`
+  };
+}
+
+export function assertSecureCliExecution(provider: ProviderName): void {
+  const policy = cliEnforcement(provider);
+  if (!policy.proposalOnlySupported || !policy.toolRestrictionsVerified ||
+      !policy.credentialIsolationVerified || !policy.workspaceContainmentVerified) {
+    throw new DevBridgeDomainError('SECURE_PROVIDER_EXECUTION_UNAVAILABLE', policy.reason);
+  }
+}
+
 export function evaluateProviderRuntimeCapabilities(params: {
   provider: ProviderName;
   providerCheck: ProviderVerificationResult | null | undefined;
@@ -166,57 +202,37 @@ export function evaluateProviderRuntimeCapabilities(params: {
   const iso = probeWindowsIsolationCapability({
     launcherPathOverride: params.sandboxLauncherPathOverride
   });
-  const installed = Boolean(providerCheck?.installed);
+  const installed = providerCheck?.provider === provider && providerCheck.installed === true;
   const version = providerCheck?.version ? String(providerCheck.version) : null;
-  const authenticated = Boolean(providerCheck?.authVerified && providerCheck?.authStatus === 'verified');
-  const mcpReachable = Boolean(providerCheck?.mcpInstalled && providerCheck?.mcpReachable);
+  const authenticated = installed && providerCheck?.authVerified === true && providerCheck.authStatus === 'verified';
+  const mcpReachable = providerCheck?.mcpInstalled === true && providerCheck.mcpReachable === true;
   const sandboxAvailable = iso.osSandboxAvailable;
-  const workspaceContainmentVerified = params.workspaceAuthorized !== false;
+  const policy = cliEnforcement(provider);
+  const { proposalOnlySupported, toolRestrictionsVerified, credentialIsolationVerified, workspaceContainmentVerified } = policy;
   const structuredProposalValidationSupported = true;
 
+  const localCheck = providerCheck as (ProviderVerificationResult & { [localCliPath]?: string }) | null | undefined;
   const cliProbe =
     params.cliProbeOverride ??
     probeProviderCliCapabilities({
       provider,
-      executablePath: params.executablePath ?? null,
+      executablePath: installed && !providerCheck?.manuallyDisconnected
+        ? params.executablePath ?? localCheck?.[localCliPath] ?? null : null,
       version,
       configDigest: params.configDigest
     });
 
-  // Codex (ChatGPT): enforces `-s read-only`, `--output-schema`, `-C isolatedCwd`,
-  // `--disable apps/browser_use`, and `enabled_tools` allowlist on trusted host.
-  // Antigravity (agy.exe): `--sandbox` isolates terminal shell commands only; it does not
-  // enforce non-terminal file-write tool removal or host ~/.gemini OAuth credential isolation.
-  const proposalOnlySupported =
-    provider === 'chatgpt'
-      ? installed &&
-        (!cliProbe.helpInspected ||
-          (cliProbe.flags.hasReadOnlySandbox && cliProbe.flags.hasStructuredSchema))
-      : false;
-
-  const toolRestrictionsVerified =
-    provider === 'chatgpt'
-      ? installed &&
-        (!cliProbe.helpInspected ||
-          (cliProbe.flags.hasToolAllowlist && cliProbe.flags.hasIsolatedCwd))
-      : false;
-
-  const credentialIsolationVerified =
-    provider === 'chatgpt'
-      ? installed && (!cliProbe.helpInspected || cliProbe.flags.hasIsolatedCwd)
-      : false;
-
-  const windowsTerminalSandboxSupported =
-    provider === 'antigravity'
-      ? Boolean(cliProbe.windows24H2OrLater && (!cliProbe.helpInspected || cliProbe.flags.hasWindowsTerminalSandbox))
-      : false;
-
-  const structuredOutputSupported = installed && (!cliProbe.helpInspected || cliProbe.flags.hasStructuredSchema);
-  const interactiveMcpSupported = installed && authenticated && mcpReachable;
+  const inspected = installed && cliProbe.helpInspected === true && Boolean(cliProbe.flags);
+  const windowsTerminalSandboxSupported = inspected && provider === 'antigravity' &&
+    cliProbe.windows24H2OrLater && cliProbe.flags.hasWindowsTerminalSandbox;
+  const structuredOutputSupported = inspected && cliProbe.flags.hasStructuredSchema;
+  const interactiveMcpSupported = installed && authenticated && mcpReachable &&
+    providerCheck?.connected === true && !providerCheck.manuallyDisconnected;
 
   const productionExecutionSupported =
-    installed &&
-    authenticated &&
+    interactiveMcpSupported && providerCheck?.executionReady === true &&
+    structuredOutputSupported &&
+    params.workspaceAuthorized === true &&
     proposalOnlySupported &&
     toolRestrictionsVerified &&
     credentialIsolationVerified &&
@@ -246,10 +262,7 @@ export function evaluateProviderRuntimeCapabilities(params: {
     readinessLabel = 'Secure Execution Unavailable';
   } else if (!productionExecutionSupported) {
     failureCode = 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE';
-    failureReason =
-      provider === 'antigravity'
-        ? 'Antigravity CLI is signed in and supports Windows terminal sandboxing, but does not enforce non-terminal tool removal or OAuth credential isolation for headless automatic coding.'
-        : 'Codex CLI cannot verify required read-only / tool-restriction flags for this executable.';
+    failureReason = inspected ? policy.reason : `CLI inspection unavailable. ${policy.reason}`;
     readinessLabel = interactiveMcpSupported ? 'Approval Required' : 'Secure Execution Unavailable';
   }
 
@@ -265,6 +278,9 @@ export function evaluateProviderRuntimeCapabilities(params: {
         proposalOnlySupported,
         toolRestrictionsVerified,
         credentialIsolationVerified,
+        executablePath: cliProbe.executablePath,
+        inspected,
+        flags: cliProbe.flags,
         configDigest: cliProbe.configDigest,
         osBuild: cliProbe.osBuildNumber
       })

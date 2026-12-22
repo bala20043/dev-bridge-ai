@@ -84,11 +84,11 @@ test('CAP-1: Real installed agy.exe probe detects terminal sandbox + json-schema
   assert.equal(report.toolRestrictionsVerified, false);
   assert.equal(report.credentialIsolationVerified, false);
   assert.equal(report.productionExecutionSupported, false);
-  assert.equal(report.failureCode, 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE');
-  assert.equal(report.readinessLabel, 'Approval Required');
+  assert.equal(report.failureCode, report.sandboxAvailable ? 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE' : 'SANDBOX_UNAVAILABLE');
+  assert.equal(report.readinessLabel, report.sandboxAvailable ? 'Approval Required' : 'Secure Execution Unavailable');
 });
 
-test('CAP-2: ChatGPT/Codex read-only + tool-restricted + isolated-cwd capabilities are verified when flags present, and fail closed when absent', () => {
+test('CAP-2: Codex help flags identify structured output but cannot prove effective execution restrictions', () => {
   clearProviderCapabilityCache();
   const validProbe = {
     executablePath: 'codex',
@@ -114,11 +114,13 @@ test('CAP-2: ChatGPT/Codex read-only + tool-restricted + isolated-cwd capabiliti
     providerCheck: verifiedCodex,
     cliProbeOverride: validProbe
   });
-  assert.equal(okReport.proposalOnlySupported, true);
-  assert.equal(okReport.toolRestrictionsVerified, true);
-  assert.equal(okReport.credentialIsolationVerified, true);
-  assert.equal(okReport.productionExecutionSupported, true);
-  assert.equal(okReport.readinessLabel, 'Secure Execution Ready');
+  assert.equal(okReport.structuredOutputSupported, true);
+  assert.equal(okReport.interactiveMcpSupported, true);
+  assert.equal(okReport.proposalOnlySupported, false);
+  assert.equal(okReport.toolRestrictionsVerified, false);
+  assert.equal(okReport.credentialIsolationVerified, false);
+  assert.equal(okReport.productionExecutionSupported, false);
+  assert.equal(okReport.readinessLabel, 'Approval Required');
 
   // Unsupported CLI missing read-only sandbox must fail closed
   const badProbe = {
@@ -185,3 +187,93 @@ test('CAP-3: Missing/expired auth, missing sandbox, and config changes update re
   }
 });
 
+
+test('CAP-4: Missing CLI, failed help and stale login metadata never authorize automation', () => {
+  for (const executablePath of [null, path.join(os.tmpdir(), 'missing-devbridge-cli-' + process.pid)]) {
+    const cap = evaluateProviderExecutionCapability({
+      provider: 'chatgpt', providerCheck: verifiedCodex, workspaceAuthorized: true, executablePath
+    });
+    assert.equal(cap.structuredOutputSupported, false);
+    assert.equal(cap.proposalOnlySupported, false);
+    assert.equal(cap.toolRestrictionsVerified, false);
+    assert.equal(cap.credentialIsolationVerified, false);
+    assert.equal(cap.workspaceContainmentVerified, false);
+    assert.equal(cap.productionExecutionSupported, false);
+    assert.equal(cap.failureCode, 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE');
+  }
+  const probe = { helpInspected: false, flags: { hasStructuredSchema: true, hasWindowsTerminalSandbox: true },
+    windows24H2OrLater: true };
+  const agy = evaluateProviderRuntimeCapabilities({
+    provider: 'antigravity', providerCheck: verifiedAgy, cliProbeOverride: probe
+  });
+  assert.equal(agy.windowsTerminalSandboxSupported, false);
+  assert.equal(agy.structuredOutputSupported, false);
+});
+
+test('CAP-5: Every automatic mode requires enforcement before execution, billing and recovery', () => {
+  for (const mode of ['planning','review','development','correction','billable_recovery','resume','post_restart']) {
+    const pc = ['planning','review'].includes(mode) ? verifiedCodex : verifiedAgy;
+    const snap = evaluateExecutionReadiness({
+      executionMode: mode, userId: 'user', projectId: 'project', taskId: 'task',
+      providerCheck: pc, provider: pc.provider, workspacePath: os.tmpdir(),
+      workspaceAuthorized: true, availableCredits: 9999, creditBalanceReadOk: true,
+      providerSupportsIsolatedExecution: true, hasUnreviewedSavedReport: mode === 'review'
+    });
+    assert.ok(snap.blockingReasons.some(r => r.code === 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE'), mode);
+    for (const key of ['ready','providerExecutionSupported','automaticDevelopmentAvailable',
+        'canStartExecution','canAuthorizeRecovery','canConsumeRecoveryGrant']) {
+      assert.equal(snap[key], false, mode + ' ' + key);
+    }
+    assert.equal(snap.chargedCredits, 0);
+    assert.notEqual(snap.readinessLabel, 'Secure Execution Ready');
+  }
+});
+
+test('CAP-6: Real adapter cycle stops before cloud writes, claims, debits or model generation', async () => {
+  const { EngineOrchestrator } = await import('../dist/src/bridge/orchestrator.js');
+  const { createRealEngineAdapters } = await import('../dist/src/bridge/real-engine-adapters.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-cap-'));
+  try {
+    let calls = 0;
+    const adapters = createRealEngineAdapters({ storeDir: root });
+    const reject = { code: 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE' };
+    await assert.rejects(adapters.runPlanner({}), reject);
+    await assert.rejects(adapters.runReviewer({}), reject);
+    const unexpected = async () => { calls++; throw new Error('Unexpected side effect'); };
+    const engine = new EngineOrchestrator({
+      supabaseUrl: 'https://offline.invalid', publishableKey: 'fake', fetchFn: unexpected
+    });
+    await assert.rejects(engine.runProjectCycle({
+      userId: 'u', projectId: 'p', workspacePath: root, workspaceApproved: true, accessToken: 'fake',
+      adapters: { ...adapters, runPlanner: unexpected, runReviewer: unexpected, runWorker: unexpected, debitCredits: unexpected }
+    }), reject);
+    assert.equal(calls, 0);
+    assert.equal(engine.isCycleActive('u','p'), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CAP-7: Help exiting with an error cannot populate capability flags or reuse a cached success', { skip: process.platform === 'win32' }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-help-'));
+  try {
+    const exe = path.join(root, 'test cli');
+    const args = { provider: 'chatgpt', executablePath: exe, version: '1' };
+    const write = status => fs.writeFileSync(exe,
+      "#!/bin/sh\necho 'Usage: --sandbox read-only --output-schema --cd --disable --config'\nexit " + status + "\n",
+      { mode: 0o700 });
+    write(0);
+    const good = probeProviderCliCapabilities(args);
+    assert.equal(good.helpInspected, true);
+    assert.equal(good.flags.hasStructuredSchema, true);
+    assert.equal(good.flags.hasToolAllowlist, false);
+    write(12);
+    const failed = probeProviderCliCapabilities(args);
+    assert.equal(failed.helpInspected, false);
+    assert.ok(Object.values(failed.flags).every(v => v === false));
+    fs.unlinkSync(exe);
+    assert.equal(probeProviderCliCapabilities(args).helpInspected, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

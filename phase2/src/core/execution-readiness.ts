@@ -123,7 +123,7 @@ export interface EvaluateExecutionReadinessInput {
   creditBalanceReadOk?: boolean;
   availableCredits?: number | null;
   requirePreventiveSandbox?: boolean;
-  /** True only when a provider is explicitly proven to run inside an isolated/restricted transport. */
+  /** @deprecated Ignored. A caller cannot attest provider isolation. */
   providerSupportsIsolatedExecution?: boolean;
   /** True only when a provider-side network policy guard is genuinely enforced. */
   networkPolicyEnforced?: boolean;
@@ -1162,6 +1162,18 @@ export function evaluateExecutionReadiness(
   let providerExecutionSupported = !requiresLiveProvider;
   let networkPolicyCompatible = true;
 
+  const capEval =
+    provider === 'none' || incompatibleProvider
+      ? null
+      : evaluateProviderExecutionCapability({
+          provider,
+          providerCheck: input.providerCheck,
+          workspaceAuthorized: input.workspaceAuthorized === true && workspaceAuthorized && !input.workspaceBindingMismatch,
+          sandboxLauncherPathOverride: input.sandboxLauncherPathOverride
+        });
+  const secureProposalTransportSupported = Boolean(capEval?.productionExecutionSupported);
+  const windowsTerminalSandboxSupported = Boolean(capEval?.windowsTerminalSandboxSupported);
+
   if (incompatibleProvider) {
     block(
       'INCOMPATIBLE_PROVIDER',
@@ -1215,24 +1227,17 @@ export function evaluateExecutionReadiness(
       }
     }
 
-    // Honest secure-execution compatibility: external AI CLIs (agy/codex) require their own
-    // user-profile auth stores and cloud sockets, so they CANNOT run inside a zero-capability
-    // Windows AppContainer without a brokered/restricted execution mode.
-    const needsIsolatedCoding =
-      Boolean(input.requirePreventiveSandbox || taskHasBoundaryReq) &&
-      (mode === 'development' || mode === 'billable_recovery' || mode === 'correction' || mode === 'resume' || mode === 'post_restart');
-    if (needsIsolatedCoding && input.providerSupportsIsolatedExecution !== true) {
-      providerExecutionSupported = false;
+    // Connection and login alone cannot authorize an automatic step. Apply
+    // the capability decision before computing readiness or any grant flags.
+    providerExecutionSupported = secureProposalTransportSupported && !manuallyDisconnected;
+    if (!providerExecutionSupported) {
       networkPolicyCompatible = false;
       block(
         'SECURE_PROVIDER_EXECUTION_UNAVAILABLE',
-        `${provider === 'chatgpt' ? 'ChatGPT / Codex' : 'Google Antigravity'} is signed in on this host, but secure isolated coding execution inside Windows AppContainer is unavailable for this provider CLI. No credits were used.`,
+        capEval?.failureReason ?? 'Secure provider execution is unavailable.',
         'isolation',
-        'Use verification-only recovery for existing files when eligible, or await a supported isolated provider transport.'
+        'Use interactive MCP with approval or verify existing work.'
       );
-    } else {
-      providerExecutionSupported = Boolean(installed && authenticationVerified && mcpReachable && !manuallyDisconnected);
-      networkPolicyCompatible = true;
     }
   }
 
@@ -1322,17 +1327,6 @@ export function evaluateExecutionReadiness(
     !blockingReasons.some((r) => r.code === 'UNREVIEWED_REPORT_PENDING');
   const canConsumeRecoveryGrant = ready && requiresLiveProvider && isDevelopmentRecoveryMode;
 
-  const capEval =
-    provider === 'none'
-      ? null
-      : evaluateProviderExecutionCapability({
-          provider,
-          providerCheck: input.providerCheck,
-          workspaceAuthorized,
-          sandboxLauncherPathOverride: input.sandboxLauncherPathOverride
-        });
-  const secureProposalTransportSupported = Boolean(capEval?.productionExecutionSupported);
-  const windowsTerminalSandboxSupported = Boolean(capEval?.windowsTerminalSandboxSupported);
   const interactiveDevelopmentAvailable = Boolean(
     provider !== 'none' &&
       installed &&
@@ -1343,8 +1337,7 @@ export function evaluateExecutionReadiness(
       sandboxAvailable
   );
   const automaticDevelopmentAvailable = Boolean(
-    providerExecutionSupported &&
-      (secureProposalTransportSupported || input.providerSupportsIsolatedExecution === true)
+    ready && isDevelopmentRecoveryMode && providerExecutionSupported && secureProposalTransportSupported
   );
   const readinessLabel: ExecutionReadinessSnapshot['readinessLabel'] =
     provider === 'none'
@@ -1354,7 +1347,7 @@ export function evaluateExecutionReadiness(
       : capEval
         ? ready
           ? 'Secure Execution Ready'
-          : capEval.readinessLabel
+          : capEval.readinessLabel === 'Secure Execution Ready' ? 'Connected' : capEval.readinessLabel
         : 'Login Required';
 
   const bindingDigest = computeReadinessBindingDigest({

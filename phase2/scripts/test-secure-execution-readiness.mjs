@@ -456,7 +456,9 @@ test('5. End-to-end DevBridgeCore readiness.check enforces authoritative project
     // 5h. Planning readiness must NEVER authorize consuming a development recovery grant
     projectStatus = 'PAUSED';
     const rPlan = await core.dispatch('readiness.check', { projectId: projId, executionMode: 'planning', provider: 'chatgpt' }, auth);
-    assert.equal(rPlan.body.readiness.ready, true);
+    assert.equal(rPlan.body.readiness.ready, false);
+    assert.equal(rPlan.body.readiness.canStartExecution, false);
+    assert.deepEqual(rPlan.body.readiness.blockingReasons.map(b => b.code), ['SECURE_PROVIDER_EXECUTION_UNAVAILABLE']);
     assert.equal(rPlan.body.readiness.canConsumeRecoveryGrant, false);
     assert.equal(rPlan.body.readiness.canAuthorizeRecovery, false);
 
@@ -752,10 +754,12 @@ test('7. QA regressions: provider-none, review-control, outage, wrong-folder, st
     core.stateManager.writeUserWorkspace(userId, projId, ws);
     const auth = { transport: 'native-messaging', accessToken: 'tok-qa7' };
 
-    // Review with pending unreviewed report -> READY; without report -> NO_REPORT_PENDING_REVIEW
+    // Eligible report clears the evidence gate but cannot prove CLI isolation; without report -> NO_REPORT_PENDING_REVIEW
     hasReport = true;
     const revOk = await core.dispatch('readiness.check', { projectId: projId, taskId, executionMode: 'review' }, auth);
-    assert.equal(revOk.body.readiness.ready, true);
+    assert.equal(revOk.body.readiness.ready, false);
+    assert.equal(revOk.body.readiness.canStartExecution, false);
+    assert.deepEqual(revOk.body.readiness.blockingReasons.map(b => b.code), ['SECURE_PROVIDER_EXECUTION_UNAVAILABLE']);
     assert.equal(revOk.body.readiness.canConsumeRecoveryGrant, false);
 
     hasReport = false;

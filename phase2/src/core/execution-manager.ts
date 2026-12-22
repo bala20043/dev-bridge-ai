@@ -323,6 +323,8 @@ export class ExecutionManager {
       return job.inFlightPromise;
     }
 
+    // Block scheduled restarts before acquiring a lease or starting the project clock.
+    this.engineAdapters.assertAutomaticExecutionAllowed?.();
     // Cross-process authoritative scheduler lock
     const xprocLock = this.scheduler.acquireCrossProcessLock(job.userId, job.projectId, 120_000);
     if (!xprocLock.acquired) {
@@ -820,6 +822,7 @@ export class ExecutionManager {
           technicalDetails: readiness.technicalDetails
         });
       }
+      this.engineAdapters?.assertAutomaticExecutionAllowed?.();
       this.activeConnectionAbort.delete(key);
     }
 
@@ -1014,6 +1017,7 @@ export class ExecutionManager {
       });
     }
 
+    this.engineAdapters.assertAutomaticExecutionAllowed?.();
     this.activeConnectionAbort.delete(key);
     const job = this.scheduler.getOrCreate({
       userId,

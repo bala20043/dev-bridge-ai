@@ -257,6 +257,8 @@ export interface WorkerProgressEvent {
 }
 
 export interface EngineAdapters {
+  /** External CLI adapters must reject unsupported automatic cycles before any side effects. */
+  assertAutomaticExecutionAllowed?: () => void;
   runPlanner: (ctx: {
     userId: string;
     projectId: string;
@@ -4445,6 +4447,7 @@ export class EngineOrchestrator {
     isConnectionAborted?: () => boolean;
     connectionAbortMessage?: () => ConnectionCheckOutcome | null;
   }): Promise<OrchestrationCycleResult> {
+    params.adapters.assertAutomaticExecutionAllowed?.();
     const lockKey = `${params.userId}:${params.projectId}`;
     if (this.activeCycles.has(lockKey)) {
       throw new DevBridgeDomainError(

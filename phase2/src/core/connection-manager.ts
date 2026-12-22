@@ -1,3 +1,4 @@
+import { localCliPath } from './provider-capabilities.js';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -555,6 +556,7 @@ export class ConnectionManager {
         ok: connected,
         provider: 'chatgpt',
         connected,
+        ...{ [localCliPath]: codexExe },
         installed: codexInstalled,
         mcpInstalled,
         mcpReachable,
@@ -687,6 +689,7 @@ export class ConnectionManager {
       authVerified,
       executionReady,
       status,
+      ...{ [localCliPath]: agyExe },
       version: `Antigravity MCP v${mcpVersion}`,
       error,
       technicalDetails: connected ? '' : authEval.detail || error,
