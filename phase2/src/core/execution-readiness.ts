@@ -500,6 +500,137 @@ export interface ReportEligibilityContext {
   reviewedAttemptKeys?: ReadonlySet<string>;
 }
 
+export type NormalizedRequirementCheckResult =
+  | { ok: true; status: 'PASS' | 'FAIL' | 'UNVERIFIED' }
+  | {
+      ok: false;
+      code:
+        | 'INVALID_EVIDENCE_RESULT'
+        | 'EVIDENCE_CONTRADICTORY_RESULT'
+        | 'EVIDENCE_CHECK_INVALID_STATUS';
+      reason: string;
+    };
+
+/**
+ * Canonical strict verification-result normalizer for requirementChecks items.
+ * - Never defaults a missing result to PASS.
+ * - Never coerces strings/numbers with Boolean().
+ * - Validates strict boolean `passed` and documented `status` values.
+ * - Requires consistency when both `status` and `passed` (or `exitCode` / `testCases`) exist.
+ * - Preserves `UNVERIFIED` as unverified and `FAIL` as failure.
+ */
+export function normalizeRequirementCheckResult(
+  chk: Record<string, unknown>
+): NormalizedRequirementCheckResult {
+  const hasStatus = Object.prototype.hasOwnProperty.call(chk, 'status') && chk.status !== undefined;
+  const hasPassed = Object.prototype.hasOwnProperty.call(chk, 'passed') && chk.passed !== undefined;
+
+  let normStatus: 'PASS' | 'FAIL' | 'UNVERIFIED' | null = null;
+  if (hasStatus) {
+    if (typeof chk.status !== 'string' || !chk.status.trim()) {
+      return {
+        ok: false,
+        code: 'EVIDENCE_CHECK_INVALID_STATUS',
+        reason: `Requirement check status must be a non-empty string, got ${chk.status === null ? 'null' : typeof chk.status}.`
+      };
+    }
+    const upper = chk.status.trim().toUpperCase();
+    if (upper === 'PASS' || upper === 'PASSED') {
+      normStatus = 'PASS';
+    } else if (upper === 'FAIL' || upper === 'FAILED') {
+      normStatus = 'FAIL';
+    } else if (upper === 'UNVERIFIED') {
+      normStatus = 'UNVERIFIED';
+    } else {
+      return {
+        ok: false,
+        code: 'EVIDENCE_CHECK_INVALID_STATUS',
+        reason: `Unsupported requirement check status "${chk.status}".`
+      };
+    }
+  }
+
+  let strictPassed: boolean | null = null;
+  if (hasPassed) {
+    if (typeof chk.passed !== 'boolean') {
+      return {
+        ok: false,
+        code: 'INVALID_EVIDENCE_RESULT',
+        reason: `Requirement check "passed" must be a strict boolean, got ${chk.passed === null ? 'null' : typeof chk.passed}.`
+      };
+    }
+    strictPassed = chk.passed;
+  }
+
+  if (normStatus === null && strictPassed === null) {
+    return {
+      ok: false,
+      code: 'INVALID_EVIDENCE_RESULT',
+      reason: 'Requirement check is missing both status and passed result fields.'
+    };
+  }
+
+  if (normStatus !== null && strictPassed !== null) {
+    if (normStatus === 'PASS' && strictPassed !== true) {
+      return {
+        ok: false,
+        code: 'EVIDENCE_CONTRADICTORY_RESULT',
+        reason: 'Contradictory requirement check: status=PASS with passed=false.'
+      };
+    }
+    if (normStatus === 'FAIL' && strictPassed !== false) {
+      return {
+        ok: false,
+        code: 'EVIDENCE_CONTRADICTORY_RESULT',
+        reason: 'Contradictory requirement check: status=FAIL with passed=true.'
+      };
+    }
+    if (normStatus === 'UNVERIFIED' && strictPassed === true) {
+      return {
+        ok: false,
+        code: 'EVIDENCE_CONTRADICTORY_RESULT',
+        reason: 'Contradictory requirement check: status=UNVERIFIED with passed=true.'
+      };
+    }
+  }
+
+  const finalStatus: 'PASS' | 'FAIL' | 'UNVERIFIED' =
+    normStatus ?? (strictPassed === true ? 'PASS' : 'FAIL');
+
+  if (finalStatus === 'PASS') {
+    if (
+      Object.prototype.hasOwnProperty.call(chk, 'exitCode') &&
+      chk.exitCode !== undefined &&
+      chk.exitCode !== 0
+    ) {
+      return {
+        ok: false,
+        code: 'EVIDENCE_CONTRADICTORY_RESULT',
+        reason: `Contradictory requirement check: PASS result with non-zero exitCode (${String(chk.exitCode)}).`
+      };
+    }
+    if (Array.isArray(chk.testCases)) {
+      const badCase = chk.testCases.find(
+        (tc) =>
+          tc &&
+          typeof tc === 'object' &&
+          ['FAIL', 'SKIP', 'UNAVAILABLE'].includes(
+            String((tc as Record<string, unknown>).status ?? '').toUpperCase()
+          )
+      );
+      if (badCase) {
+        return {
+          ok: false,
+          code: 'EVIDENCE_CONTRADICTORY_RESULT',
+          reason: 'Contradictory requirement check: PASS result alongside FAIL/SKIP/UNAVAILABLE test case.'
+        };
+      }
+    }
+  }
+
+  return { ok: true, status: finalStatus };
+}
+
 /**
  * Strictly validates whether a persisted report row is eligible for review of the
  * CURRENT task attempt and brief revision. Rejects malformed rows, wrong task/project/owner,
@@ -633,6 +764,8 @@ export function isReportEligibleForTaskReview(
           const chkHash = typeof chk.briefHash === 'string' ? chk.briefHash.trim().toLowerCase() : '';
           if (!chkHash || chkHash !== expectedBriefHash) return false;
         }
+        const normRes = normalizeRequirementCheckResult(chk);
+        if (!normRes.ok) return false;
         coveredReqIds.add(chkReqId);
       }
       if (requiredIds.length > 0) {
@@ -818,16 +951,11 @@ export function validateCommittedReportEvidence(
       return { ok: false, code: 'EVIDENCE_CHECK_HASH_MISMATCH', reason: `requirementChecks "${reqId}" has missing or wrong briefHash.`, coveredRequirementIds: [] };
     }
 
-    const rawStatus = String(chk.status ?? 'PASS').trim().toUpperCase();
-    const normStatus =
-      rawStatus === 'PASS' || rawStatus === 'PASSED'
-        ? 'PASS'
-        : rawStatus === 'FAIL' || rawStatus === 'FAILED'
-          ? 'FAIL'
-          : '';
-    if (!normStatus) {
-      return { ok: false, code: 'EVIDENCE_CHECK_INVALID_STATUS', reason: `requirementChecks "${reqId}" has invalid status "${String(chk.status ?? '')}".`, coveredRequirementIds: [] };
+    const normRes = normalizeRequirementCheckResult(chk);
+    if (!normRes.ok) {
+      return { ok: false, code: normRes.code, reason: normRes.reason, coveredRequirementIds: [] };
     }
+    const normStatus = normRes.status;
     const prevStatus = statusByReq.get(reqId);
     if (prevStatus && prevStatus !== normStatus) {
       return {
@@ -849,11 +977,12 @@ export function validateCommittedReportEvidence(
         coveredRequirementIds: Array.from(statusByReq.keys())
       };
     }
-    if (ctx.reviewDecision === 'ACCEPTED' && statusByReq.get(reqId) !== 'PASS') {
+    const reqStatus = statusByReq.get(reqId);
+    if (ctx.reviewDecision === 'ACCEPTED' && reqStatus !== 'PASS') {
       return {
         ok: false,
-        code: 'EVIDENCE_ACCEPTED_WITH_FAILED_CHECK',
-        reason: `ACCEPTED review cannot complete with failed check for "${reqId}".`,
+        code: reqStatus === 'UNVERIFIED' ? 'EVIDENCE_UNVERIFIED_REQUIREMENT' : 'EVIDENCE_ACCEPTED_WITH_FAILED_CHECK',
+        reason: `ACCEPTED review cannot complete with ${reqStatus} check for "${reqId}".`,
         coveredRequirementIds: Array.from(statusByReq.keys())
       };
     }

@@ -944,3 +944,242 @@ test('P3-BILLING: reconcileMissingStageDebits rejects missing delta_tokens, wron
     }
   }
 });
+
+// =====================================================================
+// SECOND PRIORITY: CANONICAL VERIFICATION RESULT NORMALIZATION MATRIX
+// =====================================================================
+
+const {
+  normalizeRequirementCheckResult,
+  isReportEligibleForTaskReview
+} = await import(`file:///${DIST_READINESS.replace(/\\/g, '/')}`);
+
+test('P2-RESULT: normalizeRequirementCheckResult and reconcileReviewCommitOutcome reject missing, passed=false, and contradictory results', async () => {
+  // Direct normalizer unit matrix
+  assert.deepEqual(normalizeRequirementCheckResult({ status: 'PASS', passed: true }), { ok: true, status: 'PASS' });
+  assert.deepEqual(normalizeRequirementCheckResult({ status: 'FAIL', passed: false }), { ok: true, status: 'FAIL' });
+  assert.deepEqual(normalizeRequirementCheckResult({ passed: true }), { ok: true, status: 'PASS' });
+  assert.deepEqual(normalizeRequirementCheckResult({ passed: false }), { ok: true, status: 'FAIL' });
+  assert.deepEqual(normalizeRequirementCheckResult({ status: 'UNVERIFIED' }), { ok: true, status: 'UNVERIFIED' });
+
+  for (const bad of [
+    {},
+    { status: null },
+    { passed: null },
+    { passed: 'false' },
+    { passed: 'true' },
+    { passed: 0 },
+    { passed: 1 },
+    { status: 'UNKNOWN' },
+    { status: 'SKIP' },
+    { status: '' },
+    { status: 'PASS', passed: false },
+    { status: 'FAIL', passed: true },
+    { status: 'UNVERIFIED', passed: true },
+    { status: 'PASS', passed: true, exitCode: 1 },
+    { status: 'PASS', passed: true, testCases: [{ status: 'FAIL' }] }
+  ]) {
+    assert.equal(normalizeRequirementCheckResult(bad).ok, false, `Expected reject for ${JSON.stringify(bad)}`);
+  }
+
+  // End-to-end reconcileReviewCommitOutcome matrix (Cases A, B, C + all invalid/unverified cases)
+  const rejectAcceptedCases = [
+    { name: 'Case A: missing status and passed', checkFields: {} },
+    { name: 'Case B: passed=false without status', checkFields: { passed: false } },
+    { name: 'Case C: status=PASS with passed=false', checkFields: { status: 'PASS', passed: false } },
+    { name: 'status=FAIL with passed=true', checkFields: { status: 'FAIL', passed: true } },
+    { name: 'null status', checkFields: { status: null } },
+    { name: 'null passed', checkFields: { passed: null } },
+    { name: 'unknown status', checkFields: { status: 'MAYBE' } },
+    { name: 'numeric passed=1', checkFields: { passed: 1 } },
+    { name: 'string passed="false"', checkFields: { passed: 'false' } },
+    { name: 'UNVERIFIED status', checkFields: { status: 'UNVERIFIED' } },
+    { name: 'explicit FAIL status', checkFields: { status: 'FAIL', passed: false } }
+  ];
+
+  for (const c of rejectAcceptedCases) {
+    const storeDir = makeTempStoreDir();
+    try {
+      const fx = makeFixtures({
+        task: { status: 'COMPLETED', version: 2, requirement_ids: ['REQ-1'] },
+        report: {
+          evidence: {
+            briefRevision: 1,
+            briefHash: HASH_A,
+            requirementChecks: [
+              {
+                requirementId: 'REQ-1',
+                taskId: TASK_1,
+                attemptNumber: 1,
+                briefRevision: 1,
+                briefHash: HASH_A,
+                ...c.checkFields
+              }
+            ]
+          }
+        }
+      });
+
+      const orch = makeOrch(storeDir, async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/projects')) return Response.json([fx.project]);
+        if (u.pathname.endsWith('/tasks')) return Response.json([fx.task]);
+        if (u.pathname.endsWith('/reports')) return Response.json([fx.report]);
+        if (u.pathname.endsWith('/reviews')) {
+          return Response.json([{
+            id: 'rev-1', owner_id: USER_1, project_id: PROJ_1, task_id: TASK_1,
+            report_id: REP_1, idempotency_key: `rev:${TASK_1}:1:REV-1`, review_decision: 'ACCEPTED'
+          }]);
+        }
+        if (u.pathname.endsWith('/token_ledger')) return Response.json([validLedgerRow()]);
+        return Response.json([]);
+      });
+
+      const res = await orch.reconcileReviewCommitOutcome('tok', {
+        projectId: PROJ_1, taskId: TASK_1, ownerId: USER_1, reportId: REP_1,
+        attemptNumber: 1, taskVersion: 1, briefRevision: 1, briefHash: HASH_A,
+        sourceFingerprint: 'fp-123', requiredRequirementIds: ['REQ-1'],
+        reviewIdempotencyKey: `rev:${TASK_1}:1:REV-1`,
+        debitIdempotencyKey: `debit:rev:${TASK_1}:1`,
+        reviewDecision: 'ACCEPTED', nextTaskStatus: 'COMPLETED',
+        recordedAt: new Date().toISOString()
+      }, { maxAttempts: 1, retryDelayMs: 0 });
+
+      assert.equal(res.state, 'MANUAL_REVIEW_REQUIRED', `Expected MANUAL_REVIEW_REQUIRED for ${c.name}`);
+      assert.equal(res.billingConfirmed, true, `Historical billing preserved for ${c.name}`);
+      assert.equal(res.currentEvidenceEligible, false, `Expected currentEvidenceEligible=false for ${c.name}`);
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+
+  // Positive control: passed=true without status reconciles cleanly
+  {
+    const storeDir = makeTempStoreDir();
+    try {
+      const fx = makeFixtures({
+        task: { status: 'COMPLETED', version: 2, requirement_ids: ['REQ-1'] },
+        report: {
+          evidence: {
+            briefRevision: 1,
+            briefHash: HASH_A,
+            requirementChecks: [
+              { requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, passed: true }
+            ]
+          }
+        }
+      });
+      const orch = makeOrch(storeDir, async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/projects')) return Response.json([fx.project]);
+        if (u.pathname.endsWith('/tasks')) return Response.json([fx.task]);
+        if (u.pathname.endsWith('/reports')) return Response.json([fx.report]);
+        if (u.pathname.endsWith('/reviews')) return Response.json([{ id: 'rev-1', owner_id: USER_1, project_id: PROJ_1, task_id: TASK_1, report_id: REP_1, idempotency_key: `rev:${TASK_1}:1:REV-1`, review_decision: 'ACCEPTED' }]);
+        if (u.pathname.endsWith('/token_ledger')) return Response.json([validLedgerRow()]);
+        return Response.json([]);
+      });
+      const res = await orch.reconcileReviewCommitOutcome('tok', {
+        projectId: PROJ_1, taskId: TASK_1, ownerId: USER_1, reportId: REP_1,
+        attemptNumber: 1, taskVersion: 1, briefRevision: 1, briefHash: HASH_A,
+        sourceFingerprint: 'fp-123', requiredRequirementIds: ['REQ-1'],
+        reviewIdempotencyKey: `rev:${TASK_1}:1:REV-1`, debitIdempotencyKey: `debit:rev:${TASK_1}:1`,
+        reviewDecision: 'ACCEPTED', nextTaskStatus: 'COMPLETED', recordedAt: new Date().toISOString()
+      }, { maxAttempts: 1, retryDelayMs: 0 });
+      assert.equal(res.state, 'COMMIT_RECONCILED');
+      assert.equal(res.currentEvidenceEligible, true);
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+
+  // Positive control: CHANGES_REQUIRED with passed=false (no status) reconciles cleanly
+  {
+    const storeDir = makeTempStoreDir();
+    try {
+      const fx = makeFixtures({
+        task: { status: 'READY', version: 2, requirement_ids: ['REQ-1'] },
+        report: {
+          evidence: {
+            briefRevision: 1,
+            briefHash: HASH_A,
+            requirementChecks: [
+              { requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, passed: false }
+            ]
+          }
+        }
+      });
+      const orch = makeOrch(storeDir, async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/projects')) return Response.json([fx.project]);
+        if (u.pathname.endsWith('/tasks')) return Response.json([fx.task]);
+        if (u.pathname.endsWith('/reports')) return Response.json([fx.report]);
+        if (u.pathname.endsWith('/reviews')) return Response.json([{ id: 'rev-cr', owner_id: USER_1, project_id: PROJ_1, task_id: TASK_1, report_id: REP_1, idempotency_key: `rev:${TASK_1}:1:REV-CR`, review_decision: 'CHANGES_REQUIRED' }]);
+        if (u.pathname.endsWith('/token_ledger')) return Response.json([validLedgerRow()]);
+        return Response.json([]);
+      });
+      const res = await orch.reconcileReviewCommitOutcome('tok', {
+        projectId: PROJ_1, taskId: TASK_1, ownerId: USER_1, reportId: REP_1,
+        attemptNumber: 1, taskVersion: 1, briefRevision: 1, briefHash: HASH_A,
+        sourceFingerprint: 'fp-123', requiredRequirementIds: ['REQ-1'],
+        reviewIdempotencyKey: `rev:${TASK_1}:1:REV-CR`, debitIdempotencyKey: `debit:rev:${TASK_1}:1`,
+        reviewDecision: 'CHANGES_REQUIRED', nextTaskStatus: 'READY', recordedAt: new Date().toISOString()
+      }, { maxAttempts: 1, retryDelayMs: 0 });
+      assert.equal(res.state, 'COMMIT_RECONCILED');
+      assert.equal(res.currentEvidenceEligible, true);
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+
+  // isReportEligibleForTaskReview rejects Case A & Case C before paid review
+  assert.equal(
+    isReportEligibleForTaskReview(
+      makeFixtures({
+        report: {
+          evidence: {
+            briefRevision: 1,
+            briefHash: HASH_A,
+            requirementChecks: [{ requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A }]
+          }
+        }
+      }).report,
+      {
+        taskId: TASK_1,
+        projectId: PROJ_1,
+        ownerId: USER_1,
+        currentAttempt: 1,
+        currentBriefRevision: 1,
+        currentBriefHash: HASH_A,
+        requiredRequirementIds: ['REQ-1'],
+        requireBoundEvidence: true
+      }
+    ),
+    false,
+    'isReportEligibleForTaskReview must reject missing status/passed'
+  );
+  assert.equal(
+    isReportEligibleForTaskReview(
+      makeFixtures({
+        report: {
+          evidence: {
+            briefRevision: 1,
+            briefHash: HASH_A,
+            requirementChecks: [{ requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'PASS', passed: false }]
+          }
+        }
+      }).report,
+      {
+        taskId: TASK_1,
+        projectId: PROJ_1,
+        ownerId: USER_1,
+        currentAttempt: 1,
+        currentBriefRevision: 1,
+        currentBriefHash: HASH_A,
+        requiredRequirementIds: ['REQ-1'],
+        requireBoundEvidence: true
+      }
+    ),
+    false,
+    'isReportEligibleForTaskReview must reject contradictory status=PASS + passed=false'
+  );
+});
