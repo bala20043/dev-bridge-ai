@@ -51,6 +51,10 @@ export interface ExecutionReadinessSnapshot {
   sandboxAvailable: boolean;
   sandboxEnforced: boolean;
   providerExecutionSupported: boolean;
+  secureProposalTransportSupported: boolean;
+  interactiveDevelopmentAvailable: boolean;
+  automaticDevelopmentAvailable: boolean;
+  verificationOnlyAvailable: boolean;
   networkPolicyCompatible: boolean;
   briefValid: boolean;
   requirementsResolved: boolean;
@@ -170,7 +174,9 @@ export interface ProviderExecutionCapability {
   toolRestrictionsVerified: boolean;
   credentialIsolationVerified: boolean;
   sandboxAvailable: boolean;
+  interactiveMcpSupported: boolean;
   productionExecutionSupported: boolean;
+  investigatedTransports: string[];
   failureCode?: string;
   failureReason?: string;
 }
@@ -178,8 +184,9 @@ export interface ProviderExecutionCapability {
 /**
  * Authoritative internal capability evaluator for authenticated AI coding providers.
  * Caller/UI/model inputs can never forge `productionExecutionSupported = true`.
- * Currently neither codex-cli nor agy.exe provides a verified credential-isolated,
- * proposal-only transport keeping host auth tokens strictly outside the execution boundary.
+ * Neither codex-cli nor agy.exe (even with --print, --sandbox, --mode plan, --json-schema,
+ * --no-server, or acp) exposes a verified credential-isolated, proposal-only transport
+ * keeping host auth tokens strictly outside the project execution boundary.
  */
 export function evaluateProviderExecutionCapability(params: {
   provider: ProviderName;
@@ -193,11 +200,13 @@ export function evaluateProviderExecutionCapability(params: {
   const installed = Boolean(providerCheck?.installed);
   const version = providerCheck?.version ? String(providerCheck.version) : null;
   const authenticated = Boolean(providerCheck?.authVerified && providerCheck?.authStatus === 'verified');
+  const mcpReachable = Boolean(providerCheck?.mcpInstalled && providerCheck?.mcpReachable);
   const structuredOutputSupported = installed;
   const proposalOnlySupported = false;
   const toolRestrictionsVerified = false;
   const credentialIsolationVerified = false;
   const sandboxAvailable = iso.osSandboxAvailable;
+  const interactiveMcpSupported = installed && authenticated && mcpReachable;
   const productionExecutionSupported =
     installed &&
     authenticated &&
@@ -205,6 +214,11 @@ export function evaluateProviderExecutionCapability(params: {
     toolRestrictionsVerified &&
     credentialIsolationVerified &&
     sandboxAvailable;
+
+  const investigatedTransports =
+    provider === 'antigravity'
+      ? ['agy --print/--mode plan/--sandbox/--json-schema', 'agy acp --stdio', 'antigravity-mcp-9-tool']
+      : ['codex exec --sandbox', 'chatgpt-mcp-10-tool'];
 
   let failureCode: string | undefined;
   let failureReason: string | undefined;
@@ -232,7 +246,9 @@ export function evaluateProviderExecutionCapability(params: {
     toolRestrictionsVerified,
     credentialIsolationVerified,
     sandboxAvailable,
+    interactiveMcpSupported,
     productionExecutionSupported,
+    investigatedTransports,
     failureCode,
     failureReason
   };
@@ -642,6 +658,210 @@ export function findEligibleUnreviewedReport(
   return null;
 }
 
+export interface CommittedReportEvidenceContext {
+  taskId: string;
+  projectId: string;
+  ownerId: string;
+  reportId: string;
+  currentAttempt: number;
+  currentBriefRevision: number;
+  currentBriefHash: string;
+  expectedSourceFingerprint?: string | null;
+  requiredRequirementIds: ReadonlyArray<string>;
+  reviewDecision?: 'ACCEPTED' | 'CHANGES_REQUIRED' | 'REJECTED';
+}
+
+export interface CommittedReportEvidenceResult {
+  ok: boolean;
+  code?: string;
+  reason?: string;
+  coveredRequirementIds: string[];
+}
+
+/**
+ * Authoritative fail-closed validator for committed/reconciled report evidence.
+ * Unlike isReportEligibleForTaskReview(), does NOT reject already-reviewed reports,
+ * because a committed review row is expected during reconciliation.
+ * Rejects missing evidence, empty requirementChecks, unrelated requirement IDs,
+ * incomplete requirement coverage, duplicate contradictory results, and stale bindings.
+ */
+export function validateCommittedReportEvidence(
+  report: unknown,
+  ctx: CommittedReportEvidenceContext
+): CommittedReportEvidenceResult {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) {
+    return { ok: false, code: 'REPORT_MALFORMED', reason: 'Report row is missing or malformed.', coveredRequirementIds: [] };
+  }
+  const r = report as Record<string, unknown>;
+
+  if (String(r.id ?? '').trim() !== ctx.reportId) {
+    return { ok: false, code: 'REPORT_ID_MISMATCH', reason: 'Report ID does not match expected reportId.', coveredRequirementIds: [] };
+  }
+  if (String(r.task_id ?? '').trim() !== ctx.taskId) {
+    return { ok: false, code: 'REPORT_TASK_MISMATCH', reason: 'Report task_id does not match expected taskId.', coveredRequirementIds: [] };
+  }
+  if (String(r.project_id ?? '').trim() !== ctx.projectId) {
+    return { ok: false, code: 'REPORT_PROJECT_MISMATCH', reason: 'Report project_id does not match expected projectId.', coveredRequirementIds: [] };
+  }
+  if (String(r.owner_id ?? '').trim() !== ctx.ownerId) {
+    return { ok: false, code: 'REPORT_OWNER_MISMATCH', reason: 'Report owner_id does not match authenticated owner.', coveredRequirementIds: [] };
+  }
+  if (String(r.completion_status ?? '') !== 'READY_FOR_REVIEW') {
+    return { ok: false, code: 'REPORT_STATUS_INVALID', reason: `Report completion_status "${String(r.completion_status ?? '')}" is not READY_FOR_REVIEW.`, coveredRequirementIds: [] };
+  }
+  if (typeof r.attempt_number !== 'number' || !Number.isSafeInteger(r.attempt_number) || r.attempt_number !== ctx.currentAttempt) {
+    return { ok: false, code: 'REPORT_ATTEMPT_MISMATCH', reason: 'Report attempt_number does not match current attempt.', coveredRequirementIds: [] };
+  }
+
+  if (ctx.expectedSourceFingerprint !== undefined && ctx.expectedSourceFingerprint !== null) {
+    const repFp = typeof r.source_fingerprint === 'string' && r.source_fingerprint.trim() ? r.source_fingerprint.trim() : null;
+    if (repFp !== ctx.expectedSourceFingerprint.trim()) {
+      return { ok: false, code: 'REPORT_FINGERPRINT_MISMATCH', reason: 'Report source_fingerprint does not match expected fingerprint.', coveredRequirementIds: [] };
+    }
+  }
+
+  if (r.brief_revision !== undefined && r.brief_revision !== null) {
+    if (typeof r.brief_revision !== 'number' || !Number.isSafeInteger(r.brief_revision) || r.brief_revision !== ctx.currentBriefRevision) {
+      return { ok: false, code: 'REPORT_BRIEF_REVISION_MISMATCH', reason: 'Report brief_revision does not match current brief revision.', coveredRequirementIds: [] };
+    }
+  }
+  const expectedHash = ctx.currentBriefHash.trim().toLowerCase();
+  if (r.brief_hash !== undefined && r.brief_hash !== null) {
+    if (typeof r.brief_hash !== 'string' || r.brief_hash.trim().toLowerCase() !== expectedHash) {
+      return { ok: false, code: 'REPORT_BRIEF_HASH_MISMATCH', reason: 'Report brief_hash does not match canonical brief hash.', coveredRequirementIds: [] };
+    }
+  }
+
+  const requiredIds = ctx.requiredRequirementIds.map((id) => String(id ?? '').trim()).filter(Boolean);
+  const requiredSet = new Set(requiredIds);
+  const hasEvidence = Object.prototype.hasOwnProperty.call(r, 'evidence') && r.evidence !== undefined && r.evidence !== null;
+
+  if (requiredIds.length > 0 && !hasEvidence) {
+    return {
+      ok: false,
+      code: 'EVIDENCE_MISSING',
+      reason: 'Task has assigned mandatory requirements, but report.evidence is missing or null.',
+      coveredRequirementIds: []
+    };
+  }
+
+  if (!hasEvidence) {
+    // Legitimate task with no assigned requirement IDs and no evidence payload
+    return { ok: true, coveredRequirementIds: [] };
+  }
+
+  if (typeof r.evidence !== 'object' || Array.isArray(r.evidence)) {
+    return { ok: false, code: 'EVIDENCE_MALFORMED', reason: 'report.evidence must be a plain object.', coveredRequirementIds: [] };
+  }
+  const ev = r.evidence as Record<string, unknown>;
+  if (Object.keys(ev).length === 0 && requiredIds.length > 0) {
+    return { ok: false, code: 'EVIDENCE_EMPTY', reason: 'report.evidence is empty for a requirement-linked task.', coveredRequirementIds: [] };
+  }
+
+  if (ev.briefRevision !== undefined && ev.briefRevision !== null) {
+    if (typeof ev.briefRevision !== 'number' || !Number.isSafeInteger(ev.briefRevision) || ev.briefRevision !== ctx.currentBriefRevision) {
+      return { ok: false, code: 'EVIDENCE_BRIEF_REVISION_MISMATCH', reason: 'evidence.briefRevision does not match current brief revision.', coveredRequirementIds: [] };
+    }
+  }
+  if (ev.briefHash !== undefined && ev.briefHash !== null) {
+    if (typeof ev.briefHash !== 'string' || ev.briefHash.trim().toLowerCase() !== expectedHash) {
+      return { ok: false, code: 'EVIDENCE_BRIEF_HASH_MISMATCH', reason: 'evidence.briefHash does not match canonical brief hash.', coveredRequirementIds: [] };
+    }
+  }
+
+  const hasChecks = Object.prototype.hasOwnProperty.call(ev, 'requirementChecks') && ev.requirementChecks !== undefined;
+  if (requiredIds.length > 0 && !hasChecks) {
+    return { ok: false, code: 'EVIDENCE_CHECKS_MISSING', reason: 'evidence.requirementChecks is missing for a requirement-linked task.', coveredRequirementIds: [] };
+  }
+
+  if (!hasChecks) {
+    return { ok: true, coveredRequirementIds: [] };
+  }
+
+  if (!Array.isArray(ev.requirementChecks)) {
+    return { ok: false, code: 'EVIDENCE_CHECKS_MALFORMED', reason: 'evidence.requirementChecks must be an array.', coveredRequirementIds: [] };
+  }
+  if (requiredIds.length > 0 && ev.requirementChecks.length === 0) {
+    return { ok: false, code: 'EVIDENCE_CHECKS_EMPTY', reason: 'evidence.requirementChecks is empty for a requirement-linked task.', coveredRequirementIds: [] };
+  }
+
+  const statusByReq = new Map<string, string>();
+  for (const rawChk of ev.requirementChecks) {
+    if (!rawChk || typeof rawChk !== 'object' || Array.isArray(rawChk)) {
+      return { ok: false, code: 'EVIDENCE_CHECK_MALFORMED', reason: 'Each requirementChecks entry must be a plain object.', coveredRequirementIds: [] };
+    }
+    const chk = rawChk as Record<string, unknown>;
+    const reqId = typeof chk.requirementId === 'string' ? chk.requirementId.trim() : '';
+    if (!reqId) {
+      return { ok: false, code: 'EVIDENCE_CHECK_MISSING_REQ_ID', reason: 'requirementChecks entry is missing requirementId.', coveredRequirementIds: [] };
+    }
+    if (requiredSet.size > 0 && !requiredSet.has(reqId)) {
+      return {
+        ok: false,
+        code: 'EVIDENCE_UNRELATED_REQUIREMENT',
+        reason: `requirementChecks contains unrelated or unknown requirementId "${reqId}".`,
+        coveredRequirementIds: []
+      };
+    }
+    const chkTaskId = typeof chk.taskId === 'string' ? chk.taskId.trim() : '';
+    if (!chkTaskId || chkTaskId !== ctx.taskId) {
+      return { ok: false, code: 'EVIDENCE_CHECK_TASK_MISMATCH', reason: `requirementChecks "${reqId}" has missing or wrong taskId.`, coveredRequirementIds: [] };
+    }
+    if (typeof chk.attemptNumber !== 'number' || !Number.isSafeInteger(chk.attemptNumber) || chk.attemptNumber !== ctx.currentAttempt) {
+      return { ok: false, code: 'EVIDENCE_CHECK_ATTEMPT_MISMATCH', reason: `requirementChecks "${reqId}" has missing or wrong attemptNumber.`, coveredRequirementIds: [] };
+    }
+    if (typeof chk.briefRevision !== 'number' || !Number.isSafeInteger(chk.briefRevision) || chk.briefRevision !== ctx.currentBriefRevision) {
+      return { ok: false, code: 'EVIDENCE_CHECK_REVISION_MISMATCH', reason: `requirementChecks "${reqId}" has missing or wrong briefRevision.`, coveredRequirementIds: [] };
+    }
+    const chkHash = typeof chk.briefHash === 'string' ? chk.briefHash.trim().toLowerCase() : '';
+    if (!chkHash || chkHash !== expectedHash) {
+      return { ok: false, code: 'EVIDENCE_CHECK_HASH_MISMATCH', reason: `requirementChecks "${reqId}" has missing or wrong briefHash.`, coveredRequirementIds: [] };
+    }
+
+    const rawStatus = String(chk.status ?? 'PASS').trim().toUpperCase();
+    const normStatus =
+      rawStatus === 'PASS' || rawStatus === 'PASSED'
+        ? 'PASS'
+        : rawStatus === 'FAIL' || rawStatus === 'FAILED'
+          ? 'FAIL'
+          : '';
+    if (!normStatus) {
+      return { ok: false, code: 'EVIDENCE_CHECK_INVALID_STATUS', reason: `requirementChecks "${reqId}" has invalid status "${String(chk.status ?? '')}".`, coveredRequirementIds: [] };
+    }
+    const prevStatus = statusByReq.get(reqId);
+    if (prevStatus && prevStatus !== normStatus) {
+      return {
+        ok: false,
+        code: 'EVIDENCE_CONTRADICTORY_CHECKS',
+        reason: `Contradictory requirementChecks statuses for "${reqId}".`,
+        coveredRequirementIds: []
+      };
+    }
+    statusByReq.set(reqId, normStatus);
+  }
+
+  for (const reqId of requiredIds) {
+    if (!statusByReq.has(reqId)) {
+      return {
+        ok: false,
+        code: 'EVIDENCE_INCOMPLETE_COVERAGE',
+        reason: `Missing requirementChecks coverage for mandatory requirement "${reqId}".`,
+        coveredRequirementIds: Array.from(statusByReq.keys())
+      };
+    }
+    if (ctx.reviewDecision === 'ACCEPTED' && statusByReq.get(reqId) !== 'PASS') {
+      return {
+        ok: false,
+        code: 'EVIDENCE_ACCEPTED_WITH_FAILED_CHECK',
+        reason: `ACCEPTED review cannot complete with failed check for "${reqId}".`,
+        coveredRequirementIds: Array.from(statusByReq.keys())
+      };
+    }
+  }
+
+  return { ok: true, coveredRequirementIds: Array.from(statusByReq.keys()) };
+}
+
 export function estimateStageCredits(mode: ReadinessExecutionMode): number {
   switch (mode) {
     case 'planning':
@@ -977,6 +1197,29 @@ export function evaluateExecutionReadiness(
     !blockingReasons.some((r) => r.code === 'UNREVIEWED_REPORT_PENDING');
   const canConsumeRecoveryGrant = ready && requiresLiveProvider && isDevelopmentRecoveryMode;
 
+  const capEval =
+    provider === 'none'
+      ? null
+      : evaluateProviderExecutionCapability({
+          provider,
+          providerCheck: input.providerCheck,
+          sandboxLauncherPathOverride: input.sandboxLauncherPathOverride
+        });
+  const secureProposalTransportSupported = Boolean(capEval?.productionExecutionSupported);
+  const interactiveDevelopmentAvailable = Boolean(
+    provider !== 'none' &&
+      installed &&
+      authenticated &&
+      mcpReachable &&
+      !manuallyDisconnected &&
+      workspaceAuthorized &&
+      sandboxAvailable
+  );
+  const automaticDevelopmentAvailable = Boolean(
+    providerExecutionSupported &&
+      (secureProposalTransportSupported || input.providerSupportsIsolatedExecution === true)
+  );
+
   const bindingDigest = computeReadinessBindingDigest({
     userId: input.userId,
     projectId: input.projectId,
@@ -1005,6 +1248,10 @@ export function evaluateExecutionReadiness(
     sandboxAvailable,
     sandboxEnforced,
     providerExecutionSupported,
+    secureProposalTransportSupported,
+    interactiveDevelopmentAvailable,
+    automaticDevelopmentAvailable,
+    verificationOnlyAvailable: eligibleForVerificationOnly,
     networkPolicyCompatible,
     briefValid,
     requirementsResolved,

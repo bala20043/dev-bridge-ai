@@ -627,9 +627,320 @@ test('P3: Changed source fingerprint or report evidence revision cannot falsely 
       reviewDecision: 'ACCEPTED', nextTaskStatus: 'COMPLETED',
       recordedAt: new Date().toISOString()
     }, { maxAttempts: 1, retryDelayMs: 0 });
-    assert.equal(res.state, 'COMMIT_OUTCOME_UNKNOWN');
+    assert.equal(res.state, 'MANUAL_REVIEW_REQUIRED');
+    assert.equal(res.billingConfirmed, true);
+    assert.equal(res.currentEvidenceEligible, false);
   } finally {
     fs.rmSync(storeDir, { recursive: true, force: true });
   }
 });
 
+
+// =====================================================================
+// PRIORITY 1: HONEST SECURE EXECUTION CAPABILITIES
+// =====================================================================
+
+const DIST_READINESS = path.resolve(__dirname, '..', 'dist', 'src', 'core', 'execution-readiness.js');
+const {
+  evaluateProviderExecutionCapability,
+  evaluateExecutionReadiness
+} = await import(`file:///${DIST_READINESS.replace(/\\/g, '/')}`);
+
+test('P1-EXEC: Capability & readiness distinguish interactive MCP vs blocked automatic execution', () => {
+  const verifiedProvider = {
+    ok: true,
+    provider: 'antigravity',
+    connected: true,
+    installed: true,
+    mcpInstalled: true,
+    mcpReachable: true,
+    authStatus: 'verified',
+    authVerified: true,
+    executionReady: true,
+    status: 'Connected',
+    version: '1.6.1',
+    error: '',
+    checks: {}
+  };
+  const cap = evaluateProviderExecutionCapability({
+    provider: 'antigravity',
+    providerCheck: verifiedProvider
+  });
+  assert.equal(cap.installed, true);
+  assert.equal(cap.authenticated, true);
+  assert.equal(cap.interactiveMcpSupported, true);
+  assert.equal(cap.proposalOnlySupported, false);
+  assert.equal(cap.credentialIsolationVerified, false);
+  assert.equal(cap.productionExecutionSupported, false);
+  assert.ok(cap.investigatedTransports.length >= 2);
+
+  const ws = makeTempStoreDir('devbridge-exec-ws-');
+  try {
+    const snap = evaluateExecutionReadiness({
+      userId: USER_1,
+      projectId: PROJ_1,
+      taskId: TASK_1,
+      executionMode: 'development',
+      workspacePath: ws,
+      providerCheck: verifiedProvider,
+      requirePreventiveSandbox: true,
+      availableCredits: 5000,
+      creditBalanceReadOk: true,
+      verificationOnlyCandidate: true
+    });
+    assert.equal(snap.secureProposalTransportSupported, false);
+    assert.equal(snap.automaticDevelopmentAvailable, false);
+    assert.equal(snap.interactiveDevelopmentAvailable, snap.sandboxAvailable);
+    assert.equal(snap.ready, false);
+    assert.ok(snap.blockingReasons.some((r) => r.code === 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE'));
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+// =====================================================================
+// PRIORITY 2: COMPLETE REQUIREMENT EVIDENCE VALIDATION
+// =====================================================================
+
+test('P2-EVIDENCE: Missing, empty, unrelated, incomplete, contradictory, or unbound requirementChecks fail closed', async () => {
+  const invalidEvidenceCases = [
+    { name: 'missing evidence property', mutateReport: (r) => { delete r.evidence; } },
+    { name: 'null evidence', mutateReport: (r) => { r.evidence = null; } },
+    { name: 'empty evidence object', mutateReport: (r) => { r.evidence = {}; } },
+    { name: 'empty requirementChecks array', mutateReport: (r) => { r.evidence = { briefRevision: 1, briefHash: HASH_A, requirementChecks: [] }; } },
+    {
+      name: 'unrelated requirementId',
+      mutateReport: (r) => {
+        r.evidence = {
+          briefRevision: 1,
+          briefHash: HASH_A,
+          requirementChecks: [{ requirementId: 'REQ-UNRELATED', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'PASS' }]
+        };
+      }
+    },
+    {
+      name: 'incomplete coverage (REQ-2 missing)',
+      requiredReqs: ['REQ-1', 'REQ-2'],
+      mutateReport: () => {}
+    },
+    {
+      name: 'contradictory checks for same requirement',
+      mutateReport: (r) => {
+        r.evidence.requirementChecks.push({
+          requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'FAIL'
+        });
+      }
+    },
+    {
+      name: 'missing taskId in requirementCheck',
+      mutateReport: (r) => { delete r.evidence.requirementChecks[0].taskId; }
+    },
+    {
+      name: 'missing attemptNumber in requirementCheck',
+      mutateReport: (r) => { delete r.evidence.requirementChecks[0].attemptNumber; }
+    },
+    {
+      name: 'missing briefRevision in requirementCheck',
+      mutateReport: (r) => { delete r.evidence.requirementChecks[0].briefRevision; }
+    },
+    {
+      name: 'missing briefHash in requirementCheck',
+      mutateReport: (r) => { delete r.evidence.requirementChecks[0].briefHash; }
+    }
+  ];
+
+  for (const c of invalidEvidenceCases) {
+    const storeDir = makeTempStoreDir();
+    try {
+      const reqs = c.requiredReqs ?? ['REQ-1'];
+      const fx = makeFixtures({
+        task: { status: 'COMPLETED', version: 2, requirement_ids: reqs }
+      });
+      c.mutateReport(fx.report);
+
+      const orch = makeOrch(storeDir, async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/projects')) return Response.json([fx.project]);
+        if (u.pathname.endsWith('/tasks')) return Response.json([fx.task]);
+        if (u.pathname.endsWith('/reports')) return Response.json([fx.report]);
+        if (u.pathname.endsWith('/reviews')) {
+          return Response.json([{
+            id: 'rev-1', owner_id: USER_1, project_id: PROJ_1, task_id: TASK_1,
+            report_id: REP_1, idempotency_key: `rev:${TASK_1}:1:REV-1`, review_decision: 'ACCEPTED'
+          }]);
+        }
+        if (u.pathname.endsWith('/token_ledger')) return Response.json([validLedgerRow()]);
+        return Response.json([]);
+      });
+
+      const res = await orch.reconcileReviewCommitOutcome('tok', {
+        projectId: PROJ_1, taskId: TASK_1, ownerId: USER_1, reportId: REP_1,
+        attemptNumber: 1, taskVersion: 1, briefRevision: 1, briefHash: HASH_A,
+        sourceFingerprint: 'fp-123', requiredRequirementIds: reqs,
+        reviewIdempotencyKey: `rev:${TASK_1}:1:REV-1`,
+        debitIdempotencyKey: `debit:rev:${TASK_1}:1`,
+        reviewDecision: 'ACCEPTED', nextTaskStatus: 'COMPLETED',
+        recordedAt: new Date().toISOString()
+      }, { maxAttempts: 1, retryDelayMs: 0 });
+
+      assert.equal(res.state, 'MANUAL_REVIEW_REQUIRED', `Expected MANUAL_REVIEW_REQUIRED for ${c.name}`);
+      assert.equal(res.billingConfirmed, true, `Historical -300 billing preserved for ${c.name}`);
+      assert.equal(res.currentEvidenceEligible, false, `Expected currentEvidenceEligible=false for ${c.name}`);
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('P2-EVIDENCE: Positive controls (multi-req, CHANGES_REQUIRED with FAIL check, legacy task without reqs) pass', async () => {
+  // 1) Multi-requirement ACCEPTED
+  {
+    const storeDir = makeTempStoreDir();
+    try {
+      const fx = makeFixtures({
+        task: { status: 'COMPLETED', version: 2, requirement_ids: ['REQ-1', 'REQ-2'] },
+        report: {
+          evidence: {
+            briefRevision: 1,
+            briefHash: HASH_A,
+            requirementChecks: [
+              { requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'PASS' },
+              { requirementId: 'REQ-2', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'PASS' }
+            ]
+          }
+        }
+      });
+      const orch = makeOrch(storeDir, async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/projects')) return Response.json([fx.project]);
+        if (u.pathname.endsWith('/tasks')) return Response.json([fx.task]);
+        if (u.pathname.endsWith('/reports')) return Response.json([fx.report]);
+        if (u.pathname.endsWith('/reviews')) return Response.json([{ id: 'rev-1', owner_id: USER_1, project_id: PROJ_1, task_id: TASK_1, report_id: REP_1, idempotency_key: `rev:${TASK_1}:1:REV-1`, review_decision: 'ACCEPTED' }]);
+        if (u.pathname.endsWith('/token_ledger')) return Response.json([validLedgerRow()]);
+        return Response.json([]);
+      });
+      const res = await orch.reconcileReviewCommitOutcome('tok', {
+        projectId: PROJ_1, taskId: TASK_1, ownerId: USER_1, reportId: REP_1,
+        attemptNumber: 1, taskVersion: 1, briefRevision: 1, briefHash: HASH_A,
+        sourceFingerprint: 'fp-123', requiredRequirementIds: ['REQ-1', 'REQ-2'],
+        reviewIdempotencyKey: `rev:${TASK_1}:1:REV-1`, debitIdempotencyKey: `debit:rev:${TASK_1}:1`,
+        reviewDecision: 'ACCEPTED', nextTaskStatus: 'COMPLETED', recordedAt: new Date().toISOString()
+      }, { maxAttempts: 1, retryDelayMs: 0 });
+      assert.equal(res.state, 'COMMIT_RECONCILED');
+      assert.equal(res.currentEvidenceEligible, true);
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+
+  // 2) Legitimate CHANGES_REQUIRED review with FAIL check
+  {
+    const storeDir = makeTempStoreDir();
+    try {
+      const fx = makeFixtures({
+        task: { status: 'READY', version: 2, requirement_ids: ['REQ-1'] },
+        report: {
+          evidence: {
+            briefRevision: 1,
+            briefHash: HASH_A,
+            requirementChecks: [
+              { requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'FAIL' }
+            ]
+          }
+        }
+      });
+      const orch = makeOrch(storeDir, async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/projects')) return Response.json([fx.project]);
+        if (u.pathname.endsWith('/tasks')) return Response.json([fx.task]);
+        if (u.pathname.endsWith('/reports')) return Response.json([fx.report]);
+        if (u.pathname.endsWith('/reviews')) return Response.json([{ id: 'rev-cr', owner_id: USER_1, project_id: PROJ_1, task_id: TASK_1, report_id: REP_1, idempotency_key: `rev:${TASK_1}:1:REV-CR`, review_decision: 'CHANGES_REQUIRED' }]);
+        if (u.pathname.endsWith('/token_ledger')) return Response.json([validLedgerRow()]);
+        return Response.json([]);
+      });
+      const res = await orch.reconcileReviewCommitOutcome('tok', {
+        projectId: PROJ_1, taskId: TASK_1, ownerId: USER_1, reportId: REP_1,
+        attemptNumber: 1, taskVersion: 1, briefRevision: 1, briefHash: HASH_A,
+        sourceFingerprint: 'fp-123', requiredRequirementIds: ['REQ-1'],
+        reviewIdempotencyKey: `rev:${TASK_1}:1:REV-CR`, debitIdempotencyKey: `debit:rev:${TASK_1}:1`,
+        reviewDecision: 'CHANGES_REQUIRED', nextTaskStatus: 'READY', recordedAt: new Date().toISOString()
+      }, { maxAttempts: 1, retryDelayMs: 0 });
+      assert.equal(res.state, 'COMMIT_RECONCILED');
+      assert.equal(res.currentEvidenceEligible, true);
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+});
+
+// =====================================================================
+// PRIORITY 3: HISTORICAL STAGE DEBIT INTEGRITY (ALL 3 STAGES)
+// =====================================================================
+
+test('P3-BILLING: reconcileMissingStageDebits rejects missing delta_tokens, wrong signed amounts, and duplicates with ZERO replacement debits', async () => {
+  const preqId = '55555555-5555-4555-8555-555555555555';
+  const badLedgerCases = [
+    {
+      name: 'missing delta_tokens on planning',
+      rows: [{ id: 'l1', user_id: USER_1, project_id: PROJ_1, task_id: null, idempotency_key: `debit:plan:${preqId}`, source: 'codex_exec' }],
+      expectedReason: 'INVALID_LEDGER_DEBIT'
+    },
+    {
+      name: 'positive +1500 credit on development',
+      rows: [
+        { id: 'l1', user_id: USER_1, project_id: PROJ_1, task_id: null, idempotency_key: `debit:plan:${preqId}`, source: 'codex_exec', delta_tokens: -500 },
+        { id: 'l2', user_id: USER_1, project_id: PROJ_1, task_id: TASK_1, idempotency_key: `debit:work:${TASK_1}:1`, source: 'antigravity_run', delta_tokens: 1500 }
+      ],
+      expectedReason: 'INVALID_LEDGER_DEBIT'
+    },
+    {
+      name: 'wrong negative stage amount (-300 instead of -1500) on development',
+      rows: [
+        { id: 'l1', user_id: USER_1, project_id: PROJ_1, task_id: null, idempotency_key: `debit:plan:${preqId}`, source: 'codex_exec', delta_tokens: -500 },
+        { id: 'l2', user_id: USER_1, project_id: PROJ_1, task_id: TASK_1, idempotency_key: `debit:work:${TASK_1}:1`, source: 'antigravity_run', delta_tokens: -300 }
+      ],
+      expectedReason: 'INVALID_LEDGER_DEBIT'
+    },
+    {
+      name: 'duplicate review debit rows',
+      rows: [
+        { id: 'l1', user_id: USER_1, project_id: PROJ_1, task_id: null, idempotency_key: `debit:plan:${preqId}`, source: 'codex_exec', delta_tokens: -500 },
+        { id: 'l2', user_id: USER_1, project_id: PROJ_1, task_id: TASK_1, idempotency_key: `debit:work:${TASK_1}:1`, source: 'antigravity_run', delta_tokens: -1500 },
+        { id: 'l3', user_id: USER_1, project_id: PROJ_1, task_id: TASK_1, idempotency_key: `debit:rev:${TASK_1}:1`, source: 'codex_exec', delta_tokens: -300 },
+        { id: 'l4', user_id: USER_1, project_id: PROJ_1, task_id: TASK_1, idempotency_key: `debit:rev:${TASK_1}:1`, source: 'codex_exec', delta_tokens: -300 }
+      ],
+      expectedReason: 'AMBIGUOUS_LEDGER_DEBIT'
+    }
+  ];
+
+  for (const c of badLedgerCases) {
+    const storeDir = makeTempStoreDir();
+    try {
+      let debitAttempts = 0;
+      const orch = makeOrch(storeDir, async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/token_ledger')) return Response.json(c.rows);
+        if (u.pathname.endsWith('/plans')) return Response.json([{ id: 'plan-1', project_id: PROJ_1, owner_id: USER_1, planning_request_id: preqId }]);
+        if (u.pathname.endsWith('/planning_requests')) return Response.json([{ id: preqId, project_id: PROJ_1, owner_id: USER_1, status: 'COMPLETED', created_at: new Date().toISOString() }]);
+        if (u.pathname.endsWith('/reports')) return Response.json([{ id: REP_1, project_id: PROJ_1, owner_id: USER_1, task_id: TASK_1, attempt_number: 1, completion_status: 'READY_FOR_REVIEW' }]);
+        if (u.pathname.endsWith('/reviews')) return Response.json([{ id: 'rev-1', project_id: PROJ_1, owner_id: USER_1, task_id: TASK_1, report_id: REP_1 }]);
+        return Response.json([]);
+      });
+
+      const res = await orch.reconcileMissingStageDebits({
+        accessToken: 'tok',
+        userId: USER_1,
+        projectId: PROJ_1,
+        debitCreditsFn: async () => {
+          debitAttempts += 1;
+          return { ok: true, balance: 1000 };
+        }
+      });
+      assert.equal(res.ok, false, `Expected failure for ${c.name}`);
+      assert.equal(res.reason, c.expectedReason, `Expected ${c.expectedReason} for ${c.name}`);
+      assert.equal(debitAttempts, 0, `Must issue ZERO replacement debits for ${c.name}`);
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+});

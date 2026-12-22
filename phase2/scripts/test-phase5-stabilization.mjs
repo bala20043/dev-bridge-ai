@@ -878,7 +878,15 @@ test('SECTION 5b: Duplicate completed planning request never charges twice; link
     { id: req1, project_id: 'p-dup', owner_id: 'u-dup', status: 'COMPLETED', created_at: '2026-12-20T01:00:00Z' },
     { id: reqDup, project_id: 'p-dup', owner_id: 'u-dup', status: 'COMPLETED', created_at: '2026-12-20T01:01:00Z' }
   ];
-  const ledger = [{ idempotency_key: `debit:plan:${req1}` }];
+  const ledger = [{
+    id: 'led-plan-1',
+    user_id: 'u-dup',
+    project_id: 'p-dup',
+    task_id: null,
+    idempotency_key: `debit:plan:${req1}`,
+    source: 'codex_exec',
+    delta_tokens: -500
+  }];
   const attempts = [];
 
   const mockFetch = async (url) => {
@@ -896,7 +904,15 @@ test('SECTION 5b: Duplicate completed planning request never charges twice; link
     projectId: 'p-dup',
     debitCreditsFn: async (input) => {
       attempts.push(input.idempotencyKey);
-      ledger.push({ idempotency_key: input.idempotencyKey });
+      ledger.push({
+        id: `led-${attempts.length}`,
+        user_id: input.userId,
+        project_id: input.projectId,
+        task_id: input.taskId,
+        idempotency_key: input.idempotencyKey,
+        source: input.source,
+        delta_tokens: -input.credits
+      });
       return { ok: true, balance: 96200 };
     }
   });
@@ -913,7 +929,15 @@ test('SECTION 5b: Duplicate completed planning request never charges twice; link
     projectId: 'p-dup',
     debitCreditsFn: async (input) => {
       attempts.push(input.idempotencyKey);
-      ledger.push({ idempotency_key: input.idempotencyKey });
+      ledger.push({
+        id: `led-${attempts.length}`,
+        user_id: input.userId,
+        project_id: input.projectId,
+        task_id: input.taskId,
+        idempotency_key: input.idempotencyKey,
+        source: input.source,
+        delta_tokens: -input.credits
+      });
       return { ok: true, balance: 96200 };
     }
   });

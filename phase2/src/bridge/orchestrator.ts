@@ -34,10 +34,11 @@ import { probeWindowsIsolationCapability } from '../runtime/execution-policy.js'
 import {
   findEligibleUnreviewedReport,
   isReportEligibleForTaskReview,
-  resolveAuthoritativeBriefIdentity
+  resolveAuthoritativeBriefIdentity,
+  validateCommittedReportEvidence
 } from '../core/execution-readiness.js';
 import {
-  parseStrictCanonicalSignedInt,
+  classifyStageLedgerEntry,
   validateLedgerDebitEntry
 } from './debit-validation.js';
 import {
@@ -1156,7 +1157,12 @@ export class EngineOrchestrator {
     userId: string;
     projectId: string;
     debitCreditsFn: (input: CreditDebitInput) => Promise<{ ok: boolean; balance: number }>;
-  }): Promise<{ ok: boolean; reconciledCount: number; reason?: 'LEDGER_READ_FAILED' | 'CREDIT_EXHAUSTED' }> {
+  }): Promise<{
+    ok: boolean;
+    reconciledCount: number;
+    reason?: 'LEDGER_READ_FAILED' | 'CREDIT_EXHAUSTED' | 'INVALID_LEDGER_DEBIT' | 'AMBIGUOUS_LEDGER_DEBIT';
+    invalidDebits?: Array<{ key: string; status: string; code?: string; reason?: string }>;
+  }> {
     const [ledRes, repRes, revRes, planRes, planReqRes] = await Promise.all([
       this.rest(
         params.accessToken,
@@ -1195,34 +1201,112 @@ export class EngineOrchestrator {
       return { ok: false, reconciledCount: 0, reason: 'LEDGER_READ_FAILED' };
     }
 
-    // Only treat strictly negative signed debits as proof that a stage debit occurred.
-    // A positive credit, refund, or zero-delta row must NEVER satisfy debit proof.
-    const ledgerKeys = new Set<string>(
-      (ledRes.data as Array<Record<string, unknown>>)
-        .filter((r) => {
-          if (r.delta_tokens === undefined) return true; // Minimal fixture rows lacking delta_tokens
-          const signed = parseStrictCanonicalSignedInt(r.delta_tokens);
-          return signed !== null && signed < 0;
-        })
-        .map((r) => String(r.idempotency_key ?? '').trim().toLowerCase())
-        .filter(Boolean)
-    );
+    const ledgerRows = ledRes.data as Array<Record<string, unknown>>;
+    const invalidDebits: Array<{ key: string; status: string; code?: string; reason?: string }> = [];
     const reports = repRes.data as Array<Record<string, unknown>>;
     const reportById = new Map<string, Record<string, unknown>>();
     let reconciledCount = 0;
 
-    // 1) Reconcile missing legitimate planning debits (500 credits) bound strictly to actual plan rows.
-    // Never charge duplicate planning requests that were completed without generating a new plan.
+    // Pre-scan ALL existing ledger keys for planning, development, and review BEFORE issuing
+    // any debits, so an invalid or ambiguous entry pauses safely with ZERO debits across all stages.
     const plans = planRes.data as Array<Record<string, unknown>>;
+    const completedPlanReqs = (planReqRes.data as Array<Record<string, unknown>>)
+      .filter((r) => String(r.status ?? '') === 'COMPLETED')
+      .sort((a, b) => {
+        const ta = Date.parse(String(a.created_at ?? ''));
+        const tb = Date.parse(String(b.created_at ?? ''));
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+        return String(a.id ?? '').localeCompare(String(b.id ?? ''));
+      });
+    for (const preq of completedPlanReqs) {
+      const preqId = String(preq.id ?? '').trim();
+      if (!preqId) continue;
+      const planKey = `debit:plan:${preqId}`;
+      const cls = classifyStageLedgerEntry(ledgerRows, {
+        userId: params.userId,
+        projectId: params.projectId,
+        taskId: null,
+        idempotencyKey: planKey,
+        expectedSource: 'codex_exec',
+        expectedSignedDelta: -STAGE_CREDIT_COSTS.planning,
+        stage: 'planning'
+      });
+      if (cls.status === 'INVALID_EXISTING_DEBIT' || cls.status === 'AMBIGUOUS_DEBIT') {
+        invalidDebits.push({ key: planKey, status: cls.status, code: cls.code, reason: cls.reason });
+      }
+    }
+    for (const rep of reports) {
+      const repId = String(rep.id ?? '');
+      if (repId) reportById.set(repId, rep);
+      const taskId = String(rep.task_id ?? '').trim();
+      const attempt = Number(rep.attempt_number ?? 0);
+      if (!taskId || !Number.isInteger(attempt) || attempt < 1) continue;
+      const isVerificationOnlyZeroCost =
+        Array.isArray(rep.modified_files) &&
+        rep.modified_files.length === 0 &&
+        /^Verification-only recovery passed/i.test(String(rep.implementation_summary ?? ''));
+      if (isVerificationOnlyZeroCost) continue;
+      const workKey = `debit:work:${taskId}:${attempt}`;
+      const cls = classifyStageLedgerEntry(ledgerRows, {
+        userId: params.userId,
+        projectId: params.projectId,
+        taskId,
+        idempotencyKey: workKey,
+        expectedSource: 'antigravity_run',
+        expectedSignedDelta: -STAGE_CREDIT_COSTS.development,
+        stage: 'development'
+      });
+      if (cls.status === 'INVALID_EXISTING_DEBIT' || cls.status === 'AMBIGUOUS_DEBIT') {
+        invalidDebits.push({ key: workKey, status: cls.status, code: cls.code, reason: cls.reason });
+      }
+    }
+    for (const rev of revRes.data as Array<Record<string, unknown>>) {
+      const taskId = String(rev.task_id ?? '').trim();
+      const reportId = String(rev.report_id ?? '').trim();
+      const linkedRep = reportId ? reportById.get(reportId) : undefined;
+      if (!linkedRep || String(linkedRep.task_id ?? '').trim() !== taskId) continue;
+      const repStatus = String(linkedRep.completion_status ?? '').toUpperCase();
+      if (repStatus === 'STALE' || repStatus === 'REJECTED') continue;
+      const attempt = Number(linkedRep.attempt_number ?? 0);
+      if (!taskId || !Number.isInteger(attempt) || attempt < 1) continue;
+      const revKey = `debit:rev:${taskId}:${attempt}`;
+      const cls = classifyStageLedgerEntry(ledgerRows, {
+        userId: params.userId,
+        projectId: params.projectId,
+        taskId,
+        idempotencyKey: revKey,
+        expectedSource: 'codex_exec',
+        expectedSignedDelta: -STAGE_CREDIT_COSTS.review,
+        stage: 'review'
+      });
+      if (cls.status === 'INVALID_EXISTING_DEBIT' || cls.status === 'AMBIGUOUS_DEBIT') {
+        invalidDebits.push({ key: revKey, status: cls.status, code: cls.code, reason: cls.reason });
+      }
+    }
+
+    if (invalidDebits.length > 0) {
+      const hasAmbiguous = invalidDebits.some((d) => d.status === 'AMBIGUOUS_DEBIT');
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        `Stage debit reconciliation detected ${invalidDebits.length} invalid or ambiguous ledger entry/entries (${invalidDebits.map((d) => `${d.key}:${d.code ?? d.status}`).join(', ')}). Paused safely with zero replacement charges.`,
+        undefined,
+        { reasonCode: hasAmbiguous ? 'AMBIGUOUS_LEDGER_DEBIT' : 'INVALID_LEDGER_DEBIT' }
+      );
+      return {
+        ok: false,
+        reconciledCount: 0,
+        reason: hasAmbiguous ? 'AMBIGUOUS_LEDGER_DEBIT' : 'INVALID_LEDGER_DEBIT',
+        invalidDebits
+      };
+    }
+
+    // 1) Reconcile missing legitimate planning debits (-500 credits) bound strictly to actual plan rows.
+    // Never charge duplicate planning requests that were completed without generating a new plan.
+    // Never classify an invalid or ambiguous ledger entry as missing.
     if (plans.length > 0) {
-      const planReqs = (planReqRes.data as Array<Record<string, unknown>>)
-        .filter((r) => String(r.status ?? '') === 'COMPLETED')
-        .sort((a, b) => {
-          const ta = Date.parse(String(a.created_at ?? ''));
-          const tb = Date.parse(String(b.created_at ?? ''));
-          if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
-          return String(a.id ?? '').localeCompare(String(b.id ?? ''));
-        });
+      const planReqs = completedPlanReqs;
 
       const linkedPlanReqIds = new Set<string>();
       let unlinkedPlanCount = 0;
@@ -1236,14 +1320,26 @@ export class EngineOrchestrator {
       }
 
       const billedPlanReqIds = new Set<string>();
-      for (const key of ledgerKeys) {
-        const m = /^debit:plan:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(key);
-        if (m) billedPlanReqIds.add(m[1].toLowerCase());
-      }
       for (const preq of planReqs) {
-        const preqId = String(preq.id ?? '').trim().toLowerCase();
-        if (preqId && this.hasSettledDebitKey(`debit:plan:${preqId}`)) {
-          billedPlanReqIds.add(preqId);
+        const preqId = String(preq.id ?? '').trim();
+        const preqNorm = preqId.toLowerCase();
+        if (!preqNorm) continue;
+        const planKey = `debit:plan:${preqId}`;
+        const cls = classifyStageLedgerEntry(ledgerRows, {
+          userId: params.userId,
+          projectId: params.projectId,
+          taskId: null,
+          idempotencyKey: planKey,
+          expectedSource: 'codex_exec',
+          expectedSignedDelta: -STAGE_CREDIT_COSTS.planning,
+          stage: 'planning'
+        });
+        if (cls.status === 'VALID_EXISTING_DEBIT') {
+          this.recordSettledDebitKey(planKey);
+          billedPlanReqIds.add(preqNorm);
+        } else if (cls.status === 'INVALID_EXISTING_DEBIT' || cls.status === 'AMBIGUOUS_DEBIT') {
+          invalidDebits.push({ key: planKey, status: cls.status, code: cls.code, reason: cls.reason });
+          billedPlanReqIds.add(preqNorm); // Do NOT treat as missing or replace
         }
       }
 
@@ -1254,14 +1350,31 @@ export class EngineOrchestrator {
         }
       }
 
-      const reconcileOnePlanReq = async (preq: Record<string, unknown>, isLinked: boolean): Promise<boolean> => {
+      const reconcileOnePlanReq = async (preq: Record<string, unknown>, isLinked: boolean): Promise<'ok' | 'credit_exhausted' | 'invalid'> => {
         const preqId = String(preq.id ?? '').trim();
         const preqNorm = preqId.toLowerCase();
-        if (!preqId) return true;
+        if (!preqId) return 'ok';
         const planKey = `debit:plan:${preqId}`;
-        if (billedPlanReqIds.has(preqNorm) || ledgerKeys.has(planKey.toLowerCase())) {
+        if (billedPlanReqIds.has(preqNorm)) {
+          return invalidDebits.some((d) => d.key === planKey) ? 'invalid' : 'ok';
+        }
+        const cls = classifyStageLedgerEntry(ledgerRows, {
+          userId: params.userId,
+          projectId: params.projectId,
+          taskId: null,
+          idempotencyKey: planKey,
+          expectedSource: 'codex_exec',
+          expectedSignedDelta: -STAGE_CREDIT_COSTS.planning,
+          stage: 'planning'
+        });
+        if (cls.status === 'VALID_EXISTING_DEBIT') {
           this.recordSettledDebitKey(planKey);
-          return true;
+          billedPlanReqIds.add(preqNorm);
+          return 'ok';
+        }
+        if (cls.status !== 'MISSING_DEBIT') {
+          invalidDebits.push({ key: planKey, status: cls.status, code: cls.code, reason: cls.reason });
+          return 'invalid';
         }
         const debitRes = await this.chargeStageCredits({
           accessToken: params.accessToken,
@@ -1278,9 +1391,17 @@ export class EngineOrchestrator {
           debitCreditsFn: params.debitCreditsFn
         });
         if (!debitRes.ok) {
-          return false;
+          return 'credit_exhausted';
         }
-        ledgerKeys.add(planKey.toLowerCase());
+        ledgerRows.push({
+          id: `reconciled-${planKey}`,
+          user_id: params.userId,
+          project_id: params.projectId,
+          task_id: null,
+          idempotency_key: planKey,
+          source: 'codex_exec',
+          delta_tokens: -STAGE_CREDIT_COSTS.planning
+        });
         billedPlanReqIds.add(preqNorm);
         if (!isLinked) {
           unlinkedBilledCount += 1;
@@ -1298,15 +1419,15 @@ export class EngineOrchestrator {
             metadata: { planningRequestId: preqId, credits: STAGE_CREDIT_COSTS.planning, idempotencyKey: planKey }
           }
         }).catch(() => {});
-        return true;
+        return 'ok';
       };
 
       // First reconcile requests explicitly linked 1:1 to generated plan rows (preserves brief-revision replanning)
       for (const preq of planReqs) {
         const preqNorm = String(preq.id ?? '').trim().toLowerCase();
         if (!preqNorm || !linkedPlanReqIds.has(preqNorm)) continue;
-        const ok = await reconcileOnePlanReq(preq, true);
-        if (!ok) {
+        const r = await reconcileOnePlanReq(preq, true);
+        if (r === 'credit_exhausted') {
           return { ok: false, reconciledCount, reason: 'CREDIT_EXHAUSTED' };
         }
       }
@@ -1316,14 +1437,13 @@ export class EngineOrchestrator {
         const preqNorm = String(preq.id ?? '').trim().toLowerCase();
         if (!preqNorm || linkedPlanReqIds.has(preqNorm)) continue;
         if (billedPlanReqIds.has(preqNorm)) {
-          this.recordSettledDebitKey(`debit:plan:${preqNorm}`);
           continue;
         }
         if (unlinkedBilledCount >= unlinkedPlanCount) {
           continue;
         }
-        const ok = await reconcileOnePlanReq(preq, false);
-        if (!ok) {
+        const r = await reconcileOnePlanReq(preq, false);
+        if (r === 'credit_exhausted') {
           return { ok: false, reconciledCount, reason: 'CREDIT_EXHAUSTED' };
         }
       }
@@ -1344,8 +1464,21 @@ export class EngineOrchestrator {
       if (isVerificationOnlyZeroCost) continue;
 
       const workKey = `debit:work:${taskId}:${attempt}`;
-      if (this.hasSettledDebitKey(workKey) || ledgerKeys.has(workKey.toLowerCase())) {
+      const cls = classifyStageLedgerEntry(ledgerRows, {
+        userId: params.userId,
+        projectId: params.projectId,
+        taskId,
+        idempotencyKey: workKey,
+        expectedSource: 'antigravity_run',
+        expectedSignedDelta: -STAGE_CREDIT_COSTS.development,
+        stage: 'development'
+      });
+      if (cls.status === 'VALID_EXISTING_DEBIT') {
         this.recordSettledDebitKey(workKey);
+        continue;
+      }
+      if (cls.status !== 'MISSING_DEBIT') {
+        invalidDebits.push({ key: workKey, status: cls.status, code: cls.code, reason: cls.reason });
         continue;
       }
 
@@ -1366,7 +1499,15 @@ export class EngineOrchestrator {
       if (!debitRes.ok) {
         return { ok: false, reconciledCount, reason: 'CREDIT_EXHAUSTED' };
       }
-      ledgerKeys.add(workKey.toLowerCase());
+      ledgerRows.push({
+        id: `reconciled-${workKey}`,
+        user_id: params.userId,
+        project_id: params.projectId,
+        task_id: taskId,
+        idempotency_key: workKey,
+        source: 'antigravity_run',
+        delta_tokens: -STAGE_CREDIT_COSTS.development
+      });
       reconciledCount += 1;
       await this.rest(params.accessToken, '/rest/v1/communication_events', {
         method: 'POST',
@@ -1393,10 +1534,6 @@ export class EngineOrchestrator {
       if (!taskId || !Number.isInteger(attempt) || attempt < 1) continue;
 
       const revKey = `debit:rev:${taskId}:${attempt}`;
-      if (this.hasSettledDebitKey(revKey) || ledgerKeys.has(revKey.toLowerCase())) {
-        this.recordSettledDebitKey(revKey);
-        continue;
-      }
       // Never independently debit an uncertain review transaction or bypass commit_task_review_tx.
       const hasPendingInMem = Array.from(this.pendingReviewReconciliations.values()).some(
         (p) =>
@@ -1412,10 +1549,36 @@ export class EngineOrchestrator {
           revKey
         );
       } catch {
-        // Fail closed: do not independently debit when durable store is corrupt/unavailable
+        invalidDebits.push({
+          key: revKey,
+          status: 'UNRESOLVED_TRANSACTION',
+          code: 'REVIEW_STORE_UNAVAILABLE',
+          reason: 'Durable review transaction store unavailable; cannot safely reconcile review debit.'
+        });
         continue;
       }
-      if (hasPendingInMem || hasPendingDurable) {
+
+      const cls = classifyStageLedgerEntry(
+        ledgerRows,
+        {
+          userId: params.userId,
+          projectId: params.projectId,
+          taskId,
+          idempotencyKey: revKey,
+          expectedSource: 'codex_exec',
+          expectedSignedDelta: -STAGE_CREDIT_COSTS.review,
+          stage: 'review'
+        },
+        { isUnresolvedTransaction: hasPendingInMem || hasPendingDurable }
+      );
+      if (cls.status === 'VALID_EXISTING_DEBIT') {
+        this.recordSettledDebitKey(revKey);
+        continue;
+      }
+      if (cls.status !== 'MISSING_DEBIT') {
+        if (cls.status === 'INVALID_EXISTING_DEBIT' || cls.status === 'AMBIGUOUS_DEBIT') {
+          invalidDebits.push({ key: revKey, status: cls.status, code: cls.code, reason: cls.reason });
+        }
         continue;
       }
       const debitRes = await this.chargeStageCredits({
@@ -1435,8 +1598,34 @@ export class EngineOrchestrator {
       if (!debitRes.ok) {
         return { ok: false, reconciledCount, reason: 'CREDIT_EXHAUSTED' };
       }
-      ledgerKeys.add(revKey.toLowerCase());
+      ledgerRows.push({
+        id: `reconciled-${revKey}`,
+        user_id: params.userId,
+        project_id: params.projectId,
+        task_id: taskId,
+        idempotency_key: revKey,
+        source: 'codex_exec',
+        delta_tokens: -STAGE_CREDIT_COSTS.review
+      });
       reconciledCount += 1;
+    }
+
+    if (invalidDebits.length > 0) {
+      const hasAmbiguous = invalidDebits.some((d) => d.status === 'AMBIGUOUS_DEBIT');
+      await this.pauseProjectOnBlockingFailure(
+        params.accessToken,
+        params.userId,
+        params.projectId,
+        `Stage debit reconciliation detected ${invalidDebits.length} invalid or ambiguous ledger entry/entries (${invalidDebits.map((d) => `${d.key}:${d.code ?? d.status}`).join(', ')}). Paused safely with zero replacement charges.`,
+        undefined,
+        { reasonCode: hasAmbiguous ? 'AMBIGUOUS_LEDGER_DEBIT' : 'INVALID_LEDGER_DEBIT' }
+      );
+      return {
+        ok: false,
+        reconciledCount,
+        reason: hasAmbiguous ? 'AMBIGUOUS_LEDGER_DEBIT' : 'INVALID_LEDGER_DEBIT',
+        invalidDebits
+      };
     }
 
     return { ok: true, reconciledCount };
@@ -1982,71 +2171,18 @@ export class EngineOrchestrator {
               stage: 'review'
             });
 
-            const repFingerprint =
-              typeof repRow.source_fingerprint === 'string' && repRow.source_fingerprint.trim()
-                ? repRow.source_fingerprint.trim()
-                : null;
-            const repBriefRevOk =
-              repRow.brief_revision === undefined ||
-              repRow.brief_revision === null ||
-              Number(repRow.brief_revision) === pending.briefRevision;
-            const repBriefHashOk =
-              repRow.brief_hash === undefined ||
-              repRow.brief_hash === null ||
-              String(repRow.brief_hash).trim().toLowerCase() === pending.briefHash.trim().toLowerCase();
-            const repEvObj =
-              repRow.evidence && typeof repRow.evidence === 'object' && !Array.isArray(repRow.evidence)
-                ? (repRow.evidence as Record<string, unknown>)
-                : null;
-            const repEvRevOk =
-              !repEvObj ||
-              repEvObj.briefRevision === undefined ||
-              repEvObj.briefRevision === null ||
-              Number(repEvObj.briefRevision) === pending.briefRevision;
-            const repEvHashOk =
-              !repEvObj ||
-              repEvObj.briefHash === undefined ||
-              repEvObj.briefHash === null ||
-              String(repEvObj.briefHash).trim().toLowerCase() === pending.briefHash.trim().toLowerCase();
-            const repChecksOk = (() => {
-              if (!repEvObj || !Array.isArray(repEvObj.requirementChecks)) return true;
-              for (const rawChk of repEvObj.requirementChecks) {
-                if (!rawChk || typeof rawChk !== 'object' || Array.isArray(rawChk)) return false;
-                const chk = rawChk as Record<string, unknown>;
-                if (chk.taskId !== undefined && String(chk.taskId) !== pending.taskId) return false;
-                if (chk.attemptNumber !== undefined && Number(chk.attemptNumber) !== pending.attemptNumber) return false;
-                if (chk.briefRevision !== undefined && Number(chk.briefRevision) !== pending.briefRevision) return false;
-                if (
-                  chk.briefHash !== undefined &&
-                  String(chk.briefHash).trim().toLowerCase() !== pending.briefHash.trim().toLowerCase()
-                ) {
-                  return false;
-                }
-              }
-              return true;
-            })();
-            const repFingerprintOk =
-              pending.sourceFingerprint === undefined ||
-              pending.sourceFingerprint === null ||
-              repFingerprint === pending.sourceFingerprint;
-
-            const repMatches =
+            const repIdentityMatches =
               String(repRow.id ?? '') === pending.reportId &&
               String(repRow.task_id ?? '') === pending.taskId &&
               String(repRow.project_id ?? '') === pending.projectId &&
               String(repRow.owner_id ?? '') === pending.ownerId &&
               String(repRow.completion_status ?? '') === 'READY_FOR_REVIEW' &&
-              Number(repRow.attempt_number ?? -1) === pending.attemptNumber &&
-              repFingerprintOk &&
-              repBriefRevOk &&
-              repBriefHashOk &&
-              repEvRevOk &&
-              repEvHashOk &&
-              repChecksOk;
+              Number(repRow.attempt_number ?? -1) === pending.attemptNumber;
 
-            if (revMatches && ledCheck.ok && repMatches) {
-              // Historical billing is confirmed (exact -300 debit + matching review + report).
-              // Now verify authoritative current project & task state before accepting as current evidence.
+            if (revMatches && ledCheck.ok && repIdentityMatches) {
+              // Historical billing is confirmed (exact -300 debit + matching review + report identity).
+              // Now verify authoritative current project, task, and full requirement evidence before
+              // accepting as eligible for current-revision completion.
               if (
                 projRes.ok &&
                 Array.isArray(projRes.data) &&
@@ -2071,17 +2207,31 @@ export class EngineOrchestrator {
                   briefIdentity.briefRevision === pending.briefRevision &&
                   briefIdentity.briefHash.toLowerCase() === pending.briefHash.trim().toLowerCase();
 
-                const taskReqKey = (
-                  Array.isArray(taskRow.requirement_ids)
-                    ? taskRow.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
-                    : []
-                )
-                  .sort()
-                  .join(',');
-                const pendingReqKey = pending.requiredRequirementIds
-                  ? [...pending.requiredRequirementIds].map((id) => id.trim()).filter(Boolean).sort().join(',')
+                const taskReqIds = Array.isArray(taskRow.requirement_ids)
+                  ? taskRow.requirement_ids.map((id) => String(id ?? '').trim()).filter(Boolean)
+                  : [];
+                const pendingReqIds = pending.requiredRequirementIds
+                  ? pending.requiredRequirementIds.map((id) => id.trim()).filter(Boolean)
                   : null;
+                const taskReqKey = [...taskReqIds].sort().join(',');
+                const pendingReqKey = pendingReqIds ? [...pendingReqIds].sort().join(',') : null;
                 const taskReqOk = pendingReqKey === null || taskReqKey === pendingReqKey;
+
+                const effectiveRequiredReqIds =
+                  pendingReqIds && pendingReqIds.length > 0 ? pendingReqIds : taskReqIds;
+
+                const evidenceCheck = validateCommittedReportEvidence(repRow, {
+                  taskId: pending.taskId,
+                  projectId: pending.projectId,
+                  ownerId: pending.ownerId,
+                  reportId: pending.reportId,
+                  currentAttempt: pending.attemptNumber,
+                  currentBriefRevision: pending.briefRevision,
+                  currentBriefHash: pending.briefHash,
+                  expectedSourceFingerprint: pending.sourceFingerprint,
+                  requiredRequirementIds: effectiveRequiredReqIds,
+                  reviewDecision: pending.reviewDecision as 'ACCEPTED' | 'CHANGES_REQUIRED' | 'REJECTED'
+                });
 
                 const taskMatches =
                   String(taskRow.id ?? '') === pending.taskId &&
@@ -2093,7 +2243,7 @@ export class EngineOrchestrator {
                   Number(taskRow.version ?? -1) === pending.taskVersion + 1 &&
                   taskReqOk;
 
-                if (briefMatchesPending && taskMatches) {
+                if (briefMatchesPending && taskMatches && evidenceCheck.ok) {
                   this.reviewedAttemptKeys.add(`${pending.taskId}:${pending.attemptNumber}`);
                   this.recordSettledDebitKey(pending.debitIdempotencyKey);
                   this.pendingReviewReconciliations.delete(inflightKey);
@@ -2113,13 +2263,15 @@ export class EngineOrchestrator {
                   };
                 }
 
-                // Historical review charge IS confirmed, but current brief/task diverged!
-                // Preserve the historical charge (no refund, no re-charge) and refuse to apply stale evidence.
+                // Historical review charge IS confirmed, but current brief/task/evidence is invalid or stale!
+                // Preserve the historical charge (no refund, no re-charge) and refuse to apply incomplete/stale evidence.
                 this.recordSettledDebitKey(pending.debitIdempotencyKey);
                 this.pendingReviewReconciliations.set(inflightKey, pending);
-                const reasonCode = !briefMatchesPending
-                  ? (briefIdentity.ok ? 'STALE_BRIEF_REVISION' : briefIdentity.code)
-                  : 'STALE_REVIEW_CONTEXT';
+                const reasonCode = !evidenceCheck.ok
+                  ? (evidenceCheck.code ?? 'INVALID_REPORT_EVIDENCE')
+                  : !briefMatchesPending
+                    ? (briefIdentity.ok ? 'STALE_BRIEF_REVISION' : briefIdentity.code)
+                    : 'STALE_REVIEW_CONTEXT';
                 persistOutcome('MANUAL_REVIEW_REQUIRED', {
                   billingConfirmed: true,
                   currentEvidenceEligible: false,

@@ -169,3 +169,75 @@ export function validateLedgerDebitEntry(
   };
 }
 
+export type StageDebitStatus =
+  | 'VALID_EXISTING_DEBIT'
+  | 'MISSING_DEBIT'
+  | 'INVALID_EXISTING_DEBIT'
+  | 'AMBIGUOUS_DEBIT'
+  | 'UNRESOLVED_TRANSACTION';
+
+export interface StageDebitClassification {
+  status: StageDebitStatus;
+  code?: string;
+  reason?: string;
+  ledgerId?: string;
+  deltaTokens?: number;
+}
+
+/**
+ * Classifies persisted ledger rows for a specific canonical stage idempotency key
+ * into one of the five authoritative states.
+ * Never classifies an invalid or ambiguous entry as MISSING_DEBIT (prevents double charging).
+ */
+export function classifyStageLedgerEntry(
+  allLedgerRows: ReadonlyArray<unknown>,
+  expected: ExpectedLedgerDebit,
+  options?: { isUnresolvedTransaction?: boolean }
+): StageDebitClassification {
+  if (options?.isUnresolvedTransaction) {
+    return {
+      status: 'UNRESOLVED_TRANSACTION',
+      code: 'UNRESOLVED_TRANSACTION',
+      reason: `Unresolved pending transaction exists for ${expected.idempotencyKey}; cannot independently reconcile debit.`
+    };
+  }
+
+  const targetKey = expected.idempotencyKey.trim().toLowerCase();
+  const matchingRows = allLedgerRows.filter((raw) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    const k = (raw as Record<string, unknown>).idempotency_key;
+    return typeof k === 'string' && k.trim().toLowerCase() === targetKey;
+  });
+
+  if (matchingRows.length === 0) {
+    return {
+      status: 'MISSING_DEBIT',
+      code: 'LEDGER_ENTRY_MISSING',
+      reason: `No ledger row found for ${expected.idempotencyKey}.`
+    };
+  }
+
+  if (matchingRows.length > 1) {
+    return {
+      status: 'AMBIGUOUS_DEBIT',
+      code: 'LEDGER_DUPLICATE_ENTRIES',
+      reason: `Multiple (${matchingRows.length}) ledger rows found for ${expected.idempotencyKey}.`
+    };
+  }
+
+  const validation = validateLedgerDebitEntry(matchingRows, expected);
+  if (!validation.ok) {
+    return {
+      status: 'INVALID_EXISTING_DEBIT',
+      code: validation.code ?? 'LEDGER_INVALID_EXISTING_DEBIT',
+      reason: validation.reason ?? `Existing ledger entry for ${expected.idempotencyKey} is invalid.`
+    };
+  }
+
+  return {
+    status: 'VALID_EXISTING_DEBIT',
+    ledgerId: validation.ledgerId,
+    deltaTokens: validation.deltaTokens
+  };
+}
+
