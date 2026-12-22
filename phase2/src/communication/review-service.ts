@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import * as z from 'zod';
 import { DevBridgeRole } from '../common/config.js';
 import { appendEvent, mutateCommStore, readCommStoreSnapshot } from '../storage/shared-store.js';
+import { normalizeRequirementCheckResult } from '../core/execution-readiness.js';
 import { resolveAuthorizedProject } from './project-service.js';
 import {
   DEFAULT_PROJECT_ID,
@@ -91,6 +92,37 @@ export function submitReview(
 
     let nextStatus: TaskStatus;
     if (parsed.review_decision === 'ACCEPTED') {
+      const taskReqIds = Array.isArray((task as unknown as Record<string, unknown>).requirement_ids)
+        ? ((task as unknown as Record<string, unknown>).requirement_ids as unknown[])
+            .map((id) => String(id ?? '').trim())
+            .filter(Boolean)
+        : [];
+      const repEvidence = report.evidence as Record<string, unknown> | undefined;
+      const repChecks = repEvidence && Array.isArray(repEvidence.requirementChecks)
+        ? repEvidence.requirementChecks
+        : null;
+      if (taskReqIds.length > 0 && (!repChecks || repChecks.length === 0)) {
+        throw new DevBridgeDomainError(
+          'INVALID_REVIEW_EVIDENCE',
+          'Cannot accept review for requirement-linked task when requirementChecks evidence is missing or empty.'
+        );
+      }
+      if (repChecks) {
+        for (const rawChk of repChecks) {
+          if (!rawChk || typeof rawChk !== 'object' || Array.isArray(rawChk)) {
+            throw new DevBridgeDomainError('INVALID_REVIEW_EVIDENCE', 'Malformed requirementChecks entry.');
+          }
+          const norm = normalizeRequirementCheckResult(rawChk as Record<string, unknown>);
+          if (!norm.ok || norm.status !== 'PASS') {
+            throw new DevBridgeDomainError(
+              'INVALID_REVIEW_EVIDENCE',
+              norm.ok
+                ? `Cannot accept review when requirement check status is ${norm.status}.`
+                : norm.reason
+            );
+          }
+        }
+      }
       nextStatus = 'COMPLETED';
     } else if (parsed.review_decision === 'CHANGES_REQUIRED') {
       nextStatus = parsed.reopen_ready === false ? 'BLOCKED' : 'READY';

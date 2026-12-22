@@ -2757,6 +2757,31 @@ export class EngineOrchestrator {
       return await abortStaleReview('STALE_REVIEW_CONTEXT', 'Report was already reviewed by another execution.');
     }
 
+    // Mandatory independent evidence gate BEFORE committing an ACCEPTED review.
+    // Never trust AI reviewer ACCEPTED when mandatory requirement evidence is missing,
+    // failed (passed: false / status: FAIL), UNVERIFIED, contradictory, or incomplete.
+    if (revOut.reviewDecision === 'ACCEPTED') {
+      const evidenceGate = validateCommittedReportEvidence(freshReport, {
+        taskId,
+        projectId: params.projectId,
+        ownerId: params.userId,
+        reportId: reviewSnapshot.reportId,
+        currentAttempt: reviewSnapshot.attemptNumber,
+        currentBriefRevision: freshBriefId.briefRevision,
+        currentBriefHash: freshBriefId.briefHash,
+        expectedSourceFingerprint: reviewSnapshot.reportSourceFingerprint,
+        requiredRequirementIds,
+        reviewDecision: 'ACCEPTED'
+      });
+      if (!evidenceGate.ok) {
+        return await abortStaleReview(
+          evidenceGate.code ?? 'INVALID_ACCEPTED_EVIDENCE',
+          evidenceGate.reason ??
+            'Cannot transition task to COMPLETED: authoritative report evidence failed validation.'
+        );
+      }
+    }
+
     const tokensUsed =
       Number(revOut.providerInputTokens ?? 0) + Number(revOut.providerOutputTokens ?? 0);
     const nextTaskStatus: 'COMPLETED' | 'READY' | 'BLOCKED' =

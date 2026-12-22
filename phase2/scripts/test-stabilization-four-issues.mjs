@@ -1183,3 +1183,232 @@ test('P2-RESULT: normalizeRequirementCheckResult and reconcileReviewCommitOutcom
     'isReportEligibleForTaskReview must reject contradictory status=PASS + passed=false'
   );
 });
+
+// =====================================================================
+// TASK 1: DIRECT reviewSingleTask() ACCEPTED EVIDENCE GATE
+// =====================================================================
+
+test('TASK1-GATE: reviewSingleTask blocks ACCEPTED on failed, UNVERIFIED, missing, contradictory, incomplete, stale, or mutated evidence', async () => {
+  const blockedCases = [
+    {
+      name: '1. ACCEPTED + passed:false',
+      decision: 'ACCEPTED',
+      requiredReqs: ['REQ-1'],
+      checks: [{ requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, passed: false }],
+      expectedReviewerCalls: 1
+    },
+    {
+      name: '2. ACCEPTED + UNVERIFIED',
+      decision: 'ACCEPTED',
+      requiredReqs: ['REQ-1'],
+      checks: [{ requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'UNVERIFIED' }],
+      expectedReviewerCalls: 1
+    },
+    {
+      name: '3. ACCEPTED + missing result',
+      decision: 'ACCEPTED',
+      requiredReqs: ['REQ-1'],
+      checks: [{ requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A }],
+      expectedReviewerCalls: 0
+    },
+    {
+      name: '4. ACCEPTED + contradictory evidence (PASS + passed:false)',
+      decision: 'ACCEPTED',
+      requiredReqs: ['REQ-1'],
+      checks: [{ requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'PASS', passed: false }],
+      expectedReviewerCalls: 0
+    },
+    {
+      name: '5. ACCEPTED + incomplete coverage (REQ-2 missing)',
+      decision: 'ACCEPTED',
+      requiredReqs: ['REQ-1', 'REQ-2'],
+      checks: [{ requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, passed: true }],
+      expectedReviewerCalls: 0
+    },
+    {
+      name: '6. ACCEPTED + stale revision',
+      decision: 'ACCEPTED',
+      requiredReqs: ['REQ-1'],
+      checks: [{ requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 0, briefHash: HASH_A, passed: true }],
+      expectedReviewerCalls: 0
+    },
+    {
+      name: '9. ACCEPTED + mixed mandatory PASS and FAIL',
+      decision: 'ACCEPTED',
+      requiredReqs: ['REQ-1', 'REQ-2'],
+      checks: [
+        { requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, passed: true },
+        { requirementId: 'REQ-2', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, passed: false }
+      ],
+      expectedReviewerCalls: 1
+    },
+    {
+      name: '10. ACCEPTED + evidence changed during review',
+      decision: 'ACCEPTED',
+      requiredReqs: ['REQ-1'],
+      checks: [{ requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, passed: true }],
+      mutateDuringReview: (rep) => {
+        rep.evidence.requirementChecks[0].passed = false;
+      },
+      expectedReviewerCalls: 1
+    }
+  ];
+
+  for (const c of blockedCases) {
+    const storeDir = makeTempStoreDir();
+    try {
+      const fx = makeFixtures({
+        task: { requirement_ids: c.requiredReqs },
+        report: {
+          evidence: {
+            briefRevision: 1,
+            briefHash: HASH_A,
+            requirementChecks: c.checks
+          }
+        }
+      });
+      let rpcCalls = 0;
+      let reviewerCalls = 0;
+      let debitCalls = 0;
+
+      const orch = makeOrch(storeDir, async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/rpc/commit_task_review_tx')) {
+          rpcCalls += 1;
+          return Response.json({ ok: true, reviewId: 'rev-should-not-happen', debit: { ok: true, balance: 4700 } });
+        }
+        if (u.pathname.endsWith('/projects')) return Response.json([fx.project]);
+        if (u.pathname.endsWith('/tasks')) return Response.json([fx.task]);
+        if (u.pathname.endsWith('/reports')) return Response.json([fx.report]);
+        if (u.pathname.endsWith('/reviews')) return Response.json([]);
+        return Response.json([]);
+      });
+
+      const out = await orch.reviewSingleTask({
+        userId: USER_1,
+        accessToken: 'tok-test',
+        projectId: PROJ_1,
+        project: fx.project,
+        workspacePath: os.tmpdir(),
+        task: fx.task,
+        stepTimeoutMs: 5000,
+        remainingProjectMs: 60000,
+        adapters: {
+          runReviewer: async () => {
+            reviewerCalls += 1;
+            if (c.mutateDuringReview) c.mutateDuringReview(fx.report);
+            return {
+              reviewKey: 'REV-GATE',
+              reviewDecision: c.decision,
+              reviewSummary: 'Attempted accept',
+              requestedCorrections: [],
+              creditsUsed: 300,
+              providerInputTokens: 10,
+              providerCachedTokens: 0,
+              providerOutputTokens: 5
+            };
+          }
+        },
+        debitCreditsFn: async () => {
+          debitCalls += 1;
+          return { ok: true, balance: 4700 };
+        },
+        emitProgress: () => {}
+      });
+
+      assert.equal(out.blocked, true, `${c.name}: must block completion`);
+      assert.equal(rpcCalls, 0, `${c.name}: must make 0 commit_task_review_tx RPC calls`);
+      assert.equal(debitCalls, 0, `${c.name}: must make 0 independent debit calls`);
+      assert.equal(reviewerCalls, c.expectedReviewerCalls, `${c.name}: unexpected reviewer call count`);
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+
+  // Positive control 7: ACCEPTED + valid complete evidence -> COMMIT_CONFIRMED
+  {
+    const storeDir = makeTempStoreDir();
+    try {
+      const fx = makeFixtures({
+        task: { requirement_ids: ['REQ-1'] },
+        report: {
+          evidence: {
+            briefRevision: 1,
+            briefHash: HASH_A,
+            requirementChecks: [{ requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, passed: true }]
+          }
+        }
+      });
+      let rpcCalls = 0;
+      let committedStatus = null;
+      const orch = makeOrch(storeDir, async (url, init) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/rpc/commit_task_review_tx')) {
+          rpcCalls += 1;
+          committedStatus = JSON.parse(String(init.body)).p_next_task_status;
+          return Response.json({ ok: true, reviewId: 'rev-ok', debit: { ok: true, balance: 4700 } });
+        }
+        if (u.pathname.endsWith('/projects')) return Response.json([fx.project]);
+        if (u.pathname.endsWith('/tasks')) return Response.json([fx.task]);
+        if (u.pathname.endsWith('/reports')) return Response.json([fx.report]);
+        if (u.pathname.endsWith('/reviews')) return Response.json([]);
+        return Response.json([]);
+      });
+      const out = await runReview(orch, fx, okReviewer({ n: 0 }));
+      assert.equal(out.reviewCommitState, 'COMMIT_CONFIRMED');
+      assert.equal(out.blocked, false);
+      assert.equal(rpcCalls, 1);
+      assert.equal(committedStatus, 'COMPLETED');
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+
+  // Positive control 8: CHANGES_REQUIRED + failed evidence (passed:false) -> legitimate review COMMIT_CONFIRMED (READY)
+  {
+    const storeDir = makeTempStoreDir();
+    try {
+      const fx = makeFixtures({
+        task: { requirement_ids: ['REQ-1'] },
+        report: {
+          evidence: {
+            briefRevision: 1,
+            briefHash: HASH_A,
+            requirementChecks: [{ requirementId: 'REQ-1', taskId: TASK_1, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, passed: false }]
+          }
+        }
+      });
+      let rpcCalls = 0;
+      let committedStatus = null;
+      const orch = makeOrch(storeDir, async (url, init) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/rpc/commit_task_review_tx')) {
+          rpcCalls += 1;
+          committedStatus = JSON.parse(String(init.body)).p_next_task_status;
+          return Response.json({ ok: true, reviewId: 'rev-cr', debit: { ok: true, balance: 4700 } });
+        }
+        if (u.pathname.endsWith('/projects')) return Response.json([fx.project]);
+        if (u.pathname.endsWith('/tasks')) return Response.json([fx.task]);
+        if (u.pathname.endsWith('/reports')) return Response.json([fx.report]);
+        if (u.pathname.endsWith('/reviews')) return Response.json([]);
+        return Response.json([]);
+      });
+      const out = await runReview(orch, fx, async () => ({
+        reviewKey: 'REV-CR',
+        reviewDecision: 'CHANGES_REQUIRED',
+        reviewSummary: 'Fix failed check',
+        requestedCorrections: ['Fix REQ-1'],
+        creditsUsed: 300,
+        providerInputTokens: 10,
+        providerCachedTokens: 0,
+        providerOutputTokens: 5
+      }));
+      assert.equal(out.reviewCommitState, 'COMMIT_CONFIRMED');
+      assert.equal(out.blocked, false);
+      assert.equal(rpcCalls, 1);
+      assert.equal(committedStatus, 'READY');
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  }
+});
