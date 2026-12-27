@@ -1,3 +1,4 @@
+import { preflightRestrictedProvider } from './provider-capabilities.js';
 import { computeRemainingProjectMs } from '../bridge/elapsed-time.js';
 import { EngineOrchestrator } from '../bridge/orchestrator.js';
 import type { WorkspaceGuardOptions } from '../bridge/workspace-guard.js';
@@ -657,6 +658,8 @@ export class DevBridgeCore {
           : null;
         const prefs = this.stateManager.readUserConnectionPrefs(verified.userId);
 
+        if (workspaceAuthorized && projectFound && ownershipValid && !incompatibleProvider)
+          await preflightRestrictedProvider(providerCheck);
         const snap = evaluateExecutionReadiness({
           userId: verified.userId,
           sessionValid: true,

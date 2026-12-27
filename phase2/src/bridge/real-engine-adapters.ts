@@ -1,3 +1,6 @@
+import { guardRestrictedTargets, restrictedPlan, restrictedProposal, restrictedReview } from '../runtime/restricted-actions.js';
+import { restrictedSession } from '../runtime/restricted-session.js';
+import type { SandboxExecutionOptions } from '../runtime/isolation-manager.js';
 import { assertSecureCliExecution } from '../core/provider-capabilities.js';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -88,6 +91,8 @@ function getMcpServerConfig(env: Record<string, string | undefined> = process.en
 }
 
 export interface RealEngineAdapterOptions {
+  /** Only the native host opts into the authenticated JSON-only transport. */
+  restrictedAutomatic?: boolean;
   storeDir: string;
   codexExecutable?: string;
   antigravityExecutable?: string;
@@ -1727,12 +1732,20 @@ function runSingleTestSuiteSync(
   }
 }
 
+type VerificationSandbox = {
+  enabled: boolean;
+  launcherPathOverride?: string | null;
+  readonlyDirs?: string[];
+  evidenceContext?: SandboxExecutionOptions['evidenceContext'];
+  onEvidence?: (evidence: ExecutionPolicyEvidence) => void;
+};
+
 async function runSingleTestSuiteAsync(
   resolvedRoot: string,
   tf: string,
   timeoutMs: number,
   abortSignal?: AbortSignal,
-  sandbox?: { enabled: boolean; launcherPathOverride?: string | null; readonlyDirs?: string[] }
+  sandbox?: VerificationSandbox
 ): Promise<SingleSuiteRunOutcome> {
   const spec = resolveFrameworkTestCommand(resolvedRoot, tf);
   if (!spec.supported || !spec.command || !spec.args) {
@@ -1790,8 +1803,11 @@ async function runSingleTestSuiteAsync(
       allowNetwork: false,
       timeoutMs: Math.max(1000, timeoutMs),
       abortSignal,
-      launcherPathOverride: sandbox.launcherPathOverride
+      launcherPathOverride: sandbox.launcherPathOverride,
+      evidenceContext: sandbox.evidenceContext
     });
+    if (sbRes.ok && sbRes.evidence && sbRes.jobObjectEnforced && !sbRes.networkAllowed &&
+        sbRes.cleanupOk && sbRes.processTreeKilledOnClose) sandbox.onEvidence?.(sbRes.evidence);
     if (!sbRes.ok) {
       return {
         file: tf,
@@ -1964,7 +1980,7 @@ async function runAllWorkspaceTestSuitesAsync(params: {
   overallBudgetMs: number;
   concurrency?: number;
   abortSignal?: AbortSignal;
-  sandbox?: { enabled: boolean; launcherPathOverride?: string | null; readonlyDirs?: string[] };
+  sandbox?: VerificationSandbox;
 }): Promise<{
   executedTestFiles: string[];
   unrunTestFiles: string[];
@@ -2969,7 +2985,7 @@ async function runRuntimeTaskVerification(params: {
   /** Authoritative project workspace ID when verification executes inside an isolated temp copy. */
   authorizedWorkspaceId?: string;
   /** Optional Windows AppContainer sandbox config for generated test & probe subprocesses. */
-  sandbox?: { enabled: boolean; launcherPathOverride?: string | null; readonlyDirs?: string[] };
+  sandbox?: VerificationSandbox;
   workRes: {
     passedTests: number;
     failedTests: number;
@@ -4381,21 +4397,34 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
     return cachedReviewer;
   };
 
+  const restricted = options.restrictedAutomatic === true;
+  function ensureSandbox() {
+    if (!restricted || !options.requirePreventiveIsolation || options.allowNetworkInSandbox ||
+        !probeWindowsIsolationCapability({ launcherPathOverride: options.sandboxLauncherPathOverride }).osSandboxAvailable) {
+      throw new DevBridgeDomainError('SECURE_PROVIDER_EXECUTION_UNAVAILABLE', 'Restricted execution requires the Windows AppContainer launcher.');
+    }
+  }
+  const executableFor = (provider: 'chatgpt'|'antigravity') => provider === 'chatgpt'
+    ? options.codexExecutable ?? resolveCodexExecutable()
+    : resolveAntigravityExecutable(options.antigravityExecutable);
+
   return {
-    assertAutomaticExecutionAllowed() {
-      assertSecureCliExecution('chatgpt');
-      assertSecureCliExecution('antigravity');
+    async assertAutomaticExecutionAllowed(stage) {
+      ensureSandbox();
+      const providers = stage ? [stage] : ['chatgpt','antigravity'] as const;
+      await Promise.all(providers.map(provider=>restrictedSession(provider,executableFor(provider))));
     },
     async runPlanner({
       userId,
       projectId,
       goalSummary,
+      onProcessSpawned,
       project,
       briefSpec,
       workspacePath,
       stepTimeoutMs
     }): Promise<PlannerOutput> {
-      assertSecureCliExecution('chatgpt');
+      if (restricted) ensureSandbox(); else assertSecureCliExecution('chatgpt');
       const canonicalWorkspace = validateAndAuthorizeWorkspacePath(workspacePath, options.workspaceGuard);
       const effectiveBrief =
         briefSpec ??
@@ -4415,6 +4444,10 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           targetDurationMinutes: Number(project?.target_duration_minutes ?? 0),
           revision: Number(project?.brief_revision ?? 1)
         });
+      if (restricted) {
+        return restrictedPlan({executable:executableFor('chatgpt'),timeoutMs:stepTimeoutMs,track:onProcessSpawned},
+          effectiveBrief,canonicalWorkspace);
+      }
       const fullRequirements =
         effectiveBrief.requirements.length > 0
           ? effectiveBrief.requirements.map((r) => r.sourceText)
@@ -4577,29 +4610,26 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         );
       }
 
-      if (options.executeProposalStep) {
+      if (restricted || options.executeProposalStep) {
+        if (restricted) ensureSandbox();
         const executionId = `prop-${localTaskId}-a${attemptNumber}-${Date.now()}`;
         const approvedTargets = Array.isArray(task.target_files)
           ? task.target_files.map((f) => String(f ?? '').trim()).filter(Boolean)
           : [];
         const briefRev = Number(resolvedBrief?.revision ?? task.brief_revision ?? 1);
         const briefHash = String(resolvedBrief?.hash ?? '').trim().toLowerCase();
-        const fpBefore = computeWorkspaceSourceFingerprint(
-          canonicalWorkspace,
-          approvedTargets.length > 0 ? approvedTargets : undefined
-        );
-
-        const proposal = await options.executeProposalStep({
-          projectId,
-          taskId: String(task.id ?? localTaskId),
-          executionId,
-          briefRevision: briefRev,
-          briefHash,
-          sourceFingerprint: fpBefore,
-          approvedTargets,
-          task,
-          attemptNumber
-        });
+        const fingerprintTargets = !restricted && approvedTargets.length ? approvedTargets : undefined;
+        const fpBefore = computeWorkspaceSourceFingerprint(canonicalWorkspace, fingerprintTargets);
+        const binding = { projectId,taskId:String(task.id ?? localTaskId),executionId,
+          briefRevision:briefRev,briefHash,sourceFingerprint:fpBefore };
+        const context = buildWorkerRequirementContext(task,resolvedBrief);
+        if (restricted && (!context.valid || context.overflow || !briefHash || !taskReqIds.length)) {
+          throw new DevBridgeDomainError('MISSING_REQUIREMENT_CONTEXT','Complete task bindings are required.');
+        }
+        const proposal = restricted
+          ? await restrictedProposal({executable:executableFor('antigravity'),timeoutMs:stepTimeoutMs,track:onProcessSpawned},
+              canonicalWorkspace,context.summaryBlock,binding,approvedTargets,task)
+          : await options.executeProposalStep!({...binding,approvedTargets,task,attemptNumber});
 
         const validationContext = {
           projectId,
@@ -4628,17 +4658,48 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
             }
           : undefined;
 
+        type VerifiedRun = Awaited<ReturnType<typeof runRuntimeTaskVerification>>;
+        const verified: {run?:VerifiedRun} = {};
         let detVerify: ReturnType<typeof runDeterministicWorkspaceVerification> | null = null;
+        if (restricted) guardRestrictedTargets(canonicalWorkspace,preCheck.normalizedFiles!);
         const promoRes = await validateAndPromoteProposal({
           proposal: preCheck.proposal!,
           validationContext,
           computeFingerprint: (dir) =>
             computeWorkspaceSourceFingerprint(
               dir,
-              approvedTargets.length > 0 ? approvedTargets : undefined
+              fingerprintTargets
             ),
-          onBeforePromote: options.onBeforeProposalPromote,
+          onBeforePromote: async () => {
+            const guard = await options.onBeforeProposalPromote?.();
+            if (restricted) guardRestrictedTargets(canonicalWorkspace,preCheck.normalizedFiles!);
+            return guard ?? {ok:true};
+          },
           validateIsolatedWorkspace: async (isoDir) => {
+            if (restricted) {
+              const evidenceContext = {
+                executionId,projectId,taskId:binding.taskId,attemptNumber,briefRevision:briefRev,
+                briefHash,authorizedWorkspaceId:path.resolve(canonicalWorkspace)
+              };
+              const params: Parameters<typeof runRuntimeTaskVerification>[0] = {
+                ...evidenceContext,workspacePath:isoDir,task,briefSpec:resolvedBrief,commandsExecuted:[],
+                remainingBudgetMs:stepTimeoutMs,
+                workRes:{passedTests:0,failedTests:0,testResults:'',modifiedFiles:proposal.proposedFiles.map(f=>f.path)},
+                sandbox:{enabled:true,launcherPathOverride:options.sandboxLauncherPathOverride,
+                  evidenceContext,onEvidence:evidence=>{params.policyEvidence=evidence;}}
+              };
+              const run=await runRuntimeTaskVerification(params);
+              const checks=run.evidence.requirementChecks as RequirementEvidenceRecord[];
+              if (!validateTrustedPolicyEvidence(params.policyEvidence ?? null,
+                    {...evidenceContext,requirePreventiveSandbox:true}).valid ||
+                  run.runtimeFailed || !run.runtimePassed || !checks.length ||
+                  !taskReqIds.every(id=>checks.some(c=>c.requirementId===id && c.passed===true))) {
+                return {ok:false,reason:'AppContainer test evidence or requirement verification incomplete. No changes promoted.'};
+              }
+              run.evidence.policyEvidence=params.policyEvidence;
+              verified.run=run;
+              return {ok:true};
+            }
             detVerify = runDeterministicWorkspaceVerification(
               isoDir,
               approvedTargets,
@@ -4667,6 +4728,19 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
           );
         }
 
+        if (restricted) {
+          const run=verified.run;
+          if (!run || computeWorkspaceSourceFingerprint(canonicalWorkspace)!==run.sourceFingerprint)
+            throw new DevBridgeDomainError('SOURCE_FINGERPRINT_MISMATCH','Promoted workspace needs re-verification.');
+          return {
+            reportKey: `RPT-${localTaskId}-A${attemptNumber}`,
+            implementationSummary:proposal.implementationSummary,modifiedFiles:promoRes.promotedFiles,
+            commandsExecuted:run.runtimeCommands,testResults:run.runtimeTestResults,
+            passedTests:run.runtimePassed,failedTests:run.runtimeFailed,completionStatus:'READY_FOR_REVIEW',
+            evidence:run.evidence,verificationRunId:run.verificationRunId,sourceFingerprint:run.sourceFingerprint,
+            creditsUsed:1500
+          };
+        }
         const finalDet = detVerify as ReturnType<typeof runDeterministicWorkspaceVerification> | null;
         return {
           reportKey: `RPT-${localTaskId}-A${attemptNumber}`,
@@ -5303,8 +5377,14 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       task,
       report,
       workspacePath,
+      onProcessSpawned,
       stepTimeoutMs
     }): Promise<ReviewOutput> {
+      if (restricted) {
+        ensureSandbox();
+        const root=validateAndAuthorizeWorkspacePath(workspacePath,options.workspaceGuard);
+        return restrictedReview({executable:executableFor('chatgpt'),timeoutMs:stepTimeoutMs,track:onProcessSpawned},task,report,root);
+      }
       assertSecureCliExecution('chatgpt');
       const localTaskId = String(task.task_key ?? task.id);
       const localReportId = String(report.report_key ?? report.id);

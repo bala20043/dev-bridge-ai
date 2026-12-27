@@ -38,7 +38,7 @@ export async function startNativeMessagingHost(options: {
     env.DEVBRIDGE_STORE_DIR?.trim() || path.join(os.homedir(), '.devbridge-ai', 'shared-store');
 
   const logger = createStderrLogger('devbridge-native-host');
-  const engineAdapters = createRealEngineAdapters({ storeDir });
+  const engineAdapters = createRealEngineAdapters({ storeDir, restrictedAutomatic: true, requirePreventiveIsolation: true });
   const core = new DevBridgeCore({
     storeDir,
     env,

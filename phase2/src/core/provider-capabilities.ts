@@ -1,3 +1,4 @@
+import { restrictedSession } from '../runtime/restricted-session.js';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -167,26 +168,41 @@ export function clearProviderCapabilityCache(): void {
   probeCache.clear();
 }
 
-// CLI help describes syntax only. Neither current launcher independently attests
-// the active process's write, tool and credential restrictions. Keep this policy
-// shared with the launch boundary. Do not accept attestations from request data.
-function cliEnforcement(provider: ProviderName) {
-  const name = provider === 'chatgpt' ? 'Codex' : 'Antigravity';
-  return {
-    proposalOnlySupported: false,
-    toolRestrictionsVerified: false,
-    credentialIsolationVerified: false,
-    workspaceContainmentVerified: false,
-    reason: `${name} automatic execution requires verified tool, workspace and credential isolation. Use interactive MCP with approval or verify existing work.`
-  };
+// A successful handshake is scoped to this in-memory connection result.
+// Neither serialized caller fields nor CLI help flags are proof of a session.
+const sessions = new WeakMap<ProviderVerificationResult, {provider:ProviderName; identity:string; expires:number}>();
+type LocalCheck = ProviderVerificationResult & { [localCliPath]?: string };
+function identity(exe:string) {
+  const st = fs.statSync(exe,{bigint:true});
+  return [fs.realpathSync(exe),st.dev,st.ino,st.ctimeNs,st.mtimeNs,st.size].join('|');
 }
 
+export async function preflightRestrictedProvider(check:LocalCheck | null | undefined) {
+  if (!check) return;
+  sessions.delete(check);
+  const exe = check[localCliPath];
+  if (!exe || !check.ok || !check.connected || !check.authVerified || check.authStatus !== 'verified' ||
+      check.manuallyDisconnected || !check.mcpReachable || !check.executionReady ||
+      !probeWindowsIsolationCapability().osSandboxAvailable) return;
+  try {
+    const before = identity(exe);
+    if (await restrictedSession(check.provider,exe) === true && before === identity(exe))
+      sessions.set(check,{provider:check.provider,identity:before,expires:Date.now()+15000});
+  } catch { sessions.delete(check); }
+}
+
+function isVerifiedSession(provider:ProviderName,check:LocalCheck | null | undefined,exe?:string|null) {
+  if (!check || !exe || exe !== check[localCliPath]) return false;
+  const stamp = sessions.get(check);
+  try {
+    return Boolean(stamp && stamp.provider===provider && stamp.expires>Date.now() && stamp.identity===identity(exe));
+  } catch { return false; }
+}
+
+// The old unrestricted CLI paths never inherit the restricted session's trust.
 export function assertSecureCliExecution(provider: ProviderName): void {
-  const policy = cliEnforcement(provider);
-  if (!policy.proposalOnlySupported || !policy.toolRestrictionsVerified ||
-      !policy.credentialIsolationVerified || !policy.workspaceContainmentVerified) {
-    throw new DevBridgeDomainError('SECURE_PROVIDER_EXECUTION_UNAVAILABLE', policy.reason);
-  }
+  throw new DevBridgeDomainError('SECURE_PROVIDER_EXECUTION_UNAVAILABLE',
+    'Direct '+provider+' CLI execution is disabled. A restricted provider session is required.');
 }
 
 export function evaluateProviderRuntimeCapabilities(params: {
@@ -207,11 +223,15 @@ export function evaluateProviderRuntimeCapabilities(params: {
   const authenticated = installed && providerCheck?.authVerified === true && providerCheck.authStatus === 'verified';
   const mcpReachable = providerCheck?.mcpInstalled === true && providerCheck.mcpReachable === true;
   const sandboxAvailable = iso.osSandboxAvailable;
-  const policy = cliEnforcement(provider);
-  const { proposalOnlySupported, toolRestrictionsVerified, credentialIsolationVerified, workspaceContainmentVerified } = policy;
+  const localCheck = providerCheck as LocalCheck | null | undefined;
+  const exe = params.executablePath ?? localCheck?.[localCliPath];
+  const restricted = isVerifiedSession(provider,localCheck,exe);
+  const proposalOnlySupported = restricted;
+  const toolRestrictionsVerified = restricted;
+  const credentialIsolationVerified = restricted;
+  const workspaceContainmentVerified = restricted && sandboxAvailable && params.workspaceAuthorized === true;
   const structuredProposalValidationSupported = true;
 
-  const localCheck = providerCheck as (ProviderVerificationResult & { [localCliPath]?: string }) | null | undefined;
   const cliProbe =
     params.cliProbeOverride ??
     probeProviderCliCapabilities({
@@ -225,7 +245,7 @@ export function evaluateProviderRuntimeCapabilities(params: {
   const inspected = installed && cliProbe.helpInspected === true && Boolean(cliProbe.flags);
   const windowsTerminalSandboxSupported = inspected && provider === 'antigravity' &&
     cliProbe.windows24H2OrLater && cliProbe.flags.hasWindowsTerminalSandbox;
-  const structuredOutputSupported = inspected && cliProbe.flags.hasStructuredSchema;
+  const structuredOutputSupported = restricted || (inspected && cliProbe.flags.hasStructuredSchema);
   const interactiveMcpSupported = installed && authenticated && mcpReachable &&
     providerCheck?.connected === true && !providerCheck.manuallyDisconnected;
 
@@ -237,7 +257,7 @@ export function evaluateProviderRuntimeCapabilities(params: {
     toolRestrictionsVerified &&
     credentialIsolationVerified &&
     workspaceContainmentVerified &&
-    (provider === 'chatgpt' || sandboxAvailable);
+    sandboxAvailable;
 
   const investigatedTransports =
     provider === 'antigravity'
@@ -262,7 +282,7 @@ export function evaluateProviderRuntimeCapabilities(params: {
     readinessLabel = 'Secure Execution Unavailable';
   } else if (!productionExecutionSupported) {
     failureCode = 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE';
-    failureReason = inspected ? policy.reason : `CLI inspection unavailable. ${policy.reason}`;
+    failureReason = 'Restricted provider session or AppContainer not confirmed. Check your CLI login, disabled tools and sandbox availability.';
     readinessLabel = interactiveMcpSupported ? 'Approval Required' : 'Secure Execution Unavailable';
   }
 

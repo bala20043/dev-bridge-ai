@@ -1,3 +1,4 @@
+import { preflightRestrictedProvider } from './provider-capabilities.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { buildRecoveryScopeDigest } from '../bridge/orchestrator.js';
@@ -460,6 +461,7 @@ export class RecoveryManager {
     const manuallyDisconnected = this.connectionManager
       ? this.connectionManager.getPreferences(verifiedUserId).antigravity.manuallyDisconnected
       : false;
+    await preflightRestrictedProvider(providerCheck);
     const readiness = evaluateExecutionReadiness({
       userId: verifiedUserId,
       sessionValid: true,
@@ -966,6 +968,7 @@ export class RecoveryManager {
     const authManualDisconnect = this.connectionManager
       ? this.connectionManager.getPreferences(verifiedUserId).antigravity.manuallyDisconnected
       : false;
+    await preflightRestrictedProvider(authProviderCheck);
     const authReadiness = evaluateExecutionReadiness({
       userId: verifiedUserId,
       sessionValid: true,

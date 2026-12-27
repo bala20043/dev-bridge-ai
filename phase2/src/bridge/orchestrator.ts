@@ -258,7 +258,7 @@ export interface WorkerProgressEvent {
 
 export interface EngineAdapters {
   /** External CLI adapters must reject unsupported automatic cycles before any side effects. */
-  assertAutomaticExecutionAllowed?: () => void;
+  assertAutomaticExecutionAllowed?: (stage?: 'chatgpt' | 'antigravity') => void | Promise<void>;
   runPlanner: (ctx: {
     userId: string;
     projectId: string;
@@ -3264,6 +3264,7 @@ export class EngineOrchestrator {
         : task.project_brief_spec && typeof task.project_brief_spec === 'object'
           ? (task.project_brief_spec as ProjectBriefSpec)
           : null;
+      await params.adapters.assertAutomaticExecutionAllowed?.('antigravity');
       const preClaimBudget = validateWorkerCommandBudgetForTask({
         task,
         briefSpec: briefSpecForBudget,
@@ -4447,7 +4448,7 @@ export class EngineOrchestrator {
     isConnectionAborted?: () => boolean;
     connectionAbortMessage?: () => ConnectionCheckOutcome | null;
   }): Promise<OrchestrationCycleResult> {
-    params.adapters.assertAutomaticExecutionAllowed?.();
+    await params.adapters.assertAutomaticExecutionAllowed?.();
     const lockKey = `${params.userId}:${params.projectId}`;
     if (this.activeCycles.has(lockKey)) {
       throw new DevBridgeDomainError(
