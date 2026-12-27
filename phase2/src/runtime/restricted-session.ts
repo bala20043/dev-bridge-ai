@@ -91,7 +91,7 @@ export async function restrictedSession(
       args = [...spec.args];
     } else {
       if (process.platform === 'win32' && !/\.exe$/i.test(executable)) blocked('Native agy.exe required.');
-      const login = spawnSync(executable, ['login','--status','--settings',oauthSettings], {
+      const login = spawnSync(executable, ['login','--status'], {
         env, cwd, windowsHide:true, timeout:8000, encoding:'utf8', maxBuffer:16384
       });
       const status = String(login.stdout ?? '') + ' ' + String(login.stderr ?? '');

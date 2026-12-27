@@ -19,7 +19,7 @@ function emit(m){process.stdout.write(JSON.stringify(m)+'\n')}
 function record(key){fs.appendFileSync(log,key+'\n')}
 if(process.env.OPENAI_API_KEY||process.env.GEMINI_API_KEY||process.env.SUPABASE_SERVICE_ROLE_KEY) process.exit(3);
 if(args.includes('login')){
- if(!args.includes('--settings') || JSON.parse(args[args.indexOf('--settings')+1]).modelProvider!=='')process.exit(7);
+ if(args.includes('--settings')||args.length!==2||args[0]!=='login'||args[1]!=='--status')process.exit(7);
  console.log(mode==='bad-auth'?'Not signed in':'Signed in as synthetic (Google OAuth)');process.exit(0)
 }
 const cwd=process.cwd();

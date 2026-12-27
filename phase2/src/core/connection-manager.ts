@@ -1,4 +1,3 @@
-import { oauthSettings } from '../runtime/restricted-session.js';
 import { localCliPath } from './provider-capabilities.js';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -637,7 +636,7 @@ export class ConnectionManager {
                 env: envForCli
               }
             )
-          : spawnSync(agyExe, ['login', '--status', '--settings', oauthSettings], {
+          : spawnSync(agyExe, ['login', '--status'], {
               encoding: 'utf8',
               timeout: this.antigravityAuthTimeoutMs,
               windowsHide: true,
