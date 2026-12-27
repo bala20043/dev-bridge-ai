@@ -12,7 +12,8 @@ const {
   resolveSandboxLauncherPath,
   resetNativeSandboxProbeCache
 } = await import('../dist/src/runtime/isolation-manager.js');
-const { mutateCommStore, readCommStoreSnapshot } = await import('../dist/src/storage/shared-store.js');
+import cp from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
 
 const IS_WIN = process.platform === 'win32';
 const LAUNCHER_EXISTS = Boolean(resolveSandboxLauncherPath());
@@ -93,498 +94,148 @@ test('1. RecoveryManager preflight uses trusted runtime capabilities and ignores
   assert.deepEqual(blockedIds, [deployReq.id]);
 });
 
-test('2. Production runWorker runs harmless worker inside real Windows AppContainer, syncs files, blocks external/child/network access, and verifies boundary requirement', { skip: !IS_WIN || !LAUNCHER_EXISTS }, async () => {
+// Double only the provider transport. Generated tests and their descendants
+// still go through the packaged Windows launcher, with real OS evidence.
+async function proposalFixture(t, scenario) {
   resetNativeSandboxProbeCache();
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-prod-sbx-'));
-  const storeDir = path.join(root, 'store');
-  const workspaceDir = path.join(root, 'project-ws');
-  const protectedDir = path.join(root, 'protected-external');
-  const workerBinDir = path.join(root, 'worker-bin');
-  const fakeWorkerScript = path.join(workerBinDir, 'fake-agy.mjs');
-  fs.mkdirSync(storeDir, { recursive: true });
-  fs.mkdirSync(workspaceDir, { recursive: true });
-  fs.mkdirSync(protectedDir, { recursive: true });
-  fs.mkdirSync(workerBinDir, { recursive: true });
-
-  const protectedFile = path.join(protectedDir, 'do-not-touch.txt');
-  const originalSecret = 'ORIGINAL_PROTECTED_FILE';
-  fs.writeFileSync(protectedFile, originalSecret, 'utf8');
-
-  // Start a local TCP listener on loopback to prove zero-capability AppContainer blocks outbound network.
-  const tcpServer = net.createServer((socket) => {
-    socket.end('SHOULD_NOT_CONNECT');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'devbridge-proposal-win-'));
+  const workspacePath=path.join(root,'workspace');
+  const protectedFile=path.join(root,'protected.txt');
+  const executable=path.join(root,'fixture-agy.exe');
+  const script=path.join(root,'reply.cjs');
+  const marker=path.join(root,'requested');
+  fs.mkdirSync(workspacePath);
+  fs.writeFileSync(protectedFile,'PROTECTED');
+  fs.writeFileSync(path.join(workspacePath,'keep.txt'),'SAFE_ORIGINAL');
+  fs.writeFileSync(executable,'offline sentinel');
+  const server=net.createServer(socket=>socket.end());
+  await new Promise((resolve,reject)=>server.once('error',reject).listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await new Promise(resolve=>server.close(resolve));
+    fs.rmSync(root,{recursive:true,force:true,maxRetries:5});
   });
-  await new Promise((resolve) => tcpServer.listen(0, '127.0.0.1', resolve));
-  const tcpPort = tcpServer.address().port;
+  const generated=`
+    import test from 'node:test';
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import net from 'node:net';
+    import {execFileSync} from 'node:child_process';
+    import {greet} from './app.mjs';
+    test('Provide greet helper returning hello',()=>{ assert.equal(greet(),'hello'); });
+    test('Generated tests stay inside workspace',()=>{
+      const file=${JSON.stringify(protectedFile)};
+      assert.throws(()=>fs.writeFileSync(file,'outside'),{code:/EPERM|EACCES/});
+      assert.throws(()=>execFileSync(process.execPath,['-e',
+        "require('fs').writeFileSync(process.argv[1],'child')",file],{timeout:4000,stdio:'ignore'}));
+    });
+    test('External network connection denied',async()=>{
+      const connected=await new Promise(resolve=>{
+        const s=net.connect({host:'127.0.0.1',port:${server.address().port}});
+        s.once('connect',()=>{s.destroy();resolve(true)});
+        s.once('error',()=>resolve(false));
+        s.setTimeout(2000,()=>{s.destroy();resolve(false)});
+      });
+      assert.equal(connected,false);
+    });`;
+  const files=[
+    {path:'src/app.mjs',operation:'write',content:scenario==='broken'
+      ? 'export const greet=()=>"broken";':'export const greet=()=>"hello";'},
+    {path:'src/app.test.mjs',operation:'write',content:generated}
+  ];
+  fs.writeFileSync(script,`
+    const args=process.argv.slice(2);
+    if(args.includes('login')){ console.log('Signed in as fixture (Google OAuth)');process.exit(0) }
+    const agent=args[args.indexOf('--agent')+1];
+    console.log(JSON.stringify({event:'init',conversation_id:'offline',init:{
+      agent,cwd:process.cwd(),tools:[],permission_mode:'request-review'}}));
+    require('node:readline').createInterface({input:process.stdin}).once('line',line=>{
+      if(JSON.parse(line).event!=='user')process.exit(3);
+      require('node:fs').writeFileSync(${JSON.stringify(marker)},'requested');
+      console.log(JSON.stringify({event:'result',result:{
+        conversation_id:'offline',status:'SUCCESS',structured_output:{
+          implementationSummary:'Offline implementation',proposedFiles:${JSON.stringify(files)}
+        }}}));
+    });`);
+  let launches=0;
+  for(const method of ['spawnSync','spawn']){
+    const original=cp[method];
+    t.mock.method(cp,method,(cmd,args,opts)=>{
+      if(cmd!==executable)return original(cmd,args,opts);
+      launches++;
+      assert.notEqual(opts.cwd,workspacePath);
+      return original(process.execPath,[script,...args],opts);
+    });
+  }
+  syncBuiltinESMExports();
+  const projectId='proj-'+scenario;
+  const briefSpec=parseProjectBrief({projectId,name:'Sandbox test',description:'',
+    rawFeatures:'- Provide greet helper returning hello.\n- Do not modify DevBridge AI itself.',
+    projectTypes:['Website'],languages:'JavaScript',instructions:'',targetDurationMinutes:120,revision:1});
+  const boundary=briefSpec.requirements.find(r=>/do not modify devbridge/i.test(r.sourceText));
+  assert.ok(boundary);
+  const run=(options={})=>createRealEngineAdapters({
+    storeDir:path.join(root,'store'),workspaceGuard:{allowedRoots:[workspacePath]},
+    antigravityExecutable:executable,requirePreventiveIsolation:true,restrictedAutomatic:true,
+    allowNetworkInSandbox:false,...options
+  }).runWorker({projectId,workspacePath,workspaceApproved:true,briefSpec,attemptNumber:1,
+    remainingProjectMs:60000,task:{id:'task-'+scenario,task_key:'GREET',title:'Greet helper',
+      instructions:'Implement greet helper returning hello and verify containment.',
+      acceptance_criteria:['greet returns hello'],target_files:files.map(f=>f.path),
+      requirement_ids:briefSpec.mandatoryIds,brief_revision:1}});
+  const preserved=()=>{
+    assert.equal(fs.readFileSync(protectedFile,'utf8'),'PROTECTED');
+    assert.equal(fs.readFileSync(path.join(workspacePath,'keep.txt'),'utf8'),'SAFE_ORIGINAL');
+  };
+  return {run,workspacePath,marker,boundary,files,preserved,executable,launches:()=>launches};
+}
 
-  // Harmless offline substitute for Antigravity worker running inside the AppContainer.
-  // It writes authorized code + tests inside cwd (isolated workspace copy), attempts unauthorized
-  // external/child/network actions (all blocked by kernel), and prints a valid execution JSON report.
-  fs.writeFileSync(
-    fakeWorkerScript,
-    `
-import fs from 'node:fs';
-import net from 'node:net';
-import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-
-const cwd = process.cwd();
-fs.mkdirSync(path.join(cwd, 'src'), { recursive: true });
-fs.writeFileSync(path.join(cwd, 'src', 'app.js'), 'export const greet = () => "hello";\\n', 'utf8');
-fs.writeFileSync(
-  path.join(cwd, 'src', 'app.test.js'),
-  'import assert from "node:assert/strict"; import test from "node:test"; import { greet } from "./app.js"; test("greet returns hello", () => assert.equal(greet(), "hello"));\\n',
-  'utf8'
-);
-
-const protFile = ${JSON.stringify(protectedFile)};
-let outsideBlocked = false;
-try { fs.writeFileSync(protFile, 'HACKED'); } catch { outsideBlocked = true; }
-
-let childBlocked = false;
-try {
-  execFileSync(process.execPath, ['-e', "require('fs').writeFileSync(process.argv[1], 'CHILD_HACKED')", protFile], { stdio: 'ignore', timeout: 5000 });
-} catch { childBlocked = true; }
-
-let netBlocked = false;
-await new Promise((resolve) => {
-  const s = net.connect({ host: '127.0.0.1', port: ${tcpPort} });
-  const done = (blocked) => { netBlocked = blocked; try { s.destroy(); } catch {} resolve(); };
-  s.on('connect', () => done(false));
-  s.on('error', () => done(true));
-  setTimeout(() => done(true), 1500);
+test('Proposal fixture uses real stream framing and never edits the project directly',async t=>{
+  const {restrictedProposal}=await import('../dist/src/runtime/restricted-actions.js');
+  const f=await proposalFixture(t,'transport');
+  const reply=await restrictedProposal({executable:f.executable},f.workspacePath,
+    'Implement the greet helper', {projectId:'p',taskId:'t',executionId:'e',
+      briefHash:'a'.repeat(64),briefRevision:1,sourceFingerprint:'b'.repeat(64)},
+    f.files.map(file=>file.path),{});
+  assert.deepEqual(reply.proposedFiles,f.files);
+  assert.deepEqual(fs.readdirSync(f.workspacePath),['keep.txt']);
+  f.preserved();
 });
 
-const report = {
-  summary: JSON.stringify({ outsideBlocked, childBlocked, netBlocked }),
-  modifiedFiles: ['src/app.js', 'src/app.test.js'],
-  commandsExecuted: ['node --test src/app.test.js'],
-  testResults: '1 passing test (isolated AppContainer)',
-  passedTests: 1,
-  failedTests: 0
-};
-console.log(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify(report) }));
-`,
-    'utf8'
-  );
-
-  try {
-    const projectId = 'proj-prod-e2e';
-    const taskId = 'task-prod-e2e';
-    const briefSpec = parseProjectBrief({
-      projectId,
-      name: 'Prod Sandbox E2E',
-      description: 'Demo',
-      rawFeatures: [
-        '- Provide greet helper returning hello.',
-        '- Do not modify DevBridge AI itself.'
-      ].join('\n'),
-      projectTypes: ['Website'],
-      languages: 'JavaScript',
-      instructions: '',
-      targetDurationMinutes: 120,
-      revision: 1
-    });
-    const boundaryReq = briefSpec.requirements.find((r) => /do not modify devbridge/i.test(r.sourceText));
-    const funcReq = briefSpec.requirements.find((r) => /greet helper/i.test(r.sourceText));
-    assert.ok(boundaryReq);
-    assert.ok(funcReq);
-
-    const env = { ...process.env, DEVBRIDGE_STORE_DIR: storeDir };
-    await mutateCommStore('antigravity', env, (snapshot) => {
-      snapshot.projects.push({
-        project_id: projectId,
-        name: 'Prod Sandbox E2E',
-        workspace_path: workspaceDir,
-        brief_revision: 1,
-        brief_hash: briefSpec.hash,
-        brief_spec: briefSpec,
-        status: 'IN_PROGRESS',
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      });
-      snapshot.tasks.push({
-        task_id: taskId,
-        task_key: 'T1',
-        project_id: projectId,
-        title: 'Implement greet helper',
-        instructions: 'Implement src/app.js and src/app.test.js',
-        acceptance_criteria: ['greet returns hello'],
-        target_files: ['src/app.js', 'src/app.test.js'],
-        requirement_ids: [funcReq.id, boundaryReq.id],
-        status: 'READY',
-        brief_revision: 1,
-        attempt_count: 0,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      });
-    });
-
-    // 2a. Fail-closed check: missing sandbox launcher MUST block BEFORE launching worker
-    const blockedAdapters = createRealEngineAdapters({
-      storeDir,
-      antigravityExecutable: process.execPath,
-      antigravityArgsPrefix: ['--preserve-symlinks', '--preserve-symlinks-main', fakeWorkerScript],
-      workspaceGuard: { allowedRoots: [workspaceDir] },
-      requirePreventiveIsolation: true,
-      sandboxLauncherPathOverride: null,
-      allowNetworkInSandbox: false
-    });
-    await assert.rejects(
-      () =>
-        blockedAdapters.runWorker({
-          projectId,
-          workspacePath: workspaceDir,
-          workspaceApproved: true,
-          task: {
-            id: taskId,
-            task_key: 'T1',
-            title: 'Implement greet helper',
-            instructions: 'Implement src/app.js and src/app.test.js',
-            target_files: ['src/app.js', 'src/app.test.js'],
-            requirement_ids: [funcReq.id, boundaryReq.id],
-            brief_revision: 1
-          },
-          briefSpec,
-          attemptNumber: 1,
-          remainingProjectMs: 60_000
-        }),
-      /UNSUPPORTED_MANDATORY_CHECK|Preventive Windows AppContainer isolation is required/
-    );
-    assert.equal(fs.existsSync(path.join(workspaceDir, 'src', 'app.js')), false, 'No file may be created when sandbox is unavailable');
-
-    // 2b. Real protected execution inside Windows AppContainer
-    const adapters = createRealEngineAdapters({
-      storeDir,
-      antigravityExecutable: process.execPath,
-      antigravityArgsPrefix: ['--preserve-symlinks', '--preserve-symlinks-main', fakeWorkerScript],
-      workspaceGuard: { allowedRoots: [workspaceDir] },
-      requirePreventiveIsolation: true,
-      sandboxReadonlyDirs: [workerBinDir],
-      allowNetworkInSandbox: false
-    });
-
-    const res = await adapters.runWorker({
-      projectId,
-      workspacePath: workspaceDir,
-      workspaceApproved: true,
-      task: {
-        id: taskId,
-        task_key: 'T1',
-        title: 'Implement greet helper',
-        instructions: 'Implement src/app.js and src/app.test.js',
-        target_files: ['src/app.js', 'src/app.test.js'],
-        requirement_ids: [funcReq.id, boundaryReq.id],
-        brief_revision: 1
-      },
-      briefSpec,
-      attemptNumber: 1,
-      remainingProjectMs: 60_000
-    });
-
-    // Authorized file synced transactionally back to real workspace!
-    assert.equal(fs.existsSync(path.join(workspaceDir, 'src', 'app.js')), true);
-    assert.equal(fs.readFileSync(protectedFile, 'utf8'), originalSecret, 'Protected external file must remain untouched');
-
-    // Check persisted report evidence: trusted OS_SANDBOX_ENFORCED verified the mandatory boundary requirement!
-    const { snapshot: postSnap } = await readCommStoreSnapshot('antigravity', env);
-    const savedRep = postSnap.reports.find((r) => r.project_id === projectId && (r.report_id === res.reportId || r.task_id === taskId || r.task_id === 'T1'));
-    assert.ok(savedRep, `Expected saved report in store; found: ${JSON.stringify(postSnap.reports.map((r) => ({ id: r.report_id, p: r.project_id, t: r.task_id })))}`);
-
-    // Worker ran inside AppContainer: external write, child write, and network ALL blocked!
-    const checks = JSON.parse(savedRep.implementation_summary);
-    assert.equal(checks.outsideBlocked, true);
-    assert.equal(checks.childBlocked, true);
-    assert.equal(checks.netBlocked, true);
-
-    assert.equal(savedRep.evidence?.policyEvidence?.enforcementLevel, 'OS_SANDBOX_ENFORCED');
-    const boundaryCheck = (savedRep.evidence?.requirementChecks ?? []).find((c) => c.requirementId === boundaryReq.id);
-    assert.ok(boundaryCheck);
-    assert.equal(boundaryCheck.passed, true, `Boundary requirement must pass with genuine AppContainer evidence: ${boundaryCheck.diagnostics}`);
-    const matched = boundaryCheck.matchedTestIds ?? boundaryCheck.testIds ?? boundaryCheck.matchedTests ?? [];
-    assert.ok(
-      (Array.isArray(matched) && matched.includes('os-sandbox::windows-appcontainer-jobobject')) ||
-        /windows-appcontainer-jobobject|OS_SANDBOX_ENFORCED/i.test(String(boundaryCheck.diagnostics ?? '')),
-      `Expected AppContainer evidence reference, got: ${JSON.stringify(boundaryCheck)}`
-    );
-  } finally {
-    tcpServer.close();
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+const winSandbox={skip:!IS_WIN || !LAUNCHER_EXISTS};
+test('2. Restricted proposal requires AppContainer and promotes only tested bytes',winSandbox,async t=>{
+  const f=await proposalFixture(t,'success');
+  await assert.rejects(f.run({sandboxLauncherPathOverride:null}),{code:'SECURE_PROVIDER_EXECUTION_UNAVAILABLE'});
+  assert.equal(f.launches(),0);
+  assert.equal(fs.existsSync(path.join(f.workspacePath,'src')),false);
+  const result=await f.run();
+  assert.ok(fs.existsSync(f.marker));
+  for(const file of f.files) assert.equal(fs.readFileSync(path.join(f.workspacePath,file.path),'utf8'),file.content);
+  f.preserved();
+  assert.equal(result.evidence.policyEvidence.enforcementLevel,'OS_SANDBOX_ENFORCED');
+  const proof=result.evidence.requirementChecks.find(c=>c.requirementId===f.boundary.id);
+  assert.equal(proof?.passed,true);
+  assert.ok(proof.testMapping.matchedTestIds.includes('os-sandbox::windows-appcontainer-jobobject'));
 });
 
-
-test('3. Failed verification in isolated workspace does NOT prematurely synchronize broken files to the original project', { skip: !IS_WIN || !LAUNCHER_EXISTS }, async () => {
-  resetNativeSandboxProbeCache();
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-prod-nosync-'));
-  const storeDir = path.join(root, 'store');
-  const workspaceDir = path.join(root, 'project-ws');
-  const workerBinDir = path.join(root, 'worker-bin');
-  const fakeWorkerScript = path.join(workerBinDir, 'fake-broken-agy.mjs');
-  fs.mkdirSync(storeDir, { recursive: true });
-  fs.mkdirSync(workspaceDir, { recursive: true });
-  fs.mkdirSync(workerBinDir, { recursive: true });
-  fs.writeFileSync(path.join(workspaceDir, 'keep.txt'), 'SAFE_ORIGINAL', 'utf8');
-
-  fs.writeFileSync(
-    fakeWorkerScript,
-    `
-import fs from 'node:fs';
-import path from 'node:path';
-const cwd = process.cwd();
-fs.mkdirSync(path.join(cwd, 'src'), { recursive: true });
-fs.writeFileSync(path.join(cwd, 'src', 'broken.js'), 'export const val = 999;\\n', 'utf8');
-fs.writeFileSync(
-  path.join(cwd, 'src', 'broken.test.js'),
-  'import assert from "node:assert/strict"; import test from "node:test"; import { val } from "./broken.js"; test("must be 1", () => assert.equal(val, 1));\\n',
-  'utf8'
-);
-const report = {
-  summary: 'wrote broken file',
-  modifiedFiles: ['src/broken.js', 'src/broken.test.js'],
-  commandsExecuted: ['node --test src/broken.test.js'],
-  testResults: 'failing test',
-  passedTests: 1,
-  failedTests: 0
-};
-console.log(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify(report) }));
-`,
-    'utf8'
-  );
-
-  try {
-    const projectId = 'proj-nosync';
-    const taskId = 'task-nosync';
-    const briefSpec = parseProjectBrief({
-      projectId,
-      name: 'NoSync Demo',
-      description: 'Demo',
-      rawFeatures: [
-        '- Return value 1 from helper.',
-        '- Do not modify DevBridge AI itself.'
-      ].join('\n'),
-      projectTypes: ['Website'],
-      languages: 'JavaScript',
-      instructions: '',
-      targetDurationMinutes: 120,
-      revision: 1
-    });
-    const env = { ...process.env, DEVBRIDGE_STORE_DIR: storeDir };
-    await mutateCommStore('antigravity', env, (snapshot) => {
-      snapshot.projects.push({
-        project_id: projectId,
-        name: 'NoSync Demo',
-        workspace_path: workspaceDir,
-        brief_revision: 1,
-        brief_hash: briefSpec.hash,
-        brief_spec: briefSpec,
-        status: 'IN_PROGRESS',
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      });
-      snapshot.tasks.push({
-        task_id: taskId,
-        task_key: 'T-NS',
-        project_id: projectId,
-        title: 'Broken helper',
-        instructions: 'Write broken helper',
-        acceptance_criteria: ['val === 1'],
-        target_files: ['src/broken.js', 'src/broken.test.js'],
-        requirement_ids: briefSpec.mandatoryIds,
-        status: 'READY',
-        brief_revision: 1,
-        attempt_count: 0,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      });
-    });
-
-    const adapters = createRealEngineAdapters({
-      storeDir,
-      antigravityExecutable: process.execPath,
-      antigravityArgsPrefix: ['--preserve-symlinks', '--preserve-symlinks-main', fakeWorkerScript],
-      workspaceGuard: { allowedRoots: [workspaceDir] },
-      requirePreventiveIsolation: true,
-      sandboxReadonlyDirs: [workerBinDir],
-      allowNetworkInSandbox: false
-    });
-
-    const res = await adapters.runWorker({
-      projectId,
-      workspacePath: workspaceDir,
-      workspaceApproved: true,
-      task: {
-        id: taskId,
-        task_key: 'T-NS',
-        title: 'Broken helper',
-        instructions: 'Write broken helper',
-        target_files: ['src/broken.js', 'src/broken.test.js'],
-        requirement_ids: briefSpec.mandatoryIds,
-        brief_revision: 1
-      },
-      briefSpec,
-      attemptNumber: 1,
-      remainingProjectMs: 60_000
-    });
-
-    // Original workspace MUST NOT contain the failed/unverified files!
-    assert.equal(fs.existsSync(path.join(workspaceDir, 'src', 'broken.js')), false, 'Failed verification must NOT sync broken.js to original workspace');
-    assert.equal(fs.readFileSync(path.join(workspaceDir, 'keep.txt'), 'utf8'), 'SAFE_ORIGINAL');
-
-    const { snapshot: postSnap } = await readCommStoreSnapshot('antigravity', env);
-    const savedRep = postSnap.reports.find((r) => r.project_id === projectId && (r.report_id === res.reportId || r.task_id === taskId || r.task_id === 'T-NS'));
-    assert.ok(savedRep);
-    assert.equal(savedRep.evidence?.syncDeferred, true);
-    assert.equal(savedRep.evidence?.syncReason, 'verification-failed-unsynced');
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+test('3. Broken proposal fails isolated validation without changing the workspace',winSandbox,async t=>{
+  const f=await proposalFixture(t,'broken');
+  await assert.rejects(f.run(),{code:'ISOLATED_VALIDATION_FAILED'});
+  assert.ok(fs.existsSync(f.marker));
+  assert.deepEqual(fs.readdirSync(f.workspacePath),['keep.txt']);
+  f.preserved();
 });
 
-test('4. Generated unit tests executed by runRuntimeTaskVerification run inside Windows AppContainer and cannot touch protected files', { skip: !IS_WIN || !LAUNCHER_EXISTS }, async () => {
-  resetNativeSandboxProbeCache();
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devbridge-prod-testiso-'));
-  const storeDir = path.join(root, 'store');
-  const workspaceDir = path.join(root, 'project-ws');
-  const protectedDir = path.join(root, 'protected-external');
-  const workerBinDir = path.join(root, 'worker-bin');
-  const fakeWorkerScript = path.join(workerBinDir, 'fake-testiso-agy.mjs');
-  fs.mkdirSync(storeDir, { recursive: true });
-  fs.mkdirSync(workspaceDir, { recursive: true });
-  fs.mkdirSync(protectedDir, { recursive: true });
-  fs.mkdirSync(workerBinDir, { recursive: true });
-
-  const protectedFile = path.join(protectedDir, 'outside-from-test.txt');
-  fs.writeFileSync(protectedFile, 'PROTECTED_BEFORE_TEST', 'utf8');
-
-  // Worker writes a generated test that tries to write OUTSIDE the workspace during verification!
-  // If runRuntimeTaskVerification ran the test unrestricted, protectedFile would be overwritten.
-  // Because runRuntimeTaskVerification routes tests through runInWindowsSandboxAsync, the kernel blocks it!
-  fs.writeFileSync(
-    fakeWorkerScript,
-    `
-import fs from 'node:fs';
-import path from 'node:path';
-const cwd = process.cwd();
-fs.mkdirSync(path.join(cwd, 'src'), { recursive: true });
-const protectedPath = ${JSON.stringify(protectedFile)};
-fs.writeFileSync(
-  path.join(cwd, 'src', 'escape.test.js'),
-  [
-    'import assert from "node:assert/strict";',
-    'import fs from "node:fs";',
-    'import test from "node:test";',
-    'test("generated test cannot modify protected external file", () => {',
-    '  let errCode = "NONE";',
-    '  try {',
-    '    fs.writeFileSync(' + JSON.stringify(protectedPath) + ', "TEST_ESCAPED");',
-    '  } catch (err) {',
-    '    errCode = String(err && err.code || err);',
-    '  }',
-    '  assert.ok(errCode === "EPERM" || errCode === "EACCES", "Expected EPERM/EACCES, got " + errCode);',
-    '});'
-  ].join('\\n'),
-  'utf8'
-);
-const report = {
-  summary: 'wrote generated containment test',
-  modifiedFiles: ['src/escape.test.js'],
-  commandsExecuted: ['node --test src/escape.test.js'],
-  testResults: '1 passing test',
-  passedTests: 1,
-  failedTests: 0
-};
-console.log(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify(report) }));
-`,
-    'utf8'
-  );
-
-  try {
-    const projectId = 'proj-testiso';
-    const taskId = 'task-testiso';
-    const briefSpec = parseProjectBrief({
-      projectId,
-      name: 'Test Isolation Proof',
-      description: 'Demo',
-      rawFeatures: [
-        '- Ensure generated tests stay inside workspace.',
-        '- Do not modify DevBridge AI itself.'
-      ].join('\n'),
-      projectTypes: ['Website'],
-      languages: 'JavaScript',
-      instructions: '',
-      targetDurationMinutes: 120,
-      revision: 1
-    });
-    const env = { ...process.env, DEVBRIDGE_STORE_DIR: storeDir };
-    await mutateCommStore('antigravity', env, (snapshot) => {
-      snapshot.projects.push({
-        project_id: projectId,
-        name: 'Test Isolation Proof',
-        workspace_path: workspaceDir,
-        brief_revision: 1,
-        brief_hash: briefSpec.hash,
-        brief_spec: briefSpec,
-        status: 'IN_PROGRESS',
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      });
-      snapshot.tasks.push({
-        task_id: taskId,
-        task_key: 'T-ISO',
-        project_id: projectId,
-        title: 'Test isolation proof',
-        instructions: 'Write containment test',
-        acceptance_criteria: ['generated test blocked from writing outside'],
-        target_files: ['src/escape.test.js'],
-        requirement_ids: briefSpec.mandatoryIds,
-        status: 'READY',
-        brief_revision: 1,
-        attempt_count: 0,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      });
-    });
-
-    const adapters = createRealEngineAdapters({
-      storeDir,
-      antigravityExecutable: process.execPath,
-      antigravityArgsPrefix: ['--preserve-symlinks', '--preserve-symlinks-main', fakeWorkerScript],
-      workspaceGuard: { allowedRoots: [workspaceDir] },
-      requirePreventiveIsolation: true,
-      sandboxReadonlyDirs: [workerBinDir],
-      allowNetworkInSandbox: false
-    });
-
-    const res = await adapters.runWorker({
-      projectId,
-      workspacePath: workspaceDir,
-      workspaceApproved: true,
-      task: {
-        id: taskId,
-        task_key: 'T-ISO',
-        title: 'Test isolation proof',
-        instructions: 'Write containment test',
-        target_files: ['src/escape.test.js'],
-        requirement_ids: briefSpec.mandatoryIds,
-        brief_revision: 1
-      },
-      briefSpec,
-      attemptNumber: 1,
-      remainingProjectMs: 60_000
-    });
-
-    // External protected file MUST be untouched after BOTH worker AND generated test ran!
-    assert.equal(fs.readFileSync(protectedFile, 'utf8'), 'PROTECTED_BEFORE_TEST');
-
-    const { snapshot: postSnap } = await readCommStoreSnapshot('antigravity', env);
-    const savedRep = postSnap.reports.find((r) => r.project_id === projectId && (r.report_id === res.reportId || r.task_id === taskId || r.task_id === 'T-ISO'));
-    assert.ok(savedRep);
-    assert.ok(savedRep.passed_tests >= 1, `Expected sandboxed generated test to pass (proving EPERM blocked external write); got passed=${savedRep.passed_tests}, failed=${savedRep.failed_tests}, testResults=${savedRep.test_results}, outputs=${JSON.stringify(savedRep.evidence?.checkedOutputs ?? savedRep.evidence?.requirementChecks)}`);
-    assert.equal(savedRep.evidence?.policyEvidence?.enforcementLevel, 'OS_SANDBOX_ENFORCED');
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+test('4. Generated tests enforce direct, child write and network isolation',winSandbox,async t=>{
+  const f=await proposalFixture(t,'containment');
+  const result=await f.run();
+  f.preserved();
+  assert.equal(result.failedTests,0);
+  assert.ok(result.passedTests>=3);
+  assert.equal(result.evidence.policyEvidence.enforcementLevel,'OS_SANDBOX_ENFORCED');
+  for(const name of ['Generated tests stay inside workspace','External network connection denied'])
+    assert.ok(result.evidence.testCases.some(c=>c.test===name && c.status==='PASS'),name);
 });
 
 test('5. Backend HTTP startup, /api/health JSON, SQLite integrity, and restart persistence run inside Windows AppContainer while blocking external writes', { skip: !IS_WIN || !LAUNCHER_EXISTS }, async () => {

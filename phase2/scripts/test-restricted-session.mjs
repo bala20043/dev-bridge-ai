@@ -19,6 +19,7 @@ function emit(m){process.stdout.write(JSON.stringify(m)+'\n')}
 function record(key){fs.appendFileSync(log,key+'\n')}
 if(process.env.OPENAI_API_KEY||process.env.GEMINI_API_KEY||process.env.SUPABASE_SERVICE_ROLE_KEY) process.exit(3);
 if(args.includes('login')){
+ if(!args.includes('--settings') || JSON.parse(args[args.indexOf('--settings')+1]).modelProvider!=='')process.exit(7);
  console.log(mode==='bad-auth'?'Not signed in':'Signed in as synthetic (Google OAuth)');process.exit(0)
 }
 const cwd=process.cwd();
@@ -27,7 +28,7 @@ if(agy){
  const agent=args[args.indexOf('--agent')+1];
  const md=fs.readFileSync('.agents/agents/'+agent+'.md','utf8');
  const policy=JSON.parse(fs.readFileSync(args[args.indexOf('--settings')+1],'utf8'));
- if(!md.includes('tools: []')||!md.includes('excludeDefaultComponents: true')||
+ if(policy.modelProvider!==''||!md.includes('tools: []')||!md.includes('excludeDefaultComponents: true')||
     !policy.permissions.deny.includes('command(*)')||!args.includes('--sandbox'))process.exit(2);
  emit({event:'init',conversation_id:'session',init:{agent:mode==='wrong-agent'?'untrusted':agent,cwd,
   tools:mode==='tools'?['write_to_file']:[],permission_mode:'request-review'}})
@@ -44,7 +45,22 @@ rl.on('line',line=>{
  const reply=result=>emit({id:m.id,result});
  if(m.method==='initialize')reply({userAgent:'fixture'});
  if(m.method==='account/read')reply({account:{type:mode==='key'?'apiKey':'chatgpt'}});
- if(m.method==='mcpServerStatus/list')reply({data:mode==='mcp'?[{name:'other'}]:[],nextCursor:null});
+ const names=['devbridge_chatgpt','node_repl'];
+ if(m.method==='config/read'){
+   const servers={};
+   for(const name of names){
+     if(!args.includes('mcp_servers.'+name+'={command="devbridge-disabled",enabled=false}'))process.exit(5);
+     servers[name]={command:'devbridge-disabled',enabled:mode==='enabled'};
+   }
+   reply({config:{mcp_servers:servers}});
+ }
+ if(m.method==='mcpServerStatus/list'){
+   const rows=names.map(name=>({name,authStatus:'unsupported',resources:[],resourceTemplates:[],tools:{}}));
+   if(mode==='cleanup-failure'||mode==='exposed')rows[1].tools={read:{}};
+   if(mode==='starting')rows[0].runtimeStatus='starting';
+   if(mode==='resource')rows[0].resources.push({uri:'local'});
+   reply({data:mode==='mcp'?[{name:'other'}]:mode==='empty'?[]:rows,nextCursor:mode==='more'?'page2':null});
+ }
  if(m.method==='thread/start'){
   if(m.params.environments?.length!==0||m.params.sandbox!=='read-only')process.exit(4);
   reply({thread:{id:'t',ephemeral:true,environments:mode==='environment'?[{}]:[]},
@@ -67,15 +83,28 @@ rl.on('line',line=>{
 
 async function harness(t,fn){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'devbridge offline-'));
- const executable=path.join(dir,'fixture.cjs'),log=path.join(dir,'events'),workspace=path.join(dir,'workspace');
- fs.writeFileSync(executable,fixture);
+ const executable=process.execPath,script=path.join(dir,'fixture.cjs'),log=path.join(dir,'events'),workspace=path.join(dir,'workspace');
+ fs.writeFileSync(script,fixture);
  fs.mkdirSync(workspace);
+ const open=new Set();
+ const remove=fs.promises.rm;
+ let raced=false;
+ t.mock.method(fs.promises,'rm',async (dir,opts)=>{
+   if(open.has(dir)) raced=true;
+   if(mode==='cleanup-failure') {await remove(dir,opts);throw Object.assign(new Error('locked'),{code:'EPERM'});}
+   return remove(dir,opts);
+ });
  let mode='ok';
  const wrap=spawn=>(exe,args,opts)=>{
    assert.equal(exe,executable);
    assert.notEqual(opts.cwd,workspace);
    assert.ok(!args.join(' ').includes('PRIVATE_PROJECT'));
-   return spawn(process.execPath,[exe,mode,log,...args],opts);
+   const child=spawn(process.execPath,[script,mode,log,...args],opts);
+   if(spawn===realSpawn){
+     open.add(opts.cwd);
+     child.once('close',()=>open.delete(opts.cwd));
+   }
+   return child;
  };
  t.mock.method(cp,'spawn',wrap(realSpawn)); t.mock.method(cp,'spawnSync',wrap(realSync));
  syncBuiltinESMExports();
@@ -87,6 +116,8 @@ async function harness(t,fn){
  }finally{
    vars.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i]});
    t.mock.restoreAll();syncBuiltinESMExports();fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
+   assert.equal(raced,false);
+   assert.equal(open.size,0);
  }
 }
 
@@ -94,12 +125,14 @@ test('No prompt on probes or rejected auth, tools, agent, environments, network,
  for(const p of ['chatgpt','antigravity']){
    h.set('ok');
    assert.equal(await restrictedSession(p,h.executable),true);
-   for(const m of p==='chatgpt'?['key','environment','network','mcp']:['tools','bad-auth','wrong-agent']){
+   for(const m of p==='chatgpt'?['key','environment','network','mcp','enabled','starting','exposed','resource','more']:['tools','bad-auth','wrong-agent']){
      h.set(m);
      await assert.rejects(restrictedSession(p,h.executable,{prompt:'PRIVATE_PROJECT',schema:{}}),
        {code:'SECURE_PROVIDER_EXECUTION_UNAVAILABLE'});
    }
  }
+ h.set('empty');
+ assert.equal(await restrictedSession('chatgpt',h.executable),true);
  assert.equal(h.events(),'');
 }));
 
@@ -157,3 +190,10 @@ test('Automatic promotion rejects hard links, device names and pre-existing jour
  fs.writeFileSync(path.join(root,'.devbridge-promotion-journal.json'),'{}');
  assert.throws(()=>check('src/app.js'));
 });
+
+test('A cleanup error never masks a rejected MCP handshake', t=>harness(t,async h=>{
+ h.set('cleanup-failure');
+ await assert.rejects(restrictedSession('chatgpt',h.executable),
+   {code:'SECURE_PROVIDER_EXECUTION_UNAVAILABLE',message:/step 4/});
+ assert.equal(h.events(),'');
+}));

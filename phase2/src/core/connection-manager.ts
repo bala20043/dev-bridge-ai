@@ -1,3 +1,4 @@
+import { oauthSettings } from '../runtime/restricted-session.js';
 import { localCliPath } from './provider-capabilities.js';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -620,6 +621,9 @@ export class ConnectionManager {
       };
     } else {
       const envForCli = { ...process.env, ...this.env } as NodeJS.ProcessEnv;
+      for (const key of Object.keys(envForCli)) {
+        if (/^(GEMINI_API_KEY|GOOGLE_API_KEY)$/i.test(key)) delete envForCli[key];
+      }
       const statusRes =
         process.platform === 'win32' && /\.(cmd|bat)$/i.test(agyExe)
           ? spawnSync(
@@ -633,7 +637,7 @@ export class ConnectionManager {
                 env: envForCli
               }
             )
-          : spawnSync(agyExe, ['login', '--status'], {
+          : spawnSync(agyExe, ['login', '--status', '--settings', oauthSettings], {
               encoding: 'utf8',
               timeout: this.antigravityAuthTimeoutMs,
               windowsHide: true,
