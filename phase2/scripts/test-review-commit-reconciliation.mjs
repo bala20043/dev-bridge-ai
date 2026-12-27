@@ -474,3 +474,181 @@ test('6. Disposable PGlite: real commit_task_review_tx commits, transport discar
   }
 });
 
+test('7. Disposable PGlite: replay attempt tampering, missing/ambiguous ledger, cleared evidence race, illegal decision/status, concurrent first commit, and down/reapply migration', async () => {
+  const PGlite = await loadPGlite();
+  const pg = new PGlite();
+  try {
+    const migDir = path.join(REPO_ROOT, 'supabase', 'migrations');
+    const files = fs.readdirSync(migDir).filter((f) => f.endsWith('.sql')).sort();
+    await pg.exec(`
+      CREATE SCHEMA IF NOT EXISTS auth;
+      CREATE SCHEMA IF NOT EXISTS storage;
+      CREATE TABLE IF NOT EXISTS storage.buckets (
+        id text PRIMARY KEY, name text NOT NULL, public boolean NOT NULL DEFAULT false,
+        file_size_limit bigint, allowed_mime_types text[]
+      );
+      CREATE TABLE IF NOT EXISTS storage.objects (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(), bucket_id text, name text, owner uuid, created_at timestamptz DEFAULT now()
+      );
+      CREATE OR REPLACE FUNCTION storage.foldername(name text) RETURNS text[]
+      LANGUAGE sql IMMUTABLE AS $$
+        SELECT string_to_array(trim(both '/' FROM COALESCE($1, '')), '/');
+      $$;
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN BYPASSRLS; END IF;
+      END $$;
+      CREATE TABLE IF NOT EXISTS auth.users (
+        id uuid PRIMARY KEY, email text,
+        raw_app_meta_data jsonb NOT NULL DEFAULT '{}'::jsonb,
+        raw_user_meta_data jsonb NOT NULL DEFAULT '{}'::jsonb,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+        SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+      $$;
+      GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+      GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated, service_role;
+    `);
+    for (const f of files) {
+      await pg.exec(fs.readFileSync(path.join(migDir, f), 'utf8'));
+    }
+
+    const uid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    await pg.query(`INSERT INTO auth.users (id, email) VALUES ($1, 'integrity@example.com')`, [uid]);
+    await pg.query(`INSERT INTO public.token_wallets (user_id, balance) VALUES ($1, 5000) ON CONFLICT (user_id) DO UPDATE SET balance = 5000`, [uid]);
+    await pg.query(`SELECT set_config('request.jwt.claim.sub', $1, false)`, [uid]);
+
+    const setupScenario = async (suffix, evidenceObj, reqIds = ['REQ-1']) => {
+      const pid = (
+        await pg.query(
+          `SELECT id FROM public.create_project_safe($1, 'Integrity App', 'Verify review billing & evidence', '["Health"]'::jsonb, 'C:\\temp\\int')`,
+          [`int-key-${suffix}`]
+        )
+      ).rows[0].id;
+      await pg.query(`UPDATE public.projects SET status = 'RUNNING', brief_revision = 1, brief_hash = $2, brief_spec = $3::jsonb WHERE id = $1`, [
+        pid, HASH_A, JSON.stringify({ revision: 1, hash: HASH_A })
+      ]);
+      const tid = (
+        await pg.query(
+          `INSERT INTO public.tasks (task_key, project_id, owner_id, title, instructions, status, idempotency_key, attempt_number, brief_revision, requirement_ids)
+           VALUES ($3, $1, $2, 'Int Task', 'Do work', 'WAITING_FOR_REVIEW', $4, 1, 1, $5::jsonb) RETURNING id`,
+          [pid, uid, `T_${suffix}`, `t-k-${suffix}`, JSON.stringify(reqIds)]
+        )
+      ).rows[0].id;
+      const rid = (
+        await pg.query(
+          `INSERT INTO public.reports (report_key, project_id, owner_id, task_id, attempt_number, submitted_by_role, idempotency_key, implementation_summary, test_results, passed_tests, failed_tests, completion_status, evidence)
+           VALUES ($4, $1, $2, $3, 1, 'antigravity', $5, 'Done', '1 passed', 1, 0, 'READY_FOR_REVIEW', $6::jsonb) RETURNING id`,
+          [pid, uid, tid, `R_${suffix}`, `r-k-${suffix}`, JSON.stringify(evidenceObj(tid))]
+        )
+      ).rows[0].id;
+      return { pid, tid, rid };
+    };
+
+    const callTx = (s, overrides = {}) => pg.query(
+      `SELECT public.commit_task_review_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,0,0,0) AS res`,
+      [
+        overrides.pid ?? s.pid,
+        overrides.tid ?? s.tid,
+        overrides.rid ?? s.rid,
+        'briefRev' in overrides ? overrides.briefRev : 1,
+        'briefHash' in overrides ? overrides.briefHash : HASH_A,
+        'taskVer' in overrides ? overrides.taskVer : 1,
+        'attempt' in overrides ? overrides.attempt : 1,
+        'fp' in overrides ? overrides.fp : null,
+        'claim' in overrides ? overrides.claim : null,
+        overrides.reviewKey ?? 'REV-INT-1',
+        overrides.idemKey ?? `rev:${s.tid}:1:REV-INT-1`,
+        overrides.summary ?? 'Reviewed',
+        JSON.stringify(overrides.corrections ?? []),
+        overrides.decision ?? 'ACCEPTED',
+        overrides.nextStatus ?? 'COMPLETED',
+        'debitKey' in overrides ? overrides.debitKey : `debit:rev:${s.tid}:${overrides.attempt ?? 1}`
+      ]
+    );
+
+    const validEv = (tid) => ({
+      requirementChecks: [{ requirementId: 'REQ-1', taskId: tid, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'PASS', passed: true }]
+    });
+
+    // 7a. First valid commit -> balance 4700; identical replay -> still 4700; tampered attempt replay -> rejected, balance STILL 4700
+    const s1 = await setupScenario('a', validEv);
+    const first = (await callTx(s1)).rows[0].res;
+    assert.equal(first.ok, true);
+    assert.equal(first.idempotentReplay, false);
+    assert.equal(Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [uid])).rows[0].balance), 4700);
+
+    const replayOk = (await callTx(s1)).rows[0].res;
+    assert.equal(replayOk.ok, true);
+    assert.equal(replayOk.idempotentReplay, true);
+    assert.equal(Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [uid])).rows[0].balance), 4700);
+
+    await assert.rejects(() => callTx(s1, { attempt: 2 }), /REVIEW_IDEMPOTENCY_CONFLICT|STALE_REVIEW_CONTEXT/);
+    assert.equal(Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [uid])).rows[0].balance), 4700, 'Tampered attempt replay must NOT double-charge (5000 -> 4700, never 4400)');
+    await assert.rejects(() => callTx(s1, { reviewKey: 'REV-OTHER' }), /REVIEW_IDEMPOTENCY_CONFLICT/);
+    await assert.rejects(() => callTx(s1, { briefRev: 2 }), /REVIEW_IDEMPOTENCY_CONFLICT|STALE_BRIEF_REVISION/);
+    await assert.rejects(() => callTx(s1, { attempt: null }), /STALE_REVIEW_CONTEXT|INVALID/);
+
+    // 7b. Evidence cleared between read and commit -> rejected with 0 review writes, 0 task changes, 0 debits
+    const s2 = await setupScenario('b', () => ({}));
+    await assert.rejects(() => callTx(s2), /INVALID_REVIEW_EVIDENCE/);
+    assert.equal(Number((await pg.query(`SELECT COUNT(*)::int AS c FROM public.reviews WHERE task_id = $1`, [s2.tid])).rows[0].c), 0);
+    assert.equal((await pg.query(`SELECT status FROM public.tasks WHERE id = $1`, [s2.tid])).rows[0].status, 'WAITING_FOR_REVIEW');
+    assert.equal(Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [uid])).rows[0].balance), 4700);
+
+    // 7c. Illegal decision/status pairs rejected (retain REJECTED + COMPLETED negative control)
+    const s3 = await setupScenario('c', validEv);
+    await assert.rejects(() => callTx(s3, { decision: 'REJECTED', nextStatus: 'COMPLETED' }), /INVALID_REVIEW_DECISION_STATUS|INVALID_NEXT_TASK_STATUS/);
+    await assert.rejects(() => callTx(s3, { decision: 'ACCEPTED', nextStatus: 'READY' }), /INVALID_REVIEW_DECISION_STATUS|INVALID_NEXT_TASK_STATUS/);
+    await assert.rejects(() => callTx(s3, { decision: 'CHANGES_REQUIRED', nextStatus: 'COMPLETED' }), /INVALID_REVIEW_DECISION_STATUS|INVALID_NEXT_TASK_STATUS/);
+    assert.equal(Number((await pg.query(`SELECT COUNT(*)::int AS c FROM public.reviews WHERE task_id = $1`, [s3.tid])).rows[0].c), 0);
+
+    // 7d. Valid CHANGES_REQUIRED with failed evidence still succeeds
+    const s4 = await setupScenario('d', (tid) => ({
+      requirementChecks: [{ requirementId: 'REQ-1', taskId: tid, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'FAIL', passed: false }]
+    }));
+    const crRes = (await callTx(s4, { decision: 'CHANGES_REQUIRED', nextStatus: 'READY', reviewKey: 'REV-CR-1', idemKey: `rev:${s4.tid}:1:REV-CR-1` })).rows[0].res;
+    assert.equal(crRes.ok, true);
+    assert.equal((await pg.query(`SELECT status FROM public.tasks WHERE id = $1`, [s4.tid])).rows[0].status, 'READY');
+    assert.equal(Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [uid])).rows[0].balance), 4400);
+
+    // 7e. Incomplete / UNVERIFIED / contradictory / duplicate / unrelated checks rejected for ACCEPTED
+    const badEvCases = [
+      (tid) => ({ requirementChecks: [] }),
+      (tid) => ({ requirementChecks: [{ requirementId: 'REQ-1', taskId: tid, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'UNVERIFIED' }] }),
+      (tid) => ({ requirementChecks: [{ requirementId: 'REQ-1', taskId: tid, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'PASS', passed: false }] }),
+      (tid) => ({ requirementChecks: [
+        { requirementId: 'REQ-1', taskId: tid, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'PASS', passed: true },
+        { requirementId: 'REQ-1', taskId: tid, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'FAIL', passed: false }
+      ]}),
+      (tid) => ({ requirementChecks: [{ requirementId: 'REQ-OTHER', taskId: tid, attemptNumber: 1, briefRevision: 1, briefHash: HASH_A, status: 'PASS', passed: true }] })
+    ];
+    for (let i = 0; i < badEvCases.length; i++) {
+      const sb = await setupScenario(`bad${i}`, badEvCases[i]);
+      await assert.rejects(() => callTx(sb, { reviewKey: `REV-BAD-${i}`, idemKey: `rev:${sb.tid}:1:REV-BAD-${i}` }), /INVALID_REVIEW_EVIDENCE/);
+      assert.equal(Number((await pg.query(`SELECT COUNT(*)::int AS c FROM public.reviews WHERE task_id = $1`, [sb.tid])).rows[0].c), 0);
+    }
+
+    // 7f. Replay with missing ledger row fails closed with reconciliation error (no silent debit)
+    const s5 = await setupScenario('e', validEv);
+    await callTx(s5, { reviewKey: 'REV-LED-1', idemKey: `rev:${s5.tid}:1:REV-LED-1` });
+    assert.equal(Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [uid])).rows[0].balance), 4100);
+    await pg.query(`DELETE FROM public.token_ledger WHERE idempotency_key = $1`, [`debit:rev:${s5.tid}:1`]);
+    await assert.rejects(() => callTx(s5, { reviewKey: 'REV-LED-1', idemKey: `rev:${s5.tid}:1:REV-LED-1` }), /REVIEW_RECONCILIATION_ERROR/);
+    assert.equal(Number((await pg.query(`SELECT balance FROM public.token_wallets WHERE user_id = $1`, [uid])).rows[0].balance), 4100, 'Missing replay ledger must NOT silently re-debit');
+
+    // 7g. Down and reapply latest migration cleanly
+    const downPath = path.join(REPO_ROOT, 'supabase', 'rollback', '20261227120000_phase5_review_replay_and_evidence_integrity.down.sql');
+    const upPath = path.join(REPO_ROOT, 'supabase', 'migrations', '20261227120000_phase5_review_replay_and_evidence_integrity.sql');
+    assert.ok(fs.existsSync(upPath), 'Forward migration must exist');
+    assert.ok(fs.existsSync(downPath), 'Down migration must exist');
+    await pg.exec(fs.readFileSync(downPath, 'utf8'));
+    await pg.exec(fs.readFileSync(upPath, 'utf8'));
+  } finally {
+    await pg.close();
+  }
+});
+

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { DevBridgeDomainError } from '../communication/schemas.js';
 import {
   DEFAULT_SUPABASE_PUBLISHABLE_KEY,
@@ -286,6 +287,7 @@ export interface EngineAdapters {
     divideRecommended?: boolean;
     onProcessSpawned?: ProcessSpawnTracker;
     onProgress?: (event: WorkerProgressEvent) => void;
+    onBeforePromote?: () => Promise<{ ok: boolean; code?: string; reason?: string }>;
   }) => Promise<WorkerExecutionOutput>;
   runReviewer: (ctx: {
     userId: string;
@@ -3732,6 +3734,134 @@ export class EngineOrchestrator {
     }, 60_000);
     leaseRenewTimer.unref?.();
 
+    const initialBriefIdentity = params.project
+      ? resolveAuthoritativeBriefIdentity({
+          project: params.project,
+          task: inProgressRow,
+          expectedProjectId: params.projectId,
+          expectedOwnerId: params.userId,
+          requireHash: false
+        })
+      : null;
+    const initialWorkspaceResolved = params.workspacePath ? path.resolve(params.workspacePath) : '';
+
+    // Per-execution authoritative promotion guard synchronized with pending lease renewals.
+    // Re-reads live project, task, lease, brief, cancellation, budget, and workspace state
+    // immediately before any promoted file write occurs.
+    const authorizeProposalPromote = async (): Promise<{ ok: boolean; code?: string; reason?: string }> => {
+      await leaseQueue;
+      if (leaseRenewError) {
+        return { ok: false, code: 'LEASE_OWNERSHIP_LOST', reason: leaseRenewError.message };
+      }
+      if (!this.getActiveTaskIds(params.userId, params.projectId).includes(taskId)) {
+        return { ok: false, code: 'EXECUTION_CANCELLED', reason: 'Task execution is no longer active.' };
+      }
+      if (params.workspaceApproved !== true) {
+        return { ok: false, code: 'WORKSPACE_APPROVAL_REQUIRED', reason: 'Workspace approval is no longer active.' };
+      }
+
+      let freshProj: Record<string, unknown> | null = null;
+      let freshTaskRes: { ok: boolean; status: number; data: unknown };
+      try {
+        freshProj = await this.getProject(params.userId, params.projectId, params.accessToken);
+        freshTaskRes = await this.rest(
+          params.accessToken,
+          `/rest/v1/tasks?id=eq.${encodeURIComponent(taskId)}&project_id=eq.${encodeURIComponent(params.projectId)}&owner_id=eq.${encodeURIComponent(params.userId)}&limit=1`
+        );
+      } catch (err) {
+        return {
+          ok: false,
+          code: 'PROMOTION_GUARD_READ_ERROR',
+          reason: `Failed to verify authoritative execution state: ${err instanceof Error ? err.message : String(err)}`
+        };
+      }
+
+      if (!freshProj) {
+        return { ok: false, code: 'PROJECT_NOT_FOUND', reason: 'Project row missing or inaccessible during promotion guard.' };
+      }
+      if (String(freshProj.owner_id ?? '') !== params.userId) {
+        return { ok: false, code: 'OWNER_MISMATCH', reason: 'Project owner mismatch during promotion guard.' };
+      }
+      if (String(freshProj.status ?? '') !== 'RUNNING') {
+        return {
+          ok: false,
+          code: 'PROJECT_NOT_RUNNING',
+          reason: `Project status is "${String(freshProj.status ?? '')}" instead of RUNNING.`
+        };
+      }
+      const remainingBudget = computeRemainingProjectMs(freshProj);
+      if (remainingBudget !== null && remainingBudget <= 0) {
+        return { ok: false, code: 'PROJECT_TIME_EXHAUSTED', reason: 'Project execution budget is exhausted.' };
+      }
+      if (initialWorkspaceResolved && freshProj.workspace_path) {
+        const currentWs = path.resolve(String(freshProj.workspace_path));
+        if (currentWs.toLowerCase() !== initialWorkspaceResolved.toLowerCase()) {
+          return { ok: false, code: 'WORKSPACE_MISMATCH', reason: 'Project workspace changed during execution.' };
+        }
+      }
+
+      const freshTask =
+        freshTaskRes.ok && Array.isArray(freshTaskRes.data) && freshTaskRes.data[0]
+          ? (freshTaskRes.data[0] as Record<string, unknown>)
+          : null;
+      if (!freshTask) {
+        return { ok: false, code: 'TASK_NOT_FOUND', reason: 'Task row missing or inaccessible during promotion guard.' };
+      }
+      if (initialBriefIdentity?.ok) {
+        const freshBrief = resolveAuthoritativeBriefIdentity({
+          project: freshProj,
+          task: freshTask,
+          expectedProjectId: params.projectId,
+          expectedOwnerId: params.userId,
+          requireHash: Boolean(initialBriefIdentity.briefHash)
+        });
+        if (!freshBrief.ok) {
+          return { ok: false, code: 'STALE_BRIEF_IDENTITY', reason: freshBrief.message };
+        }
+        if (freshBrief.briefRevision !== initialBriefIdentity.briefRevision) {
+          return { ok: false, code: 'STALE_BRIEF_REVISION', reason: 'Project brief revision changed during execution.' };
+        }
+        if (initialBriefIdentity.briefHash && freshBrief.briefHash !== initialBriefIdentity.briefHash) {
+          return { ok: false, code: 'STALE_BRIEF_HASH', reason: 'Project brief hash changed during execution.' };
+        }
+      }
+      if (String(freshTask.owner_id ?? '') !== params.userId || String(freshTask.project_id ?? '') !== params.projectId) {
+        return { ok: false, code: 'TASK_IDENTITY_MISMATCH', reason: 'Task ownership/project mismatch during promotion guard.' };
+      }
+      if (String(freshTask.status ?? '') !== 'IN_PROGRESS') {
+        return {
+          ok: false,
+          code: 'TASK_NOT_IN_PROGRESS',
+          reason: `Task status is "${String(freshTask.status ?? '')}" instead of IN_PROGRESS.`
+        };
+      }
+      if (claimSessionId && String(freshTask.claim_session_id ?? '').trim() !== claimSessionId) {
+        return { ok: false, code: 'LEASE_OWNERSHIP_LOST', reason: 'Task claim session ID changed during execution.' };
+      }
+      if (freshTask.claim_expiry) {
+        const expMs = Date.parse(String(freshTask.claim_expiry));
+        if (Number.isFinite(expMs) && expMs <= Date.now()) {
+          return { ok: false, code: 'LEASE_EXPIRED', reason: 'Task execution lease expired before promotion.' };
+        }
+      }
+      if (Number(freshTask.attempt_number ?? 0) !== nextAttempt) {
+        return { ok: false, code: 'STALE_ATTEMPT', reason: 'Task attempt number changed during execution.' };
+      }
+      if (Number(freshTask.version ?? 0) !== curVer) {
+        return { ok: false, code: 'STALE_TASK_VERSION', reason: 'Task version changed outside this worker lease.' };
+      }
+      if (
+        initialBriefIdentity?.ok &&
+        freshTask.brief_revision !== undefined &&
+        freshTask.brief_revision !== null &&
+        Number(freshTask.brief_revision) !== initialBriefIdentity.briefRevision
+      ) {
+        return { ok: false, code: 'STALE_BRIEF_REVISION', reason: 'Task brief revision changed during execution.' };
+      }
+
+      return { ok: true };
+    };
+
     params.emitProgress({
       taskId,
       phase: 'starting',
@@ -3754,7 +3884,8 @@ export class EngineOrchestrator {
         partialSummaryHint: priorContinuation?.partialSummary,
         divideRecommended: params.divideRecommended,
         onProcessSpawned: params.onProcessSpawned,
-        onProgress: params.onProgress
+        onProgress: params.onProgress,
+        onBeforePromote: authorizeProposalPromote
       });
     } catch (err) {
       clearInterval(leaseRenewTimer);

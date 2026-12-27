@@ -185,11 +185,27 @@
         manualDis && (key === 'chatgpt' || key === 'antigravity')
           ? getFriendlyProviderError(key, 'Disconnected', '')
           : entry.error || '';
+      const checks = entry.checks && typeof entry.checks === 'object' ? entry.checks : null;
+      const automaticExecutionReady =
+        !manualDis &&
+        normalizedStatus === 'Connected' &&
+        Boolean(checks && checks.automaticDevelopmentAvailable === true);
+      const readinessLabel =
+        manualDis
+          ? 'Disconnected'
+          : (checks && checks.readinessLabel) ||
+            (normalizedStatus === 'Connected'
+              ? automaticExecutionReady
+                ? 'Secure Execution Ready'
+                : 'Connected (Interactive Only)'
+              : displayStatus);
       return {
         ...entry,
         manuallyDisconnected: manualDis,
         status: normalizedStatus,
         displayStatus,
+        readinessLabel,
+        automaticExecutionReady,
         error: effectiveError,
         rawStatus: entry.status || 'Unknown'
       };
@@ -244,7 +260,22 @@
       const cgAuth = authExpiredProviders.includes('chatgpt');
       const agAuth = authExpiredProviders.includes('antigravity');
 
-      let message = 'Both AI applications are connected and ready.';
+      const cgAutoBlocked = Boolean(
+        cgRes &&
+          cgRes.status === 'Connected' &&
+          cgRes.checks &&
+          (cgRes.checks.automaticDevelopmentAvailable === false ||
+            cgRes.checks.readinessLabel === 'Secure Execution Unavailable')
+      );
+      const agAutoBlocked = Boolean(
+        agRes &&
+          agRes.status === 'Connected' &&
+          agRes.checks &&
+          (agRes.checks.automaticDevelopmentAvailable === false ||
+            agRes.checks.readinessLabel === 'Secure Execution Unavailable')
+      );
+
+      let message = 'Both AI applications are connected. Automatic execution requires verified sandbox readiness.';
       if (cgAuth && agAuth) {
         message = 'ChatGPT and Google Antigravity authentication has expired. Please sign in again and reconnect.';
       } else if (cgAuth && agDown) {
@@ -261,6 +292,26 @@
         message = 'ChatGPT is disconnected. Please reconnect to continue.';
       } else if (agDown) {
         message = 'Google Antigravity is disconnected. Please reconnect to continue.';
+      } else if (agAutoBlocked && cgAutoBlocked) {
+        message = 'Both AI applications are signed in, but unattended automatic execution is currently blocked (SECURE_PROVIDER_EXECUTION_UNAVAILABLE). Interactive MCP and free verification remain available.';
+      } else if (agAutoBlocked) {
+        message = 'Google Antigravity is signed in, but unattended automatic coding is blocked (SECURE_PROVIDER_EXECUTION_UNAVAILABLE). Interactive MCP, review, and free verification remain available.';
+      } else if (cgAutoBlocked) {
+        message = 'ChatGPT is signed in, but unattended automatic execution is blocked (SECURE_PROVIDER_EXECUTION_UNAVAILABLE). Interactive MCP and free verification remain available.';
+      }
+
+      if (!missingProviders.length && (cgAutoBlocked || agAutoBlocked)) {
+        return {
+          reason: 'SECURE_PROVIDER_EXECUTION_UNAVAILABLE',
+          missingProviders: [],
+          authExpiredProviders: [],
+          blockedAutomaticProviders: [
+            ...(cgAutoBlocked ? ['chatgpt'] : []),
+            ...(agAutoBlocked ? ['antigravity'] : [])
+          ],
+          message,
+          technicalDetails: techParts.join(' | ') || 'Provider login succeeded, but restricted automatic tool enforcement is unverified.'
+        };
       }
 
       return {

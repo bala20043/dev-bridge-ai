@@ -4554,7 +4554,8 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
       partialSummaryHint,
       divideRecommended,
       onProcessSpawned,
-      onProgress
+      onProgress,
+      onBeforePromote
     }): Promise<WorkerExecutionOutput> {
       if (workspaceApproved !== true) {
         throw new DevBridgeDomainError(
@@ -4665,15 +4666,30 @@ export function createRealEngineAdapters(options: RealEngineAdapterOptions): Eng
         const promoRes = await validateAndPromoteProposal({
           proposal: preCheck.proposal!,
           validationContext,
+          requireGuard: restricted,
           computeFingerprint: (dir) =>
             computeWorkspaceSourceFingerprint(
               dir,
               fingerprintTargets
             ),
           onBeforePromote: async () => {
-            const guard = await options.onBeforeProposalPromote?.();
-            if (restricted) guardRestrictedTargets(canonicalWorkspace,preCheck.normalizedFiles!);
-            return guard ?? {ok:true};
+            const effectiveGuard = onBeforePromote ?? options.onBeforeProposalPromote;
+            if (!effectiveGuard) {
+              if (restricted) {
+                return {
+                  ok: false,
+                  code: 'PROMOTION_GUARD_MISSING',
+                  reason: 'Mandatory per-execution promotion authorization guard is missing.'
+                };
+              }
+              return { ok: true };
+            }
+            const guard = await effectiveGuard();
+            if (!guard || guard.ok !== true) {
+              return guard ?? { ok: false, code: 'PROMOTION_GUARD_REJECTED', reason: 'Promotion guard rejected write.' };
+            }
+            if (restricted) guardRestrictedTargets(canonicalWorkspace, preCheck.normalizedFiles!);
+            return guard;
           },
           validateIsolatedWorkspace: async (isoDir) => {
             if (restricted) {

@@ -393,6 +393,7 @@ export async function validateAndPromoteProposal(params: {
   computeFingerprint: (dir: string) => string;
   validateIsolatedWorkspace: (isolatedWorkspace: string) => Promise<{ ok: boolean; reason?: string }>;
   onBeforePromote?: () => Promise<{ ok: boolean; code?: string; reason?: string }> | { ok: boolean; code?: string; reason?: string };
+  requireGuard?: boolean;
   injectPromotionFailureAfter?: number;
 }): Promise<ControlledPromotionResult> {
   const { proposal, validationContext, computeFingerprint, validateIsolatedWorkspace } = params;
@@ -451,14 +452,36 @@ export async function validateAndPromoteProposal(params: {
       }
     }
 
-    // 4. Optional authoritative brief/lease/approval recheck immediately before promotion
+    // 4. Authoritative brief/lease/approval recheck immediately before promotion
+    if (params.requireGuard && !params.onBeforePromote) {
+      return {
+        ok: false,
+        code: 'PROMOTION_GUARD_MISSING',
+        reason: 'Authoritative promotion authorization guard is required but missing; promotion aborted.',
+        promotedFiles: [],
+        promotedHashes: {},
+        rolledBack: false
+      };
+    }
     if (params.onBeforePromote) {
-      const guard = await params.onBeforePromote();
-      if (!guard.ok) {
+      let guard: { ok: boolean; code?: string; reason?: string };
+      try {
+        guard = await params.onBeforePromote();
+      } catch (guardErr) {
         return {
           ok: false,
-          code: guard.code ?? 'PROMOTION_GUARD_REJECTED',
-          reason: guard.reason ?? 'Authoritative guard rejected promotion.',
+          code: 'PROMOTION_GUARD_ERROR',
+          reason: `Promotion authorization guard failed: ${guardErr instanceof Error ? guardErr.message : String(guardErr)}`,
+          promotedFiles: [],
+          promotedHashes: {},
+          rolledBack: false
+        };
+      }
+      if (!guard || guard.ok !== true) {
+        return {
+          ok: false,
+          code: guard?.code ?? 'PROMOTION_GUARD_REJECTED',
+          reason: guard?.reason ?? 'Authoritative guard rejected promotion.',
           promotedFiles: [],
           promotedHashes: {},
           rolledBack: false

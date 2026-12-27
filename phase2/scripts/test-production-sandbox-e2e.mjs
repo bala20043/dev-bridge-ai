@@ -180,7 +180,7 @@ async function proposalFixture(t, scenario) {
     antigravityExecutable:executable,requirePreventiveIsolation:true,restrictedAutomatic:true,
     allowNetworkInSandbox:false,...options
   }).runWorker({projectId,workspacePath,workspaceApproved:true,briefSpec,attemptNumber:1,
-    remainingProjectMs:60000,task:{id:'task-'+scenario,task_key:'GREET',title:'Greet helper',
+    remainingProjectMs:60000,onBeforePromote:async()=>({ok:true}),task:{id:'task-'+scenario,task_key:'GREET',title:'Greet helper',
       instructions:'Implement greet helper returning hello and verify containment.',
       acceptance_criteria:['greet returns hello'],target_files:files.map(f=>f.path),
       requirement_ids:briefSpec.mandatoryIds,brief_revision:1}});
