@@ -23,7 +23,7 @@ namespace DevBridgeSetup
     internal static class Program
     {
         public const string HostName = "com.devbridge.ai.host";
-        public const string AppVersion = "0.2.2";
+        public const string AppVersion = "1.0.0";
         public const string EmbeddedPayloadResource = "DevBridgePayload.zip";
         public const string EdgeRegistryKey = @"Software\Microsoft\Edge\NativeMessagingHosts\" + HostName;
         private static readonly Regex ExtensionIdRegex = new Regex("^[a-p]{32}$", RegexOptions.IgnoreCase);

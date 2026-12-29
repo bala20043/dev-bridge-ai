@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DevBridge AI",
-  "version": "2.1.0",
+  "version": "1.0.0",
   "description": "AI software development coordination between ChatGPT and Google Antigravity with Supabase Auth.",
   "icons": {
     "16": "assets/icons/icon-16.png",
@@ -10,7 +10,7 @@
     "128": "assets/icons/icon-128.png"
   },
   "action": {
-    "default_title": "DevBridge AI 2.0",
+    "default_title": "DevBridge AI v1.0",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "assets/icons/icon-16.png",

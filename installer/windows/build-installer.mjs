@@ -40,10 +40,10 @@ async function main() {
   fs.mkdirSync(path.join(PAYLOAD_DIR, 'manifests'), { recursive: true });
 
   console.log('2) Clean TypeScript build (phase2)...');
-  execFileSync('npx', ['tsc'], {
+  const tscBin = path.join(PHASE2_DIR, 'node_modules', 'typescript', 'bin', 'tsc');
+  execFileSync(process.execPath, [tscBin], {
     cwd: PHASE2_DIR,
-    stdio: 'inherit',
-    shell: process.platform === 'win32'
+    stdio: 'inherit'
   });
 
   console.log('3) Bundling unified backend (native-host.mjs, chatgpt-server.mjs, antigravity-server.mjs)...');
