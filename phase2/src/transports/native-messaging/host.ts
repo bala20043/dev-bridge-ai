@@ -2,6 +2,10 @@
 import os from 'node:os';
 import path from 'node:path';
 import { createRealEngineAdapters } from '../../bridge/real-engine-adapters.js';
+import {
+  HostReviewCoordinator,
+  type HostReviewCoordinatorOptions
+} from '../../billing/host-review-coordinator.js';
 import { createStderrLogger } from '../../common/logger.js';
 import { DevBridgeCore } from '../../core/devbridge-core.js';
 import { isRuntimeLockActive, readRuntimeLock } from '../../runtime/runtime-lock.js';
@@ -26,7 +30,8 @@ export async function startNativeMessagingHost(options: {
   stdout?: NodeJS.WritableStream;
   argv?: string[];
   env?: Record<string, string | undefined>;
-} = {}): Promise<{ stop: () => Promise<void> }> {
+  productionReview?: Omit<HostReviewCoordinatorOptions, 'env' | 'storeDir' | 'isAuthoritativeOwner' | 'logger'>;
+} = {}): Promise<{ stop: () => Promise<void>; reviewCoordinator: HostReviewCoordinator | null }> {
   const argv = options.argv ?? process.argv.slice(2);
   const env = options.env ?? process.env;
   const stdin = (options.stdin ?? process.stdin) as NodeJS.ReadStream;
@@ -109,10 +114,27 @@ export async function startNativeMessagingHost(options: {
     writer.send(ev);
   });
 
+  // Authoritative runtime owner binds ProductionReviewBridge to AutoReviewDispatcher.
+  // Secondary processes never spawn duplicate production review schedulers.
+  let reviewCoordinator: HostReviewCoordinator | null = null;
+  if (options.productionReview) {
+    reviewCoordinator = new HostReviewCoordinator({
+      ...options.productionReview,
+      env,
+      storeDir,
+      isAuthoritativeOwner: startInfo.acquiredOwnerLock,
+      logger
+    });
+    if (startInfo.acquiredOwnerLock) {
+      reviewCoordinator.start();
+    }
+  }
+
   let stopped = false;
   const stop = async () => {
     if (stopped) return;
     stopped = true;
+    reviewCoordinator?.stop();
     reader.detach();
     router.dispose();
     writer.close();
@@ -145,7 +167,7 @@ export async function startNativeMessagingHost(options: {
     ownerLockHeld: startInfo.acquiredOwnerLock
   });
 
-  return { stop };
+  return { stop, reviewCoordinator };
 }
 
 // Auto-start when invoked directly (not imported by tests)

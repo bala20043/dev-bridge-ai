@@ -299,7 +299,8 @@ test('Release version consistency (1.0.0) and DEP0190 fix verified', () => {
   const setupCs = fs.readFileSync(path.join(ROOT, 'installer', 'windows', 'DevBridgeSetup.cs'), 'utf8');
   assert.match(setupCs, /public const string AppVersion = "1\.0\.0";/);
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'extension', 'manifest.json'), 'utf8'));
-  assert.equal(manifest.version, '1.0.0');
+  assert.equal(manifest.version, '2.2.0');
+  assert.equal(manifest.version_name, '1.0.0');
   assert.equal(manifest.action.default_title, 'DevBridge AI v1.0');
   const buildMjs = fs.readFileSync(path.join(ROOT, 'installer', 'windows', 'build-installer.mjs'), 'utf8');
   assert.ok(!buildMjs.includes("shell: process.platform === 'win32'"), 'DEP0190 shell:true must be removed');
