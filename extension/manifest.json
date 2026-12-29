@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "DevBridge AI",
+  "version": "2.1.0",
+  "description": "AI software development coordination between ChatGPT and Google Antigravity with Supabase Auth.",
+  "icons": {
+    "16": "assets/icons/icon-16.png",
+    "32": "assets/icons/icon-32.png",
+    "48": "assets/icons/icon-48.png",
+    "128": "assets/icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "DevBridge AI 2.0",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "assets/icons/icon-16.png",
+      "32": "assets/icons/icon-32.png",
+      "48": "assets/icons/icon-48.png"
+    }
+  },
+  "background": {
+    "service_worker": "js/service-worker.js"
+  },
+  "permissions": [
+    "storage",
+    "identity",
+    "nativeMessaging"
+  ],
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://lh3.googleusercontent.com; font-src 'self'; connect-src 'self' https://szupymtumvpuujqzdvaa.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self';"
+  }
+}
+

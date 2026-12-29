@@ -1,0 +1,39 @@
+{
+  "name": "devbridge-phase2-mcp",
+  "version": "0.2.2",
+  "description": "DevBridge AI 2.0 Phase 2 minimal MCP stdio prototype for compatibility testing",
+  "private": true,
+  "type": "module",
+  "main": "dist/src/mcp/index.js",
+  "bin": {
+    "devbridge-mcp-chatgpt": "dist/src/mcp/chatgpt-server.js",
+    "devbridge-mcp-antigravity": "dist/src/mcp/antigravity-server.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "build:bundles": "node scripts/build-mcp-bundles.mjs",
+    "test:unit": "node --test dist/tests/unit.test.js",
+    "test:comm": "node --test dist/tests/communication.test.js",
+    "test:mcp": "node --test dist/tests/mcp-integration.test.js",
+    "test:watcher": "node --test dist/tests/watcher.test.js",
+    "test:resilience": "node --test dist/tests/resilience.test.js",
+    "test:bundles": "node scripts/test-mcp-bundles.mjs",
+    "test": "npm run build && npm run build:bundles && npm run test:unit && npm run test:comm && npm run test:mcp && npm run test:watcher && npm run test:resilience && npm run test:bundles",
+    "test:postgres": "node scripts/test-phase5-postgres-migration.mjs",
+    "measure": "node scripts/measure-runtime.mjs",
+    "benchmark": "node scripts/benchmark-orchestration.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@types/node": "24.19.4",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}

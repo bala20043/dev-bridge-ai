@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DevBridge Admin — Control Console (Phase 1 Preview)</title>
+  <link rel="icon" href="assets/admin-logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/variables.css">
+  <link rel="stylesheet" href="css/admin.css">
+  <link rel="stylesheet" href="css/responsive.css">
+</head>
+<body>
+  <div id="admin-root"></div>
+  <div id="admin-modal-root" aria-live="polite"></div>
+  <div id="admin-toast-root" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+  <script defer src="js/admin-auth-service.js"></script>
+  <script defer src="js/admin-data-service.js"></script>
+  <script defer src="js/admin-ui.js"></script>
+
+  <script defer src="pages/dashboard.js"></script>
+  <script defer src="pages/users.js"></script>
+  <script defer src="pages/payments.js"></script>
+  <script defer src="pages/plans.js"></script>
+  <script defer src="pages/audit.js"></script>
+  <script defer src="pages/settings.js"></script>
+
+  <script defer src="js/admin-app.js"></script>
+</body>
+</html>
+

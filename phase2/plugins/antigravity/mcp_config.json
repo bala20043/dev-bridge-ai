@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "devbridge": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/launcher.mjs"
+      ],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}
+

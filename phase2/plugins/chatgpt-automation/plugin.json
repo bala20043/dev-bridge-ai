@@ -1,0 +1,41 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "devbridge-chatgpt-automation-test",
+  "version": "0.2.2",
+  "description": "DevBridge AI ChatGPT Desktop MCP plugin (v0.2.2, unique automation ID) for project lookup, compact queue summary, planning, task creation, report/review retrieval, reviews, and owner-authorized task recovery.",
+  "author": {
+    "name": "DevBridge AI"
+  },
+  "keywords": [
+    "devbridge",
+    "mcp",
+    "communication",
+    "automation",
+    "recovery",
+    "stdio"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "DevBridge AI Automation",
+        "shortDescription": "DevBridge v0.2.2 MCP bridge",
+        "longDescription": "Unique-identifier v0.2.2 package of the DevBridge AI ChatGPT Desktop plugin (chatgpt role) providing all ten v0.2.2 tools including compact responses, get_queue_summary, get_review, and owner-authorized recover_task over canonical shared storage.",
+        "developerName": "DevBridge AI",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Read",
+          "Write",
+          "Diagnostics"
+        ],
+        "defaultPrompt": [
+          "Invoke devbridge_ping to verify version 0.2.2 and list all ten MCP tools.",
+          "Inspect the project with get_queue_summary or get_project, review reports with get_report/get_review, or run owner-authorized recover_task."
+        ],
+        "brandColor": "#244FC5",
+        "composerIcon": "./assets/logo.svg",
+        "logo": "./assets/logo.svg"
+      }
+    }
+  }
+}
+

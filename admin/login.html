@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DevBridge Admin — Sign In</title>
+  <link rel="icon" href="assets/admin-logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/variables.css">
+  <link rel="stylesheet" href="css/admin.css">
+  <link rel="stylesheet" href="css/responsive.css">
+</head>
+<body>
+  <main class="admin-login-shell">
+    <section class="admin-login-card stack" aria-labelledby="admin-login-heading">
+      <div class="row">
+        <img src="assets/admin-logo.svg" alt="DevBridge Admin shield logo" class="brand-logo">
+        <div>
+          <h1 id="admin-login-heading" class="page-heading">DevBridge Admin</h1>
+          <p class="text-small text-muted">Private Administrator Console (Separate from User Extension)</p>
+        </div>
+      </div>
+
+      <div class="alert alert-info" role="status">
+        <div class="alert-title">Supabase Server-Verified Admin Auth</div>
+        <div>
+          Sign in with your Supabase administrator email and password. Access requires a server-verified administrator role.
+        </div>
+      </div>
+
+      <form id="admin-login-form" class="stack" novalidate>
+        <div class="form-field">
+          <label class="form-label" for="admin-email">Administrator Email Address</label>
+          <input
+            id="admin-email"
+            name="email"
+            type="email"
+            autocomplete="username"
+            class="input"
+            placeholder="admin@example.com"
+            required
+          >
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="admin-password">Administrator Password</label>
+          <div class="input-group">
+            <input
+              id="admin-password"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              class="input"
+              placeholder="Enter administrator password"
+              required
+            >
+            <button
+              type="button"
+              id="btn-toggle-password"
+              class="btn btn-outline"
+              aria-label="Show or hide password"
+            >
+              Show
+            </button>
+          </div>
+        </div>
+
+        <button type="submit" id="btn-admin-signin" class="btn btn-primary btn-lg btn-block">
+          Sign In
+        </button>
+        <button type="button" id="btn-admin-reset" class="btn btn-ghost btn-sm btn-block">
+          Forgot Password?
+        </button>
+      </form>
+
+      <div id="admin-auth-feedback" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <script defer src="js/admin-auth-service.js"></script>
+  <script defer src="js/admin-login.js"></script>
+</body>
+</html>
