@@ -501,10 +501,26 @@ export async function createMode1FullStackAdapters({
             backendIsolation: { status: attestation?.enforcementLevel === 'ISOLATION_VERIFIED' ? 'PASS' : 'BLOCKED' }
           };
         }
-        // Phase 4I.3.6A.1: Execute ALL 6 backend verification layers strictly inside Windows AppContainer
-        // using explicit architecture (NO filename guessing for auth/RBAC) and real candidate identity.
-        const effPid = vPid || projectId || 'mode1-fullstack';
-        const effCid = candidateId || `cand-${effPid}-r${candidateRevision}`;
+        // F03: Require explicit candidate identity (never fabricate fallback IDs or revision 1).
+        const effPid = vPid || projectId;
+        const effCid = candidateId;
+        if (!effPid || !effCid || !Number.isInteger(candidateRevision) || candidateRevision < 1) {
+          return {
+            manifest: { status: 'PASS', passed: requiredFiles.length },
+            syntaxAndContracts: syntaxErrors.length === 0 ? { status: 'PASS', passed: jsFiles.length } : { status: 'FAIL', detail: syntaxErrors.join('; ') },
+            backendUnit: { status: 'BLOCKED', detail: 'CANDIDATE_IDENTITY_MISSING' },
+            database: { status: 'BLOCKED', detail: 'CANDIDATE_IDENTITY_MISSING' },
+            apiIntegration: { status: 'BLOCKED', detail: 'CANDIDATE_IDENTITY_MISSING' },
+            authentication: { status: 'BLOCKED', detail: 'CANDIDATE_IDENTITY_MISSING' },
+            authorization: { status: 'BLOCKED', detail: 'CANDIDATE_IDENTITY_MISSING' },
+            restartPersistence: { status: 'BLOCKED', detail: 'CANDIDATE_IDENTITY_MISSING' },
+            frontendUnit: { status: 'BLOCKED', detail: 'CANDIDATE_IDENTITY_MISSING' },
+            browser: { status: 'BLOCKED', detail: 'CANDIDATE_IDENTITY_MISSING' },
+            responsive: { status: 'BLOCKED', detail: 'CANDIDATE_IDENTITY_MISSING' },
+            boundaryTesting: { status: 'BLOCKED', detail: 'CANDIDATE_IDENTITY_MISSING' },
+            backendIsolation: { status: attestation?.enforcementLevel === 'ISOLATION_VERIFIED' ? 'PASS' : 'BLOCKED' }
+          };
+        }
         const backendResult = await runBackendVerification({
           projectId: effPid,
           candidateId: effCid,

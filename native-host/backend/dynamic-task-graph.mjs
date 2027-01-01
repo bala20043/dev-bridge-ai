@@ -101,6 +101,46 @@ export function getNextEligibleTask(graph, completedTaskIds = new Set()) {
   return null;
 }
 
+/**
+ * F04: Strictly validates generationGroups against the approved manifest BEFORE budget calculation.
+ * Rejects empty groups, empty filenames, duplicate targets, unknown manifest files, and incomplete coverage.
+ */
+export function validateGenerationGroups(groups, manifest) {
+  if (!Array.isArray(groups) || groups.length === 0) {
+    return { ok: false, code: 'EMPTY_GENERATION_GROUP', reason: 'generationGroups must be a non-empty array.' };
+  }
+  const manifestFiles = new Set(
+    (manifest?.files || []).map((f) => String(f.relativePath).replace(/\\/g, '/'))
+  );
+  const seen = new Set();
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    if (!Array.isArray(g) || g.length === 0) {
+      return { ok: false, code: 'EMPTY_GENERATION_GROUP', reason: `Generation group ${i + 1} is empty.` };
+    }
+    for (const raw of g) {
+      const rel = typeof raw === 'string' ? raw.trim().replace(/\\/g, '/') : '';
+      if (!rel) {
+        return { ok: false, code: 'EMPTY_GENERATION_TARGET', reason: `Group ${i + 1} contains an empty target path.` };
+      }
+      if (manifestFiles.size > 0 && !manifestFiles.has(rel)) {
+        return { ok: false, code: 'UNKNOWN_MANIFEST_FILE', reason: `Target not in approved manifest: ${rel}` };
+      }
+      if (seen.has(rel)) {
+        return { ok: false, code: 'DUPLICATE_GENERATION_TARGET', reason: `Duplicate generation target: ${rel}` };
+      }
+      seen.add(rel);
+    }
+  }
+  if (manifestFiles.size > 0) {
+    const missing = [...manifestFiles].filter((f) => !seen.has(f));
+    if (missing.length > 0) {
+      return { ok: false, code: 'INCOMPLETE_GENERATION_COVERAGE', reason: `Manifest files missing from generationGroups: ${missing.join(', ')}` };
+    }
+  }
+  return { ok: true, groupCount: groups.length, targetCount: seen.size };
+}
+
 export function calculateBudgetPreflight(manifest, approvedBudgets = {}) {
   const fileCount = Array.isArray(manifest?.files) ? manifest.files.length : 0;
   const taskCount = Array.isArray(manifest?.tasks) ? manifest.tasks.length : fileCount;
@@ -155,14 +195,24 @@ export function calculateBudgetPreflight(manifest, approvedBudgets = {}) {
   }
 
   const codexBudget = Number(approvedBudgets.codexBudget ?? manifest?.approvedBudgets?.codexBudget ?? 4);
-  const groups = Array.isArray(approvedBudgets.generationGroups)
-    ? approvedBudgets.generationGroups.filter((g) => Array.isArray(g) && g.length > 0)
-    : (Array.isArray(manifest?.generationGroups)
-        ? manifest.generationGroups.filter((g) => Array.isArray(g) && g.length > 0)
-        : null);
-  if (groups && groups.length > 0) {
+  const rawGroups = Array.isArray(approvedBudgets.generationGroups)
+    ? approvedBudgets.generationGroups
+    : (Array.isArray(manifest?.generationGroups) ? manifest.generationGroups : null);
+  if (rawGroups !== null) {
+    const grpValid = validateGenerationGroups(rawGroups, manifest);
+    if (!grpValid.ok) {
+      return {
+        ok: false,
+        code: grpValid.code,
+        reason: grpValid.reason,
+        fileCount,
+        taskCount,
+        availableCodexBudget: codexBudget,
+        estimatedContextBytes
+      };
+    }
     const planningRequests = Number(approvedBudgets.planningRequests ?? 1);
-    const remainingGenerationGroups = groups.length;
+    const remainingGenerationGroups = grpValid.groupCount;
     const reservedReviewRequests = 1;
     const minimumRequired = planningRequests + remainingGenerationGroups + reservedReviewRequests;
     const optionalCorrectionReserve = Math.max(0, codexBudget - minimumRequired);
