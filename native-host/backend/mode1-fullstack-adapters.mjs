@@ -399,7 +399,7 @@ export async function createMode1FullStackAdapters({
       }
     },
 
-    async verifyFn({ manifest, filesMap, architecture = null, attestation, verificationSpec = null, browserVerifyFn = null }) {
+    async verifyFn({ projectId: vPid = null, candidateId = null, candidateRevision = 1, manifest, filesMap, architecture = null, attestation, verificationSpec = null, browserVerifyFn = null }) {
       const requiredFiles = (manifest?.files || []).map((f) => f.relativePath);
       const entries = Object.entries(filesMap || {});
       // Phase 4I.3.4 (P01): Reject empty filesMap or missing required files immediately.
@@ -463,23 +463,37 @@ export async function createMode1FullStackAdapters({
             syntaxErrors.push(`${jf}: ${err.message}`);
           }
         }
-        const hasBackend = requiredFiles.some((f) => f.startsWith('backend/'));
-        const hasFrontend = requiredFiles.some((f) => f.endsWith('.html'));
-        const effArch = architecture || {
-          frontendRequired: hasFrontend,
-          backendRequired: hasBackend,
-          databaseRequired: requiredFiles.some((f) => f.endsWith('.sql')),
-          authenticationRequired: requiredFiles.some((f) => /auth/i.test(f)),
-          authorizationRequired: requiredFiles.some((f) => /auth|rbac/i.test(f))
-        };
-        // Phase 4I.3.6A: Execute ALL 6 backend verification layers strictly inside Windows AppContainer
-        // (NEVER runs untrusted SQL or JS inside the trusted host process).
+        const hasBackend = Boolean(architecture ? architecture.backendRequired : requiredFiles.some((f) => f.startsWith('backend/')));
+        const hasFrontend = Boolean(architecture ? architecture.frontendRequired : requiredFiles.some((f) => f.endsWith('.html')));
+        if (!architecture) {
+          return {
+            manifest: { status: 'PASS', passed: requiredFiles.length },
+            syntaxAndContracts: syntaxErrors.length === 0 ? { status: 'PASS', passed: jsFiles.length } : { status: 'FAIL', detail: syntaxErrors.join('; ') },
+            backendUnit: { status: 'BLOCKED', detail: 'ARCHITECTURE_MISSING' },
+            database: { status: 'BLOCKED', detail: 'ARCHITECTURE_MISSING' },
+            apiIntegration: { status: 'BLOCKED', detail: 'ARCHITECTURE_MISSING' },
+            authentication: { status: 'BLOCKED', detail: 'ARCHITECTURE_MISSING' },
+            authorization: { status: 'BLOCKED', detail: 'ARCHITECTURE_MISSING' },
+            restartPersistence: { status: 'BLOCKED', detail: 'ARCHITECTURE_MISSING' },
+            frontendUnit: { status: 'BLOCKED', detail: 'ARCHITECTURE_MISSING' },
+            browser: { status: 'BLOCKED', detail: 'ARCHITECTURE_MISSING' },
+            responsive: { status: 'BLOCKED', detail: 'ARCHITECTURE_MISSING' },
+            boundaryTesting: { status: 'BLOCKED', detail: 'ARCHITECTURE_MISSING' },
+            backendIsolation: { status: attestation?.enforcementLevel === 'ISOLATION_VERIFIED' ? 'PASS' : 'BLOCKED' }
+          };
+        }
+        // Phase 4I.3.6A.1: Execute ALL 6 backend verification layers strictly inside Windows AppContainer
+        // using explicit architecture (NO filename guessing for auth/RBAC) and real candidate identity.
+        const effPid = vPid || projectId || 'mode1-fullstack';
+        const effCid = candidateId || `cand-${effPid}-r${candidateRevision}`;
         const backendResult = await runBackendVerification({
-          projectId: projectId || 'mode1-fullstack',
+          projectId: effPid,
+          candidateId: effCid,
+          candidateRevision,
           candidateDir: tmp,
           manifest,
           filesMap,
-          architecture: effArch,
+          architecture,
           attestation,
           verificationSpec: verificationSpec || {},
           sandboxExe: launcher

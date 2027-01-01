@@ -21,6 +21,7 @@ import {
 } from './dynamic-development-coordinator.mjs';
 import { runAppContainerCanaryAttestationAsync } from './fullstack-isolation-runtime.mjs';
 import { buildFullstackVerificationReport } from './fullstack-verification-engine.mjs';
+import { buildBackendVerificationSpec } from './fullstack-verification-spec.mjs';
 
 const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
 
@@ -187,9 +188,28 @@ export async function runFullStackWorkflow(
     });
   }
 
-  // 5. Optional runtime verification hook (broker + SQLite + Auth + Edge CDP)
+  // 5. Build deterministic verification spec & run runtime verification (A01/A07)
+  const candidateId = `cand-${pid}-r1`;
+  const candidateRevision = 1;
+  const specBuilt = buildBackendVerificationSpec({
+    projectId: pid,
+    candidateId,
+    candidateRevision,
+    architecture: arch,
+    manifest: built.manifest,
+    contract: input.verificationContract || {}
+  });
   const runtimeLayers = typeof adapters.verifyFn === 'function'
-    ? await adapters.verifyFn({ manifest: built.manifest, filesMap, attestation })
+    ? await adapters.verifyFn({
+        projectId: pid,
+        candidateId,
+        candidateRevision,
+        architecture: arch,
+        manifest: built.manifest,
+        filesMap,
+        attestation,
+        verificationSpec: specBuilt.ok ? specBuilt.spec : null
+      })
     : {};
   const fsReport = buildFullstackVerificationReport({
     architecture: arch,

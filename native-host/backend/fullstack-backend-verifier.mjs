@@ -76,7 +76,8 @@ function makeLayer(status, extra = {}) {
 }
 
 /**
- * 1. Runs approved backend unit test files inside Windows AppContainer.
+ * 1. Runs EVERY approved backend unit test file independently inside Windows AppContainer
+ *    (A02: fixes Node executing only the first script when passing multiple files after `--`).
  */
 export async function verifyBackendUnitTests({
   candidateDir,
@@ -84,55 +85,109 @@ export async function verifyBackendUnitTests({
   sandboxExe = DEFAULT_SANDBOX_EXE,
   timeoutMs = 15000
 }) {
-  if (!testFiles.length) {
+  if (!Array.isArray(testFiles) || testFiles.length === 0) {
     return makeLayer('BLOCKED', { detail: 'NO_BACKEND_TEST_FILES' });
   }
-  const safeTests = testFiles.filter((f) => /^test\/[A-Za-z0-9_.-]+\.test\.cjs$/i.test(String(f).replace(/\\/g, '/')));
+  // Deduplicate and strictly validate relative paths
+  const seen = new Set();
+  const safeTests = [];
+  for (const raw of testFiles) {
+    const norm = String(raw).replace(/\\/g, '/');
+    if (!/^test\/[A-Za-z0-9_.-]+\.test\.cjs$/i.test(norm)) continue;
+    const key = norm.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    safeTests.push(norm);
+  }
   if (!safeTests.length) {
     return makeLayer('BLOCKED', { detail: 'NO_APPROVED_BACKEND_TEST_TARGETS' });
   }
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-bu-'));
+
   const t0 = Date.now();
-  try {
-    const absTests = safeTests.map((t) => path.join(candidateDir, t));
-    for (const abs of absTests) {
-      if (!fs.existsSync(abs)) {
-        return makeLayer('FAIL', { detail: `MISSING_TEST_FILE: ${path.basename(abs)}` });
-      }
+  const fileResults = [];
+  let totalPassed = 0;
+  let totalFailed = 0;
+  let totalSkipped = 0;
+  let totalCancelled = 0;
+  let allEnforced = true;
+  let anyFailure = false;
+  let anyBlocked = false;
+  const errors = [];
+
+  for (const rel of safeTests) {
+    const abs = path.join(candidateDir, rel);
+    if (!fs.existsSync(abs)) {
+      anyFailure = true;
+      errors.push(`MISSING_TEST_FILE: ${rel}`);
+      fileResults.push({ file: rel, status: 'FAIL', error: 'MISSING_TEST_FILE' });
+      continue;
     }
-    const sb = await runInAppContainer({
-      sandboxExe,
-      profileName: `DevBridge.BU.${Date.now()}.${process.pid}`,
-      args: ['--', ...absTests],
-      cwd: candidateDir,
-      readonlyDirs: [candidateDir],
-      writableDirs: [dataDir],
-      timeoutMs
-    });
-    const out = String(sb.stdout || '');
-    const passed = Number((out.match(/\bpass (\d+)/) || [])[1] || 0);
-    const failed = Number((out.match(/\bfail (\d+)/) || [])[1] || 0);
-    const skipped = Number((out.match(/\bskipped (\d+)/) || [])[1] || 0);
-    const cancelled = Number((out.match(/\bcancelled (\d+)/) || [])[1] || 0);
-    const enforced = sb.enforcementLevel === 'OS_SANDBOX_ENFORCED' && sb.cleanupOk === true;
-    const ok = Boolean(sb.ok && sb.exitCode === 0 && enforced && passed > 0 && failed === 0 && skipped === 0 && cancelled === 0);
-    return makeLayer(ok ? 'PASS' : (enforced ? 'FAIL' : 'BLOCKED'), {
-      runner: 'node-test-appcontainer',
-      targets: safeTests,
-      passed,
-      failed,
-      skipped,
-      cancelled,
-      exitCode: sb.exitCode,
-      enforcementLevel: sb.enforcementLevel,
-      durationMs: Date.now() - t0,
-      ...(ok ? {} : { detail: (sb.stderr || out || sb.error || 'BACKEND_UNIT_FAILED').slice(0, 400) })
-    });
-  } catch (err) {
-    return makeLayer('BLOCKED', { detail: err.message, durationMs: Date.now() - t0 });
-  } finally {
-    fs.rmSync(dataDir, { recursive: true, force: true });
+    const testHash = sha(fs.readFileSync(abs));
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-bu-'));
+    const fStart = Date.now();
+    try {
+      const sb = await runInAppContainer({
+        sandboxExe,
+        profileName: `DevBridge.BU.${Date.now()}.${process.pid}.${fileResults.length}`,
+        args: ['--', abs],
+        cwd: candidateDir,
+        readonlyDirs: [candidateDir],
+        writableDirs: [dataDir],
+        timeoutMs
+      });
+      const out = String(sb.stdout || '');
+      const passed = Number((out.match(/\bpass (\d+)/) || [])[1] || 0);
+      const failed = Number((out.match(/\bfail (\d+)/) || [])[1] || 0);
+      const skipped = Number((out.match(/\bskipped (\d+)/) || [])[1] || 0);
+      const cancelled = Number((out.match(/\bcancelled (\d+)/) || [])[1] || 0);
+      const enforced = sb.enforcementLevel === 'OS_SANDBOX_ENFORCED' && sb.cleanupOk === true;
+      if (!enforced) allEnforced = false;
+      const fileOk = Boolean(sb.ok && sb.exitCode === 0 && enforced && passed > 0 && failed === 0 && skipped === 0 && cancelled === 0);
+      totalPassed += passed;
+      totalFailed += failed;
+      totalSkipped += skipped;
+      totalCancelled += cancelled;
+      if (!fileOk) {
+        if (!enforced) anyBlocked = true;
+        else anyFailure = true;
+        errors.push(`${rel}: exit=${sb.exitCode} pass=${passed} fail=${failed} skip=${skipped} cancel=${cancelled}`);
+      }
+      fileResults.push({
+        file: rel,
+        sha256: testHash,
+        status: fileOk ? 'PASS' : (enforced ? 'FAIL' : 'BLOCKED'),
+        passed,
+        failed,
+        skipped,
+        cancelled,
+        exitCode: sb.exitCode,
+        enforcementLevel: sb.enforcementLevel || 'UNVERIFIED',
+        cleanupOk: Boolean(sb.cleanupOk),
+        durationMs: Date.now() - fStart
+      });
+    } catch (err) {
+      anyBlocked = true;
+      allEnforced = false;
+      errors.push(`${rel}: ${err.message}`);
+      fileResults.push({ file: rel, sha256: testHash, status: 'BLOCKED', error: err.message });
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
   }
+
+  const finalStatus = anyFailure ? 'FAIL' : (anyBlocked ? 'BLOCKED' : (totalPassed > 0 && allEnforced ? 'PASS' : 'FAIL'));
+  return makeLayer(finalStatus, {
+    runner: 'node-test-appcontainer-per-file',
+    targets: safeTests,
+    fileResults,
+    passed: totalPassed,
+    failed: totalFailed,
+    skipped: totalSkipped,
+    cancelled: totalCancelled,
+    enforcementLevel: allEnforced ? 'OS_SANDBOX_ENFORCED' : 'UNVERIFIED',
+    durationMs: Date.now() - t0,
+    ...(errors.length ? { detail: errors.join('; ').slice(0, 600) } : {})
+  });
 }
 
 /**
@@ -148,8 +203,14 @@ export async function verifyDatabaseAndRestartPersistence({
 }) {
   if (!schemaFiles.length) {
     return {
-      database: makeLayer('NOT_REQUIRED', { detail: 'No SQL schema required' }),
-      restartPersistence: makeLayer('NOT_REQUIRED', { detail: 'No database required' })
+      database: makeLayer('FAIL', { detail: 'REQUIRED_DATABASE_IMPLEMENTATION_MISSING' }),
+      restartPersistence: makeLayer('BLOCKED', { detail: 'Skipped because SQL schema is missing' })
+    };
+  }
+  if (!dbProbe || !dbProbe.insertSql || !dbProbe.countSql || !dbProbe.selectSql) {
+    return {
+      database: makeLayer('BLOCKED', { detail: 'DATABASE_CONTRACT_MISSING' }),
+      restartPersistence: makeLayer('BLOCKED', { detail: 'DATABASE_CONTRACT_MISSING' })
     };
   }
   const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-sq-'));
@@ -168,19 +229,19 @@ export async function verifyDatabaseAndRestartPersistence({
     "    for (const s of schemas) db.exec(fs.readFileSync(s, 'utf8'));",
     "    const tables = db.prepare(\"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'\").all().map(r => r.name);",
     "    if (tables.length === 0) throw new Error('NO_TABLES_CREATED');",
-    "    let rollbackOk = true;",
-    "    if (probe && probe.insertSql) {",
-    "      db.exec('BEGIN;');",
-    "      const ins = db.prepare(probe.insertSql);",
-    "      ins.run(...(probe.insertArgs || []));",
-    "      db.exec('ROLLBACK;');",
-    "      const cntAfterRollback = db.prepare(probe.countSql).get().c;",
-    "      rollbackOk = Number(cntAfterRollback) === 0;",
-    "      if (!rollbackOk) throw new Error('ROLLBACK_FAILED');",
-    "      ins.run(...(probe.insertArgs || []));",
-    "      if (probe.updateSql) db.prepare(probe.updateSql).run(...(probe.updateArgs || []));",
-    "    }",
-    "    console.log('DB_PROBE=' + JSON.stringify({ ok: true, tables, rollbackOk }));",
+    "    let rollbackOk = false;",
+    "    if (!probe || !probe.insertSql || !probe.countSql || !probe.selectSql) throw new Error('DATABASE_CONTRACT_MISSING');",
+    "    const beforeCnt = Number(db.prepare(probe.countSql).get().c);",
+    "    db.exec('BEGIN;');",
+    "    const ins = db.prepare(probe.insertSql);",
+    "    ins.run(...(probe.insertArgs || []));",
+    "    db.exec('ROLLBACK;');",
+    "    const cntAfterRollback = Number(db.prepare(probe.countSql).get().c);",
+    "    rollbackOk = cntAfterRollback === beforeCnt;",
+    "    if (!rollbackOk) throw new Error('ROLLBACK_FAILED');",
+    "    ins.run(...(probe.insertArgs || []));",
+    "    if (probe.updateSql) db.prepare(probe.updateSql).run(...(probe.updateArgs || []));",
+    "    console.log('DB_PROBE=' + JSON.stringify({ ok: true, tables, rollbackOk, baselineCount: beforeCnt }));",
     "  } else if (mode === 'phase2') {",
     "    const tables = db.prepare(\"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'\").all().map(r => r.name);",
     "    let persisted = tables.length > 0;",
@@ -450,18 +511,56 @@ export async function verifyBrokerApiAuthRbac({
  * Coordinates all 6 real backend verification layers in strict Windows AppContainer isolation.
  */
 export async function runBackendVerification({
-  projectId = 'backend-verify',
-  candidateId = 'cand-1',
+  projectId,
+  candidateId,
   candidateRevision = 1,
   candidateDir,
   manifest,
   filesMap = {},
-  architecture = {},
+  architecture = null,
   attestation = null,
   verificationSpec = {},
   sandboxExe = DEFAULT_SANDBOX_EXE,
   timeoutMs = 15000
 } = {}) {
+  if (!projectId || !candidateId || !Number.isInteger(candidateRevision) || candidateRevision < 1) {
+    const blocked = (reason) => makeLayer('BLOCKED', { detail: reason });
+    return {
+      schemaVersion: 1,
+      projectId: projectId || null,
+      candidateId: candidateId || null,
+      candidateRevision: candidateRevision || null,
+      isolationVerified: false,
+      enforcementLevel: 'UNVERIFIED',
+      layers: {
+        backendUnit: blocked('CANDIDATE_IDENTITY_MISSING'),
+        database: blocked('CANDIDATE_IDENTITY_MISSING'),
+        restartPersistence: blocked('CANDIDATE_IDENTITY_MISSING'),
+        apiIntegration: blocked('CANDIDATE_IDENTITY_MISSING'),
+        authentication: blocked('CANDIDATE_IDENTITY_MISSING'),
+        authorization: blocked('CANDIDATE_IDENTITY_MISSING')
+      }
+    };
+  }
+  if (!architecture || typeof architecture !== 'object') {
+    const blocked = (reason) => makeLayer('BLOCKED', { detail: reason });
+    return {
+      schemaVersion: 1,
+      projectId,
+      candidateId,
+      candidateRevision,
+      isolationVerified: false,
+      enforcementLevel: 'UNVERIFIED',
+      layers: {
+        backendUnit: blocked('ARCHITECTURE_MISSING'),
+        database: blocked('ARCHITECTURE_MISSING'),
+        restartPersistence: blocked('ARCHITECTURE_MISSING'),
+        apiIntegration: blocked('ARCHITECTURE_MISSING'),
+        authentication: blocked('ARCHITECTURE_MISSING'),
+        authorization: blocked('ARCHITECTURE_MISSING')
+      }
+    };
+  }
   if (!attestation || attestation.enforcementLevel !== 'ISOLATION_VERIFIED') {
     const blocked = (reason) => makeLayer('BLOCKED', { detail: reason });
     return {
