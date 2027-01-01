@@ -324,31 +324,32 @@
         if (activeNonce) {
           return;
         }
-        // Strict check-to-start budget binding
+        // Strict check-to-start budget binding (P08: missing or mismatched budget MUST block start)
         if (
-          msg.requestBudget !== undefined &&
-          msg.requestBudget !== null &&
           Number.isInteger(current.requestBudget) &&
-          Number(msg.requestBudget) !== current.requestBudget
+          (!Number.isInteger(Number(msg.requestBudget)) ||
+            msg.requestBudget === undefined ||
+            msg.requestBudget === null ||
+            Number(msg.requestBudget) !== current.requestBudget)
         ) {
           await finishWith({
             status: 'FAILED',
             lastError: 'READY_APPROVAL_MISMATCH',
-            logs: [...(current.logs || []), `Stopped: Backend budget (${msg.requestBudget}) does not match approved budget (${current.requestBudget}).`].slice(-80)
+            logs: [...(current.logs || []), `Stopped: Backend budget (${msg.requestBudget === undefined || msg.requestBudget === null ? 'missing' : msg.requestBudget}) does not match approved budget (${current.requestBudget}).`].slice(-80)
           });
           return;
         }
-        // Prevent silent downgrade from automatic full-stack to classic node
+        // Prevent silent downgrade from automatic website/full-stack to standalone nodejs-application
         if (
           current.architectureMode === 'automatic' &&
           msg.architecture &&
-          current.expectedClassification === 'unified-fullstack-application' &&
-          msg.architecture.architectureClassification !== 'unified-fullstack-application'
+          msg.architecture.architectureClassification === 'nodejs-application' &&
+          /\b(?:full-?stack|rest api|sqlite|database|website|html|browser|dashboard|frontend)\b/i.test(String(current.description || ''))
         ) {
           await finishWith({
             status: 'FAILED',
             lastError: 'ARCHITECTURE_DOWNGRADE_BLOCKED',
-            logs: [...(current.logs || []), 'Stopped: Architecture downgrade blocked before start.'].slice(-80)
+            logs: [...(current.logs || []), 'Stopped: Architecture downgrade to nodejs-application blocked before start.'].slice(-80)
           });
           return;
         }
@@ -376,13 +377,21 @@
 
       if (msg.type === 'done') {
         const resObj = msg.result && typeof msg.result === 'object' ? msg.result : null;
-        const outputFolder = resObj && resObj.outputDir
-          ? String(resObj.outputDir).trim()
-          : (typeof msg.message === 'string' ? msg.message.trim() : '');
-        if (!outputFolder || (resObj && resObj.status && resObj.status !== 'COMPLETED')) {
+        if (resObj && (resObj.ok === false || (resObj.status && resObj.status !== 'COMPLETED'))) {
           await finishWith({
             status: 'FAILED',
-            lastError: (resObj && resObj.status) || 'INCOMPLETE_DELIVERY_RESPONSE',
+            lastError: resObj.status || 'INCOMPLETE_DELIVERY_RESPONSE',
+            logs: [...(current.logs || []), `Stopped: Backend reported ${resObj.status || 'delivery failure'}.`].slice(-80)
+          });
+          return;
+        }
+        const outputFolder = resObj && resObj.outputDir
+          ? String(resObj.outputDir).trim()
+          : (typeof msg.message === 'string' && msg.message !== 'Project delivered successfully' ? msg.message.trim() : '');
+        if (!outputFolder) {
+          await finishWith({
+            status: 'FAILED',
+            lastError: 'INCOMPLETE_DELIVERY_RESPONSE',
             logs: [...(current.logs || []), 'Stopped: Incomplete delivery response received.'].slice(-80)
           });
           return;

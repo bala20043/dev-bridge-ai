@@ -10,7 +10,7 @@ import {buildTaskGraph,calculateBudgetPreflight} from './dynamic-task-graph.mjs'
 import {PHASE4_RUNTIME_CAPABILITIES,planAutomaticArchitecture} from './automatic-architecture-planner.mjs';
 import {runAppContainerCanaryAttestation} from './fullstack-isolation-runtime.mjs';
 import {assertNoUntrustedOverrides,inspectMode1FullStackCapabilities} from './mode1-fullstack-adapters.mjs';
-import {buildRecoveryPreview,resolveMode1RecoveryRoute,RECOVERY_ROUTES} from './mode1-recovery-router.mjs';
+import {buildRecoveryPreview,findRecoveryCheckpoint,resolveMode1RecoveryRoute,validateRecoveryApproval,RECOVERY_ROUTES} from './mode1-recovery-router.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 export function frame(obj){
  const body=Buffer.from(JSON.stringify(obj)),header=Buffer.alloc(4);
@@ -81,6 +81,18 @@ export function session({send,connect,run,runGateway,runHybrid,probeAntigravity,
     const preview=buildRecoveryPreview(folder,{draftHash:msg.draftHash||null,projectId:msg.projectId||null});
     state='finished';
     send({type:msg.action,...preview});
+    return;
+   }
+   if(state==='initial'&&msg.action==='mode1_recovery_validate'){
+    const lookup=findRecoveryCheckpoint(folder,{draftHash:msg.draftHash||null,projectId:msg.projectId||null});
+    if(!lookup.ok||!lookup.checkpoint){
+     state='finished';
+     send({type:'mode1_recovery_validate',ok:false,code:lookup.code||'RECOVERY_RECORD_NOT_FOUND'});
+     return;
+    }
+    const res=validateRecoveryApproval(msg.approval||msg,lookup.checkpoint);
+    state='finished';
+    send({type:'mode1_recovery_validate',...res});
     return;
    }
    if(state==='initial'&&msg.action==='campusflow_recovery_info'){
@@ -346,7 +358,15 @@ export function session({send,connect,run,runGateway,runHybrid,probeAntigravity,
    fs.writeFileSync(path.join(p,'pid'),String(process.pid));
    await checkpoint();
    const out=await run(build,progress,folder,input,checkpoint);
-   finish('done',out);
+   if(out&&typeof out==='object'){
+    if(out.ok===true&&out.status==='COMPLETED'&&typeof out.outputDir==='string'&&out.outputDir.trim()){
+     finish('done','Project delivered successfully',{schemaVersion:2,result:out});
+    }else{
+     finish('stop',String(out.status||'DELIVERY_FAILED'),{schemaVersion:2,result:out});
+    }
+   }else{
+    finish('done',out);
+   }
   }catch(e){
    const code=String(e.code||e.message);
    if(mode==='hybrid'){

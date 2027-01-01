@@ -47,14 +47,35 @@ export function buildFullstackVerificationReport({ architecture, layers = {} } =
       : { status: 'NOT_REQUIRED' }
   };
 
-  const requiredFailed = Object.entries(report).filter(([, v]) => ['FAIL', 'SKIPPED', 'BLOCKED'].includes(v.status));
-  const ok = isFullstack
-    ? requiredFailed.filter(([k]) => k !== 'backendIsolation').length === 0
-    : requiredFailed.length === 0;
+  const requiredMap = {
+    manifest: true,
+    syntaxAndContracts: true,
+    frontendUnit: uiReq,
+    backendUnit: apiReq,
+    database: dbReq,
+    apiIntegration: apiReq,
+    authentication: authReq,
+    authorization: Boolean(architecture?.authorizationRequired),
+    browser: uiReq,
+    responsive: uiReq,
+    restartPersistence: dbReq,
+    boundaryTesting: true,
+    evidenceIntegrity: true,
+    backendIsolation: apiReq
+  };
+
+  // Phase 4I.3.4 (P03): ANY required layer whose status !== 'PASS' blocks review preflight.
+  // UNSUPPORTED, NOT_REQUIRED, UNKNOWN, SKIPPED, BLOCKED, FAIL, CANCELLED, TIMEOUT are all rejected.
+  const requiredFailed = Object.entries(report).filter(([k, v]) => {
+    if (!requiredMap[k]) return false;
+    return v.status !== 'PASS';
+  });
+  const ok = requiredFailed.length === 0;
 
   return {
     ok,
-    reviewPreflightReady: requiredFailed.length === 0,
+    reviewPreflightReady: ok,
+    deliveryReady: ok,
     blockingLayers: requiredFailed.map(([k, v]) => ({ layer: k, status: v.status, detail: v.detail || null })),
     layers: report,
     evaluatedAt: new Date().toISOString()

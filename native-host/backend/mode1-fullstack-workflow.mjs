@@ -57,7 +57,21 @@ export async function runFullStackWorkflow(
   if (!arch || !arch.backendRequired) {
     throw Object.assign(new Error('INVALID_FULLSTACK_ARCHITECTURE'), { code: 'INVALID_FULLSTACK_ARCHITECTURE' });
   }
-  const maxBudget = Number.isInteger(input.requestBudget) && input.requestBudget >= 2 ? input.requestBudget : 8;
+  // Phase 4I.3.4 (P07): NEVER substitute a hidden default budget of 8 for an explicit budget like 1.
+  if (!Number.isInteger(input.requestBudget) || input.requestBudget < 1 || input.requestBudget > 12) {
+    throw Object.assign(new Error('INVALID_REQUEST_BUDGET'), {
+      code: 'INVALID_REQUEST_BUDGET',
+      providedBudget: input.requestBudget
+    });
+  }
+  if (input.requestBudget < 2) {
+    throw Object.assign(new Error('INSUFFICIENT_APPROVED_BUDGET'), {
+      code: 'INSUFFICIENT_APPROVED_BUDGET',
+      providedBudget: input.requestBudget,
+      minimumRequired: 2
+    });
+  }
+  const maxBudget = input.requestBudget;
   const reviewReserve = 1;
   let codexUsed = 0;
   const spend = (stage) => {
@@ -180,10 +194,15 @@ export async function runFullStackWorkflow(
   const fsReport = buildFullstackVerificationReport({
     architecture: arch,
     layers: {
-      manifest: { status: 'PASS' },
-      syntaxAndContracts: { status: 'PASS' },
-      backendIsolation: { status: 'PASS', detail: 'ISOLATION_VERIFIED' },
-      evidenceIntegrity: { status: 'PASS' },
+      manifest: { status: built.ok ? 'PASS' : 'FAIL' },
+      syntaxAndContracts: { status: integration.ok ? 'PASS' : 'FAIL' },
+      backendIsolation: {
+        status: attestation?.enforcementLevel === 'ISOLATION_VERIFIED' ? 'PASS' : 'BLOCKED',
+        detail: attestation?.enforcementLevel || 'FULLSTACK_ISOLATION_UNVERIFIED'
+      },
+      evidenceIntegrity: {
+        status: built.ok && integration.ok && attestation?.enforcementLevel === 'ISOLATION_VERIFIED' ? 'PASS' : 'BLOCKED'
+      },
       ...runtimeLayers
     }
   });
@@ -249,13 +268,14 @@ export async function runFullStackWorkflow(
     correctionHistory
   });
   return {
-    ok: delivery.ok,
-    status: 'COMPLETED',
+    ok: Boolean(delivery.ok),
+    status: delivery.ok ? 'COMPLETED' : 'DELIVERY_FAILED',
     projectId: pid,
     route: 'fullstack',
     codexUsed,
     codexBudget: maxBudget,
     outputDir: delivery.outputDir,
+    files: built.manifest.files.map((f) => f.relativePath),
     fileCount: delivery.fileCount,
     hashes: delivery.hashes,
     attestation,

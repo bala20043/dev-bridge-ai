@@ -172,11 +172,11 @@ const verify=()=>{
   assert.equal(diskHashes[f],payload.verifiedExecution.promotedHashes[f]);
  }
  const preflight=validateMode1ReviewReadiness({
-  candidateRevision:1,
-  taskSourceFingerprint:payload.sourceFingerprint,
-  checkSourceFingerprint:payload.checks?.[0]?.sourceFingerprint||payload.sourceFingerprint,
-  verifiedExecutionFingerprint:payload.sourceFingerprint,
-  applicationFingerprint:payload.sourceFingerprint,
+  candidateRevision:result?.attempt_number||1,
+  taskSourceFingerprint:bind.sourceFingerprint,
+  checkSourceFingerprint:payload.checks?.[0]?.sourceFingerprint||null,
+  verifiedExecutionFingerprint:payload.sourceFingerprint||null,
+  applicationFingerprint:bind.sourceFingerprint,
   promotedHashes:payload.verifiedExecution.promotedHashes,
   diskHashes,
   requiredFiles:targets,
