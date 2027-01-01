@@ -57,4 +57,28 @@ test('F04: validateGenerationGroups and calculateBudgetPreflight reject empty, d
   );
   assert.equal(badOrder.ok, false);
   assert.equal(badOrder.code, 'INVALID_GROUP_DEPENDENCY_ORDER');
+
+  // Missing declared dependency MUST fail
+  const missingDep = validateGenerationGroups(
+    [['a']],
+    { files: [{ relativePath: 'a', dependencies: ['missing'] }] }
+  );
+  assert.equal(missingDep.ok, false);
+  assert.equal(missingDep.code, 'MISSING_MANIFEST_DEPENDENCY');
+
+  // Duplicate manifest file MUST fail
+  const dupManifest = validateGenerationGroups(
+    [['a']],
+    { files: [{ relativePath: 'a' }, { relativePath: 'a' }] }
+  );
+  assert.equal(dupManifest.ok, false);
+  assert.equal(dupManifest.code, 'DUPLICATE_MANIFEST_FILE');
+
+  // Self dependency MUST fail
+  const selfDep = validateGenerationGroups(
+    [['a']],
+    { files: [{ relativePath: 'a', dependencies: ['a'] }] }
+  );
+  assert.equal(selfDep.ok, false);
+  assert.equal(selfDep.code, 'SELF_DEPENDENCY');
 });

@@ -68,10 +68,41 @@ const memBeforeMb = Math.round(os.freemem() / (1024 * 1024));
 const syntax = checkMjsSyntax();
 const backend = runSuiteDir(BACKEND_TEST_DIR, 180000);
 const rootSuites = runSuiteDir(ROOT_TEST_DIR, 180000);
+const phase2TestsDir = process.env.DEVBRIDGE_PHASE2_TESTS_DIR
+  || 'C:\\Users\\balam\\Downloads\\devbridge-ai-cli-consolidation\\phase2\\dist\\tests';
+const phase2Compiled = fs.existsSync(phase2TestsDir)
+  ? (() => {
+      const files = fs.readdirSync(phase2TestsDir)
+        .filter((f) => f.endsWith('.test.js'))
+        .sort()
+        .map((f) => path.join(phase2TestsDir, f));
+      if (files.length === 0) return { available: false, suites: 0, tests: 0, pass: 0, fail: 0, skipped: 0, exitCode: 0 };
+      const res = spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...files], {
+        cwd: path.resolve(phase2TestsDir, '../..'),
+        encoding: 'utf8',
+        timeout: 180000,
+        env: { ...process.env, DEVBRIDGE_OFFLINE_AUDIT: '1' }
+      });
+      const out = `${res.stdout || ''}\n${res.stderr || ''}`;
+      const getCount = (label) => {
+        const m = out.match(new RegExp(`ℹ ${label} (\\d+)`));
+        return m ? Number(m[1]) : 0;
+      };
+      return {
+        available: true,
+        exitCode: res.status ?? 1,
+        suites: files.length,
+        tests: getCount('tests'),
+        pass: getCount('pass'),
+        fail: getCount('fail'),
+        skipped: getCount('skipped')
+      };
+    })()
+  : { available: false, suites: 0, tests: 0, pass: 0, fail: 0, skipped: 0, exitCode: 0 };
 const memAfterMb = Math.round(os.freemem() / (1024 * 1024));
 
 const result = {
-  phase: '4I.3.6A.7',
+  phase: '4I.3.6A.9',
   offlineFlagVerified: true,
   sandboxAvailable: fs.existsSync(DEFAULT_SANDBOX),
   nodeVersion: process.version,
@@ -81,6 +112,7 @@ const result = {
   syntaxCheck: syntax,
   backendSuites: backend,
   repositoryRootSuites: rootSuites,
+  compiledPhase2Suites: phase2Compiled,
   liveAiDispatchesAttempted: 0,
   gatewayDispatchesAttempted: 0,
   devbridgeCreditsSpent: 0
@@ -94,7 +126,8 @@ if (
   rootSuites.exitCode !== 0 ||
   rootSuites.fail > 0 ||
   backend.tests === 0 ||
-  rootSuites.tests === 0
+  rootSuites.tests === 0 ||
+  (phase2Compiled.available && (phase2Compiled.exitCode !== 0 || phase2Compiled.fail > 0))
 ) {
   process.exit(1);
 }

@@ -113,15 +113,30 @@ export function validateGenerationGroups(groups, manifest) {
   if (manifestFilesArr.length === 0) {
     return { ok: false, code: 'EMPTY_MANIFEST', reason: 'Manifest must declare at least one file.' };
   }
-  const manifestFiles = new Set(
-    manifestFilesArr.map((f) => String(f.relativePath).replace(/\\/g, '/'))
-  );
+  const manifestFiles = new Set();
+  for (const f of manifestFilesArr) {
+    const norm = String(f.relativePath).replace(/\\/g, '/');
+    if (manifestFiles.has(norm)) {
+      return { ok: false, code: 'DUPLICATE_MANIFEST_FILE', reason: `Duplicate manifest file entry: ${norm}` };
+    }
+    manifestFiles.add(norm);
+  }
   const depsByFile = new Map(
     manifestFilesArr.map((f) => [
       String(f.relativePath).replace(/\\/g, '/'),
       Array.isArray(f.dependencies) ? f.dependencies.map((d) => String(d).replace(/\\/g, '/')) : []
     ])
   );
+  for (const [rel, deps] of depsByFile.entries()) {
+    for (const dep of deps) {
+      if (dep === rel) {
+        return { ok: false, code: 'SELF_DEPENDENCY', reason: `File cannot depend on itself: ${rel}` };
+      }
+      if (!manifestFiles.has(dep)) {
+        return { ok: false, code: 'MISSING_MANIFEST_DEPENDENCY', reason: `${rel} declares missing dependency: ${dep}` };
+      }
+    }
+  }
   const groupIndexByFile = new Map();
   const seen = new Set();
   for (let i = 0; i < groups.length; i++) {

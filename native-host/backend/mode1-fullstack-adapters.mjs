@@ -274,28 +274,53 @@ export async function createMode1FullStackAdapters({
           '',
           input.description
         ].join('\n');
+        // F01: Extract individually traceable mandatory requirements instead of hardcoded REQ-1.
+        const extractedLines = Array.isArray(input.requirements) && input.requirements.length > 0
+          ? input.requirements.map((r) => (typeof r === 'string' ? r.trim() : String(r?.sourceText || r?.text || '').trim())).filter(Boolean)
+          : String(input.description || '')
+              .split(/\r?\n/)
+              .map((l) => l.replace(/^\s*[-*•\d.)]+\s*/, '').trim())
+              .filter((l) => l.length >= 6)
+              .slice(0, 20);
+        const reqList = (extractedLines.length > 0 ? extractedLines : [String(input.description || '').trim()]).map((text, idx) => ({
+          id: `REQ-${idx + 1}`,
+          sourceText: text,
+          mandatory: true,
+          section: 'core'
+        }));
         const brief = {
           description: briefText,
           hash: sha(briefText),
           revision: 1,
           sourceComplete: true,
-          mandatoryIds: ['REQ-1'],
+          mandatoryIds: reqList.map((r) => r.id),
           optionalIds: [],
-          requirements: [{ id: 'REQ-1', sourceText: input.description, mandatory: true, section: 'core' }]
+          requirements: reqList
         };
         const rawPlan = await restrictedPlan(call, brief, ws, {
           requireApplicationContract: Boolean(architecture.backendRequired)
         });
         budgetLedger.planning += 1;
-        const uniqueFiles = [...new Set(rawPlan.tasks.flatMap((t) => t.targetFiles || []))];
-        const files = uniqueFiles.map((rel) => {
-          const norm = String(rel).replace(/\\/g, '/');
-          const task = rawPlan.tasks.find((t) => (t.targetFiles || []).includes(rel));
+        const taskByKey = new Map(rawPlan.tasks.map((t) => [t.taskKey, t]));
+        const uniqueFiles = [...new Set(rawPlan.tasks.flatMap((t) => (t.targetFiles || []).map((f) => String(f).replace(/\\/g, '/'))))];
+        const files = uniqueFiles.map((norm) => {
+          const task = rawPlan.tasks.find((t) => (t.targetFiles || []).map((f) => String(f).replace(/\\/g, '/')).includes(norm));
+          // F04: Preserve real task dependency file mappings instead of hardcoded dependencies: [].
+          const depFiles = [];
+          for (const depKey of task?.dependsOn || []) {
+            const depTask = taskByKey.get(depKey);
+            for (const df of depTask?.targetFiles || []) {
+              const dfNorm = String(df).replace(/\\/g, '/');
+              if (dfNorm !== norm && uniqueFiles.includes(dfNorm) && !depFiles.includes(dfNorm)) {
+                depFiles.push(dfNorm);
+              }
+            }
+          }
           return {
             relativePath: norm,
             role: norm.startsWith('test') ? 'test' : norm.endsWith('.sql') ? 'schema' : norm.endsWith('.md') ? 'doc' : 'source',
             responsibility: task?.title || norm,
-            dependencies: []
+            dependencies: depFiles
           };
         });
         const generationGroups = rawPlan.tasks

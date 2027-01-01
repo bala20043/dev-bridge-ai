@@ -635,12 +635,16 @@ export async function verifyBrokerApiAuthRbac({
           rErrors.push(`${rc.role || 'guest'} ${rc.method || 'GET'} ${rc.path}: got ${r.status}, expected ${rc.expectStatus}`);
         }
       }
+      const rbacReceipts = broker.getStats().receipts || [];
       rbacLayer = missingRoleSession
-        ? makeLayer('BLOCKED', { passed: rp, failed: rf, detail: rErrors.join('; '), durationMs: Date.now() - t0 })
+        ? makeLayer('BLOCKED', { passed: rp, failed: rf, workerReceipts: rbacReceipts, detail: rErrors.join('; '), durationMs: Date.now() - t0 })
         : makeLayer(rf === 0 && rp > 0 ? 'PASS' : 'FAIL', {
             passed: rp,
             failed: rf,
-            enforcementLevel: broker.getStats().lastSandbox?.enforcementLevel || 'UNVERIFIED',
+            workerReceipts: rbacReceipts,
+            enforcementLevel: rbacReceipts.length > 0 && rbacReceipts.every((rc) => rc.enforcementLevel === 'OS_SANDBOX_ENFORCED' && rc.cleanupOk === true)
+              ? 'OS_SANDBOX_ENFORCED'
+              : 'UNVERIFIED',
             durationMs: Date.now() - t0,
             ...(rErrors.length ? { detail: rErrors.join('; ') } : {})
           });
