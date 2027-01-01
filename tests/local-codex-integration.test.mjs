@@ -101,7 +101,20 @@ test('Automatic Codex lifecycle: create -> check -> ready -> start -> pause/resu
     port = makeMockPort((m, p) => {
       if (m.action === 'check') {
         assert.equal(m.kind, 'node');
-        p.emit({ type: 'ready', nonce: 'n-123', message: 'Ready under C:\\Users\\balam\\DevBridge-Projects' });
+        p.emit({
+          type: 'ready',
+          nonce: 'n-123',
+          requestBudget: 4,
+          architecture: {
+            architectureClassification: 'nodejs-application',
+            backendRequired: true,
+            frontendRequired: false,
+            databaseRequired: false,
+            authenticationRequired: false,
+            authorizationRequired: false
+          },
+          message: 'Ready under C:\\Users\\balam\\DevBridge-Projects'
+        });
       }
     });
     return port;

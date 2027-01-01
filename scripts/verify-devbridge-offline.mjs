@@ -87,6 +87,14 @@ const result = {
 };
 
 console.log(JSON.stringify(result, null, 2));
-if (syntax.failed > 0 || backend.exitCode !== 0 || backend.fail > 0) {
+if (
+  syntax.failed > 0 ||
+  backend.exitCode !== 0 ||
+  backend.fail > 0 ||
+  rootSuites.exitCode !== 0 ||
+  rootSuites.fail > 0 ||
+  backend.tests === 0 ||
+  rootSuites.tests === 0
+) {
   process.exit(1);
 }

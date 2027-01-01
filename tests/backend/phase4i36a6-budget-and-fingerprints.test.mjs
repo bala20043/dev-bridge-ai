@@ -31,8 +31,15 @@ test('F04: exact grouped-generation budget permits 20 files / 4 groups / 8 budge
   assert.equal(b8.optionalCorrectionReserve, 2);
   assert.equal(b8.reservedReviewRequests, 1);
 
-  // 1 planning + 6 generation + 1 review = 8 exact fit
-  const sixGroups = Array.from({ length: 6 }, (_, i) => [`src/g${i}.js`]);
+  // 1 planning + 6 valid generation groups covering all 20 manifest files + 1 review = 8 exact fit
+  const sixGroups = [
+    files.slice(0, 4).map((f) => f.relativePath),
+    files.slice(4, 8).map((f) => f.relativePath),
+    files.slice(8, 12).map((f) => f.relativePath),
+    files.slice(12, 16).map((f) => f.relativePath),
+    files.slice(16, 18).map((f) => f.relativePath),
+    files.slice(18, 20).map((f) => f.relativePath)
+  ];
   const b6exact = calculateBudgetPreflight(manifest, { codexBudget: 8, generationGroups: sixGroups, planningRequests: 1 });
   assert.equal(b6exact.ok, true);
   assert.equal(b6exact.minimumRequired, 8);

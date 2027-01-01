@@ -1,0 +1,22 @@
+{
+  "phase": "4I.3.6A.8",
+  "startingCommit": "109ee5a94a7a2a916cea67529f487bdbce1f5b0c",
+  "backupDir": "C:\\Users\\balam\\Downloads\\DevBridge-Custom-Codex\\backup-phase4i36a8-20270101-225447",
+  "auditCommand": "node scripts/verify-devbridge-offline.mjs --offline",
+  "exitCode": 0,
+  "totalDurationMs": 41886,
+  "memory": { "beforeFreeMb": 566, "afterFreeMb": 1039, "totalMb": 5989 },
+  "syntaxCheck": { "total": 38, "passed": 38, "failed": 0 },
+  "backendSuites": { "suites": 10, "tests": 42, "pass": 42, "fail": 0, "skipped": 0, "exitCode": 0, "durationMs": 23547.1786 },
+  "repositoryRootSuites": { "suites": 19, "tests": 95, "pass": 95, "fail": 0, "skipped": 0, "exitCode": 0, "durationMs": 15554.163 },
+  "combined": { "suites": 29, "tests": 137, "pass": 137, "fail": 0, "skipped": 0 },
+  "backendSyncedModules": ["dynamic-task-graph.mjs"],
+  "orphanSandboxProcesses": 0,
+  "liveAiDispatchesAttempted": 0,
+  "gatewayDispatchesAttempted": 0,
+  "devbridgeCreditsSpent": 0,
+  "paidCharges": 0,
+  "zipFiles": 0,
+  "gitCommitsPerformed": 0,
+  "gitPushesPerformed": 0
+}

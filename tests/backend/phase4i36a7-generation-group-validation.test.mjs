@@ -44,4 +44,17 @@ test('F04: validateGenerationGroups and calculateBudgetPreflight reject empty, d
   assert.equal(bOk.ok, true);
   assert.equal(bOk.minimumRequired, 4);
   assert.equal(bOk.optionalCorrectionReserve, 0);
+
+  // Empty manifest MUST fail
+  const emptyManifest = validateGenerationGroups([['x']], { files: [] });
+  assert.equal(emptyManifest.ok, false);
+  assert.equal(emptyManifest.code, 'EMPTY_MANIFEST');
+
+  // Invalid dependency ordering (b depends on a, but b scheduled before a) MUST fail
+  const badOrder = validateGenerationGroups(
+    [['b'], ['a']],
+    { files: [{ relativePath: 'a' }, { relativePath: 'b', dependencies: ['a'] }] }
+  );
+  assert.equal(badOrder.ok, false);
+  assert.equal(badOrder.code, 'INVALID_GROUP_DEPENDENCY_ORDER');
 });

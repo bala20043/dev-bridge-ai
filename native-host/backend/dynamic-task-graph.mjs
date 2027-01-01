@@ -109,9 +109,20 @@ export function validateGenerationGroups(groups, manifest) {
   if (!Array.isArray(groups) || groups.length === 0) {
     return { ok: false, code: 'EMPTY_GENERATION_GROUP', reason: 'generationGroups must be a non-empty array.' };
   }
+  const manifestFilesArr = Array.isArray(manifest?.files) ? manifest.files : [];
+  if (manifestFilesArr.length === 0) {
+    return { ok: false, code: 'EMPTY_MANIFEST', reason: 'Manifest must declare at least one file.' };
+  }
   const manifestFiles = new Set(
-    (manifest?.files || []).map((f) => String(f.relativePath).replace(/\\/g, '/'))
+    manifestFilesArr.map((f) => String(f.relativePath).replace(/\\/g, '/'))
   );
+  const depsByFile = new Map(
+    manifestFilesArr.map((f) => [
+      String(f.relativePath).replace(/\\/g, '/'),
+      Array.isArray(f.dependencies) ? f.dependencies.map((d) => String(d).replace(/\\/g, '/')) : []
+    ])
+  );
+  const groupIndexByFile = new Map();
   const seen = new Set();
   for (let i = 0; i < groups.length; i++) {
     const g = groups[i];
@@ -123,19 +134,28 @@ export function validateGenerationGroups(groups, manifest) {
       if (!rel) {
         return { ok: false, code: 'EMPTY_GENERATION_TARGET', reason: `Group ${i + 1} contains an empty target path.` };
       }
-      if (manifestFiles.size > 0 && !manifestFiles.has(rel)) {
+      if (!manifestFiles.has(rel)) {
         return { ok: false, code: 'UNKNOWN_MANIFEST_FILE', reason: `Target not in approved manifest: ${rel}` };
       }
       if (seen.has(rel)) {
         return { ok: false, code: 'DUPLICATE_GENERATION_TARGET', reason: `Duplicate generation target: ${rel}` };
       }
       seen.add(rel);
+      groupIndexByFile.set(rel, i);
     }
   }
-  if (manifestFiles.size > 0) {
-    const missing = [...manifestFiles].filter((f) => !seen.has(f));
-    if (missing.length > 0) {
-      return { ok: false, code: 'INCOMPLETE_GENERATION_COVERAGE', reason: `Manifest files missing from generationGroups: ${missing.join(', ')}` };
+  const missing = [...manifestFiles].filter((f) => !seen.has(f));
+  if (missing.length > 0) {
+    return { ok: false, code: 'INCOMPLETE_GENERATION_COVERAGE', reason: `Manifest files missing from generationGroups: ${missing.join(', ')}` };
+  }
+  // Enforce dependency ordering: every declared dependency must appear in the same or an earlier group.
+  for (const [rel, deps] of depsByFile.entries()) {
+    const targetIdx = groupIndexByFile.get(rel);
+    for (const dep of deps) {
+      if (!groupIndexByFile.has(dep)) continue;
+      if (groupIndexByFile.get(dep) > targetIdx) {
+        return { ok: false, code: 'INVALID_GROUP_DEPENDENCY_ORDER', reason: `${rel} (group ${targetIdx + 1}) depends on ${dep} (group ${groupIndexByFile.get(dep) + 1}).` };
+      }
     }
   }
   return { ok: true, groupCount: groups.length, targetCount: seen.size };
