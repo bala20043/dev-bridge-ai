@@ -24,6 +24,7 @@ import { pathToFileURL } from 'node:url';
 import { PHASE4_RUNTIME_CAPABILITIES } from './automatic-architecture-planner.mjs';
 import { deliverDynamicProject, saveDynamicCheckpoint } from './dynamic-development-coordinator.mjs';
 import { DEFAULT_SANDBOX_EXE, startTrustedCommunicationBroker } from './fullstack-communication-broker.mjs';
+import { runBackendVerification } from './fullstack-backend-verifier.mjs';
 import { runAppContainerCanaryAttestationAsync } from './fullstack-isolation-runtime.mjs';
 import { buildFullstackVerificationReport } from './fullstack-verification-engine.mjs';
 
@@ -398,7 +399,7 @@ export async function createMode1FullStackAdapters({
       }
     },
 
-    async verifyFn({ manifest, filesMap, attestation, browserVerifyFn = null }) {
+    async verifyFn({ manifest, filesMap, architecture = null, attestation, verificationSpec = null, browserVerifyFn = null }) {
       const requiredFiles = (manifest?.files || []).map((f) => f.relativePath);
       const entries = Object.entries(filesMap || {});
       // Phase 4I.3.4 (P01): Reject empty filesMap or missing required files immediately.
@@ -451,43 +452,6 @@ export async function createMode1FullStackAdapters({
           fs.mkdirSync(path.dirname(dest), { recursive: true });
           fs.writeFileSync(dest, String(content), 'utf8');
         }
-        // Real SQLite schema execution + restart persistence check in disposable temp DB
-        const schemaFiles = requiredFiles.filter((f) => f.endsWith('.sql'));
-        let dbResult = { status: 'NOT_REQUIRED' };
-        let restartResult = { status: 'NOT_REQUIRED' };
-        if (schemaFiles.length > 0) {
-          try {
-            const { DatabaseSync } = await import('node:sqlite');
-            const dbPath = path.join(tmp, 'verify.sqlite');
-            let tables = [];
-            let tablesAfter = [];
-            const db1 = new DatabaseSync(dbPath);
-            try {
-              for (const sf of schemaFiles) {
-                db1.exec(String(filesMap[sf]));
-              }
-              tables = db1.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
-            } finally {
-              try { db1.close(); } catch {}
-            }
-            const db2 = new DatabaseSync(dbPath);
-            try {
-              tablesAfter = db2.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
-            } finally {
-              try { db2.close(); } catch {}
-            }
-            const persisted = tables.length > 0 && tables.length === tablesAfter.length;
-            dbResult = tables.length > 0
-              ? { status: 'PASS', passed: tables.length, detail: `Executed ${schemaFiles.length} schema file(s)` }
-              : { status: 'FAIL', detail: 'Schema created zero tables' };
-            restartResult = persisted
-              ? { status: 'PASS', passed: tablesAfter.length, detail: 'Schema persisted across close/reopen' }
-              : { status: 'FAIL', detail: 'Tables did not persist across restart' };
-          } catch (err) {
-            dbResult = { status: 'FAIL', detail: err.message };
-            restartResult = { status: 'BLOCKED', detail: 'Skipped because schema failed' };
-          }
-        }
         // Real JS syntax check via Node vm compilation (never executes untrusted code)
         const { Script } = await import('node:vm');
         const jsFiles = requiredFiles.filter((f) => f.endsWith('.js') || f.endsWith('.cjs'));
@@ -501,6 +465,25 @@ export async function createMode1FullStackAdapters({
         }
         const hasBackend = requiredFiles.some((f) => f.startsWith('backend/'));
         const hasFrontend = requiredFiles.some((f) => f.endsWith('.html'));
+        const effArch = architecture || {
+          frontendRequired: hasFrontend,
+          backendRequired: hasBackend,
+          databaseRequired: requiredFiles.some((f) => f.endsWith('.sql')),
+          authenticationRequired: requiredFiles.some((f) => /auth/i.test(f)),
+          authorizationRequired: requiredFiles.some((f) => /auth|rbac/i.test(f))
+        };
+        // Phase 4I.3.6A: Execute ALL 6 backend verification layers strictly inside Windows AppContainer
+        // (NEVER runs untrusted SQL or JS inside the trusted host process).
+        const backendResult = await runBackendVerification({
+          projectId: projectId || 'mode1-fullstack',
+          candidateDir: tmp,
+          manifest,
+          filesMap,
+          architecture: effArch,
+          attestation,
+          verificationSpec: verificationSpec || {},
+          sandboxExe: launcher
+        });
         const browserOut = hasFrontend && typeof browserVerifyFn === 'function'
           ? await browserVerifyFn({ candidateDir: tmp, manifest, filesMap })
           : null;
@@ -509,22 +492,22 @@ export async function createMode1FullStackAdapters({
           syntaxAndContracts: syntaxErrors.length === 0
             ? { status: 'PASS', passed: jsFiles.length }
             : { status: 'FAIL', detail: syntaxErrors.join('; ') },
-          backendUnit: hasBackend
-            ? (syntaxErrors.length === 0 ? { status: 'BLOCKED', detail: 'AppContainer backend unit runner required' } : { status: 'FAIL', detail: 'Backend syntax errors' })
-            : { status: 'NOT_REQUIRED' },
-          database: dbResult,
-          apiIntegration: hasBackend ? { status: 'BLOCKED', detail: 'Live broker API integration run required' } : { status: 'NOT_REQUIRED' },
-          authentication: requiredFiles.some((f) => /auth/i.test(f)) ? { status: 'BLOCKED', detail: 'Live auth flow execution required' } : { status: 'NOT_REQUIRED' },
-          authorization: requiredFiles.some((f) => /auth|rbac/i.test(f)) ? { status: 'BLOCKED', detail: 'Live RBAC flow execution required' } : { status: 'NOT_REQUIRED' },
-          frontendUnit: hasFrontend ? (syntaxErrors.length === 0 ? { status: 'BLOCKED', detail: 'Frontend behavioral check required' } : { status: 'FAIL', detail: 'Syntax errors' }) : { status: 'NOT_REQUIRED' },
+          backendUnit: syntaxErrors.length === 0
+            ? backendResult.layers.backendUnit
+            : { status: 'FAIL', detail: 'Backend syntax errors' },
+          database: backendResult.layers.database,
+          apiIntegration: backendResult.layers.apiIntegration,
+          authentication: backendResult.layers.authentication,
+          authorization: backendResult.layers.authorization,
+          restartPersistence: backendResult.layers.restartPersistence,
+          frontendUnit: hasFrontend ? (syntaxErrors.length === 0 ? { status: 'BLOCKED', detail: 'Frontend behavioral check belongs to Phase 4I.3.6B' } : { status: 'FAIL', detail: 'Syntax errors' }) : { status: 'NOT_REQUIRED' },
           browser: hasFrontend
             ? (browserOut && browserOut.ok ? { status: 'PASS', detail: browserOut.detail || 'Headless Edge verified' } : { status: 'BLOCKED', detail: 'BROWSER_VERIFICATION_REQUIRED' })
             : { status: 'NOT_REQUIRED' },
           responsive: hasFrontend
             ? (browserOut && browserOut.responsiveOk ? { status: 'PASS', detail: '5 viewports verified' } : { status: 'BLOCKED', detail: 'RESPONSIVE_VERIFICATION_REQUIRED' })
             : { status: 'NOT_REQUIRED' },
-          restartPersistence: restartResult,
-          boundaryTesting: { status: 'BLOCKED', detail: 'Executed boundary suite required' },
+          boundaryTesting: { status: 'BLOCKED', detail: 'Boundary suite belongs to Phase 4I.3.6B' },
           backendIsolation: {
             status: attestation?.enforcementLevel === 'ISOLATION_VERIFIED' ? 'PASS' : 'BLOCKED',
             detail: attestation?.enforcementLevel || 'FULLSTACK_ISOLATION_UNVERIFIED'
