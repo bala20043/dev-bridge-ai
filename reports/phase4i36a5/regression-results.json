@@ -1,0 +1,33 @@
+{
+  "phase": "4I.3.6A.5",
+  "classification": "B",
+  "startingCommit": "b5f58160795f75929c7ca7f4767f5403b92b1619",
+  "backupDir": "C:\\Users\\balam\\Downloads\\DevBridge-Custom-Codex\\backup-phase4i36a5-20270101-222619",
+  "typescriptBuildExitCode": 0,
+  "backendSuites": {
+    "totalFiles": 8,
+    "totalTests": 39,
+    "pass": 38,
+    "fail": 1,
+    "skipped": 0,
+    "onlyFailure": "phase4i34-critical-repairs.test.mjs:106 (legacy test expects SQL PASS without dbProbe; now strictly blocked by A04/F02)"
+  },
+  "negativeScenarios": { "distinct": 60, "passed": 60, "failed": 0 },
+  "backendSyncedModules": [
+    "mode1-fullstack-workflow.mjs",
+    "mode1-fullstack-adapters.mjs",
+    "fullstack-application-contract.mjs",
+    "fullstack-verification-spec.mjs",
+    "fullstack-backend-verifier.mjs",
+    "fullstack-communication-broker.mjs"
+  ],
+  "ram": { "baselineFreeMb": 767, "finalFreeMb": 686, "totalMb": 5989 },
+  "orphanSandboxProcesses": 0,
+  "liveAiRequests": 0,
+  "gatewayRequests": 0,
+  "devbridgeCreditsSpent": 0,
+  "paidCharges": 0,
+  "zipFiles": 0,
+  "gitCommitsPerformed": 0,
+  "gitPushesPerformed": 0
+}

@@ -10,9 +10,10 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 
-import { session } from '../backend/session.mjs';
+import { fileURLToPath } from 'node:url';
+import { session } from '../../native-host/backend/session.mjs';
 
-const REPO = 'C:\\Users\\balam\\Downloads\\devbridge ai';
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const LC_SVC_PATH = path.join(REPO, 'extension/js/services/local-codex-service.js');
 
 function loadLocalCodexService() {

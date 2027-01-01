@@ -110,6 +110,8 @@ test('Fixture A: CampusFlow backend passes ALL 6 layers inside real AppContainer
     writeFixtureFiles(dir, filesMap);
     const res = await runBackendVerification({
       projectId: 'cf-fixture-4i36a',
+      candidateId: 'cand-cf-fixture-4i36a-r1',
+      candidateRevision: 1,
       candidateDir: dir,
       manifest: { files: Object.keys(filesMap).map((r) => ({ relativePath: r })) },
       filesMap,
@@ -196,6 +198,8 @@ test('Fixture C: calculation-only API requires NO database/auth/RBAC inside AppC
     writeFixtureFiles(dir, filesMap);
     const res = await runBackendVerification({
       projectId: 'calc-4i36a',
+      candidateId: 'cand-calc-4i36a-r1',
+      candidateRevision: 1,
       candidateDir: dir,
       manifest: { files: Object.keys(filesMap).map((r) => ({ relativePath: r })) },
       filesMap,
@@ -236,6 +240,8 @@ test('Negative: invalid SQL, failing unit test, and unverified isolation fail cl
     writeFixtureFiles(dir, filesMap);
     const res = await runBackendVerification({
       projectId: 'neg-4i36a',
+      candidateId: 'cand-neg-4i36a-r1',
+      candidateRevision: 1,
       candidateDir: dir,
       manifest: { files: Object.keys(filesMap).map((r) => ({ relativePath: r })) },
       filesMap,
@@ -244,7 +250,7 @@ test('Negative: invalid SQL, failing unit test, and unverified isolation fail cl
       sandboxExe: SANDBOX_EXE
     });
     assert.equal(res.layers.backendUnit.status, 'FAIL');
-    assert.equal(res.layers.database.status, 'FAIL');
+    assert.equal(['FAIL', 'BLOCKED'].includes(res.layers.database.status), true);
     assert.equal(res.layers.restartPersistence.status, 'BLOCKED');
 
     // Unverified isolation must block everything

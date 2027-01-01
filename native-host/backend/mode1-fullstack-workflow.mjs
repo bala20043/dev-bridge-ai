@@ -27,6 +27,28 @@ import { buildBackendVerificationSpec, validateBackendVerificationSpec, canonica
 const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
 
 /**
+ * F01: Strips any synthetic auth credentials before passing applicationContract
+ * into AI generation prompts, checkpoints, or reports.
+ */
+export function sanitizeContractForPrompt(contract) {
+  if (!contract || typeof contract !== 'object') return null;
+  const copy = JSON.parse(JSON.stringify(contract));
+  if (copy.authentication && typeof copy.authentication === 'object') {
+    delete copy.authentication.testCredentials;
+  }
+  return copy;
+}
+
+/**
+ * F02: Computes canonical content-based source fingerprint from actual file bytes.
+ * Never hashes filenames alone.
+ */
+export function computeContentFingerprint(filesMap = {}) {
+  const keys = Object.keys(filesMap || {}).sort();
+  return sha(keys.map((k) => `${k.replace(/\\/g, '/')}:${sha(String(filesMap[k] ?? ''))}`).join('\n'));
+}
+
+/**
  * Resolves the authoritative workflow route from trusted backend input.
  */
 export function resolveMode1Route(input) {
@@ -198,9 +220,19 @@ export async function runFullStackWorkflow(
   }
 
   const budgetCheck = calculateBudgetPreflight(built.manifest, { codexBudget: maxBudget });
+  // F04: Enforce budgetCheck decision BEFORE starting grouped generation (never informational-only).
+  if (budgetCheck && budgetCheck.ok === false) {
+    throw Object.assign(new Error(budgetCheck.code || 'PROJECT_SCOPE_EXCEEDS_BUDGET'), {
+      code: budgetCheck.code || 'PROJECT_SCOPE_EXCEEDS_BUDGET',
+      budgetCheck,
+      codexUsed,
+      callCounts
+    });
+  }
+  const safePromptContract = sanitizeContractForPrompt(plan.applicationContract);
   progress(`MANIFEST_VALIDATED • ${built.manifest.files.length} files • ${built.manifest.tasks.length} tasks`);
 
-  // 3. Grouped generation requests (respects reserved review slot)
+  // 3. Grouped generation requests (respects reserved review slot; F01 propagates sanitized contract)
   const filesMap = {};
   const groups = Array.isArray(plan.generationGroups) && plan.generationGroups.length > 0
     ? plan.generationGroups
@@ -214,6 +246,8 @@ export async function runFullStackWorkflow(
       groupIndex: i,
       targetFiles: groups[i],
       manifest: built.manifest,
+      architecture: arch,
+      applicationContract: safePromptContract,
       completedFiles: { ...filesMap }
     });
     for (const [rel, content] of Object.entries(generated || {})) {
@@ -223,7 +257,7 @@ export async function runFullStackWorkflow(
     }
   }
 
-  // 4. Complete integration check + optional targeted correction
+  // 4. Complete integration check + optional targeted correction (F01/F03)
   let integration = validateCompleteIntegration(built.manifest, filesMap);
   const correctionHistory = [];
   if (!integration.ok && input.repair !== false && typeof adapters.correctFn === 'function' && codexUsed < maxBudget - reviewReserve) {
@@ -232,7 +266,13 @@ export async function runFullStackWorkflow(
     await checkpoint();
     spend('targeted_correction');
     callCounts.correctionAttempts += 1;
-    const fixed = await adapters.correctFn({ scope, issues: integration.issues, filesMap: { ...filesMap } });
+    const fixed = await adapters.correctFn({
+      scope,
+      issues: integration.issues,
+      architecture: arch,
+      applicationContract: safePromptContract,
+      filesMap: { ...filesMap }
+    });
     for (const [rel, content] of Object.entries(fixed || {})) {
       filesMap[rel] = content;
     }
@@ -249,7 +289,7 @@ export async function runFullStackWorkflow(
     });
   }
 
-  // 5. R01/R03: Recompile & validate final candidate-bound verification spec from trusted plan.applicationContract ONLY.
+  // 5. R01/R03/F02: Recompile & validate final candidate-bound verification spec from trusted plan.applicationContract ONLY.
   const candidateId = `cand-${pid}-r${candidateRevision}`;
   const applicationContract = plan.applicationContract || null;
   if (arch.backendRequired && !applicationContract) {
@@ -260,6 +300,7 @@ export async function runFullStackWorkflow(
       callCounts
     });
   }
+  const applicationFingerprint = computeContentFingerprint(filesMap);
   const specBuilt = buildBackendVerificationSpec({
     projectId: pid,
     candidateId,
@@ -274,7 +315,9 @@ export async function runFullStackWorkflow(
         candidateId,
         candidateRevision,
         manifestFingerprint: built.manifest.manifestFingerprint,
-        architecture: arch
+        applicationFingerprint,
+        architecture: arch,
+        stage: 'planning'
       })
     : specBuilt;
   if (!specValid.ok) {
@@ -293,13 +336,21 @@ export async function runFullStackWorkflow(
         architecture: arch,
         manifest: built.manifest,
         filesMap,
+        applicationFingerprint,
         attestation,
         verificationSpec: specBuilt.ok ? specBuilt.spec : null
       })
     : {};
-  const allRequiredBackendEnforced = arch.backendRequired
-    ? ['backendUnit', 'apiIntegration'].every((k) => runtimeLayers[k]?.enforcementLevel === 'OS_SANDBOX_ENFORCED')
-    : true;
+  // F08: Require OS_SANDBOX_ENFORCED receipts across ALL mandatory applicable layers derived from trusted architecture.
+  const mandatoryEnforcementLayers = [
+    ...(arch.backendRequired ? ['backendUnit', 'apiIntegration'] : []),
+    ...(arch.databaseRequired ? ['database', 'restartPersistence'] : []),
+    ...(arch.authenticationRequired ? ['authentication'] : []),
+    ...(arch.authorizationRequired ? ['authorization'] : [])
+  ];
+  const allRequiredBackendEnforced = mandatoryEnforcementLayers.every(
+    (k) => runtimeLayers[k]?.enforcementLevel === 'OS_SANDBOX_ENFORCED'
+  );
   const fsReport = buildFullstackVerificationReport({
     architecture: arch,
     layers: {
@@ -325,19 +376,26 @@ export async function runFullStackWorkflow(
     });
   }
 
-  // 6. Save checkpoint prior to final review
+  // 6. Save checkpoint prior to final review (F03: persists full identity, contract, hashes, callCounts)
   const cpDir = path.join(deliveryRoot, '.mode3-checkpoints', pid);
   const fileHashes = Object.fromEntries(Object.entries(filesMap).map(([k, v]) => [k, sha(String(v))]));
   saveDynamicCheckpoint(path.join(cpDir, 'checkpoint.json'), {
     projectId: pid,
+    candidateId,
+    candidateRevision,
     executionMode: 'codex',
     developmentStrategy: 'dynamic',
     architecture: arch,
+    applicationContract: safePromptContract,
+    applicationContractFingerprint: specBuilt.ok ? specBuilt.spec.applicationContractFingerprint : null,
     manifest: built.manifest,
     completedFiles: filesMap,
     fileHashes,
+    applicationFingerprint,
     codexUsed,
     codexLimit: maxBudget,
+    callCounts,
+    correctionHistory,
     budgetCheck,
     status: 'REVIEW_PENDING'
   });
@@ -345,6 +403,7 @@ export async function runFullStackWorkflow(
   // 7. Independent Codex Review (uses reserved final slot)
   await checkpoint();
   spend('review');
+  callCounts.reviewAttempts += 1;
   const review = await adapters.reviewFn({
     projectId: pid,
     manifest: built.manifest,
@@ -360,19 +419,21 @@ export async function runFullStackWorkflow(
       ok: false,
       status: review.decision,
       projectId: pid,
+      candidateId,
+      candidateRevision,
       codexUsed,
       codexBudget: maxBudget,
+      callCounts,
       review,
       correctionHistory
     };
   }
 
   // 8. Atomic delivery (P06: never fabricate OS_SANDBOX_ENFORCED fallback)
-  const actualEnforcement =
-    runtimeLayers.database?.enforcementLevel ||
-    runtimeLayers.apiIntegration?.enforcementLevel ||
-    runtimeLayers.backendUnit?.enforcementLevel ||
-    (attestation?.enforcementLevel === 'ISOLATION_VERIFIED' ? 'OS_SANDBOX_ENFORCED' : 'UNVERIFIED');
+  callCounts.deliveryAttempts += 1;
+  const actualEnforcement = allRequiredBackendEnforced
+    ? 'OS_SANDBOX_ENFORCED'
+    : 'UNVERIFIED';
   const delivery = deliverDynamicProject({
     deliveryRoot,
     manifest: built.manifest,

@@ -22,6 +22,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 import { DEFAULT_SANDBOX_EXE, startTrustedCommunicationBroker } from './fullstack-communication-broker.mjs';
+import { computeVerificationSpecFingerprint } from './fullstack-verification-spec.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -734,6 +735,30 @@ export async function runBackendVerification({
         authorization: architecture.authorizationRequired ? blocked('ISOLATION_UNVERIFIED') : makeLayer('NOT_REQUIRED')
       }
     };
+  }
+  // F02: Independently verify verificationSpecFingerprint before spawning any worker if provided.
+  if (verificationSpec && verificationSpec.verificationSpecFingerprint) {
+    const expectedFp = computeVerificationSpecFingerprint(verificationSpec);
+    if (expectedFp !== verificationSpec.verificationSpecFingerprint) {
+      const blocked = () => makeLayer('BLOCKED', { detail: 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH' });
+      return {
+        schemaVersion: 1,
+        projectId,
+        candidateId,
+        candidateRevision,
+        isolationVerified: false,
+        enforcementLevel: 'UNVERIFIED',
+        errorCode: 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH',
+        layers: {
+          backendUnit: blocked(),
+          database: architecture.databaseRequired ? blocked() : makeLayer('NOT_REQUIRED'),
+          restartPersistence: architecture.databaseRequired ? blocked() : makeLayer('NOT_REQUIRED'),
+          apiIntegration: architecture.backendRequired ? blocked() : makeLayer('NOT_REQUIRED'),
+          authentication: architecture.authenticationRequired ? blocked() : makeLayer('NOT_REQUIRED'),
+          authorization: architecture.authorizationRequired ? blocked() : makeLayer('NOT_REQUIRED')
+        }
+      };
+    }
   }
 
   const requiredFiles = (manifest?.files || []).map((f) => f.relativePath);

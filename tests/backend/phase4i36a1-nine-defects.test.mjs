@@ -55,7 +55,7 @@ test('A01 & A03: buildBackendVerificationSpec, validateBackendVerificationSpec &
   assert.equal(built.ok, true);
   assert.equal(built.spec.workerScriptPath, 'backend/worker.cjs');
   assert.deepEqual(built.spec.testFiles, ['test/a.test.cjs', 'test/b.test.cjs']);
-  assert.equal(validateBackendVerificationSpec(built.spec).code, 'DATABASE_CONTRACT_MISSING');
+  assert.equal(validateBackendVerificationSpec(built.spec).code, 'API_VERIFICATION_PLAN_EMPTY');
 });
 
 test('A02: multiple backend test files ALL execute independently inside AppContainer (2nd failing test fails layer)', { skip: !HAS_SANDBOX && 'Sandbox executable unavailable' }, async () => {

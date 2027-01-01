@@ -184,8 +184,9 @@ export function validateBackendVerificationSpec(spec, trustedContext = null) {
     return { ok: false, code: 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH', reason: 'verificationSpecFingerprint is required.' };
   }
 
-  // Independent trusted context binding checks
+  // Independent trusted context binding checks (F02: never skip missing required fingerprints at execution stage)
   if (trustedContext && typeof trustedContext === 'object') {
+    const isExecStage = trustedContext.stage === 'execution';
     if (trustedContext.projectId && spec.projectId !== trustedContext.projectId) {
       return { ok: false, code: 'PROJECT_IDENTITY_MISMATCH', reason: `Expected projectId ${trustedContext.projectId}, got ${spec.projectId}.` };
     }
@@ -195,11 +196,25 @@ export function validateBackendVerificationSpec(spec, trustedContext = null) {
     if (Number.isInteger(trustedContext.candidateRevision) && spec.candidateRevision !== trustedContext.candidateRevision) {
       return { ok: false, code: 'CANDIDATE_REVISION_MISMATCH', reason: `Expected revision ${trustedContext.candidateRevision}, got ${spec.candidateRevision}.` };
     }
+    if (isExecStage) {
+      if (!spec.applicationContractFingerprint && spec.backendRequired) {
+        return { ok: false, code: 'REQUIRED_FINGERPRINT_MISSING', reason: 'applicationContractFingerprint is required at execution stage.' };
+      }
+      if (!spec.manifestFingerprint) {
+        return { ok: false, code: 'REQUIRED_FINGERPRINT_MISSING', reason: 'manifestFingerprint is required at execution stage.' };
+      }
+      if (!spec.architectureFingerprint) {
+        return { ok: false, code: 'REQUIRED_FINGERPRINT_MISSING', reason: 'architectureFingerprint is required at execution stage.' };
+      }
+    }
     if (trustedContext.applicationContractFingerprint && spec.applicationContractFingerprint !== trustedContext.applicationContractFingerprint) {
       return { ok: false, code: 'CONTRACT_FINGERPRINT_MISMATCH', reason: 'applicationContractFingerprint mismatch.' };
     }
     if (trustedContext.manifestFingerprint && spec.manifestFingerprint !== trustedContext.manifestFingerprint) {
       return { ok: false, code: 'MANIFEST_FINGERPRINT_MISMATCH', reason: 'manifestFingerprint mismatch.' };
+    }
+    if (trustedContext.architectureFingerprint && spec.architectureFingerprint !== trustedContext.architectureFingerprint) {
+      return { ok: false, code: 'ARCHITECTURE_FINGERPRINT_MISMATCH', reason: 'architectureFingerprint mismatch.' };
     }
     if (trustedContext.applicationFingerprint && spec.applicationFingerprint && spec.applicationFingerprint !== trustedContext.applicationFingerprint) {
       return { ok: false, code: 'APPLICATION_FINGERPRINT_MISMATCH', reason: 'applicationFingerprint mismatch.' };

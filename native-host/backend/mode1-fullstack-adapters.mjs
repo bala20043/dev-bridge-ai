@@ -322,7 +322,7 @@ export async function createMode1FullStackAdapters({
       }
     },
 
-    async generateGroupFn({ groupIndex, targetFiles, manifest, completedFiles }) {
+    async generateGroupFn({ groupIndex, targetFiles, manifest, architecture = null, applicationContract = null, completedFiles }) {
       const ws = makeWorkDir(`devbridge-m1fs-gen-${groupIndex}-`);
       try {
         await checkpoint();
@@ -331,17 +331,21 @@ export async function createMode1FullStackAdapters({
           fs.mkdirSync(path.dirname(dest), { recursive: true });
           fs.writeFileSync(dest, String(content), 'utf8');
         }
+        // F02: Actual content-based source fingerprint (never filename-only).
+        const contentFp = sha(Object.keys(completedFiles || {}).sort().map((k) => `${k.replace(/\\/g, '/')}:${sha(String(completedFiles[k] ?? ''))}`).join('\n'));
         const bind = {
           projectId: manifest.projectId,
           taskId: `group-${groupIndex + 1}`,
           executionId: crypto.randomUUID(),
           briefRevision: 1,
           briefHash: manifest.manifestFingerprint,
-          sourceFingerprint: sha(JSON.stringify(Object.keys(completedFiles || {}).sort()))
+          sourceFingerprint: contentFp
         };
+        const contractCtx = applicationContract ? `\nApproved applicationContract (implement strictly; no synthetic secrets):\n${JSON.stringify(applicationContract)}` : '';
+        const archCtx = architecture ? `\nApproved architecture: ${architecture.architectureClassification} (backendEntry=${architecture.backendEntry || 'backend/worker.cjs'}, database=${architecture.databaseRequired ? 'application.sqlite' : 'none'})` : '';
         const taskSpec = {
           title: `Generation Group ${groupIndex + 1}`,
-          instructions: `Implement ONLY the following target files with complete UTF-8 contents: ${targetFiles.join(', ')}. Maintain compatibility with existing workspace files.`,
+          instructions: `Implement ONLY the following target files with complete UTF-8 contents: ${targetFiles.join(', ')}. Maintain compatibility with existing workspace files.${archCtx}${contractCtx}`,
           requested_corrections: []
         };
         const prop = await restrictedProposal(call, ws, JSON.stringify(manifest.requirements || []), bind, targetFiles, taskSpec, 'chatgpt');
@@ -368,7 +372,7 @@ export async function createMode1FullStackAdapters({
       }
     },
 
-    async correctFn({ scope, issues, filesMap }) {
+    async correctFn({ scope, issues, architecture = null, applicationContract = null, filesMap }) {
       const ws = makeWorkDir('devbridge-m1fs-corr-');
       try {
         await checkpoint();
@@ -378,17 +382,19 @@ export async function createMode1FullStackAdapters({
           fs.writeFileSync(dest, String(content), 'utf8');
         }
         const targets = scope.correctionTargets || [];
+        const contentFp = sha(Object.keys(filesMap || {}).sort().map((k) => `${k.replace(/\\/g, '/')}:${sha(String(filesMap[k] ?? ''))}`).join('\n'));
         const bind = {
           projectId: projectId || 'm1fs',
           taskId: `corr-${Date.now()}`,
           executionId: crypto.randomUUID(),
           briefRevision: 1,
           briefHash: sha(JSON.stringify(targets)),
-          sourceFingerprint: sha(JSON.stringify(Object.keys(filesMap || {}).sort()))
+          sourceFingerprint: contentFp
         };
+        const contractCtx = applicationContract ? `\nApproved applicationContract:\n${JSON.stringify(applicationContract)}` : '';
         const taskSpec = {
           title: 'Targeted Correction',
-          instructions: `Fix ONLY the reported issues in: ${targets.join(', ')}. Do NOT modify unrelated verified files.`,
+          instructions: `Fix ONLY the reported issues in: ${targets.join(', ')}. Do NOT modify unrelated verified files.${contractCtx}`,
           requested_corrections: (issues || []).map((x) => `${x.code}: ${x.message || x.file || ''}`.slice(0, 400))
         };
         const prop = await restrictedProposal(call, ws, 'Fix reported integration/verification defects.', bind, targets, taskSpec, 'chatgpt');
@@ -412,7 +418,7 @@ export async function createMode1FullStackAdapters({
       }
     },
 
-    async verifyFn({ projectId: vPid = null, candidateId = null, candidateRevision = 1, manifest, filesMap, architecture = null, attestation, verificationSpec = null, browserVerifyFn = null }) {
+    async verifyFn({ projectId: vPid = null, candidateId = null, candidateRevision = null, manifest, filesMap, architecture = null, attestation, verificationSpec = null, browserVerifyFn = null }) {
       const requiredFiles = (manifest?.files || []).map((f) => f.relativePath);
       const entries = Object.entries(filesMap || {});
       // Phase 4I.3.4 (P01): Reject empty filesMap or missing required files immediately.

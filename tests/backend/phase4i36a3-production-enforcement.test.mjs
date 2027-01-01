@@ -176,9 +176,7 @@ test('P05/P06: runBackendVerification fails closed without OS_SANDBOX_ENFORCED o
 });
 
 test('P07: multi-entity SQLite persistence runs inside shared application.sqlite across 3 AppContainer workers', async () => {
-  if (!fs.existsSync(SANDBOX_EXE)) {
-    return;
-  }
+  assert.equal(fs.existsSync(SANDBOX_EXE), true, `Missing required sandbox executable: ${SANDBOX_EXE}`);
   const candDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-p07-cand-'));
   const sharedRuntimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-p07-rt-'));
   try {
