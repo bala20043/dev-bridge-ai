@@ -83,6 +83,17 @@ export function session({send,connect,run,runGateway,runHybrid,probeAntigravity,
     send({type:msg.action,...preview});
     return;
    }
+   if(state==='initial'&&msg.action==='mode1_recovery_status'){
+    const preview=buildRecoveryPreview(folder,{draftHash:msg.draftHash||null,projectId:msg.projectId||null});
+    state='finished';
+    send({type:'mode1_recovery_status',ok:Boolean(preview.ok),status:preview.status||'NOT_FOUND',route:preview.route||null,projectId:preview.projectId||null,historicalCodexAttempted:preview.historicalCodexAttempted??0,historicalApprovedLimit:preview.historicalApprovedLimit??0,newRequestsAuthorized:preview.newRequestsAuthorized??0});
+    return;
+   }
+   if(state==='initial'&&msg.action==='mode1_recovery_cancel'){
+    state='finished';
+    send({type:'mode1_recovery_cancel',ok:true,status:'RECOVERY_CANCELLED',projectId:msg.projectId||null,requestsConsumed:0,newRequestsAuthorized:0});
+    return;
+   }
    if(state==='initial'&&msg.action==='mode1_recovery_validate'){
     const lookup=findRecoveryCheckpoint(folder,{draftHash:msg.draftHash||null,projectId:msg.projectId||null});
     if(!lookup.ok||!lookup.checkpoint){

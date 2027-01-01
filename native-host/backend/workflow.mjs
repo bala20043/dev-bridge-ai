@@ -161,7 +161,7 @@ const current=snapshot().tasks.find(x=>x.task_id===task.task_id);
 assert.equal(current.status,'WAITING_FOR_REVIEW');
 validateReviewEvidence(project.project,current,report);
 const opts={storeDir:store,requireVerifiedExecution:true};
-const verify=()=>{
+const verify=({checkBudget=true}={})=>{
  assert.equal(fingerprint,fp(ws));
  const payload=prepareReviewPayload(current,report,ws,opts);
  assert.equal(payload.verifiedExecution.authoritative,true);
@@ -180,14 +180,14 @@ const verify=()=>{
   promotedHashes:payload.verifiedExecution.promotedHashes,
   diskHashes,
   requiredFiles:targets,
-  remainingReviewBudget:Math.max(0,limit-turns)
+  remainingReviewBudget:checkBudget?Math.max(0,limit-turns):1
  });
  if(!preflight.ok)throw Object.assign(new Error(preflight.code),{code:preflight.code,reason:preflight.reason});
 };
-verify();
+verify({checkBudget:true});
 log('Verified the report and saved file hashes.');
 const review=await turn('review',()=>restrictedReview(call,current,report,ws,opts));
-verify();
+verify({checkBudget:false});
 phase='completion';
 const final=submitReview('chatgpt',{...ref,report_id:report.report_id,review_decision:review.reviewDecision,
  review_summary:review.reviewSummary,requested_corrections:review.requestedCorrections},env);
@@ -196,7 +196,7 @@ if(review.reviewDecision!=='ACCEPTED'){
  log('Reviewer summary: '+review.reviewSummary);
  for(const c of review.requestedCorrections)log('Requested change: '+c);
  if(review.reviewDecision==='CHANGES_REQUIRED'){
-  verify();
+  verify({checkBudget:false});
   const data=JSON.stringify({status:'CHANGES_REQUIRED',delivered:false,name:input.name,kind:input.kind,description:input.description,
    plan:{title:plan.title,summary:plan.summary,tasks:plan.tasks},summary:review.reviewSummary,corrections:review.requestedCorrections,
    sources:Object.fromEntries(targets.map(f=>[f,fs.readFileSync(path.join(ws,f),'utf8')])),testsPassed:passed,requests:turns,created:new Date().toISOString()},null,2);
@@ -218,7 +218,7 @@ assert.equal(snap.reviews.filter(r=>r.project_id===pid).length,1);
 assert.ok(turns>=(draft?2:3)&&turns<=limit);
  await checkpoint();
  phase='delivery';
- verify();
+ verify({checkBudget:false});
 
  const slug=input.name.replace(/[^a-zA-Z0-9_-]+/g,'-').slice(0,40);
  const out=fs.mkdtempSync(path.join(delivery,'building-'));

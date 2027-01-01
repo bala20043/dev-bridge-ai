@@ -339,19 +339,38 @@
           });
           return;
         }
-        // Prevent silent downgrade from automatic website/full-stack to standalone nodejs-application
-        if (
-          current.architectureMode === 'automatic' &&
-          msg.architecture &&
-          msg.architecture.architectureClassification === 'nodejs-application' &&
-          /\b(?:full-?stack|rest api|sqlite|database|website|html|browser|dashboard|frontend)\b/i.test(String(current.description || ''))
-        ) {
-          await finishWith({
-            status: 'FAILED',
-            lastError: 'ARCHITECTURE_DOWNGRADE_BLOCKED',
-            logs: [...(current.logs || []), 'Stopped: Architecture downgrade to nodejs-application blocked before start.'].slice(-80)
-          });
-          return;
+        // Phase 4I.3.5 (Problem 6): Strict architecture contract binding on automatic mode
+        if (current.architectureMode === 'automatic') {
+          const archClass = msg.architecture && typeof msg.architecture === 'object'
+            ? String(msg.architecture.architectureClassification || '')
+            : '';
+          if (!archClass) {
+            await finishWith({
+              status: 'FAILED',
+              lastError: 'ARCHITECTURE_CONTRACT_MISSING',
+              logs: [...(current.logs || []), 'Stopped: Backend ready response omitted architecture classification.'].slice(-80)
+            });
+            return;
+          }
+          const desc = String(current.description || '');
+          const wantsFullStack = /\b(?:full-?stack|rest api|sqlite|database|backend)\b/i.test(desc);
+          const wantsFrontend = /\b(?:website|html|browser|dashboard|frontend)\b/i.test(desc);
+          if (archClass === 'nodejs-application' && (wantsFrontend || wantsFullStack)) {
+            await finishWith({
+              status: 'FAILED',
+              lastError: 'ARCHITECTURE_DOWNGRADE_BLOCKED',
+              logs: [...(current.logs || []), 'Stopped: Architecture downgrade to nodejs-application blocked before start.'].slice(-80)
+            });
+            return;
+          }
+          if (archClass === 'static-website' && wantsFullStack) {
+            await finishWith({
+              status: 'FAILED',
+              lastError: 'ARCHITECTURE_DOWNGRADE_BLOCKED',
+              logs: [...(current.logs || []), 'Stopped: Architecture downgrade from full-stack to static-website blocked before start.'].slice(-80)
+            });
+            return;
+          }
         }
         activeNonce = msg.nonce;
         activeRunState = 'running';
@@ -377,6 +396,26 @@
 
       if (msg.type === 'done') {
         const resObj = msg.result && typeof msg.result === 'object' ? msg.result : null;
+        if (msg.schemaVersion === 2) {
+          const accepted = resObj && (resObj.reviewDecision === 'ACCEPTED' || (resObj.review && resObj.review.decision === 'ACCEPTED'));
+          const validV2 = Boolean(
+            resObj &&
+            resObj.ok === true &&
+            resObj.status === 'COMPLETED' &&
+            typeof resObj.projectId === 'string' && resObj.projectId.trim() &&
+            typeof resObj.outputDir === 'string' && resObj.outputDir.trim() &&
+            Array.isArray(resObj.files) && resObj.files.length > 0 &&
+            accepted
+          );
+          if (!validV2) {
+            await finishWith({
+              status: 'FAILED',
+              lastError: 'INCOMPLETE_DELIVERY_RESPONSE',
+              logs: [...(current.logs || []), 'Stopped: schemaVersion 2 delivery payload failed completeness verification.'].slice(-80)
+            });
+            return;
+          }
+        }
         if (resObj && (resObj.ok === false || (resObj.status && resObj.status !== 'COMPLETED'))) {
           await finishWith({
             status: 'FAILED',
