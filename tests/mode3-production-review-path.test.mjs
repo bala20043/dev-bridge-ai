@@ -58,9 +58,9 @@ function build25BudgetFlowRequirements() {
   return reqs.map(([id, _desc, method]) => ({ id, status: 'VERIFIED', method }));
 }
 
-test('1. active compiled runtime reports reviewEngineVersion 2.0.0 and schemaVersion 2', async () => {
+test('1. active compiled runtime reports reviewEngineVersion 2.1.0 and schemaVersion 2', async () => {
   const ra = await loadCompiled('runtime/restricted-actions');
-  assert.equal(ra.MODE3_REVIEW_ENGINE_CAPABILITIES.reviewEngineVersion, '2.0.0');
+  assert.equal(ra.MODE3_REVIEW_ENGINE_CAPABILITIES.reviewEngineVersion, '2.1.0');
   assert.equal(ra.MODE3_REVIEW_ENGINE_CAPABILITIES.reviewEnvelopeVersion, 2);
   assert.equal(ra.MODE3_REVIEW_ENGINE_CAPABILITIES.candidateIdentitySupported, true);
   assert.equal(ra.MODE3_REVIEW_ENGINE_CAPABILITIES.browserEvidenceSupported, true);

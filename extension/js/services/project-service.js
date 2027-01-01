@@ -1351,7 +1351,8 @@
           : details.targetDuration || 'Let AI recommend';
       const targetMinutes = parseTargetDurationMinutes(durationLabel);
 
-      if (isSignedIn()) {
+      const isUuidId = (id) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(id || ''));
+      if (isSignedIn() && isUuidId(projectId)) {
         const session = await DevBridge.AuthService.ensureValidSession();
         if (!session.ok) {
           return { ok: false, message: session.message || 'Please sign in again before saving changes.' };
@@ -1484,7 +1485,8 @@
       if (!target) return;
       const nextArchived = !target.archived;
 
-      if (isSignedIn()) {
+      const isUuidArchiveId = (id) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(id || ''));
+      if (isSignedIn() && isUuidArchiveId(projectId)) {
         const session = await DevBridge.AuthService.ensureValidSession();
         if (session.ok) {
           const patchRes = await supabaseRequest(

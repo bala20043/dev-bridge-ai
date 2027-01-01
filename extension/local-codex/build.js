@@ -68,7 +68,7 @@ el('brief').addEventListener('submit',e=>{
  });
  p.postMessage(data);
  }catch{end(false,'Unable to connect. Check extension setup.')}
-};
+});
 el('approve').addEventListener('change',()=>el('start').disabled=!nonce||!el('approve').checked);
 el('start').addEventListener('click',()=>{
  if(!port||!nonce||el('start').disabled||!el('approve').checked)return;

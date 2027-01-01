@@ -480,29 +480,17 @@
                   id: 'btn-lc-continue-review',
                   className: 'btn btn-primary btn-sm',
                   onClick: async () => {
-                    const checkMigration = () => new Promise((resolve) => {
-                      try {
-                        const port = chrome.runtime.connectNative('com.devbridge.custom_v1');
-                        let settled = false;
-                        const timer = setTimeout(() => { if (!settled) { settled = true; try { port.disconnect(); } catch {} resolve(null); } }, 5000);
-                        port.onMessage.addListener((msg) => {
-                          if (msg && msg.type === 'mode1_recovery_preview' && !settled) {
-                            settled = true; clearTimeout(timer); try { port.disconnect(); } catch {} resolve(msg);
-                          }
-                        });
-                        port.onDisconnect.addListener(() => { if (!settled) { settled = true; clearTimeout(timer); resolve(null); } });
-                        port.postMessage({ action: 'mode1_recovery_preview', draftHash: p.resumeHash });
-                      } catch { resolve(null); }
-                    });
-                    const preview = await checkMigration();
-                    if (preview && preview.route === 'ARCHITECTURE_MIGRATION_RECOVERY') {
-                      toast(`Full-Stack Recovery Ready (${preview.status}): historical ${preview.historicalCodexAttempted}/${preview.historicalApprovedLimit}, 0 new requests authorized. Legacy RESUME-REVIEW blocked.`, 'warning');
-                      void renderLc();
-                      return;
+                    const r = await (typeof lcSvc.previewAndRouteRecovery === 'function'
+                      ? lcSvc.previewAndRouteRecovery(p.id)
+                      : { ok: false, message: 'Recovery preview unavailable.' });
+                    if (r && r.route === 'ARCHITECTURE_MIGRATION_RECOVERY' && r.preview) {
+                      DevBridge.Pages._recoveryPreview = r.preview;
+                      toast(r.message, 'warning');
+                    } else if (!r.ok) {
+                      toast(r.message, 'warning');
+                    } else {
+                      toast('Continuing from validated classic review recovery...', 'success');
                     }
-                    const r = await lcSvc.continueReviewRecovery(p.id);
-                    if (!r.ok) toast(r.message, 'warning');
-                    else toast('Continuing from saved review feedback...', 'success');
                     void renderLc();
                   }
                 }, 'Continue Development (Review Recovery)')
@@ -514,6 +502,35 @@
             }, 'Back to My Projects')
           ])
         );
+        if (DevBridge.Pages._recoveryPreview) {
+          const rp = DevBridge.Pages._recoveryPreview;
+          wrap.appendChild(
+            el('section', { className: 'card db-mt-4', id: 'mode1-recovery-preview-panel', 'aria-label': 'Full-Stack Recovery Preview' }, [
+              el('h3', { className: 'card-title', text: `${rp.name || p.name} — Full-Stack Recovery Preview` }),
+              el('div', { className: 'stack-sm text-small db-mt-2' }, [
+                el('div', { text: `Status: ${rp.status} · Route: ${rp.route}` }),
+                el('div', { text: `Previous Architecture: ${rp.previousArchitecture} · Historical Attempts: ${rp.historicalCodexAttempted}/${rp.historicalApprovedLimit} · Reviews: ${rp.historicalReviewCount}` }),
+                el('div', { text: `Proposed Architecture: ${rp.proposedArchitecture} · Roles: ${(rp.architecture && rp.architecture.roles ? rp.architecture.roles.join(', ') : 'admin, teacher')}` }),
+                el('div', { text: `Recommended Additional Budget: ${rp.recommendedAdditionalCodexBudget} · Authorized: ${rp.newRequestsAuthorized} · Hosted Credits: ${rp.hostedCreditsSpent || 0}` }),
+                el('div', { className: 'mono text-muted', text: `Original Draft: ${rp.originalDraftSha256 || 'n/a'} (Verified: ${rp.originalDraftIntegrityVerified ? 'Yes' : 'No'})` })
+              ]),
+              el('div', { className: 'row db-gap-3 db-mt-3' }, [
+                el('button', {
+                  type: 'button',
+                  id: 'btn-recovery-approve-disabled',
+                  className: 'btn btn-primary btn-sm',
+                  disabled: true
+                }, 'Approve and Continue Development (Authorization Required)'),
+                el('button', {
+                  type: 'button',
+                  id: 'btn-recovery-cancel',
+                  className: 'btn btn-ghost btn-sm',
+                  onClick: () => { DevBridge.Pages._recoveryPreview = null; void renderLc(); }
+                }, 'Cancel')
+              ])
+            ])
+          );
+        }
         wrap.appendChild(
           el('section', { className: 'card card-compact db-mt-4' }, [
             el('div', { className: 'text-small', text: `Generated files: ${(p.files || []).join(', ')}` }),

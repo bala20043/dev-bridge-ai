@@ -30,6 +30,11 @@
           node.className = v;
         } else if (k === 'text') {
           node.textContent = String(v);
+        } else if (k === 'value') {
+          if (node.tagName === 'TEXTAREA') {
+            node.textContent = String(v);
+          }
+          node.value = String(v);
         } else if (k.startsWith('on') && typeof v === 'function') {
           node.addEventListener(k.slice(2).toLowerCase(), v);
         } else if (k === 'dataset' && typeof v === 'object') {

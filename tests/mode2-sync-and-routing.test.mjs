@@ -163,7 +163,7 @@ test('6. My Projects, Project Workspace, and Create Project wire Mode 2 section,
   assert.ok(wsSrc.includes('hybrid-workspace'));
   assert.ok(wsSrc.includes('WAITING_FOR_ANTIGRAVITY'));
   assert.ok(wsSrc.includes('btn-ws-copy-devbridge-run'));
-  assert.ok(cpSrc.includes('prj-hybrid-kind'));
+  assert.ok(!cpSrc.includes('prj-hybrid-kind'), 'Manual prj-hybrid-kind selector was intentionally removed in Phase 4H');
   assert.ok(cpSrc.includes('hyb.selectProject('));
   for (const src of [projectsSrc, wsSrc, cpSrc]) {
     assert.equal(/\bstyle=|\sonclick=/i.test(src), false);

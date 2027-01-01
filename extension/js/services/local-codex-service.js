@@ -320,6 +320,38 @@
 
       if (msg.type === 'ready' && msg.nonce) {
         if (checkTimer) { clearTimeout(checkTimer); checkTimer = null; }
+        // Prevent duplicate ready messages from starting two executions
+        if (activeNonce) {
+          return;
+        }
+        // Strict check-to-start budget binding
+        if (
+          msg.requestBudget !== undefined &&
+          msg.requestBudget !== null &&
+          Number.isInteger(current.requestBudget) &&
+          Number(msg.requestBudget) !== current.requestBudget
+        ) {
+          await finishWith({
+            status: 'FAILED',
+            lastError: 'READY_APPROVAL_MISMATCH',
+            logs: [...(current.logs || []), `Stopped: Backend budget (${msg.requestBudget}) does not match approved budget (${current.requestBudget}).`].slice(-80)
+          });
+          return;
+        }
+        // Prevent silent downgrade from automatic full-stack to classic node
+        if (
+          current.architectureMode === 'automatic' &&
+          msg.architecture &&
+          current.expectedClassification === 'unified-fullstack-application' &&
+          msg.architecture.architectureClassification !== 'unified-fullstack-application'
+        ) {
+          await finishWith({
+            status: 'FAILED',
+            lastError: 'ARCHITECTURE_DOWNGRADE_BLOCKED',
+            logs: [...(current.logs || []), 'Stopped: Architecture downgrade blocked before start.'].slice(-80)
+          });
+          return;
+        }
         activeNonce = msg.nonce;
         activeRunState = 'running';
         armStallTimer();
@@ -327,6 +359,7 @@
           ...current,
           status: 'RUNNING',
           phase: 'planning',
+          ...(msg.architecture ? { architecture: msg.architecture } : {}),
           lastActivityAt: activityIso,
           stalled: false,
           stallReason: '',
@@ -342,7 +375,21 @@
       }
 
       if (msg.type === 'done') {
-        const outputFolder = String(msg.message || '').trim();
+        const resObj = msg.result && typeof msg.result === 'object' ? msg.result : null;
+        const outputFolder = resObj && resObj.outputDir
+          ? String(resObj.outputDir).trim()
+          : (typeof msg.message === 'string' ? msg.message.trim() : '');
+        if (!outputFolder || (resObj && resObj.status && resObj.status !== 'COMPLETED')) {
+          await finishWith({
+            status: 'FAILED',
+            lastError: (resObj && resObj.status) || 'INCOMPLETE_DELIVERY_RESPONSE',
+            logs: [...(current.logs || []), 'Stopped: Incomplete delivery response received.'].slice(-80)
+          });
+          return;
+        }
+        const deliveredFiles = resObj && Array.isArray(resObj.files) && resObj.files.length > 0
+          ? resObj.files
+          : (Array.isArray(msg.files) && msg.files.length > 0 ? msg.files : current.files || expectedTargetsForKind(current.kind));
         await finishWith({
           status: 'COMPLETED',
           phase: 'delivery',
@@ -352,7 +399,7 @@
           requestedCorrections: [],
           resumeHash: null,
           lastError: '',
-          files: expectedTargetsForKind(current.kind),
+          files: deliveredFiles,
           deliveryReport: {
             outputFolder,
             reviewDecision: 'ACCEPTED',
@@ -481,7 +528,13 @@
 
     async startProject(input) {
       const name = String(input.name || '').trim();
-      const kind = input.kind === 'web' ? 'web' : 'node';
+      const architectureMode = input.architectureMode === 'automatic' || !input.kind ? 'automatic' : 'explicit';
+      const kind = architectureMode === 'automatic'
+        ? (input.kind === 'web' || input.kind === 'node' ? input.kind : '')
+        : (input.kind === 'web' ? 'web' : 'node');
+      const preferredTechnologies = typeof input.preferredTechnologies === 'string'
+        ? input.preferredTechnologies.trim()
+        : '';
       const repair = input.repair !== false;
       const combined = buildCombinedDescription(input);
       if (!name || name.length > 80) {
@@ -490,14 +543,21 @@
       if (combined.length < 12 || combined.length > 3800) {
         return { ok: false, code: 'INVALID_DESCRIPTION', message: 'Combined description must be 12–3,800 characters.' };
       }
-      const budget = Number.isInteger(input.requestBudget) && input.requestBudget >= 1
-        ? Math.min(12, input.requestBudget)
-        : defaultBudget(kind, repair, false);
+      if (input.requestBudget !== undefined && input.requestBudget !== null) {
+        if (!Number.isInteger(input.requestBudget) || input.requestBudget < 1 || input.requestBudget > 12) {
+          return { ok: false, code: 'INVALID_REQUEST_BUDGET', message: 'Request budget must be an integer between 1 and 12.' };
+        }
+      }
+      const budget = Number.isInteger(input.requestBudget)
+        ? input.requestBudget
+        : defaultBudget(kind || 'web', repair, false);
 
       const record = {
         id: genId(),
         name,
-        kind,
+        kind: kind || 'auto',
+        architectureMode,
+        ...(preferredTechnologies ? { preferredTechnologies } : {}),
         executionMode: 'local_codex',
         billingMode: 'LOCAL_ZERO_CREDITS',
         description: combined,
@@ -512,14 +572,106 @@
         requestedCorrections: [],
         resumeHash: null,
         planSteps: [],
-        files: expectedTargetsForKind(kind),
+        files: architectureMode === 'automatic' ? [] : expectedTargetsForKind(kind),
         outputFolder: '',
         deliveryReport: null,
         lastError: '',
         logs: [],
         createdAt: new Date().toISOString()
       };
-      return await startSessionInternal(record, { name, kind, description: combined, repair }, false);
+      return await startSessionInternal(
+        record,
+        {
+          name,
+          ...(kind ? { kind } : {}),
+          architectureMode,
+          ...(preferredTechnologies ? { preferredTechnologies } : {}),
+          description: combined,
+          repair
+        },
+        false
+      );
+    },
+
+    async previewRecovery(draftHash, projectId) {
+      if (!draftHash && !projectId) {
+        return { ok: false, code: 'RECOVERY_IDENTITY_MISMATCH', message: 'Missing recovery draft hash or project id.' };
+      }
+      return await new Promise((resolve) => {
+        let port = null;
+        let settled = false;
+        const done = (val) => {
+          if (settled) return;
+          settled = true;
+          try { if (port) port.disconnect(); } catch {}
+          resolve(val);
+        };
+        const timer = setTimeout(() => {
+          done({ ok: false, code: 'RECOVERY_PREVIEW_TIMEOUT', message: 'Recovery preview timed out. Execution blocked.' });
+        }, 5000);
+        try {
+          port = transportFactory
+            ? transportFactory()
+            : (global.chrome && global.chrome.runtime && global.chrome.runtime.connectNative
+                ? global.chrome.runtime.connectNative(HOST_NAME)
+                : null);
+          if (!port) {
+            clearTimeout(timer);
+            done({ ok: false, code: 'RECOVERY_PREVIEW_UNAVAILABLE', message: 'Native messaging host is unavailable. Execution blocked.' });
+            return;
+          }
+          port.onMessage.addListener((msg) => {
+            if (msg && msg.type === 'mode1_recovery_preview') {
+              clearTimeout(timer);
+              done(msg);
+            }
+          });
+          port.onDisconnect.addListener(() => {
+            clearTimeout(timer);
+            done({ ok: false, code: 'RECOVERY_NATIVE_HOST_DISCONNECTED', message: 'Native host disconnected during recovery preview. Execution blocked.' });
+          });
+          port.postMessage({ action: 'mode1_recovery_preview', ...(draftHash ? { draftHash } : {}), ...(projectId ? { projectId } : {}) });
+        } catch {
+          clearTimeout(timer);
+          done({ ok: false, code: 'RECOVERY_PREVIEW_UNAVAILABLE', message: 'Unable to query recovery preview. Execution blocked.' });
+        }
+      });
+    },
+
+    async previewAndRouteRecovery(projectId, extraBudget) {
+      const project = await this.getProject(projectId);
+      if (!project) return { ok: false, code: 'NOT_FOUND', message: 'Local project not found.' };
+      if (!project.resumeHash) {
+        return { ok: false, code: 'NO_RESUME_DRAFT', message: 'No saved review draft is available to continue.' };
+      }
+      const preview = await this.previewRecovery(project.resumeHash, project.id);
+      // Fail closed: missing, timed-out, disconnected, or malformed preview MUST block legacy recovery.
+      if (!preview || typeof preview.route !== 'string') {
+        return {
+          ok: false,
+          code: (preview && preview.code) || 'RECOVERY_INVALID_RESPONSE',
+          message: (preview && preview.message) || 'Recovery preview failed. Legacy execution blocked.'
+        };
+      }
+      if (preview.route === 'ARCHITECTURE_MIGRATION_RECOVERY') {
+        return {
+          ok: false,
+          code: 'RECOVERY_APPROVAL_REQUIRED',
+          route: preview.route,
+          preview,
+          message: `Full-Stack Recovery Ready (${preview.status}): historical ${preview.historicalCodexAttempted}/${preview.historicalApprovedLimit}, 0 new requests authorized. Explicit approval required.`
+        };
+      }
+      if (preview.route !== 'CLASSIC_REVIEW_RECOVERY') {
+        return {
+          ok: false,
+          code: preview.code || 'RECOVERY_BLOCKED',
+          route: preview.route,
+          preview,
+          message: `Recovery route ${preview.route} requires explicit handling (${preview.code || 'RECOVERY_BLOCKED'}).`
+        };
+      }
+      return await this.continueReviewRecovery(projectId, extraBudget);
     },
 
     async continueReviewRecovery(projectId, extraBudget) {
@@ -528,11 +680,24 @@
       if (!project.resumeHash) {
         return { ok: false, code: 'NO_RESUME_DRAFT', message: 'No saved review draft is available to continue.' };
       }
-      const nextBudget = Number.isInteger(extraBudget) && extraBudget > 0
+      // NEVER automatically increase the approved request budget during recovery.
+      if (extraBudget !== undefined && extraBudget !== null) {
+        if (!Number.isInteger(extraBudget) || extraBudget < 1 || extraBudget > 12) {
+          return { ok: false, code: 'INVALID_REQUEST_BUDGET', message: 'Additional recovery budget must be an integer between 1 and 12.' };
+        }
+      }
+      const approvedLimit = Number.isInteger(extraBudget)
         ? (project.requestsUsed || 0) + extraBudget
-        : Math.max(project.requestBudget || 0, (project.requestsUsed || 0) + (project.repair ? 3 : 2));
+        : (project.requestBudget || 0);
+      if (approvedLimit > 0 && (project.requestsUsed || 0) >= approvedLimit) {
+        return {
+          ok: false,
+          code: 'RECOVERY_BUDGET_EXHAUSTED',
+          message: `Request budget exhausted (${project.requestsUsed || 0}/${approvedLimit}). Explicit additional budget authorization is required.`
+        };
+      }
       return await startSessionInternal(
-        { ...project, requestBudget: nextBudget, requestedCorrections: [] },
+        { ...project, requestBudget: approvedLimit, requestedCorrections: [] },
         {
           name: project.name,
           kind: project.kind,

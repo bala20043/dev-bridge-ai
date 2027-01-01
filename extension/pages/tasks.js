@@ -173,7 +173,8 @@
       status: statusFilter,
       projectId: projectFilter
     });
-    const failedTasks = s.tasks.filter((t) => t.status === 'Failed' || t.status === 'Blocked');
+    const failedTasks = s.tasks.filter((t) => t.status === 'Failed');
+    const blockedTasks = s.tasks.filter((t) => t.status === 'Blocked');
 
     const statusCounts = el(
       'div',
@@ -197,14 +198,26 @@
     const filterCard = el('div', { className: 'card card-compact stack-sm' }, [
       el('div', { className: 'row' }, [
         el('input', {
+          id: 'tasks-search-input',
           type: 'search',
           className: 'input filter-search',
           value: query,
           placeholder: 'Search tasks by ID, title, or AI...',
           'aria-label': 'Search tasks',
           onInput: (e) => {
+            const selStart = e.target.selectionStart;
+            const selEnd = e.target.selectionEnd;
             query = e.target.value;
             DevBridge.Router.rerender();
+            queueMicrotask(() => {
+              const next = document.getElementById('tasks-search-input');
+              if (next) {
+                next.focus({ preventScroll: true });
+                if (typeof selStart === 'number' && typeof selEnd === 'number' && typeof next.setSelectionRange === 'function') {
+                  try { next.setSelectionRange(selStart, selEnd); } catch {}
+                }
+              }
+            });
           }
         }),
         el(
@@ -237,7 +250,7 @@
           [
             el('option', { value: 'ALL', selected: projectFilter === 'ALL', text: 'All Projects' }),
             ...s.projects.map((p) =>
-              el('option', { value: p.id, selected: projectFilter === p.id, text: p.name })
+              el('option', { value: p.id, selected: projectFilter === p.id, text: `${p.name} · ${String(p.id).slice(-6)}` })
             )
           ]
         ),
@@ -266,8 +279,8 @@
       failedTasks.length > 0
         ? banner(
             'error',
-            `${failedTasks.length} failed task requires attention`,
-            `Task ${failedTasks[0].id} ("${failedTasks[0].title}") failed checks: ${failedTasks[0].testResult}`,
+            `${failedTasks.length} failed task${failedTasks.length === 1 ? '' : 's'} require attention`,
+            `Task ${failedTasks[0].id} ("${failedTasks[0].title}") failed checks: ${failedTasks[0].testResult || 'Not reported'}`,
             [
               el(
                 'button',
@@ -280,15 +293,32 @@
               )
             ]
           )
-        : null;
+        : blockedTasks.length > 0
+          ? banner(
+              'warning',
+              `${blockedTasks.length} blocked task${blockedTasks.length === 1 ? '' : 's'} waiting`,
+              `Task ${blockedTasks[0].id} ("${blockedTasks[0].title}") is blocked: ${blockedTasks[0].testResult || 'Not reported'}`,
+              [
+                el(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'btn btn-outline btn-sm',
+                    onClick: () => openTaskModal(blockedTasks[0])
+                  },
+                  'Inspect Blocked Task'
+                )
+              ]
+            )
+          : null;
 
     const tableSection =
       filtered.length === 0
         ? emptyState(
-            s.tasks.length === 0 ? 'No development tasks yet' : 'No tasks match your filter',
+            s.tasks.length === 0 ? 'No development tasks yet' : 'No tasks match your active filters',
             s.tasks.length === 0
               ? 'Tasks appear once a project is planned.'
-              : 'Try choosing "All 12 Task States" or clearing your search box.',
+              : `No tasks match${projectFilter !== 'ALL' ? ' the selected project filter' : ''}${statusFilter !== 'ALL' ? ` (status: ${statusFilter})` : ''}${query ? ` (search: "${query}")` : ''}. Try clearing filters.`,
             s.tasks.length === 0
               ? [
                   el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('create-project') }, 'Create Project')

@@ -45,7 +45,7 @@ function makeFixture() {
 }
 
 test('rebuilt production restricted-actions.js exposes MODE3_REVIEW_ENGINE_CAPABILITIES v2', () => {
-  assert.equal(MODE3_REVIEW_ENGINE_CAPABILITIES.reviewEngineVersion, '2.0.0');
+  assert.equal(MODE3_REVIEW_ENGINE_CAPABILITIES.reviewEngineVersion, '2.1.0');
   assert.equal(MODE3_REVIEW_ENGINE_CAPABILITIES.reviewEnvelopeVersion, 2);
   assert.equal(MODE3_REVIEW_ENGINE_CAPABILITIES.candidateIdentitySupported, true);
   assert.equal(MODE3_REVIEW_ENGINE_CAPABILITIES.browserEvidenceSupported, true);

@@ -412,6 +412,19 @@
     const s = DevBridge.State.get();
     const planCfg = DevBridge.Config.PLANS[s.plan] || DevBridge.Config.PLANS.free;
 
+    const matchesLocalFilter = (p, modeLabel) => {
+      if (statusFilter === 'ARCHIVED') return Boolean(p && p.archived);
+      if (statusFilter === 'COMPLETED' && String(p.status || '').toUpperCase() !== 'COMPLETED') return false;
+      if (statusFilter === 'ACTIVE' && (p.archived || String(p.status || '').toUpperCase() === 'COMPLETED')) return false;
+      const q = searchQuery.trim().toLowerCase();
+      if (!q) return true;
+      const hay = [p.name, p.kind, p.subMode, p.outputFolder, modeLabel, p.description]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    };
+
     const filtered = s.projects.filter((prj) => {
       if (statusFilter === 'ACTIVE' && (prj.archived || prj.status === 'Completed')) return false;
       if (statusFilter === 'ARCHIVED' && !prj.archived) return false;
@@ -473,14 +486,26 @@
       el('div', { className: 'row-between' }, [
         el('div', { className: 'row flex-1' }, [
           el('input', {
+            id: 'projects-search-input',
             type: 'search',
             className: 'input filter-search',
             value: searchQuery,
             placeholder: 'Search projects by name, type, or folder...',
             'aria-label': 'Search projects',
             onInput: (e) => {
+              const selStart = e.target.selectionStart;
+              const selEnd = e.target.selectionEnd;
               searchQuery = e.target.value;
               DevBridge.Router.rerender();
+              queueMicrotask(() => {
+                const next = document.getElementById('projects-search-input');
+                if (next) {
+                  next.focus({ preventScroll: true });
+                  if (typeof selStart === 'number' && typeof selEnd === 'number' && typeof next.setSelectionRange === 'function') {
+                    try { next.setSelectionRange(selStart, selEnd); } catch {}
+                  }
+                }
+              });
             }
           }),
           el(
@@ -713,12 +738,13 @@
             el('p', { className: 'text-small text-muted', text: 'Loading Mode 2 history...' })
           ])
         ]);
-        const renderItems = (items) => {
+        const renderItems = (allItems) => {
+          const items = (allItems || []).filter((p) => matchesLocalFilter(p, 'Mode 2 Assisted Hybrid'));
           const listEl = container.querySelector('#hybrid-history-list');
           if (!listEl) return;
           listEl.textContent = '';
           if (!items.length) {
-            listEl.appendChild(el('p', { className: 'text-small text-muted', text: 'No Assisted Hybrid (Mode 2) projects yet.' }));
+            listEl.appendChild(el('p', { className: 'text-small text-muted', text: (allItems && allItems.length) ? 'No Mode 2 projects match the active search/filter.' : 'No Assisted Hybrid (Mode 2) projects yet.' }));
             return;
           }
           for (const p of items) {
@@ -780,12 +806,13 @@
           ])
         ]);
         void (async () => {
-          const renderGwItems = (items) => {
+          const renderGwItems = (allItems) => {
+            const items = (allItems || []).filter((p) => matchesLocalFilter(p, 'Mode 3 Automatic Gateway'));
             const listEl = container.querySelector('#gateway-history-list');
             if (!listEl) return;
             listEl.textContent = '';
             if (!items.length) {
-              listEl.appendChild(el('p', { className: 'text-small text-muted', text: 'No Automatic Gateway (Mode 3) projects yet.' }));
+              listEl.appendChild(el('p', { className: 'text-small text-muted', text: (allItems && allItems.length) ? 'No Mode 3 projects match the active search/filter.' : 'No Automatic Gateway (Mode 3) projects yet.' }));
               return;
             }
             for (const p of items) {
@@ -845,12 +872,13 @@
             el('p', { className: 'text-small text-muted', text: 'Loading local history...' })
           ])
         ]);
-        void svc.listProjects().then((items) => {
+        void svc.listProjects().then((allItems) => {
+          const items = (allItems || []).filter((p) => matchesLocalFilter(p, 'Mode 1 Automatic Codex'));
           const listEl = container.querySelector('#local-codex-history-list');
           if (!listEl) return;
           listEl.textContent = '';
           if (!items.length) {
-            listEl.appendChild(el('p', { className: 'text-small text-muted', text: 'No Automatic Codex local projects yet.' }));
+            listEl.appendChild(el('p', { className: 'text-small text-muted', text: (allItems && allItems.length) ? 'No Mode 1 local projects match the active search/filter.' : 'No Automatic Codex local projects yet.' }));
             return;
           }
           for (const p of items) {
@@ -899,9 +927,11 @@
                           type: 'button',
                           className: 'btn btn-primary btn-sm',
                           onClick: async () => {
-                            const r = await svc.continueReviewRecovery(p.id);
+                            const r = await (typeof svc.previewAndRouteRecovery === 'function'
+                              ? svc.previewAndRouteRecovery(p.id)
+                              : { ok: false, message: 'Recovery preview unavailable.' });
                             if (!r.ok) { toast(r.message, 'warning'); return; }
-                            toast('Review recovery started automatically (no RESUME-REVIEW copy needed).', 'success');
+                            toast('Review recovery started from validated classic route.', 'success');
                             navigate('project-workspace');
                           }
                         },

@@ -1,0 +1,62 @@
+/**
+ * Phase 4E/4F — Full-Stack Multi-Layer Verification Coordinator.
+ *
+ * Returns honest, auditable per-layer statuses:
+ * PASS | FAIL | SKIPPED | UNSUPPORTED | BLOCKED | NOT_REQUIRED
+ * Never treats required skipped or unverified checks as successful.
+ */
+
+export const LAYER_STATUSES = Object.freeze([
+  'PASS', 'FAIL', 'SKIPPED', 'UNSUPPORTED', 'BLOCKED', 'NOT_REQUIRED'
+]);
+
+export function buildFullstackVerificationReport({ architecture, layers = {} } = {}) {
+  const isFullstack = architecture?.architectureClassification === 'unified-fullstack-application';
+  const dbReq = Boolean(architecture?.databaseRequired);
+  const apiReq = Boolean(architecture?.backendRequired);
+  const authReq = Boolean(architecture?.authenticationRequired);
+  const uiReq = Boolean(architecture?.frontendRequired);
+
+  const normalize = (val, required) => {
+    if (!required && !val) return { status: 'NOT_REQUIRED' };
+    if (!val) return { status: required ? 'SKIPPED' : 'NOT_REQUIRED' };
+    return {
+      status: LAYER_STATUSES.includes(val.status) ? val.status : 'SKIPPED',
+      ...(val.detail ? { detail: val.detail } : {}),
+      ...(typeof val.passed === 'number' ? { passed: val.passed } : {}),
+      ...(typeof val.failed === 'number' ? { failed: val.failed } : {})
+    };
+  };
+
+  const report = {
+    manifest: normalize(layers.manifest, true),
+    syntaxAndContracts: normalize(layers.syntaxAndContracts, true),
+    frontendUnit: normalize(layers.frontendUnit, uiReq),
+    backendUnit: normalize(layers.backendUnit, apiReq),
+    database: normalize(layers.database, dbReq),
+    apiIntegration: normalize(layers.apiIntegration, apiReq),
+    authentication: normalize(layers.authentication, authReq),
+    authorization: normalize(layers.authorization, Boolean(architecture?.authorizationRequired)),
+    browser: normalize(layers.browser, uiReq),
+    responsive: normalize(layers.responsive, uiReq),
+    restartPersistence: normalize(layers.restartPersistence, dbReq),
+    boundaryTesting: normalize(layers.boundaryTesting, true),
+    evidenceIntegrity: normalize(layers.evidenceIntegrity, true),
+    backendIsolation: apiReq
+      ? normalize(layers.backendIsolation || { status: 'BLOCKED', detail: 'FULLSTACK_ISOLATION_UNVERIFIED' }, true)
+      : { status: 'NOT_REQUIRED' }
+  };
+
+  const requiredFailed = Object.entries(report).filter(([, v]) => ['FAIL', 'SKIPPED', 'BLOCKED'].includes(v.status));
+  const ok = isFullstack
+    ? requiredFailed.filter(([k]) => k !== 'backendIsolation').length === 0
+    : requiredFailed.length === 0;
+
+  return {
+    ok,
+    reviewPreflightReady: requiredFailed.length === 0,
+    blockingLayers: requiredFailed.map(([k, v]) => ({ layer: k, status: v.status, detail: v.detail || null })),
+    layers: report,
+    evaluatedAt: new Date().toISOString()
+  };
+}
