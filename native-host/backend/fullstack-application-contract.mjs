@@ -144,31 +144,46 @@ export function buildDatabaseVerificationPlan(contract) {
 
 const VALID_ASSERTION_OPS = new Set([
   'statusEquals',
+  'contentTypeEquals',
   'equals',
   'exists',
   'type',
   'contains',
   'arrayLength',
   'numericEquals',
-  'numericWithinTolerance'
+  'numericWithinTolerance',
+  'collectionContains',
+  'collectionExcludes',
+  'recordExists',
+  'recordAbsent',
+  'fieldEquals',
+  'recordUnchanged',
+  'affectedRows'
 ]);
 
 function sanitizeAssertions(assertions) {
-  if (!Array.isArray(assertions) || assertions.length === 0) return [];
-  return assertions
-    .filter((a) => a && typeof a === 'object' && VALID_ASSERTION_OPS.has(a.op))
-    .map((a) => ({
+  if (!Array.isArray(assertions) || assertions.length === 0) return { ok: true, assertions: [], invalidOps: [] };
+  const valid = [];
+  const invalidOps = [];
+  for (const a of assertions) {
+    if (!a || typeof a !== 'object' || !VALID_ASSERTION_OPS.has(a.op)) {
+      invalidOps.push(a?.op ? String(a.op) : 'INVALID_ASSERTION');
+      continue;
+    }
+    valid.push({
       op: a.op,
       ...(a.path ? { path: String(a.path) } : {}),
       ...(a.value !== undefined ? { value: a.value } : {}),
       ...(typeof a.min === 'number' ? { min: a.min } : {}),
       ...(typeof a.max === 'number' ? { max: a.max } : {}),
       ...(typeof a.tolerance === 'number' ? { tolerance: a.tolerance } : {})
-    }));
+    });
+  }
+  return { ok: invalidOps.length === 0, assertions: valid, invalidOps };
 }
 
 /**
- * P04: Deterministically compiles declarative API verification checks (including
+ * P04/R04: Deterministically compiles declarative API verification checks (including
  * data-only response/value assertions) from approved routes.
  */
 export function buildApiVerificationPlan(contract) {
@@ -179,12 +194,24 @@ export function buildApiVerificationPlan(contract) {
     if (!r || !r.path || !r.method) continue;
     const method = String(r.method).toUpperCase();
     const expectStatus = r.expectStatus || (method === 'POST' ? 201 : 200);
-    const assertions = sanitizeAssertions(r.assertions);
+    const san = sanitizeAssertions(r.assertions);
+    if (!san.ok) {
+      checks.push({
+        method,
+        path: r.path,
+        ...(r.authRole ? { role: r.authRole } : {}),
+        expectStatus,
+        assertions: san.invalidOps.map((op) => ({ op }))
+      });
+      continue;
+    }
+    const assertions = san.assertions;
     if (r.sampleBody !== undefined || r.invalidBody !== undefined) {
       if (r.sampleBody !== undefined) {
         checks.push({
           method,
           path: r.path,
+          ...(r.query ? { query: r.query } : {}),
           ...(r.authRole ? { role: r.authRole } : {}),
           body: r.sampleBody,
           expectStatus,
@@ -213,6 +240,7 @@ export function buildApiVerificationPlan(contract) {
       checks.push({
         method,
         path: r.path,
+        ...(r.query ? { query: r.query } : {}),
         ...(r.authRole ? { role: r.authRole } : {}),
         expectStatus: r.expectStatus || 200,
         ...(assertions.length > 0 ? { assertions } : {})
@@ -261,6 +289,8 @@ export function buildAuthorizationVerificationPlan(contract) {
       expectStatus: p.expectStatus
     }));
 }
+
+export { sanitizeAssertions };
 
 /**
  * Ties all 4 automatic compilers together into the exact contract object

@@ -48,7 +48,14 @@ const UNTRUSTED_OVERRIDE_KEYS = [
   'syntheticEvidence',
   'reviewDecision',
   'bypassIsolation',
-  'skipReview'
+  'skipReview',
+  'applicationContract',
+  'verificationContract',
+  'verificationSpec',
+  'dbProbe',
+  'apiChecks',
+  'authChecks',
+  'rbacChecks'
 ];
 
 /**
@@ -276,7 +283,9 @@ export async function createMode1FullStackAdapters({
           optionalIds: [],
           requirements: [{ id: 'REQ-1', sourceText: input.description, mandatory: true, section: 'core' }]
         };
-        const rawPlan = await restrictedPlan(call, brief, ws);
+        const rawPlan = await restrictedPlan(call, brief, ws, {
+          requireApplicationContract: Boolean(architecture.backendRequired)
+        });
         budgetLedger.planning += 1;
         const uniqueFiles = [...new Set(rawPlan.tasks.flatMap((t) => t.targetFiles || []))];
         const files = uniqueFiles.map((rel) => {
@@ -292,10 +301,13 @@ export async function createMode1FullStackAdapters({
         const generationGroups = rawPlan.tasks
           .map((t) => [...new Set((t.targetFiles || []).map((f) => String(f).replace(/\\/g, '/')))])
           .filter((g) => g.length > 0);
+        const defaultEntry = architecture.frontendRequired
+          ? (architecture.frontendEntry || 'frontend/index.html')
+          : (architecture.backendEntry || 'backend/worker.cjs');
         return {
           title: rawPlan.title,
           summary: rawPlan.summary,
-          entryPoints: [architecture.frontendEntry || 'frontend/index.html'],
+          entryPoints: [defaultEntry],
           files,
           tasks: rawPlan.tasks,
           requirements: brief.requirements,

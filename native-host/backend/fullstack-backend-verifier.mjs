@@ -214,11 +214,19 @@ export function evaluateApiAssertions(assertions, response) {
       case 'statusEquals':
         if (response.status !== a.value) failures.push(`statusEquals expected ${a.value}, got ${response.status}`);
         break;
+      case 'contentTypeEquals': {
+        const ct = String(response.headers?.['content-type'] || response.contentType || '');
+        if (!ct.toLowerCase().includes(String(a.value).toLowerCase())) {
+          failures.push(`contentTypeEquals expected ${a.value}, got ${ct}`);
+        }
+        break;
+      }
       case 'exists':
         if (val === undefined) failures.push(`exists failed at ${a.path || '$'}`);
         break;
       case 'equals':
-        if (val !== a.value) failures.push(`equals at ${a.path || '$'} expected ${JSON.stringify(a.value)}, got ${JSON.stringify(val)}`);
+      case 'fieldEquals':
+        if (val !== a.value) failures.push(`${a.op} at ${a.path || '$'} expected ${JSON.stringify(a.value)}, got ${JSON.stringify(val)}`);
         break;
       case 'type': {
         const actual = val === null ? 'null' : (Array.isArray(val) ? 'array' : typeof val);
@@ -226,12 +234,20 @@ export function evaluateApiAssertions(assertions, response) {
         break;
       }
       case 'contains':
+      case 'collectionContains':
         if (typeof val === 'string') {
-          if (!val.includes(String(a.value))) failures.push(`contains at ${a.path || '$'} missing ${JSON.stringify(a.value)}`);
+          if (!val.includes(String(a.value))) failures.push(`${a.op} at ${a.path || '$'} missing ${JSON.stringify(a.value)}`);
         } else if (Array.isArray(val)) {
-          if (!val.includes(a.value)) failures.push(`contains at ${a.path || '$'} array missing ${JSON.stringify(a.value)}`);
+          if (!val.includes(a.value)) failures.push(`${a.op} at ${a.path || '$'} array missing ${JSON.stringify(a.value)}`);
         } else {
-          failures.push(`contains at ${a.path || '$'} requires string or array`);
+          failures.push(`${a.op} at ${a.path || '$'} requires string or array`);
+        }
+        break;
+      case 'collectionExcludes':
+        if (Array.isArray(val)) {
+          if (val.includes(a.value)) failures.push(`collectionExcludes at ${a.path || '$'} unexpectedly contains ${JSON.stringify(a.value)}`);
+        } else {
+          failures.push(`collectionExcludes at ${a.path || '$'} requires array`);
         }
         break;
       case 'arrayLength':
@@ -241,8 +257,9 @@ export function evaluateApiAssertions(assertions, response) {
         else if (typeof a.max === 'number' && val.length > a.max) failures.push(`arrayLength at ${a.path || '$'} expected <= ${a.max}, got ${val.length}`);
         break;
       case 'numericEquals':
+      case 'affectedRows':
         if (typeof Number(val) !== 'number' || Number.isNaN(Number(val)) || Number(val) !== Number(a.value)) {
-          failures.push(`numericEquals at ${a.path || '$'} expected ${a.value}, got ${val}`);
+          failures.push(`${a.op} at ${a.path || '$'} expected ${a.value}, got ${val}`);
         }
         break;
       case 'numericWithinTolerance': {
@@ -253,6 +270,17 @@ export function evaluateApiAssertions(assertions, response) {
         }
         break;
       }
+      case 'recordExists':
+        if (!val) failures.push(`recordExists failed at ${a.path || '$'}`);
+        break;
+      case 'recordAbsent':
+        if (val !== undefined && val !== null && val !== false) failures.push(`recordAbsent failed at ${a.path || '$'}`);
+        break;
+      case 'recordUnchanged':
+        if (JSON.stringify(val) !== JSON.stringify(a.value)) {
+          failures.push(`recordUnchanged at ${a.path || '$'} changed`);
+        }
+        break;
       default:
         failures.push(`UNKNOWN_ASSERTION_OP: ${String(a.op)}`);
     }
@@ -387,7 +415,7 @@ export async function verifyDatabaseAndRestartPersistence({
         restartPersistence: makeLayer('FAIL', { detail: 'RECORD_NOT_PERSISTED_AFTER_RESTART', durationMs: Date.now() - t0 })
       };
     }
-    let delOk = true;
+    let delOk = null;
     const anyDelete = entityProbes.some((p) => Boolean(p.deleteSql));
     if (anyDelete) {
       const sb3 = await runInAppContainer({
@@ -402,6 +430,7 @@ export async function verifyDatabaseAndRestartPersistence({
       const r3 = parseProbe(sb3);
       delOk = Boolean(sb3.ok && r3?.ok);
     }
+    const restartOk = anyDelete ? delOk === true : true;
     return {
       database: makeLayer('PASS', {
         tables: r1.tables,
@@ -411,10 +440,10 @@ export async function verifyDatabaseAndRestartPersistence({
         enforcementLevel: sb1.enforcementLevel || 'UNVERIFIED',
         durationMs: Date.now() - t0
       }),
-      restartPersistence: makeLayer(delOk ? 'PASS' : 'FAIL', {
+      restartPersistence: makeLayer(restartOk ? 'PASS' : 'FAIL', {
         workersSpawned: anyDelete ? 3 : 2,
         recordPersisted: true,
-        deletePersisted: delOk,
+        deletePersisted: anyDelete ? delOk : null,
         entitiesVerified: r2.entitiesVerified,
         enforcementLevel: sb2.enforcementLevel || 'UNVERIFIED',
         durationMs: Date.now() - t0
@@ -468,11 +497,16 @@ export async function verifyBrokerApiAuthRbac({
       timeoutMs
     });
 
-    const callApi = async (method, urlPath, { body = null, token = null } = {}) => {
+    const callApi = async (method, urlPath, { body = null, token = null, query = null } = {}) => {
       const headers = {};
       if (body !== null) headers['content-type'] = 'application/json';
       if (token) headers.authorization = `Bearer ${token}`;
-      const res = await fetch(`${broker.baseUrl}${urlPath}`, {
+      let fullPath = urlPath;
+      if (query && typeof query === 'object') {
+        const qs = new URLSearchParams(Object.entries(query).map(([k, v]) => [k, String(v)])).toString();
+        if (qs) fullPath += (fullPath.includes('?') ? '&' : '?') + qs;
+      }
+      const res = await fetch(`${broker.baseUrl}${fullPath}`, {
         method,
         headers,
         body: body !== null ? JSON.stringify(body) : undefined
@@ -480,7 +514,7 @@ export async function verifyBrokerApiAuthRbac({
       const text = await res.text();
       let json = null;
       try { json = JSON.parse(text); } catch {}
-      return { status: res.status, json, text };
+      return { status: res.status, json, text, contentType: res.headers.get('content-type') || '', headers: { 'content-type': res.headers.get('content-type') || '' } };
     };
 
     // Auth checks
@@ -527,10 +561,20 @@ export async function verifyBrokerApiAuthRbac({
           else { authFailed++; authErrors.push(`Logout did not invalidate session (lo=${lo.status}, after=${after.status})`); }
         }
       }
-      authLayer = makeLayer(authFailed === 0 && authPassed > 0 ? 'PASS' : 'FAIL', {
+      const loginEntries = Object.entries(authChecks.logins || {});
+      const expectedAuthOps =
+        (authChecks.protectedPath ? 1 : 0) +
+        (authChecks.invalidLogin ? 1 : 0) +
+        loginEntries.length +
+        (authChecks.logoutPath && authChecks.logoutCreds ? 1 : 0);
+      authLayer = makeLayer(authFailed === 0 && expectedAuthOps > 0 && authPassed === expectedAuthOps ? 'PASS' : 'FAIL', {
         passed: authPassed,
         failed: authFailed,
-        enforcementLevel: broker.getStats().lastSandbox?.enforcementLevel || 'UNVERIFIED',
+        expectedOperations: expectedAuthOps,
+        workerReceipts: broker.getStats().receipts || [],
+        enforcementLevel: (broker.getStats().receipts || []).length > 0 && (broker.getStats().receipts || []).every((r) => r.enforcementLevel === 'OS_SANDBOX_ENFORCED' && r.cleanupOk === true)
+          ? 'OS_SANDBOX_ENFORCED'
+          : 'UNVERIFIED',
         durationMs: Date.now() - t0,
         ...(authErrors.length ? { detail: authErrors.join('; ') } : {})
       });
@@ -542,7 +586,7 @@ export async function verifyBrokerApiAuthRbac({
     const apiErrors = [];
     for (const c of apiChecks) {
       const token = c.role ? tokensByRole[c.role] : null;
-      const r = await callApi(c.method || 'GET', c.path, { body: c.body ?? null, token });
+      const r = await callApi(c.method || 'GET', c.path, { body: c.body ?? null, token, query: c.query ?? null });
       const okStatus = Array.isArray(c.expectStatus) ? c.expectStatus.includes(r.status) : r.status === c.expectStatus;
       const okFn = typeof c.assertJson === 'function' ? Boolean(c.assertJson(r.json)) : true;
       const decl = evaluateApiAssertions(c.assertions, r);
@@ -560,7 +604,10 @@ export async function verifyBrokerApiAuthRbac({
       passed: apiPassed,
       failed: apiFailed,
       requestsServed: broker.getStats().requestsServed,
-      enforcementLevel: broker.getStats().lastSandbox?.enforcementLevel || 'UNVERIFIED',
+      workerReceipts: broker.getStats().receipts || [],
+      enforcementLevel: (broker.getStats().receipts || []).length > 0 && (broker.getStats().receipts || []).every((r) => r.enforcementLevel === 'OS_SANDBOX_ENFORCED' && r.cleanupOk === true)
+        ? 'OS_SANDBOX_ENFORCED'
+        : 'UNVERIFIED',
       durationMs: Date.now() - t0,
       ...(apiErrors.length ? { detail: apiErrors.join('; ') } : {})
     });
@@ -621,7 +668,7 @@ export async function verifyBrokerApiAuthRbac({
 export async function runBackendVerification({
   projectId,
   candidateId,
-  candidateRevision = 1,
+  candidateRevision,
   candidateDir,
   manifest,
   filesMap = {},
@@ -731,11 +778,10 @@ export async function runBackendVerification({
       timeoutMs
     });
 
-    const activeEnforcements = [backendUnit, database, restartPersistence, apiIntegration, authentication, authorization]
-      .filter((l) => l && l.status !== 'NOT_REQUIRED')
-      .map((l) => l.enforcementLevel)
-      .filter(Boolean);
-    const derivedEnforcement = activeEnforcements.length > 0 && activeEnforcements.every((e) => e === 'OS_SANDBOX_ENFORCED')
+    const activeLayers = [backendUnit, database, restartPersistence, apiIntegration, authentication, authorization]
+      .filter((l) => l && l.status !== 'NOT_REQUIRED');
+    // R07: Do NOT filter out missing enforcement receipts — every required layer must have OS_SANDBOX_ENFORCED.
+    const derivedEnforcement = activeLayers.length > 0 && activeLayers.every((l) => l.enforcementLevel === 'OS_SANDBOX_ENFORCED')
       ? 'OS_SANDBOX_ENFORCED'
       : 'UNVERIFIED';
 

@@ -1,17 +1,34 @@
 /**
- * Phase 4I.3.6A.1 — Automatic Production Backend Verification Specification Builder (A01/A03/A06).
+ * Phase 4I.3.6A.4 — Automatic Production Backend Verification Specification Builder (R03).
  *
- * Constructs a strict, deterministic, data-only verification spec from the
- * approved architecture, manifest, and candidate identity.
+ * Constructs a strict, deterministic, canonically fingerprinted, data-only verification
+ * spec from approved architecture, manifest, and candidate identity.
  * - Never guesses auth/RBAC from filenames.
- * - Enforces approved CommonJS worker format (`backend/worker.cjs`).
- * - Rejects missing, ambiguous, or out-of-manifest backend entry points.
+ * - Never defaults candidateRevision silently to 1.
+ * - Rejects empty apiChecks, missing auth credentials, missing RBAC roles, and
+ *   mismatched fingerprints against trusted independent context.
  */
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { compileVerificationContractFromPlan } from './fullstack-application-contract.mjs';
 
-const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
+export function canonicalize(value) {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalize);
+  const out = {};
+  for (const k of Object.keys(value).sort()) {
+    if (value[k] !== undefined) out[k] = canonicalize(value[k]);
+  }
+  return out;
+}
+
+export function canonicalJson(value) {
+  return JSON.stringify(canonicalize(value));
+}
+
+export function canonicalSha(value) {
+  return crypto.createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
 
 const SUPPORTED_WORKER_EXTENSIONS = new Set(['.cjs', '.js']);
 
@@ -44,13 +61,22 @@ export function resolveBackendWorker(manifest, architecture = {}) {
 }
 
 /**
+ * Computes the canonical verificationSpecFingerprint excluding the fingerprint field itself.
+ */
+export function computeVerificationSpecFingerprint(spec) {
+  const { verificationSpecFingerprint: _omit, ...rest } = spec || {};
+  return canonicalSha(rest);
+}
+
+/**
  * Builds the deterministic, candidate-bound verification specification automatically
- * from approved architecture + manifest + optional trusted contract overrides.
+ * from approved architecture + manifest + trusted applicationContract.
+ * R03: candidateRevision MUST be an explicit positive integer (never silently defaulted).
  */
 export function buildBackendVerificationSpec({
   projectId,
   candidateId,
-  candidateRevision = 1,
+  candidateRevision,
   architecture,
   manifest,
   applicationContract = null,
@@ -59,8 +85,8 @@ export function buildBackendVerificationSpec({
   if (!architecture || typeof architecture !== 'object') {
     return { ok: false, code: 'BACKEND_CONTRACT_MISSING', reason: 'Approved architecture is required.' };
   }
-  if (!projectId || !candidateId) {
-    return { ok: false, code: 'VERIFICATION_SPEC_INVALID', reason: 'projectId and candidateId are required.' };
+  if (!projectId || !candidateId || !Number.isInteger(candidateRevision) || candidateRevision < 1) {
+    return { ok: false, code: 'CANDIDATE_IDENTITY_MISSING', reason: 'Explicit projectId, candidateId, and integer candidateRevision >= 1 are required.' };
   }
 
   let effectiveContract = contract && Object.keys(contract).length > 0 ? contract : {};
@@ -98,18 +124,32 @@ export function buildBackendVerificationSpec({
     ...(authorizationRequired ? ['authorization'] : [])
   ];
 
+  const manifestFp = manifest?.manifestFingerprint || canonicalSha(files.slice().sort());
+  const archFp = canonicalSha({
+    classification: architecture.architectureClassification || null,
+    backendRequired,
+    databaseRequired,
+    authenticationRequired,
+    authorizationRequired,
+    frontendRequired: Boolean(architecture.frontendRequired),
+    roles: Array.isArray(architecture.roles) ? architecture.roles.slice().sort() : []
+  });
+
   const spec = {
     schemaVersion: 1,
     projectId,
     candidateId,
-    candidateRevision: Number(candidateRevision) || 1,
+    candidateRevision,
     backendRequired,
     databaseRequired,
     authenticationRequired,
     authorizationRequired,
     workerScriptPath: worker.ok ? worker.path : null,
     workerResolutionError: worker.ok ? null : worker.code,
+    architectureFingerprint: archFp,
+    manifestFingerprint: manifestFp,
     applicationContractFingerprint: contractFingerprint,
+    approvedRoles: Array.isArray(architecture.roles) ? architecture.roles.slice().sort() : [],
     testFiles,
     schemaFiles,
     dbProbe: effectiveContract.dbProbe || null,
@@ -118,22 +158,62 @@ export function buildBackendVerificationSpec({
     rbacChecks: Array.isArray(effectiveContract.rbacChecks) ? effectiveContract.rbacChecks : null,
     requiredLayers
   };
-  spec.verificationSpecFingerprint = sha(JSON.stringify(spec));
+  spec.verificationSpecFingerprint = computeVerificationSpecFingerprint(spec);
   return { ok: true, spec };
 }
 
 /**
- * Validates a data-only verification spec before executing backend checks.
+ * R03: Independently validates a data-only verification spec BEFORE execution.
+ * Never self-compares caller fingerprints; verifies against trustedContext when supplied.
  */
-export function validateBackendVerificationSpec(spec) {
+export function validateBackendVerificationSpec(spec, trustedContext = null) {
   if (!spec || typeof spec !== 'object' || spec.schemaVersion !== 1) {
     return { ok: false, code: 'VERIFICATION_SPEC_INVALID', reason: 'Invalid schemaVersion.' };
   }
   if (!spec.projectId || !spec.candidateId || !Number.isInteger(spec.candidateRevision) || spec.candidateRevision < 1) {
-    return { ok: false, code: 'VERIFICATION_SPEC_INVALID', reason: 'Missing candidate identity or revision.' };
+    return { ok: false, code: 'CANDIDATE_IDENTITY_MISSING', reason: 'Missing candidate identity or revision.' };
   }
+
+  // Verify verificationSpecFingerprint integrity (never trust arbitrary string)
+  if (spec.verificationSpecFingerprint) {
+    const recomputed = computeVerificationSpecFingerprint(spec);
+    if (recomputed !== spec.verificationSpecFingerprint) {
+      return { ok: false, code: 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH', reason: 'Verification spec fingerprint does not match canonical spec content.' };
+    }
+  } else {
+    return { ok: false, code: 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH', reason: 'verificationSpecFingerprint is required.' };
+  }
+
+  // Independent trusted context binding checks
+  if (trustedContext && typeof trustedContext === 'object') {
+    if (trustedContext.projectId && spec.projectId !== trustedContext.projectId) {
+      return { ok: false, code: 'PROJECT_IDENTITY_MISMATCH', reason: `Expected projectId ${trustedContext.projectId}, got ${spec.projectId}.` };
+    }
+    if (trustedContext.candidateId && spec.candidateId !== trustedContext.candidateId) {
+      return { ok: false, code: 'STALE_VERIFICATION_EVIDENCE', reason: `Expected candidateId ${trustedContext.candidateId}, got ${spec.candidateId}.` };
+    }
+    if (Number.isInteger(trustedContext.candidateRevision) && spec.candidateRevision !== trustedContext.candidateRevision) {
+      return { ok: false, code: 'CANDIDATE_REVISION_MISMATCH', reason: `Expected revision ${trustedContext.candidateRevision}, got ${spec.candidateRevision}.` };
+    }
+    if (trustedContext.applicationContractFingerprint && spec.applicationContractFingerprint !== trustedContext.applicationContractFingerprint) {
+      return { ok: false, code: 'CONTRACT_FINGERPRINT_MISMATCH', reason: 'applicationContractFingerprint mismatch.' };
+    }
+    if (trustedContext.manifestFingerprint && spec.manifestFingerprint !== trustedContext.manifestFingerprint) {
+      return { ok: false, code: 'MANIFEST_FINGERPRINT_MISMATCH', reason: 'manifestFingerprint mismatch.' };
+    }
+    if (trustedContext.applicationFingerprint && spec.applicationFingerprint && spec.applicationFingerprint !== trustedContext.applicationFingerprint) {
+      return { ok: false, code: 'APPLICATION_FINGERPRINT_MISMATCH', reason: 'applicationFingerprint mismatch.' };
+    }
+    if (trustedContext.trustedTestSuiteFingerprint && spec.trustedTestSuiteFingerprint && spec.trustedTestSuiteFingerprint !== trustedContext.trustedTestSuiteFingerprint) {
+      return { ok: false, code: 'TEST_FINGERPRINT_MISMATCH', reason: 'trustedTestSuiteFingerprint mismatch.' };
+    }
+  }
+
   if (spec.backendRequired && !spec.workerScriptPath) {
     return { ok: false, code: spec.workerResolutionError || 'BACKEND_ENTRYPOINT_MISSING' };
+  }
+  if (spec.backendRequired && (!Array.isArray(spec.apiChecks) || spec.apiChecks.length === 0)) {
+    return { ok: false, code: 'API_VERIFICATION_PLAN_EMPTY', reason: 'Backend-required verification spec must declare at least one API check.' };
   }
   if (spec.databaseRequired && (!Array.isArray(spec.schemaFiles) || spec.schemaFiles.length === 0)) {
     return { ok: false, code: 'REQUIRED_DATABASE_IMPLEMENTATION_MISSING' };
@@ -141,11 +221,29 @@ export function validateBackendVerificationSpec(spec) {
   if (spec.databaseRequired && !spec.dbProbe) {
     return { ok: false, code: 'DATABASE_CONTRACT_MISSING' };
   }
-  if (spec.authenticationRequired && !spec.authChecks) {
-    return { ok: false, code: 'AUTH_CONTRACT_MISSING' };
+  if (spec.authenticationRequired) {
+    if (!spec.authChecks || typeof spec.authChecks !== 'object' || !spec.authChecks.loginPath || !spec.authChecks.logoutPath) {
+      return { ok: false, code: 'AUTH_CONTRACT_MISSING' };
+    }
+    const logins = spec.authChecks.logins;
+    if (!logins || typeof logins !== 'object' || Object.keys(logins).length === 0) {
+      return { ok: false, code: 'AUTH_VERIFICATION_CREDENTIALS_MISSING', reason: 'Authentication verification requires at least one synthetic login identity.' };
+    }
   }
-  if (spec.authorizationRequired && (!Array.isArray(spec.rbacChecks) || spec.rbacChecks.length === 0)) {
-    return { ok: false, code: 'RBAC_CONTRACT_MISSING' };
+  if (spec.authorizationRequired) {
+    if (!Array.isArray(spec.rbacChecks) || spec.rbacChecks.length === 0) {
+      return { ok: false, code: 'RBAC_CONTRACT_MISSING' };
+    }
+    const approvedRoles = Array.isArray(spec.approvedRoles) && spec.approvedRoles.length > 0
+      ? spec.approvedRoles
+      : (Array.isArray(trustedContext?.architecture?.roles) ? trustedContext.architecture.roles : []);
+    if (approvedRoles.length > 0) {
+      const coveredRoles = new Set(spec.rbacChecks.map((r) => r.role).filter(Boolean));
+      const missingRoles = approvedRoles.filter((role) => !coveredRoles.has(role));
+      if (missingRoles.length > 0) {
+        return { ok: false, code: 'RBAC_ROLE_COVERAGE_MISSING', reason: `RBAC checks missing approved roles: ${missingRoles.join(', ')}` };
+      }
+    }
   }
   return { ok: true };
 }

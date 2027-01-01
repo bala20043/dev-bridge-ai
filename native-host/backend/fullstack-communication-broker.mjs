@@ -141,6 +141,7 @@ export async function startTrustedCommunicationBroker({
   let queue = Promise.resolve();
   let requestsServed = 0;
   let lastSandbox = null;
+  const receipts = [];
 
   const server = http.createServer((req, res) => {
     const method = String(req.method || 'GET').toUpperCase();
@@ -221,7 +222,10 @@ export async function startTrustedCommunicationBroker({
             timeoutMs
           });
           requestsServed++;
-          if (out.sandbox) lastSandbox = out.sandbox;
+          if (out.sandbox) {
+            lastSandbox = out.sandbox;
+            receipts.push(out.sandbox);
+          }
           res.writeHead(out.status, { 'Content-Type': 'application/json', ...(out.headers || {}) });
           res.end(typeof out.body === 'string' ? out.body : JSON.stringify(out.body ?? {}));
         } catch (err) {
@@ -244,7 +248,7 @@ export async function startTrustedCommunicationBroker({
     host: '127.0.0.1',
     port: addr.port,
     profileName,
-    getStats: () => ({ requestsServed, lastSandbox }),
+    getStats: () => ({ requestsServed, lastSandbox, receipts: receipts.slice() }),
     async close() {
       await queue.catch(() => {});
       await new Promise((resolve) => {

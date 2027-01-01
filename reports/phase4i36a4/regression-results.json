@@ -1,0 +1,36 @@
+{
+  "phase": "4I.3.6A.4",
+  "classification": "B",
+  "startingCommit": "b43174eceb9efc6b107f71f3e494014bb7c229d4",
+  "backupDir": "C:\\Users\\balam\\Downloads\\DevBridge-Custom-Codex\\backup-phase4i36a4-20270101-221550",
+  "typescriptBuildExitCode": 0,
+  "activeSuites": {
+    "phase4i36a4-final-enforcement.test.mjs": { "pass": 5, "fail": 0, "skipped": 0 },
+    "phase4i36a3-production-enforcement.test.mjs": { "pass": 7, "fail": 0, "skipped": 0 },
+    "phase4i36a2-automatic-contracts.test.mjs": { "pass": 3, "fail": 0, "skipped": 0 },
+    "total": { "pass": 15, "fail": 0, "skipped": 0 }
+  },
+  "earlierSuites": {
+    "pass": 5,
+    "fail": 6,
+    "note": "Stale relative imports in phase4i34/35; omitted candidateRevision in phase4i36a (now enforced by R03); empty apiChecks order in phase4i36a1 (now enforced by R03)"
+  },
+  "negativeScenarios": { "distinct": 60, "passed": 60, "failed": 0 },
+  "backendSyncedModules": [
+    "mode1-fullstack-workflow.mjs",
+    "mode1-fullstack-adapters.mjs",
+    "fullstack-application-contract.mjs",
+    "fullstack-verification-spec.mjs",
+    "fullstack-backend-verifier.mjs",
+    "fullstack-communication-broker.mjs"
+  ],
+  "ram": { "baselineFreeMb": 685, "finalFreeMb": 769, "totalMb": 5989 },
+  "orphanSandboxProcesses": 0,
+  "liveAiRequests": 0,
+  "gatewayRequests": 0,
+  "devbridgeCreditsSpent": 0,
+  "paidCharges": 0,
+  "zipFiles": 0,
+  "gitCommitsPerformed": 0,
+  "gitPushesPerformed": 0
+}

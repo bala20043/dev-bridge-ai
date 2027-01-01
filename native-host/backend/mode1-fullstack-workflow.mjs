@@ -21,7 +21,8 @@ import {
 } from './dynamic-development-coordinator.mjs';
 import { runAppContainerCanaryAttestationAsync } from './fullstack-isolation-runtime.mjs';
 import { buildFullstackVerificationReport } from './fullstack-verification-engine.mjs';
-import { buildBackendVerificationSpec, validateBackendVerificationSpec } from './fullstack-verification-spec.mjs';
+import { validateApplicationContract } from './fullstack-application-contract.mjs';
+import { buildBackendVerificationSpec, validateBackendVerificationSpec, canonicalSha } from './fullstack-verification-spec.mjs';
 
 const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
 
@@ -114,7 +115,31 @@ export async function runFullStackWorkflow(
   await checkpoint();
   spend('planning');
   const plan = await adapters.planFn({ projectId: pid, input, architecture: arch });
+  const callCounts = {
+    planningAttempts: 1,
+    generationAttempts: 0,
+    correctionAttempts: 0,
+    reviewAttempts: 0,
+    deliveryAttempts: 0
+  };
 
+  // R01: Validate mandatory applicationContract from TRUSTED planning output ONLY
+  // BEFORE building manifest or starting ANY generation request.
+  if (arch.backendRequired) {
+    const contractCheck = validateApplicationContract(plan?.applicationContract, arch);
+    if (!contractCheck.ok) {
+      throw Object.assign(new Error(contractCheck.code), {
+        code: contractCheck.code,
+        reason: contractCheck.reason || null,
+        codexUsed,
+        callCounts
+      });
+    }
+  }
+
+  const defaultEntry = arch.frontendRequired
+    ? (arch.frontendEntry || 'frontend/index.html')
+    : (arch.backendEntry || 'backend/worker.cjs');
   const built = buildDynamicManifest({
     projectId: pid,
     projectName: input.name,
@@ -122,7 +147,7 @@ export async function runFullStackWorkflow(
     executionMode: 'codex',
     developmentStrategy: 'dynamic',
     allowFullStack: true,
-    entryPoints: plan.entryPoints || ['frontend/index.html'],
+    entryPoints: Array.isArray(plan.entryPoints) && plan.entryPoints.length > 0 ? plan.entryPoints : [defaultEntry],
     files: plan.files,
     tasks: plan.tasks || [],
     requirements: plan.requirements || [{ id: 'REQ-1', text: input.description }],
@@ -132,12 +157,44 @@ export async function runFullStackWorkflow(
     throw Object.assign(new Error(built.validation.code), {
       code: built.validation.code,
       errors: built.validation.errors,
-      codexUsed
+      codexUsed,
+      callCounts
     });
   }
   const graph = buildTaskGraph(built.manifest);
   if (!graph.valid) {
-    throw Object.assign(new Error(graph.code), { code: graph.code, errors: graph.errors, codexUsed });
+    throw Object.assign(new Error(graph.code), { code: graph.code, errors: graph.errors, codexUsed, callCounts });
+  }
+
+  // R01: Validate pre-generation backend verification spec from trusted plan.applicationContract ONLY.
+  // Never accept untrusted input.applicationContract or input.verificationContract overrides.
+  let candidateRevision = 1;
+  if (arch.backendRequired) {
+    const preSpec = buildBackendVerificationSpec({
+      projectId: pid,
+      candidateId: `cand-${pid}-r${candidateRevision}`,
+      candidateRevision,
+      architecture: arch,
+      manifest: built.manifest,
+      applicationContract: plan.applicationContract
+    });
+    const preValid = preSpec.ok
+      ? validateBackendVerificationSpec(preSpec.spec, {
+          projectId: pid,
+          candidateId: `cand-${pid}-r${candidateRevision}`,
+          candidateRevision,
+          manifestFingerprint: built.manifest.manifestFingerprint,
+          architecture: arch
+        })
+      : preSpec;
+    if (!preValid.ok) {
+      throw Object.assign(new Error(preValid.code), {
+        code: preValid.code,
+        reason: preValid.reason || null,
+        codexUsed,
+        callCounts
+      });
+    }
   }
 
   const budgetCheck = calculateBudgetPreflight(built.manifest, { codexBudget: maxBudget });
@@ -152,6 +209,7 @@ export async function runFullStackWorkflow(
   for (let i = 0; i < groups.length; i++) {
     await checkpoint();
     spend(`generation_group_${i + 1}`);
+    callCounts.generationAttempts += 1;
     const generated = await adapters.generateGroupFn({
       groupIndex: i,
       targetFiles: groups[i],
@@ -160,13 +218,12 @@ export async function runFullStackWorkflow(
     });
     for (const [rel, content] of Object.entries(generated || {})) {
       const check = validateSingleFile(built.manifest, rel, content);
-      if (!check.ok) throw Object.assign(new Error(check.code), { code: check.code, reason: check.reason, codexUsed });
+      if (!check.ok) throw Object.assign(new Error(check.code), { code: check.code, reason: check.reason, codexUsed, callCounts });
       filesMap[rel] = content;
     }
   }
 
   // 4. Complete integration check + optional targeted correction
-  let candidateRevision = 1;
   let integration = validateCompleteIntegration(built.manifest, filesMap);
   const correctionHistory = [];
   if (!integration.ok && input.repair !== false && typeof adapters.correctFn === 'function' && codexUsed < maxBudget - reviewReserve) {
@@ -174,6 +231,7 @@ export async function runFullStackWorkflow(
     const scope = identifyCorrectionScope(built.manifest, failingFiles);
     await checkpoint();
     spend('targeted_correction');
+    callCounts.correctionAttempts += 1;
     const fixed = await adapters.correctFn({ scope, issues: integration.issues, filesMap: { ...filesMap } });
     for (const [rel, content] of Object.entries(fixed || {})) {
       filesMap[rel] = content;
@@ -186,18 +244,20 @@ export async function runFullStackWorkflow(
     throw Object.assign(new Error('INTEGRATION_INCOMPLETE'), {
       code: 'INTEGRATION_INCOMPLETE',
       issues: integration.issues,
-      codexUsed
+      codexUsed,
+      callCounts
     });
   }
 
-  // 5. P02: Unconditionally compile & validate backend verification spec for full-stack/backend-required projects.
+  // 5. R01/R03: Recompile & validate final candidate-bound verification spec from trusted plan.applicationContract ONLY.
   const candidateId = `cand-${pid}-r${candidateRevision}`;
-  const applicationContract = plan.applicationContract || input.applicationContract || null;
+  const applicationContract = plan.applicationContract || null;
   if (arch.backendRequired && !applicationContract) {
     throw Object.assign(new Error('APPLICATION_CONTRACT_MISSING'), {
       code: 'APPLICATION_CONTRACT_MISSING',
       reason: 'Backend-required project must produce a structured applicationContract before verification.',
-      codexUsed
+      codexUsed,
+      callCounts
     });
   }
   const specBuilt = buildBackendVerificationSpec({
@@ -206,17 +266,23 @@ export async function runFullStackWorkflow(
     candidateRevision,
     architecture: arch,
     manifest: built.manifest,
-    applicationContract,
-    contract: input.verificationContract || {}
+    applicationContract
   });
   const specValid = specBuilt.ok
-    ? validateBackendVerificationSpec(specBuilt.spec)
+    ? validateBackendVerificationSpec(specBuilt.spec, {
+        projectId: pid,
+        candidateId,
+        candidateRevision,
+        manifestFingerprint: built.manifest.manifestFingerprint,
+        architecture: arch
+      })
     : specBuilt;
   if (!specValid.ok) {
     throw Object.assign(new Error(specValid.code), {
       code: specValid.code,
       reason: specValid.reason || null,
-      codexUsed
+      codexUsed,
+      callCounts
     });
   }
   const runtimeLayers = typeof adapters.verifyFn === 'function'
@@ -231,6 +297,9 @@ export async function runFullStackWorkflow(
         verificationSpec: specBuilt.ok ? specBuilt.spec : null
       })
     : {};
+  const allRequiredBackendEnforced = arch.backendRequired
+    ? ['backendUnit', 'apiIntegration'].every((k) => runtimeLayers[k]?.enforcementLevel === 'OS_SANDBOX_ENFORCED')
+    : true;
   const fsReport = buildFullstackVerificationReport({
     architecture: arch,
     layers: {
@@ -241,7 +310,8 @@ export async function runFullStackWorkflow(
         detail: attestation?.enforcementLevel || 'FULLSTACK_ISOLATION_UNVERIFIED'
       },
       evidenceIntegrity: {
-        status: built.ok && integration.ok && attestation?.enforcementLevel === 'ISOLATION_VERIFIED' ? 'PASS' : 'BLOCKED'
+        status: built.ok && integration.ok && attestation?.enforcementLevel === 'ISOLATION_VERIFIED' && allRequiredBackendEnforced ? 'PASS' : 'BLOCKED',
+        detail: allRequiredBackendEnforced ? 'Verified receipts present' : 'MISSING_MANDATORY_SANDBOX_RECEIPT'
       },
       ...runtimeLayers
     }
@@ -250,7 +320,8 @@ export async function runFullStackWorkflow(
     throw Object.assign(new Error('REVIEW_EVIDENCE_INCOMPLETE'), {
       code: 'REVIEW_EVIDENCE_INCOMPLETE',
       blockingLayers: fsReport.blockingLayers,
-      codexUsed
+      codexUsed,
+      callCounts
     });
   }
 

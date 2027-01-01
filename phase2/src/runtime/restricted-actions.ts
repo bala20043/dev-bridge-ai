@@ -128,8 +128,21 @@ async function ask<T extends z.ZodType>(call:Call,provider:'chatgpt'|'antigravit
   if(!result.success || sensitive.test(JSON.stringify(result.data))) refuse('Invalid or sensitive provider response.');
   return result.data;
 }
-export async function restrictedPlan(call:Call,brief:ProjectBriefSpec,workspace:string):Promise<PlannerOutput>{
-  const result=await ask(call,'chatgpt',planSchema,
+const fullStackPlanSchema = z.strictObject({
+  title:text, summary:text,
+  tasks:z.array(z.strictObject({
+    taskKey:key, title:text, instructions:text, acceptanceCriteria:z.array(text).min(1),
+    requirementIds:z.array(key).min(1), verificationMethod:text,
+    targetFiles:z.array(text).min(1), dependsOn:z.array(key), priority:z.enum(['LOW','MEDIUM','HIGH','CRITICAL'])
+  })).min(1).max(256),
+  applicationContract: applicationContractSchema
+});
+export interface RestrictedPlanOptions {
+  requireApplicationContract?: boolean;
+}
+export async function restrictedPlan(call:Call,brief:ProjectBriefSpec,workspace:string,options?:RestrictedPlanOptions):Promise<PlannerOutput>{
+  const schema = options?.requireApplicationContract ? fullStackPlanSchema : planSchema;
+  const result=await ask(call,'chatgpt',schema,
     'Plan implementable tasks covering every mandatory requirement ID. Use concrete testable criteria, 10-25 related requirements per task, relative source and test targets, and acyclic dependency keys. Include Node tests. Use a consistent layout. When the project requires a backend API, database, authentication, or authorization, include a structured applicationContract (schemaVersion: 1) declaring entities, API routes with declarative assertions, authentication routes, and role permissions.',
     {description:brief.description,requirements:brief.requirements});
   for(const t of result.tasks){
