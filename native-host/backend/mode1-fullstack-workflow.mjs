@@ -21,7 +21,7 @@ import {
 } from './dynamic-development-coordinator.mjs';
 import { runAppContainerCanaryAttestationAsync } from './fullstack-isolation-runtime.mjs';
 import { buildFullstackVerificationReport } from './fullstack-verification-engine.mjs';
-import { buildBackendVerificationSpec } from './fullstack-verification-spec.mjs';
+import { buildBackendVerificationSpec, validateBackendVerificationSpec } from './fullstack-verification-spec.mjs';
 
 const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
 
@@ -188,7 +188,7 @@ export async function runFullStackWorkflow(
     });
   }
 
-  // 5. Build deterministic verification spec & run runtime verification (A01/A07)
+  // 5. Automatically compile & validate backend verification spec from plan.applicationContract (P01/P06)
   const candidateId = `cand-${pid}-r1`;
   const candidateRevision = 1;
   const specBuilt = buildBackendVerificationSpec({
@@ -197,8 +197,19 @@ export async function runFullStackWorkflow(
     candidateRevision,
     architecture: arch,
     manifest: built.manifest,
+    applicationContract: plan.applicationContract || input.applicationContract || null,
     contract: input.verificationContract || {}
   });
+  const specValid = specBuilt.ok
+    ? validateBackendVerificationSpec(specBuilt.spec)
+    : specBuilt;
+  if (!specValid.ok && (plan.applicationContract || input.applicationContract)) {
+    throw Object.assign(new Error(specValid.code), {
+      code: specValid.code,
+      reason: specValid.reason || null,
+      codexUsed
+    });
+  }
   const runtimeLayers = typeof adapters.verifyFn === 'function'
     ? await adapters.verifyFn({
         projectId: pid,

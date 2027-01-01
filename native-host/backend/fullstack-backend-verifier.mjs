@@ -422,11 +422,14 @@ export async function verifyBrokerApiAuthRbac({
           authErrors.push(`Login failed for role ${role}: status=${okRes.status}`);
         }
       }
-      // 4. Logout invalidation test (using dedicated logoutToken if provided or last login)
+      // 4. Logout invalidation test — NEVER silently skip when logoutCreds is specified (P04)
       if (authChecks.logoutPath && authChecks.logoutCreds) {
         const l1 = await callApi('POST', authChecks.loginPath, { body: authChecks.logoutCreds });
         const tok = l1.json?.token;
-        if (tok) {
+        if (!tok) {
+          authFailed++;
+          authErrors.push(`Logout test login did not return a session token (status=${l1.status})`);
+        } else {
           const lo = await callApi('POST', authChecks.logoutPath, { token: tok });
           const after = await callApi('GET', authChecks.protectedPath, { token: tok });
           if (lo.status === 200 && after.status === 401) authPassed++;
@@ -466,14 +469,21 @@ export async function verifyBrokerApiAuthRbac({
       ...(apiErrors.length ? { detail: apiErrors.join('; ') } : {})
     });
 
-    // RBAC checks
+    // RBAC checks — NEVER run a role check as guest when its authenticated session is missing (P05)
     let rbacLayer = makeLayer('NOT_REQUIRED');
     if (Array.isArray(rbacChecks) && rbacChecks.length > 0) {
       let rp = 0;
       let rf = 0;
+      let missingRoleSession = null;
       const rErrors = [];
       for (const rc of rbacChecks) {
-        const token = rc.role && rc.role !== 'guest' ? tokensByRole[rc.role] : null;
+        const needsRole = Boolean(rc.role && rc.role !== 'guest');
+        const token = needsRole ? tokensByRole[rc.role] : null;
+        if (needsRole && !token) {
+          missingRoleSession = rc.role;
+          rErrors.push(`ROLE_SESSION_MISSING: ${rc.role}`);
+          continue;
+        }
         const r = await callApi(rc.method || 'GET', rc.path, { body: rc.body ?? null, token });
         if (r.status === rc.expectStatus) rp++;
         else {
@@ -481,13 +491,15 @@ export async function verifyBrokerApiAuthRbac({
           rErrors.push(`${rc.role || 'guest'} ${rc.method || 'GET'} ${rc.path}: got ${r.status}, expected ${rc.expectStatus}`);
         }
       }
-      rbacLayer = makeLayer(rf === 0 && rp > 0 ? 'PASS' : 'FAIL', {
-        passed: rp,
-        failed: rf,
-        enforcementLevel: broker.getStats().lastSandbox?.enforcementLevel || 'OS_SANDBOX_ENFORCED',
-        durationMs: Date.now() - t0,
-        ...(rErrors.length ? { detail: rErrors.join('; ') } : {})
-      });
+      rbacLayer = missingRoleSession
+        ? makeLayer('BLOCKED', { passed: rp, failed: rf, detail: rErrors.join('; '), durationMs: Date.now() - t0 })
+        : makeLayer(rf === 0 && rp > 0 ? 'PASS' : 'FAIL', {
+            passed: rp,
+            failed: rf,
+            enforcementLevel: broker.getStats().lastSandbox?.enforcementLevel || 'OS_SANDBOX_ENFORCED',
+            durationMs: Date.now() - t0,
+            ...(rErrors.length ? { detail: rErrors.join('; ') } : {})
+          });
     }
 
     return {

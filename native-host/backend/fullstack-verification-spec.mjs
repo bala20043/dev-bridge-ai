@@ -9,6 +9,7 @@
  */
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { compileVerificationContractFromPlan } from './fullstack-application-contract.mjs';
 
 const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
 
@@ -52,6 +53,7 @@ export function buildBackendVerificationSpec({
   candidateRevision = 1,
   architecture,
   manifest,
+  applicationContract = null,
   contract = {}
 } = {}) {
   if (!architecture || typeof architecture !== 'object') {
@@ -59,6 +61,24 @@ export function buildBackendVerificationSpec({
   }
   if (!projectId || !candidateId) {
     return { ok: false, code: 'VERIFICATION_SPEC_INVALID', reason: 'projectId and candidateId are required.' };
+  }
+
+  let effectiveContract = contract && Object.keys(contract).length > 0 ? contract : {};
+  let contractFingerprint = null;
+  if (applicationContract) {
+    const compiled = compileVerificationContractFromPlan(applicationContract, architecture);
+    if (!compiled.ok) return compiled;
+    contractFingerprint = compiled.contractFingerprint;
+    effectiveContract = {
+      dbProbe: effectiveContract.dbProbe || compiled.contract.dbProbe,
+      apiChecks: Array.isArray(effectiveContract.apiChecks) && effectiveContract.apiChecks.length > 0
+        ? effectiveContract.apiChecks
+        : compiled.contract.apiChecks,
+      authChecks: effectiveContract.authChecks || compiled.contract.authChecks,
+      rbacChecks: Array.isArray(effectiveContract.rbacChecks) && effectiveContract.rbacChecks.length > 0
+        ? effectiveContract.rbacChecks
+        : compiled.contract.rbacChecks
+    };
   }
 
   const files = (manifest?.files || []).map((f) => String(f.relativePath).replace(/\\/g, '/'));
@@ -89,12 +109,13 @@ export function buildBackendVerificationSpec({
     authorizationRequired,
     workerScriptPath: worker.ok ? worker.path : null,
     workerResolutionError: worker.ok ? null : worker.code,
+    applicationContractFingerprint: contractFingerprint,
     testFiles,
     schemaFiles,
-    dbProbe: contract.dbProbe || null,
-    apiChecks: Array.isArray(contract.apiChecks) ? contract.apiChecks : [],
-    authChecks: contract.authChecks || null,
-    rbacChecks: Array.isArray(contract.rbacChecks) ? contract.rbacChecks : null,
+    dbProbe: effectiveContract.dbProbe || null,
+    apiChecks: Array.isArray(effectiveContract.apiChecks) ? effectiveContract.apiChecks : [],
+    authChecks: effectiveContract.authChecks || null,
+    rbacChecks: Array.isArray(effectiveContract.rbacChecks) ? effectiveContract.rbacChecks : null,
     requiredLayers
   };
   spec.verificationSpecFingerprint = sha(JSON.stringify(spec));
