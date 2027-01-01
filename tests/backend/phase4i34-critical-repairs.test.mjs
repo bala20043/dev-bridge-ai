@@ -94,7 +94,7 @@ test('P01 & P02: empty filesMap produces ZERO functional PASS statuses; valid SQ
   assert.equal(['FAIL', 'BLOCKED'].includes(badSql.database.status), true);
   assert.equal(badSql.restartPersistence.status, 'BLOCKED');
 
-  // 3. Valid SQL actually creates tables & persists across close/reopen
+  // 3. Without explicit architecture/dbProbe, verifyFn fails closed (never reports uncontracted SQL PASS)
   const goodSql = await adapters.verifyFn({
     manifest: { files: [{ relativePath: 'database/schema.sql' }, { relativePath: 'frontend/index.html' }] },
     filesMap: {
@@ -103,8 +103,8 @@ test('P01 & P02: empty filesMap produces ZERO functional PASS statuses; valid SQ
     },
     attestation: { enforcementLevel: 'ISOLATION_VERIFIED' }
   });
-  assert.equal(goodSql.database.status, 'PASS');
-  assert.equal(goodSql.restartPersistence.status, 'PASS');
+  assert.equal(goodSql.database.status, 'BLOCKED');
+  assert.equal(goodSql.restartPersistence.status, 'BLOCKED');
   assert.equal(goodSql.browser.status, 'BLOCKED', 'Must stay BLOCKED until real browser verifier executes');
 });
 

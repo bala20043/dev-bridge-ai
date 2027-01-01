@@ -80,6 +80,8 @@ export function buildBackendVerificationSpec({
   architecture,
   manifest,
   applicationContract = null,
+  applicationFingerprint = null,
+  trustedTestSuiteFingerprint = null,
   contract = {}
 } = {}) {
   if (!architecture || typeof architecture !== 'object') {
@@ -149,6 +151,8 @@ export function buildBackendVerificationSpec({
     architectureFingerprint: archFp,
     manifestFingerprint: manifestFp,
     applicationContractFingerprint: contractFingerprint,
+    ...(applicationFingerprint ? { applicationFingerprint } : {}),
+    ...(trustedTestSuiteFingerprint ? { trustedTestSuiteFingerprint } : {}),
     approvedRoles: Array.isArray(architecture.roles) ? architecture.roles.slice().sort() : [],
     testFiles,
     schemaFiles,
@@ -205,6 +209,12 @@ export function validateBackendVerificationSpec(spec, trustedContext = null) {
       }
       if (!spec.architectureFingerprint) {
         return { ok: false, code: 'REQUIRED_FINGERPRINT_MISSING', reason: 'architectureFingerprint is required at execution stage.' };
+      }
+      if (!spec.applicationFingerprint) {
+        return { ok: false, code: 'REQUIRED_FINGERPRINT_MISSING', reason: 'applicationFingerprint is required at execution stage.' };
+      }
+      if (!spec.trustedTestSuiteFingerprint) {
+        return { ok: false, code: 'REQUIRED_FINGERPRINT_MISSING', reason: 'trustedTestSuiteFingerprint is required at execution stage.' };
       }
     }
     if (trustedContext.applicationContractFingerprint && spec.applicationContractFingerprint !== trustedContext.applicationContractFingerprint) {

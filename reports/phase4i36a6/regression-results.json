@@ -1,0 +1,32 @@
+{
+  "phase": "4I.3.6A.6",
+  "classification": "B",
+  "startingCommit": "a283787c5dc053c68167f28542cda83db8dc7da6",
+  "backupDir": "C:\\Users\\balam\\Downloads\\DevBridge-Custom-Codex\\backup-phase4i36a6-20270101-223736",
+  "auditRunnerCommand": "node scripts/verify-phase4i36a6.mjs --offline",
+  "runnerExitCode": 0,
+  "totalDurationMs": 42106,
+  "memory": { "beforeFreeMb": 605, "afterFreeMb": 744, "totalMb": 5989 },
+  "backendSuites": {
+    "suites": 9,
+    "tests": 41,
+    "pass": 41,
+    "fail": 0,
+    "skipped": 0,
+    "exitCode": 0,
+    "durationMs": 41919.027
+  },
+  "backendSyncedModules": [
+    "dynamic-task-graph.mjs",
+    "fullstack-verification-spec.mjs",
+    "mode1-fullstack-workflow.mjs"
+  ],
+  "orphanSandboxProcesses": 0,
+  "liveAiRequests": 0,
+  "gatewayRequests": 0,
+  "devbridgeCreditsSpent": 0,
+  "paidCharges": 0,
+  "zipFiles": 0,
+  "gitCommitsPerformed": 0,
+  "gitPushesPerformed": 0
+}

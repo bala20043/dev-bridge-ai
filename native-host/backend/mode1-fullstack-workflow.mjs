@@ -219,7 +219,14 @@ export async function runFullStackWorkflow(
     }
   }
 
-  const budgetCheck = calculateBudgetPreflight(built.manifest, { codexBudget: maxBudget });
+  const preGroups = Array.isArray(plan.generationGroups) && plan.generationGroups.length > 0
+    ? plan.generationGroups
+    : [built.manifest.files.map((f) => f.relativePath)];
+  const budgetCheck = calculateBudgetPreflight(built.manifest, {
+    codexBudget: maxBudget,
+    generationGroups: preGroups,
+    planningRequests: 1
+  });
   // F04: Enforce budgetCheck decision BEFORE starting grouped generation (never informational-only).
   if (budgetCheck && budgetCheck.ok === false) {
     throw Object.assign(new Error(budgetCheck.code || 'PROJECT_SCOPE_EXCEEDS_BUDGET'), {
@@ -301,13 +308,19 @@ export async function runFullStackWorkflow(
     });
   }
   const applicationFingerprint = computeContentFingerprint(filesMap);
+  const testFilesMap = Object.fromEntries(
+    Object.entries(filesMap).filter(([k]) => /^test\/.*\.test\.cjs$/i.test(k.replace(/\\/g, '/')))
+  );
+  const trustedTestSuiteFingerprint = computeContentFingerprint(testFilesMap);
   const specBuilt = buildBackendVerificationSpec({
     projectId: pid,
     candidateId,
     candidateRevision,
     architecture: arch,
     manifest: built.manifest,
-    applicationContract
+    applicationContract,
+    applicationFingerprint,
+    trustedTestSuiteFingerprint
   });
   const specValid = specBuilt.ok
     ? validateBackendVerificationSpec(specBuilt.spec, {
@@ -316,8 +329,9 @@ export async function runFullStackWorkflow(
         candidateRevision,
         manifestFingerprint: built.manifest.manifestFingerprint,
         applicationFingerprint,
+        trustedTestSuiteFingerprint,
         architecture: arch,
-        stage: 'planning'
+        stage: 'execution'
       })
     : specBuilt;
   if (!specValid.ok) {

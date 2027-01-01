@@ -155,6 +155,36 @@ export function calculateBudgetPreflight(manifest, approvedBudgets = {}) {
   }
 
   const codexBudget = Number(approvedBudgets.codexBudget ?? manifest?.approvedBudgets?.codexBudget ?? 4);
+  const groups = Array.isArray(approvedBudgets.generationGroups)
+    ? approvedBudgets.generationGroups.filter((g) => Array.isArray(g) && g.length > 0)
+    : (Array.isArray(manifest?.generationGroups)
+        ? manifest.generationGroups.filter((g) => Array.isArray(g) && g.length > 0)
+        : null);
+  if (groups && groups.length > 0) {
+    const planningRequests = Number(approvedBudgets.planningRequests ?? 1);
+    const remainingGenerationGroups = groups.length;
+    const reservedReviewRequests = 1;
+    const minimumRequired = planningRequests + remainingGenerationGroups + reservedReviewRequests;
+    const optionalCorrectionReserve = Math.max(0, codexBudget - minimumRequired);
+    const ok = codexBudget >= minimumRequired;
+    return {
+      ok,
+      code: ok ? 'BUDGET_PREFLIGHT_PASSED' : 'PROJECT_SCOPE_EXCEEDS_BUDGET',
+      fileCount,
+      taskCount,
+      planningRequests,
+      remainingGenerationGroups,
+      estimatedGenerationRequests: remainingGenerationGroups,
+      estimatedCorrectionReserve: optionalCorrectionReserve,
+      optionalCorrectionReserve,
+      estimatedReviewReserve: reservedReviewRequests,
+      reservedReviewRequests,
+      minimumRequired,
+      recommendedCodexBudget: minimumRequired,
+      availableCodexBudget: codexBudget,
+      estimatedContextBytes
+    };
+  }
   const ok = codexBudget >= recommendedTotal;
   return {
     ok,
