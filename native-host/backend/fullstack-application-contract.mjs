@@ -68,28 +68,21 @@ function sampleValueForField(field, suffix = '001') {
   return `Synthetic ${name} ${suffix}`;
 }
 
-/**
- * P02: Deterministically compiles parameterized SQLite CRUD + rollback probe from
- * the first validated database entity. Zero arbitrary SQL strings accepted.
- */
-export function buildDatabaseVerificationPlan(contract) {
-  const entities = contract?.database?.entities;
-  if (!Array.isArray(entities) || entities.length === 0) return null;
-  const ent = entities[0];
+function compileEntityProbe(ent, suffix = '001') {
   if (!ent?.table || !IDENT_RE.test(ent.table) || !ent?.primaryKey || !IDENT_RE.test(ent.primaryKey)) return null;
   const fields = (ent.fields || []).filter((f) => f?.name && IDENT_RE.test(f.name) && f.required !== false);
   if (fields.length === 0) return null;
 
   const cols = fields.map((f) => f.name);
-  const insertArgs = fields.map((f) => sampleValueForField(f, '001'));
+  const insertArgs = fields.map((f) => sampleValueForField(f, suffix));
   const pkIdx = cols.indexOf(ent.primaryKey);
-  const pkVal = pkIdx >= 0 ? insertArgs[pkIdx] : sampleValueForField({ name: ent.primaryKey, type: 'identifier' }, '001');
+  const pkVal = pkIdx >= 0 ? insertArgs[pkIdx] : sampleValueForField({ name: ent.primaryKey, type: 'identifier' }, suffix);
   const updateField = fields.find((f) => f.name !== ent.primaryKey && String(f.type || 'text').toLowerCase() === 'text')
     || fields.find((f) => f.name !== ent.primaryKey)
     || fields[0];
   const updatedVal = String(updateField.type || '').toLowerCase() === 'integer' || String(updateField.type || '').toLowerCase() === 'quantity'
     ? 42
-    : `Updated ${updateField.name} 001`;
+    : `Updated ${updateField.name} ${suffix}`;
 
   return {
     entity: ent.table,
@@ -107,8 +100,76 @@ export function buildDatabaseVerificationPlan(contract) {
   };
 }
 
+function orderEntitiesByDependency(entities) {
+  const byTable = new Map(entities.map((e) => [e.table, e]));
+  const visited = new Set();
+  const visiting = new Set();
+  const ordered = [];
+  const visit = (ent) => {
+    if (!ent || visited.has(ent.table)) return;
+    if (visiting.has(ent.table)) return;
+    visiting.add(ent.table);
+    for (const dep of ent.dependsOn || []) {
+      if (byTable.has(dep)) visit(byTable.get(dep));
+    }
+    visiting.delete(ent.table);
+    visited.add(ent.table);
+    ordered.push(ent);
+  };
+  for (const ent of entities) visit(ent);
+  return ordered;
+}
+
 /**
- * P03: Deterministically compiles declarative API verification checks from approved routes.
+ * P03: Deterministically compiles parameterized SQLite CRUD + rollback probes for
+ * ALL validated database entities in dependency order. Zero arbitrary SQL strings accepted.
+ * Preserves backward-compatible top-level fields for entities[0].
+ */
+export function buildDatabaseVerificationPlan(contract) {
+  const entities = contract?.database?.entities;
+  if (!Array.isArray(entities) || entities.length === 0) return null;
+  const ordered = orderEntitiesByDependency(entities);
+  const compiledEntities = [];
+  for (let i = 0; i < ordered.length; i++) {
+    const probe = compileEntityProbe(ordered[i], String(i + 1).padStart(3, '0'));
+    if (probe) compiledEntities.push(probe);
+  }
+  if (compiledEntities.length === 0) return null;
+  const primary = compiledEntities[0];
+  return {
+    ...primary,
+    entities: compiledEntities
+  };
+}
+
+const VALID_ASSERTION_OPS = new Set([
+  'statusEquals',
+  'equals',
+  'exists',
+  'type',
+  'contains',
+  'arrayLength',
+  'numericEquals',
+  'numericWithinTolerance'
+]);
+
+function sanitizeAssertions(assertions) {
+  if (!Array.isArray(assertions) || assertions.length === 0) return [];
+  return assertions
+    .filter((a) => a && typeof a === 'object' && VALID_ASSERTION_OPS.has(a.op))
+    .map((a) => ({
+      op: a.op,
+      ...(a.path ? { path: String(a.path) } : {}),
+      ...(a.value !== undefined ? { value: a.value } : {}),
+      ...(typeof a.min === 'number' ? { min: a.min } : {}),
+      ...(typeof a.max === 'number' ? { max: a.max } : {}),
+      ...(typeof a.tolerance === 'number' ? { tolerance: a.tolerance } : {})
+    }));
+}
+
+/**
+ * P04: Deterministically compiles declarative API verification checks (including
+ * data-only response/value assertions) from approved routes.
  */
 export function buildApiVerificationPlan(contract) {
   const routes = contract?.api?.routes;
@@ -118,6 +179,7 @@ export function buildApiVerificationPlan(contract) {
     if (!r || !r.path || !r.method) continue;
     const method = String(r.method).toUpperCase();
     const expectStatus = r.expectStatus || (method === 'POST' ? 201 : 200);
+    const assertions = sanitizeAssertions(r.assertions);
     if (r.sampleBody !== undefined || r.invalidBody !== undefined) {
       if (r.sampleBody !== undefined) {
         checks.push({
@@ -125,7 +187,8 @@ export function buildApiVerificationPlan(contract) {
           path: r.path,
           ...(r.authRole ? { role: r.authRole } : {}),
           body: r.sampleBody,
-          expectStatus
+          expectStatus,
+          ...(assertions.length > 0 ? { assertions } : {})
         });
       }
       if (r.duplicateExpectStatus && r.sampleBody !== undefined) {
@@ -146,12 +209,13 @@ export function buildApiVerificationPlan(contract) {
           expectStatus: r.invalidExpectStatus || 400
         });
       }
-    } else if (method === 'GET') {
+    } else if (method === 'GET' || method === 'DELETE') {
       checks.push({
         method,
         path: r.path,
         ...(r.authRole ? { role: r.authRole } : {}),
-        expectStatus: r.expectStatus || 200
+        expectStatus: r.expectStatus || 200,
+        ...(assertions.length > 0 ? { assertions } : {})
       });
     }
   }

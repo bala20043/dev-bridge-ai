@@ -1,0 +1,24 @@
+{
+  "phase": "4I.3.6A.3",
+  "baselineCommit": "b4f20b67dfd0f7e473f9be1182f5b31901263ebf",
+  "backupDir": "C:\\Users\\balam\\Downloads\\DevBridge-Custom-Codex\\backup-phase4i36a3-20270101-220721",
+  "typescriptBuildExitCode": 0,
+  "tests": {
+    "phase4i36a3-production-enforcement.test.mjs": { "pass": 7, "fail": 0, "skipped": 0 },
+    "phase4i36a2-automatic-contracts.test.mjs": { "pass": 3, "fail": 0, "skipped": 0 },
+    "negativeMatrixRejected": 60,
+    "negativeMatrixTotal": 60
+  },
+  "backendSyncedModules": [
+    "mode1-fullstack-workflow.mjs",
+    "mode1-fullstack-adapters.mjs",
+    "fullstack-application-contract.mjs",
+    "fullstack-backend-verifier.mjs"
+  ],
+  "orphanSandboxProcesses": 0,
+  "liveAiRequests": 0,
+  "gatewayRequests": 0,
+  "devbridgeCreditsSpent": 0,
+  "gitCommitsPerformed": 0,
+  "gitPushesPerformed": 0
+}

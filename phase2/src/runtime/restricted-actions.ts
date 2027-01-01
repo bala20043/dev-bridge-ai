@@ -12,13 +12,72 @@ import { restrictedSession } from './restricted-session.js';
 
 const text = z.string().trim().min(1).max(16000);
 const key = z.string().regex(/^[A-Za-z0-9_-]{1,96}$/);
+const ident = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/);
+const assertionOpSchema = z.strictObject({
+  op: z.enum(['statusEquals', 'equals', 'exists', 'type', 'contains', 'arrayLength', 'numericEquals', 'numericWithinTolerance']),
+  path: z.string().trim().max(128).optional(),
+  value: z.unknown().optional(),
+  min: z.number().optional(),
+  max: z.number().optional(),
+  tolerance: z.number().min(0).optional()
+});
+const applicationContractSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  database: z.strictObject({
+    entities: z.array(z.strictObject({
+      table: ident,
+      primaryKey: ident,
+      dependsOn: z.array(ident).optional(),
+      fields: z.array(z.strictObject({
+        name: ident,
+        type: z.enum(['text', 'integer', 'quantity', 'decimal', 'price', 'number', 'percentage', 'boolean', 'email', 'date', 'identifier']),
+        required: z.boolean().optional(),
+        sampleValue: z.union([z.string(), z.number(), z.boolean()]).optional()
+      })).min(1).max(64)
+    })).min(1).max(32)
+  }).optional(),
+  api: z.strictObject({
+    routes: z.array(z.strictObject({
+      method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
+      path: z.string().trim().min(1).max(256),
+      authRole: key.optional(),
+      protected: z.boolean().optional(),
+      expectStatus: z.number().int().min(100).max(599).optional(),
+      duplicateExpectStatus: z.number().int().min(100).max(599).optional(),
+      invalidExpectStatus: z.number().int().min(100).max(599).optional(),
+      sampleBody: z.unknown().optional(),
+      invalidBody: z.unknown().optional(),
+      assertions: z.array(assertionOpSchema).max(32).optional()
+    })).min(1).max(64)
+  }).optional(),
+  authentication: z.strictObject({
+    loginRoute: z.string().trim().min(1).max(256),
+    logoutRoute: z.string().trim().min(1).max(256),
+    protectedRoute: z.string().trim().min(1).max(256).optional(),
+    testCredentials: z.record(key, z.strictObject({
+      username: z.string().trim().min(1).max(128),
+      password: z.string().trim().min(1).max(128)
+    })).optional()
+  }).optional(),
+  authorization: z.strictObject({
+    roles: z.array(key).min(1).max(16),
+    permissions: z.array(z.strictObject({
+      role: key,
+      method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
+      path: z.string().trim().min(1).max(256),
+      expectStatus: z.number().int().min(100).max(599),
+      sampleBody: z.unknown().optional()
+    })).min(1).max(64)
+  }).optional()
+});
 const planSchema = z.strictObject({
   title:text, summary:text,
   tasks:z.array(z.strictObject({
     taskKey:key, title:text, instructions:text, acceptanceCriteria:z.array(text).min(1),
     requirementIds:z.array(key).min(1), verificationMethod:text,
     targetFiles:z.array(text).min(1), dependsOn:z.array(key), priority:z.enum(['LOW','MEDIUM','HIGH','CRITICAL'])
-  })).min(1).max(256)
+  })).min(1).max(256),
+  applicationContract: applicationContractSchema.optional()
 });
 const reviewSchema = z.strictObject({
   reviewDecision:z.enum(['ACCEPTED','CHANGES_REQUIRED','REJECTED']),
@@ -71,7 +130,7 @@ async function ask<T extends z.ZodType>(call:Call,provider:'chatgpt'|'antigravit
 }
 export async function restrictedPlan(call:Call,brief:ProjectBriefSpec,workspace:string):Promise<PlannerOutput>{
   const result=await ask(call,'chatgpt',planSchema,
-    'Plan implementable tasks covering every mandatory requirement ID. Use concrete testable criteria, 10-25 related requirements per task, relative source and test targets, and acyclic dependency keys. Include Node tests. Use a consistent layout.',
+    'Plan implementable tasks covering every mandatory requirement ID. Use concrete testable criteria, 10-25 related requirements per task, relative source and test targets, and acyclic dependency keys. Include Node tests. Use a consistent layout. When the project requires a backend API, database, authentication, or authorization, include a structured applicationContract (schemaVersion: 1) declaring entities, API routes with declarative assertions, authentication routes, and role permissions.',
     {description:brief.description,requirements:brief.requirements});
   for(const t of result.tasks){
     if(!validateProposedTargetFiles(workspace,t.targetFiles).ok || !t.targetFiles.every(permitted) ||

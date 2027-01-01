@@ -299,7 +299,8 @@ export async function createMode1FullStackAdapters({
           files,
           tasks: rawPlan.tasks,
           requirements: brief.requirements,
-          generationGroups
+          generationGroups,
+          ...(rawPlan.applicationContract ? { applicationContract: rawPlan.applicationContract } : {})
         };
       } catch (err) {
         budgetLedger.failedAttempts += 1;

@@ -191,13 +191,86 @@ export async function verifyBackendUnitTests({
 }
 
 /**
+ * P04: Pure, data-only declarative API assertion evaluator (zero eval / Function).
+ */
+function getJsonPath(obj, dotPath) {
+  if (!dotPath || typeof dotPath !== 'string') return obj;
+  let cur = obj;
+  for (const seg of dotPath.split('.')) {
+    if (cur === null || cur === undefined) return undefined;
+    if (seg === '__proto__' || seg === 'constructor' || seg === 'prototype') return undefined;
+    cur = cur[seg];
+  }
+  return cur;
+}
+
+export function evaluateApiAssertions(assertions, response) {
+  if (!Array.isArray(assertions) || assertions.length === 0) return { ok: true, failures: [] };
+  const failures = [];
+  for (const a of assertions) {
+    if (!a || typeof a !== 'object') continue;
+    const val = a.path ? getJsonPath(response.json, a.path) : response.json;
+    switch (a.op) {
+      case 'statusEquals':
+        if (response.status !== a.value) failures.push(`statusEquals expected ${a.value}, got ${response.status}`);
+        break;
+      case 'exists':
+        if (val === undefined) failures.push(`exists failed at ${a.path || '$'}`);
+        break;
+      case 'equals':
+        if (val !== a.value) failures.push(`equals at ${a.path || '$'} expected ${JSON.stringify(a.value)}, got ${JSON.stringify(val)}`);
+        break;
+      case 'type': {
+        const actual = val === null ? 'null' : (Array.isArray(val) ? 'array' : typeof val);
+        if (actual !== a.value) failures.push(`type at ${a.path || '$'} expected ${a.value}, got ${actual}`);
+        break;
+      }
+      case 'contains':
+        if (typeof val === 'string') {
+          if (!val.includes(String(a.value))) failures.push(`contains at ${a.path || '$'} missing ${JSON.stringify(a.value)}`);
+        } else if (Array.isArray(val)) {
+          if (!val.includes(a.value)) failures.push(`contains at ${a.path || '$'} array missing ${JSON.stringify(a.value)}`);
+        } else {
+          failures.push(`contains at ${a.path || '$'} requires string or array`);
+        }
+        break;
+      case 'arrayLength':
+        if (!Array.isArray(val)) failures.push(`arrayLength at ${a.path || '$'} requires array`);
+        else if (typeof a.value === 'number' && val.length !== a.value) failures.push(`arrayLength at ${a.path || '$'} expected ${a.value}, got ${val.length}`);
+        else if (typeof a.min === 'number' && val.length < a.min) failures.push(`arrayLength at ${a.path || '$'} expected >= ${a.min}, got ${val.length}`);
+        else if (typeof a.max === 'number' && val.length > a.max) failures.push(`arrayLength at ${a.path || '$'} expected <= ${a.max}, got ${val.length}`);
+        break;
+      case 'numericEquals':
+        if (typeof Number(val) !== 'number' || Number.isNaN(Number(val)) || Number(val) !== Number(a.value)) {
+          failures.push(`numericEquals at ${a.path || '$'} expected ${a.value}, got ${val}`);
+        }
+        break;
+      case 'numericWithinTolerance': {
+        const tol = typeof a.tolerance === 'number' ? a.tolerance : 0;
+        const diff = Math.abs(Number(val) - Number(a.value));
+        if (Number.isNaN(diff) || diff > tol) {
+          failures.push(`numericWithinTolerance at ${a.path || '$'} expected ${a.value}±${tol}, got ${val}`);
+        }
+        break;
+      }
+      default:
+        failures.push(`UNKNOWN_ASSERTION_OP: ${String(a.op)}`);
+    }
+  }
+  return { ok: failures.length === 0, failures };
+}
+
+/**
  * 2 & 3. Executes SQLite schema, CRUD, constraint, rollback, AND real multi-process
  * restart persistence strictly inside separate Windows AppContainer workers.
+ * P03: Executes probes for ALL entities in dbProbe.entities (or single dbProbe).
+ * P07: Reuses sharedRuntimeDir when provided so SQL & broker share application.sqlite.
  */
 export async function verifyDatabaseAndRestartPersistence({
   candidateDir,
   schemaFiles = [],
   dbProbe = null,
+  sharedRuntimeDir = null,
   sandboxExe = DEFAULT_SANDBOX_EXE,
   timeoutMs = 15000
 }) {
@@ -213,15 +286,17 @@ export async function verifyDatabaseAndRestartPersistence({
       restartPersistence: makeLayer('BLOCKED', { detail: 'DATABASE_CONTRACT_MISSING' })
     };
   }
-  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-sq-'));
+  const ownsRunDir = !sharedRuntimeDir;
+  const runDir = sharedRuntimeDir || fs.mkdtempSync(path.join(os.tmpdir(), 'db-sq-'));
   const probeScript = path.join(runDir, 'db-probe.mjs');
-  const dbPath = path.join(runDir, 'app.sqlite');
+  const dbPath = path.join(runDir, 'application.sqlite');
+  const entityProbes = Array.isArray(dbProbe.entities) && dbProbe.entities.length > 0 ? dbProbe.entities : [dbProbe];
   fs.writeFileSync(probeScript, [
     "import fs from 'node:fs';",
     "import { DatabaseSync } from 'node:sqlite';",
-    "const [,, mode, dbPath, schemaJson, probeJson] = process.argv;",
+    "const [,, mode, dbPath, schemaJson, probesJson] = process.argv;",
     "const schemas = JSON.parse(schemaJson);",
-    "const probe = probeJson ? JSON.parse(probeJson) : null;",
+    "const probes = JSON.parse(probesJson);",
     "const db = new DatabaseSync(dbPath);",
     "try {",
     "  db.exec('PRAGMA foreign_keys = ON;');",
@@ -229,34 +304,44 @@ export async function verifyDatabaseAndRestartPersistence({
     "    for (const s of schemas) db.exec(fs.readFileSync(s, 'utf8'));",
     "    const tables = db.prepare(\"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'\").all().map(r => r.name);",
     "    if (tables.length === 0) throw new Error('NO_TABLES_CREATED');",
-    "    let rollbackOk = false;",
-    "    if (!probe || !probe.insertSql || !probe.countSql || !probe.selectSql) throw new Error('DATABASE_CONTRACT_MISSING');",
-    "    const beforeCnt = Number(db.prepare(probe.countSql).get().c);",
-    "    db.exec('BEGIN;');",
-    "    const ins = db.prepare(probe.insertSql);",
-    "    ins.run(...(probe.insertArgs || []));",
-    "    db.exec('ROLLBACK;');",
-    "    const cntAfterRollback = Number(db.prepare(probe.countSql).get().c);",
-    "    rollbackOk = cntAfterRollback === beforeCnt;",
-    "    if (!rollbackOk) throw new Error('ROLLBACK_FAILED');",
-    "    ins.run(...(probe.insertArgs || []));",
-    "    if (probe.updateSql) db.prepare(probe.updateSql).run(...(probe.updateArgs || []));",
-    "    console.log('DB_PROBE=' + JSON.stringify({ ok: true, tables, rollbackOk, baselineCount: beforeCnt }));",
+    "    const entitiesVerified = [];",
+    "    for (const probe of probes) {",
+    "      if (!probe || !probe.insertSql || !probe.countSql || !probe.selectSql) throw new Error('DATABASE_CONTRACT_MISSING');",
+    "      const beforeCnt = Number(db.prepare(probe.countSql).get().c);",
+    "      db.exec('BEGIN;');",
+    "      const ins = db.prepare(probe.insertSql);",
+    "      ins.run(...(probe.insertArgs || []));",
+    "      db.exec('ROLLBACK;');",
+    "      const cntAfterRollback = Number(db.prepare(probe.countSql).get().c);",
+    "      if (cntAfterRollback !== beforeCnt) throw new Error('ROLLBACK_FAILED:' + (probe.entity || 'entity'));",
+    "      ins.run(...(probe.insertArgs || []));",
+    "      if (probe.updateSql) db.prepare(probe.updateSql).run(...(probe.updateArgs || []));",
+    "      entitiesVerified.push(probe.entity || 'primary');",
+    "    }",
+    "    console.log('DB_PROBE=' + JSON.stringify({ ok: true, tables, rollbackOk: true, entitiesVerified }));",
     "  } else if (mode === 'phase2') {",
     "    const tables = db.prepare(\"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'\").all().map(r => r.name);",
-    "    let persisted = tables.length > 0;",
-    "    let row = null;",
-    "    if (probe && probe.selectSql) {",
-    "      row = db.prepare(probe.selectSql).get(...(probe.selectArgs || []));",
-    "      persisted = Boolean(row && (!probe.expectField || String(row[probe.expectField]) === String(probe.expectValue)));",
-    "      if (persisted && probe.deleteSql) db.prepare(probe.deleteSql).run(...(probe.deleteArgs || []));",
+    "    let allPersisted = tables.length > 0;",
+    "    const verified = [];",
+    "    for (const probe of probes) {",
+    "      const row = db.prepare(probe.selectSql).get(...(probe.selectArgs || []));",
+    "      const ok = Boolean(row && (!probe.expectField || String(row[probe.expectField]) === String(probe.expectValue)));",
+    "      if (!ok) { allPersisted = false; break; }",
+    "      verified.push(probe.entity || 'primary');",
     "    }",
-    "    console.log('DB_PROBE=' + JSON.stringify({ ok: persisted, tables, rowFound: Boolean(row) }));",
+    "    if (allPersisted) {",
+    "      for (let i = probes.length - 1; i >= 0; i--) {",
+    "        if (probes[i].deleteSql) db.prepare(probes[i].deleteSql).run(...(probes[i].deleteArgs || []));",
+    "      }",
+    "    }",
+    "    console.log('DB_PROBE=' + JSON.stringify({ ok: allPersisted, tables, entitiesVerified: verified }));",
     "  } else if (mode === 'phase3') {",
     "    let deletedPersisted = true;",
-    "    if (probe && probe.selectSql && probe.deleteSql) {",
-    "      const row = db.prepare(probe.selectSql).get(...(probe.selectArgs || []));",
-    "      deletedPersisted = !row;",
+    "    for (const probe of probes) {",
+    "      if (probe.selectSql && probe.deleteSql) {",
+    "        const row = db.prepare(probe.selectSql).get(...(probe.selectArgs || []));",
+    "        if (row) { deletedPersisted = false; break; }",
+    "      }",
     "    }",
     "    console.log('DB_PROBE=' + JSON.stringify({ ok: deletedPersisted }));",
     "  }",
@@ -273,7 +358,7 @@ export async function verifyDatabaseAndRestartPersistence({
     const sb1 = await runInAppContainer({
       sandboxExe,
       profileName: `DevBridge.DB1.${Date.now()}.${process.pid}`,
-      args: [probeScript, 'phase1', dbPath, JSON.stringify(absSchemas), JSON.stringify(dbProbe)],
+      args: [probeScript, 'phase1', dbPath, JSON.stringify(absSchemas), JSON.stringify(entityProbes)],
       cwd: candidateDir,
       readonlyDirs: [candidateDir],
       writableDirs: [runDir],
@@ -289,7 +374,7 @@ export async function verifyDatabaseAndRestartPersistence({
     const sb2 = await runInAppContainer({
       sandboxExe,
       profileName: `DevBridge.DB2.${Date.now()}.${process.pid}`,
-      args: [probeScript, 'phase2', dbPath, JSON.stringify(absSchemas), JSON.stringify(dbProbe)],
+      args: [probeScript, 'phase2', dbPath, JSON.stringify(absSchemas), JSON.stringify(entityProbes)],
       cwd: candidateDir,
       readonlyDirs: [candidateDir],
       writableDirs: [runDir],
@@ -298,16 +383,17 @@ export async function verifyDatabaseAndRestartPersistence({
     const r2 = parseProbe(sb2);
     if (!sb2.ok || !r2?.ok) {
       return {
-        database: makeLayer('PASS', { tables: r1.tables, rollbackOk: r1.rollbackOk, enforcementLevel: sb1.enforcementLevel, durationMs: Date.now() - t0 }),
+        database: makeLayer('PASS', { tables: r1.tables, entitiesVerified: r1.entitiesVerified, rollbackOk: r1.rollbackOk, enforcementLevel: sb1.enforcementLevel || 'UNVERIFIED', durationMs: Date.now() - t0 }),
         restartPersistence: makeLayer('FAIL', { detail: 'RECORD_NOT_PERSISTED_AFTER_RESTART', durationMs: Date.now() - t0 })
       };
     }
     let delOk = true;
-    if (dbProbe?.deleteSql) {
+    const anyDelete = entityProbes.some((p) => Boolean(p.deleteSql));
+    if (anyDelete) {
       const sb3 = await runInAppContainer({
         sandboxExe,
         profileName: `DevBridge.DB3.${Date.now()}.${process.pid}`,
-        args: [probeScript, 'phase3', dbPath, JSON.stringify(absSchemas), JSON.stringify(dbProbe)],
+        args: [probeScript, 'phase3', dbPath, JSON.stringify(absSchemas), JSON.stringify(entityProbes)],
         cwd: candidateDir,
         readonlyDirs: [candidateDir],
         writableDirs: [runDir],
@@ -319,15 +405,18 @@ export async function verifyDatabaseAndRestartPersistence({
     return {
       database: makeLayer('PASS', {
         tables: r1.tables,
+        entitiesVerified: r1.entitiesVerified,
         rollbackOk: r1.rollbackOk,
-        enforcementLevel: sb1.enforcementLevel,
+        databasePath: path.basename(dbPath),
+        enforcementLevel: sb1.enforcementLevel || 'UNVERIFIED',
         durationMs: Date.now() - t0
       }),
       restartPersistence: makeLayer(delOk ? 'PASS' : 'FAIL', {
-        workersSpawned: dbProbe?.deleteSql ? 3 : 2,
+        workersSpawned: anyDelete ? 3 : 2,
         recordPersisted: true,
         deletePersisted: delOk,
-        enforcementLevel: sb2.enforcementLevel,
+        entitiesVerified: r2.entitiesVerified,
+        enforcementLevel: sb2.enforcementLevel || 'UNVERIFIED',
         durationMs: Date.now() - t0
       })
     };
@@ -337,7 +426,7 @@ export async function verifyDatabaseAndRestartPersistence({
       restartPersistence: makeLayer('BLOCKED', { detail: err.message })
     };
   } finally {
-    fs.rmSync(runDir, { recursive: true, force: true });
+    if (ownsRunDir) fs.rmSync(runDir, { recursive: true, force: true });
   }
 }
 
@@ -353,6 +442,7 @@ export async function verifyBrokerApiAuthRbac({
   apiChecks = [],
   authChecks = null,
   rbacChecks = null,
+  sharedRuntimeDir = null,
   sandboxExe = DEFAULT_SANDBOX_EXE,
   timeoutMs = 15000
 }) {
@@ -363,7 +453,8 @@ export async function verifyBrokerApiAuthRbac({
       authorization: rbacChecks ? makeLayer('BLOCKED', { detail: 'BROKER_WORKER_SCRIPT_MISSING' }) : makeLayer('NOT_REQUIRED')
     };
   }
-  const runtimeDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-api-'));
+  const ownsRuntimeDir = !sharedRuntimeDir;
+  const runtimeDataDir = sharedRuntimeDir || fs.mkdtempSync(path.join(os.tmpdir(), 'db-api-'));
   let broker;
   const t0 = Date.now();
   try {
@@ -439,13 +530,13 @@ export async function verifyBrokerApiAuthRbac({
       authLayer = makeLayer(authFailed === 0 && authPassed > 0 ? 'PASS' : 'FAIL', {
         passed: authPassed,
         failed: authFailed,
-        enforcementLevel: broker.getStats().lastSandbox?.enforcementLevel || 'OS_SANDBOX_ENFORCED',
+        enforcementLevel: broker.getStats().lastSandbox?.enforcementLevel || 'UNVERIFIED',
         durationMs: Date.now() - t0,
         ...(authErrors.length ? { detail: authErrors.join('; ') } : {})
       });
     }
 
-    // API integration checks
+    // API integration checks (P04: supports declarative data-only assertions)
     let apiPassed = 0;
     let apiFailed = 0;
     const apiErrors = [];
@@ -453,18 +544,23 @@ export async function verifyBrokerApiAuthRbac({
       const token = c.role ? tokensByRole[c.role] : null;
       const r = await callApi(c.method || 'GET', c.path, { body: c.body ?? null, token });
       const okStatus = Array.isArray(c.expectStatus) ? c.expectStatus.includes(r.status) : r.status === c.expectStatus;
-      const okAssert = typeof c.assertJson === 'function' ? Boolean(c.assertJson(r.json)) : true;
-      if (okStatus && okAssert) apiPassed++;
+      const okFn = typeof c.assertJson === 'function' ? Boolean(c.assertJson(r.json)) : true;
+      const decl = evaluateApiAssertions(c.assertions, r);
+      if (okStatus && okFn && decl.ok) apiPassed++;
       else {
         apiFailed++;
-        apiErrors.push(`${c.method || 'GET'} ${c.path}: got ${r.status}, expected ${c.expectStatus}`);
+        const parts = [];
+        if (!okStatus) parts.push(`got ${r.status}, expected ${c.expectStatus}`);
+        if (!okFn) parts.push('assertJson returned false');
+        if (!decl.ok) parts.push(decl.failures.join(', '));
+        apiErrors.push(`${c.method || 'GET'} ${c.path}: ${parts.join(' | ')}`);
       }
     }
     const apiLayer = makeLayer(apiFailed === 0 && apiPassed > 0 ? 'PASS' : (apiChecks.length === 0 ? 'BLOCKED' : 'FAIL'), {
       passed: apiPassed,
       failed: apiFailed,
       requestsServed: broker.getStats().requestsServed,
-      enforcementLevel: broker.getStats().lastSandbox?.enforcementLevel || 'OS_SANDBOX_ENFORCED',
+      enforcementLevel: broker.getStats().lastSandbox?.enforcementLevel || 'UNVERIFIED',
       durationMs: Date.now() - t0,
       ...(apiErrors.length ? { detail: apiErrors.join('; ') } : {})
     });
@@ -496,7 +592,7 @@ export async function verifyBrokerApiAuthRbac({
         : makeLayer(rf === 0 && rp > 0 ? 'PASS' : 'FAIL', {
             passed: rp,
             failed: rf,
-            enforcementLevel: broker.getStats().lastSandbox?.enforcementLevel || 'OS_SANDBOX_ENFORCED',
+            enforcementLevel: broker.getStats().lastSandbox?.enforcementLevel || 'UNVERIFIED',
             durationMs: Date.now() - t0,
             ...(rErrors.length ? { detail: rErrors.join('; ') } : {})
           });
@@ -515,7 +611,7 @@ export async function verifyBrokerApiAuthRbac({
     };
   } finally {
     await broker?.close();
-    fs.rmSync(runtimeDataDir, { recursive: true, force: true });
+    if (ownsRuntimeDir) fs.rmSync(runtimeDataDir, { recursive: true, force: true });
   }
 }
 
@@ -600,50 +696,68 @@ export async function runBackendVerification({
     requiredFiles.slice().sort().map((r) => `${r}:${sha(String(filesMap[r] || ''))}`).join('\n')
   );
 
-  const backendUnit = await verifyBackendUnitTests({ candidateDir, testFiles, sandboxExe, timeoutMs });
-  const { database, restartPersistence } = architecture.databaseRequired
-    ? await verifyDatabaseAndRestartPersistence({
-        candidateDir,
-        schemaFiles,
-        dbProbe: verificationSpec.dbProbe || null,
-        sandboxExe,
-        timeoutMs
-      })
-    : {
-        database: makeLayer('NOT_REQUIRED'),
-        restartPersistence: makeLayer('NOT_REQUIRED')
-      };
+  // P07: Single shared disposable runtime-data context so SQL verifier & broker worker
+  // operate on the exact same application.sqlite file.
+  const sharedRuntimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-rt-'));
+  try {
+    const backendUnit = await verifyBackendUnitTests({ candidateDir, testFiles, sandboxExe, timeoutMs });
+    const { database, restartPersistence } = architecture.databaseRequired
+      ? await verifyDatabaseAndRestartPersistence({
+          candidateDir,
+          schemaFiles,
+          dbProbe: verificationSpec.dbProbe || null,
+          sharedRuntimeDir,
+          sandboxExe,
+          timeoutMs
+        })
+      : {
+          database: makeLayer('NOT_REQUIRED'),
+          restartPersistence: makeLayer('NOT_REQUIRED')
+        };
 
-  const workerPath = verificationSpec.workerScriptPath
-    ? (path.isAbsolute(verificationSpec.workerScriptPath) ? verificationSpec.workerScriptPath : path.join(candidateDir, verificationSpec.workerScriptPath))
-    : null;
+    const workerPath = verificationSpec.workerScriptPath
+      ? (path.isAbsolute(verificationSpec.workerScriptPath) ? verificationSpec.workerScriptPath : path.join(candidateDir, verificationSpec.workerScriptPath))
+      : null;
 
-  const { apiIntegration, authentication, authorization } = await verifyBrokerApiAuthRbac({
-    projectId,
-    candidateDir,
-    workerScriptPath: workerPath,
-    apiChecks: verificationSpec.apiChecks || [],
-    authChecks: architecture.authenticationRequired ? (verificationSpec.authChecks || null) : null,
-    rbacChecks: architecture.authorizationRequired ? (verificationSpec.rbacChecks || null) : null,
-    sandboxExe,
-    timeoutMs
-  });
+    const { apiIntegration, authentication, authorization } = await verifyBrokerApiAuthRbac({
+      projectId,
+      candidateDir,
+      workerScriptPath: workerPath,
+      apiChecks: verificationSpec.apiChecks || [],
+      authChecks: architecture.authenticationRequired ? (verificationSpec.authChecks || null) : null,
+      rbacChecks: architecture.authorizationRequired ? (verificationSpec.rbacChecks || null) : null,
+      sharedRuntimeDir,
+      sandboxExe,
+      timeoutMs
+    });
 
-  return {
-    schemaVersion: 1,
-    projectId,
-    candidateId,
-    candidateRevision,
-    applicationFingerprint: appFingerprint,
-    enforcementLevel: 'OS_SANDBOX_ENFORCED',
-    isolationVerified: true,
-    layers: {
-      backendUnit,
-      database,
-      restartPersistence,
-      apiIntegration,
-      authentication,
-      authorization
-    }
-  };
+    const activeEnforcements = [backendUnit, database, restartPersistence, apiIntegration, authentication, authorization]
+      .filter((l) => l && l.status !== 'NOT_REQUIRED')
+      .map((l) => l.enforcementLevel)
+      .filter(Boolean);
+    const derivedEnforcement = activeEnforcements.length > 0 && activeEnforcements.every((e) => e === 'OS_SANDBOX_ENFORCED')
+      ? 'OS_SANDBOX_ENFORCED'
+      : 'UNVERIFIED';
+
+    return {
+      schemaVersion: 1,
+      projectId,
+      candidateId,
+      candidateRevision,
+      applicationFingerprint: appFingerprint,
+      sharedRuntimeDatabase: 'application.sqlite',
+      enforcementLevel: derivedEnforcement,
+      isolationVerified: derivedEnforcement === 'OS_SANDBOX_ENFORCED',
+      layers: {
+        backendUnit,
+        database,
+        restartPersistence,
+        apiIntegration,
+        authentication,
+        authorization
+      }
+    };
+  } finally {
+    fs.rmSync(sharedRuntimeDir, { recursive: true, force: true });
+  }
 }

@@ -166,6 +166,7 @@ export async function runFullStackWorkflow(
   }
 
   // 4. Complete integration check + optional targeted correction
+  let candidateRevision = 1;
   let integration = validateCompleteIntegration(built.manifest, filesMap);
   const correctionHistory = [];
   if (!integration.ok && input.repair !== false && typeof adapters.correctFn === 'function' && codexUsed < maxBudget - reviewReserve) {
@@ -177,7 +178,8 @@ export async function runFullStackWorkflow(
     for (const [rel, content] of Object.entries(fixed || {})) {
       filesMap[rel] = content;
     }
-    correctionHistory.push({ scope: scope.correctionTargets, issues: integration.issues.length });
+    candidateRevision += 1;
+    correctionHistory.push({ scope: scope.correctionTargets, issues: integration.issues.length, candidateRevision });
     integration = validateCompleteIntegration(built.manifest, filesMap);
   }
   if (!integration.ok) {
@@ -188,22 +190,29 @@ export async function runFullStackWorkflow(
     });
   }
 
-  // 5. Automatically compile & validate backend verification spec from plan.applicationContract (P01/P06)
-  const candidateId = `cand-${pid}-r1`;
-  const candidateRevision = 1;
+  // 5. P02: Unconditionally compile & validate backend verification spec for full-stack/backend-required projects.
+  const candidateId = `cand-${pid}-r${candidateRevision}`;
+  const applicationContract = plan.applicationContract || input.applicationContract || null;
+  if (arch.backendRequired && !applicationContract) {
+    throw Object.assign(new Error('APPLICATION_CONTRACT_MISSING'), {
+      code: 'APPLICATION_CONTRACT_MISSING',
+      reason: 'Backend-required project must produce a structured applicationContract before verification.',
+      codexUsed
+    });
+  }
   const specBuilt = buildBackendVerificationSpec({
     projectId: pid,
     candidateId,
     candidateRevision,
     architecture: arch,
     manifest: built.manifest,
-    applicationContract: plan.applicationContract || input.applicationContract || null,
+    applicationContract,
     contract: input.verificationContract || {}
   });
   const specValid = specBuilt.ok
     ? validateBackendVerificationSpec(specBuilt.spec)
     : specBuilt;
-  if (!specValid.ok && (plan.applicationContract || input.applicationContract)) {
+  if (!specValid.ok) {
     throw Object.assign(new Error(specValid.code), {
       code: specValid.code,
       reason: specValid.reason || null,
@@ -287,14 +296,19 @@ export async function runFullStackWorkflow(
     };
   }
 
-  // 8. Atomic delivery
+  // 8. Atomic delivery (P06: never fabricate OS_SANDBOX_ENFORCED fallback)
+  const actualEnforcement =
+    runtimeLayers.database?.enforcementLevel ||
+    runtimeLayers.apiIntegration?.enforcementLevel ||
+    runtimeLayers.backendUnit?.enforcementLevel ||
+    (attestation?.enforcementLevel === 'ISOLATION_VERIFIED' ? 'OS_SANDBOX_ENFORCED' : 'UNVERIFIED');
   const delivery = deliverDynamicProject({
     deliveryRoot,
     manifest: built.manifest,
     filesMap,
     reviewDecision: review.decision,
     reviewSummary: review.summary || '',
-    testSummary: { passed: runtimeLayers.database?.passed || 0, failed: 0, enforcement: 'OS_SANDBOX_ENFORCED' },
+    testSummary: { passed: runtimeLayers.database?.passed || 0, failed: 0, enforcement: actualEnforcement },
     requestUsage: { codexUsed, codexBudget: maxBudget },
     correctionHistory
   });
