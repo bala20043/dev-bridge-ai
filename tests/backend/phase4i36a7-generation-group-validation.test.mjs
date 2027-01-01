@@ -81,4 +81,43 @@ test('F04: validateGenerationGroups and calculateBudgetPreflight reject empty, d
   );
   assert.equal(selfDep.ok, false);
   assert.equal(selfDep.code, 'SELF_DEPENDENCY');
+
+  // 2-file same-group circular dependency MUST fail
+  const cycle2 = validateGenerationGroups(
+    [['a', 'b']],
+    {
+      files: [
+        { relativePath: 'a', dependencies: ['b'] },
+        { relativePath: 'b', dependencies: ['a'] }
+      ]
+    }
+  );
+  assert.equal(cycle2.ok, false);
+  assert.equal(cycle2.code, 'CIRCULAR_MANIFEST_DEPENDENCY');
+
+  // 3-file circular dependency MUST fail
+  const cycle3 = validateGenerationGroups(
+    [['a', 'b', 'c']],
+    {
+      files: [
+        { relativePath: 'a', dependencies: ['b'] },
+        { relativePath: 'b', dependencies: ['c'] },
+        { relativePath: 'c', dependencies: ['a'] }
+      ]
+    }
+  );
+  assert.equal(cycle3.ok, false);
+  assert.equal(cycle3.code, 'CIRCULAR_MANIFEST_DEPENDENCY');
+
+  // Legitimate same-group acyclic files MUST pass
+  const sameGroupAcyclic = validateGenerationGroups(
+    [['a', 'b']],
+    {
+      files: [
+        { relativePath: 'a', dependencies: [] },
+        { relativePath: 'b', dependencies: ['a'] }
+      ]
+    }
+  );
+  assert.equal(sameGroupAcyclic.ok, true);
 });

@@ -274,27 +274,46 @@ export async function createMode1FullStackAdapters({
           '',
           input.description
         ].join('\n');
-        // F01: Extract individually traceable mandatory requirements instead of hardcoded REQ-1.
-        const extractedLines = Array.isArray(input.requirements) && input.requirements.length > 0
-          ? input.requirements.map((r) => (typeof r === 'string' ? r.trim() : String(r?.sourceText || r?.text || '').trim())).filter(Boolean)
-          : String(input.description || '')
-              .split(/\r?\n/)
-              .map((l) => l.replace(/^\s*[-*•\d.)]+\s*/, '').trim())
-              .filter((l) => l.length >= 6)
-              .slice(0, 20);
-        const reqList = (extractedLines.length > 0 ? extractedLines : [String(input.description || '').trim()]).map((text, idx) => ({
-          id: `REQ-${idx + 1}`,
-          sourceText: text,
-          mandatory: true,
-          section: 'core'
-        }));
+        // F01: Extract individually traceable requirements without silent truncation or discarding short requirements.
+        const reqList = Array.isArray(input.requirements) && input.requirements.length > 0
+          ? input.requirements
+              .map((r, idx) => {
+                if (typeof r === 'string') {
+                  const text = r.trim();
+                  return text ? { id: `REQ-${idx + 1}`, sourceText: text, mandatory: true, section: 'core' } : null;
+                }
+                const text = String(r?.sourceText || r?.text || '').trim();
+                if (!text) return null;
+                return {
+                  id: (r.id && typeof r.id === 'string' && r.id.trim()) ? r.id.trim() : `REQ-${idx + 1}`,
+                  sourceText: text,
+                  mandatory: r.mandatory !== false,
+                  section: r.section || 'core'
+                };
+              })
+              .filter(Boolean)
+          : (() => {
+              const lines = String(input.description || '')
+                .split(/\r?\n/)
+                .map((l) => l.replace(/^\s*[-*•\d.)]+\s*/, '').trim())
+                .filter(Boolean);
+              const effective = lines.length > 0 ? lines : [String(input.description || '').trim()];
+              return effective.filter(Boolean).map((text, idx) => ({
+                id: `REQ-${idx + 1}`,
+                sourceText: text,
+                mandatory: true,
+                section: 'core'
+              }));
+            })();
+        const mandatoryIds = reqList.filter((r) => r.mandatory).map((r) => r.id);
+        const optionalIds = reqList.filter((r) => !r.mandatory).map((r) => r.id);
         const brief = {
           description: briefText,
           hash: sha(briefText),
           revision: 1,
           sourceComplete: true,
-          mandatoryIds: reqList.map((r) => r.id),
-          optionalIds: [],
+          mandatoryIds: mandatoryIds.length > 0 ? mandatoryIds : reqList.map((r) => r.id),
+          optionalIds,
           requirements: reqList
         };
         const rawPlan = await restrictedPlan(call, brief, ws, {

@@ -1,0 +1,46 @@
+{
+  "phase": "4I.3.6A.10",
+  "compiledPhase2Dir": "C:\\Users\\balam\\Downloads\\devbridge-ai-cli-consolidation\\phase2\\dist\\tests",
+  "totalSuites": 11,
+  "totalTests": 53,
+  "passed": 48,
+  "failed": 5,
+  "skipped": 0,
+  "failures": [
+    {
+      "testFile": "dist/tests/dedicated-worker.test.js:178",
+      "testName": "compiled devbridge-worker-broker.exe probes, outputs plan, serves authorized pipe, and rejects unauthorized SID",
+      "error": "AssertionError: Build the broker before running Windows integration tests",
+      "rootCause": "Compiled optional native binary devbridge-worker-broker.exe is not built in the external consolidation checkout",
+      "classification": "MISSING_OPTIONAL_BUILD_ARTIFACT"
+    },
+    {
+      "testFile": "dist/tests/mcp-integration.test.js:294",
+      "testName": "v0.2.1 bundled plugins support registered calculator project, get_review, controlled recovery, and project isolation",
+      "error": "Error [SdkError]: Connection closed",
+      "rootCause": "MCP SDK client subprocess closed connection during bundled v0.2.1 plugin test",
+      "classification": "COMPILED_PLUGIN_CONNECTION_CLOSED"
+    },
+    {
+      "testFile": "dist/tests/seven-defects-regression.test.js:202",
+      "testName": "FIX 5 & FIX 6: concurrent broker cancellation, cross-project isolation, stderr flood safety, and test-mode gating",
+      "error": "AssertionError: Build the native broker before Windows tests",
+      "rootCause": "Missing compiled native binary devbridge-worker-broker.exe",
+      "classification": "MISSING_OPTIONAL_BUILD_ARTIFACT"
+    },
+    {
+      "testFile": "dist/tests/seven-defects-regression.test.js:291",
+      "testName": "FIX 3: bundled worker-cli.mjs executes plan and check cleanly without mutating OS",
+      "error": "AssertionError: Build worker CLI before Windows tests",
+      "rootCause": "Missing bundled worker-cli.mjs build artifact",
+      "classification": "MISSING_OPTIONAL_BUILD_ARTIFACT"
+    },
+    {
+      "testFile": "dist/tests/worker-production-wiring.test.js:80",
+      "testName": "compiled devbridge-worker-broker.exe enforces worker identity, generates proposal via double, rejects shell payload, and times out cleanly",
+      "error": "AssertionError: Build the native broker before Windows tests",
+      "rootCause": "Missing compiled native binary devbridge-worker-broker.exe",
+      "classification": "MISSING_OPTIONAL_BUILD_ARTIFACT"
+    }
+  ]
+}

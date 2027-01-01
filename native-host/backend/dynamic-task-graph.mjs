@@ -137,6 +137,34 @@ export function validateGenerationGroups(groups, manifest) {
       }
     }
   }
+  // F04: Detect any cycle (2-file, 3-file, longer, same-group, or cross-group) via 3-color DFS.
+  const color = new Map(); // 0=unvisited, 1=visiting, 2=visited
+  const stack = [];
+  const detectCycle = (node) => {
+    color.set(node, 1);
+    stack.push(node);
+    for (const dep of depsByFile.get(node) || []) {
+      const c = color.get(dep) || 0;
+      if (c === 1) {
+        const cycleStart = stack.indexOf(dep);
+        const cyclePath = [...stack.slice(cycleStart), dep].join(' -> ');
+        return { ok: false, code: 'CIRCULAR_MANIFEST_DEPENDENCY', reason: `Circular dependency detected: ${cyclePath}` };
+      }
+      if (c === 0) {
+        const sub = detectCycle(dep);
+        if (!sub.ok) return sub;
+      }
+    }
+    stack.pop();
+    color.set(node, 2);
+    return { ok: true };
+  };
+  for (const rel of manifestFiles) {
+    if ((color.get(rel) || 0) === 0) {
+      const res = detectCycle(rel);
+      if (!res.ok) return res;
+    }
+  }
   const groupIndexByFile = new Map();
   const seen = new Set();
   for (let i = 0; i < groups.length; i++) {
