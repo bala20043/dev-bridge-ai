@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Local Codex · DevBridge AI</title><link rel="stylesheet" href="build.css"><script defer src="build.js"></script></head>
+<body><header><b>DevBridge AI</b><span>Local Codex</span><a href="../workspace.html#projects">My Projects ↗</a></header>
+<main><section><small>NEW LOCAL PROJECT</small><h1>What do you want to build?</h1>
+<p>Use your ChatGPT login to plan, write and review one project. Each delivery goes into a new folder on this PC.</p>
+<form id="brief">
+<fieldset id="fields"><label>Project name<input id="name" required maxlength="80" placeholder="Study timer"></label>
+<label>Project type<select id="kind"><option value="web">Static website · HTML, CSS, JavaScript</option><option value="node">Node.js · CommonJS module</option></select></label>
+<label>Description and required features<textarea id="description" required minlength="12" maxlength="3800" rows="7" placeholder="Build a study timer with adjustable sessions, pause and reset. Show a progress ring. Test the countdown and reset logic."></textarea></label>
+<p id="length">Use built-in tools only. No packages, backend or external services. Leave out secrets and personal data.</p>
+<label class="tick"><input id="repair" type="checkbox">Allow one correction if sandbox tests fail</label></fieldset>
+<div class="cost"><b>0 DevBridge credits</b> · Up to <span id="limit">3</span> Codex requests</div>
+<button id="check">Check connection</button><button type="button" id="edit" hidden>Edit brief</button>
+<label class="tick"><input id="approve" type="checkbox" disabled>Send this brief to Codex and create a new local project folder.</label>
+<button id="start" type="button" disabled>Start Building</button>
+</form></section>
+<aside><section><small>BUILD ACTIVITY</small><h2 id="status">Waiting for brief</h2>
+<p id="note">The connection check sends no project description to Codex.</p>
+<ol id="log" aria-live="polite"></ol>
+<div id="controls" hidden><button id="pause">Pause</button> <button id="stop">Stop safely</button>
+<p>Controls take effect between stages. Keep this tab open.</p></div>
+<button hidden id="again">New project</button></section>
+<section><small>RECENT LOCAL BUILDS</small><p>Only names and output paths are kept here for this Edge profile. Local projects stay separate from hosted projects.</p><div id="recent"></div>
+<button id="clear">Clear list</button></section></aside></main></body></html>

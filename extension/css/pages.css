@@ -332,3 +332,21 @@
   gap: 6px;
 }
 
+
+/* Utility & Local Codex classes (strict MV3 CSP — zero inline styles) */
+.db-mt-2 { margin-top: 6px; }
+.db-mt-3 { margin-top: 8px; }
+.db-mt-4 { margin-top: 10px; }
+.db-mt-5 { margin-top: 16px; }
+.db-mb-4 { margin-bottom: 12px; }
+.db-mb-5 { margin-bottom: 16px; }
+.db-my-3 { margin: 8px 0; }
+.db-gap-2 { gap: 6px; }
+.db-gap-3 { gap: 8px; }
+.db-wrap { flex-wrap: wrap; }
+.db-align-center { align-items: center; }
+.db-min-w-0 { min-width: 0; }
+.db-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-avatar-sm { width: 28px; height: 28px; border-radius: 999px; object-fit: cover; }
+.db-scroll-log { max-height: 220px; overflow: auto; white-space: pre-wrap; }
+.db-scroll-y { max-height: 220px; overflow-y: auto; }

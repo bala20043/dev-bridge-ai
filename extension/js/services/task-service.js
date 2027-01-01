@@ -742,7 +742,7 @@
                 }),
                 el(
                   'ul',
-                  { className: 'stack-xs', style: 'max-height:220px;overflow-y:auto;' },
+                  { className: 'stack-xs db-scroll-y' },
                   preflight.briefReconciliation.mappings.map((m) =>
                     el('li', {
                       className: 'text-sm',

@@ -83,15 +83,15 @@
         el('nav', { className: 'sidebar-nav' }, navItems),
         el('div', { className: 'sidebar-footer' }, [
           el('div', { className: 'account-summary-box' }, [
-            el('div', { className: 'row', style: { alignItems: 'center', gap: '8px' } }, [
+            el('div', { className: 'row db-align-center db-gap-3' }, [
               s.auth.status === 'signed_in' && s.auth.avatarUrl
                 ? el('img', {
                     src: s.auth.avatarUrl,
                     alt: s.auth.displayName || 'User avatar',
-                    style: { width: '28px', height: '28px', borderRadius: '999px', objectFit: 'cover' }
+                    className: 'db-avatar-sm'
                   })
                 : null,
-              el('div', { style: { minWidth: 0 } }, [
+              el('div', { className: 'db-min-w-0' }, [
                 el('div', {
                   className: 'account-summary-name',
                   text: s.auth.status === 'signed_in' ? (s.auth.displayName || s.auth.email || 'Signed In') : 'Not Signed In'
@@ -99,7 +99,7 @@
                 s.auth.status === 'signed_in' && s.auth.email
                   ? el('div', {
                       className: 'text-small text-muted',
-                      style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                      className: 'db-ellipsis',
                       text: s.auth.email
                     })
                   : null

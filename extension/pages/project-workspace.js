@@ -97,6 +97,459 @@
     const { el, banner, staleBanner, statusBadge, progressBar, formatNumber, formatDate, emptyState, toast } =
       DevBridge.UI;
     const s = DevBridge.State.get();
+    const hybSvc = DevBridge.HybridExecutionService;
+    const hybActive = hybSvc && typeof hybSvc.getSelectedProjectId === 'function'
+      ? hybSvc.getSelectedProjectId()
+      : null;
+    if (hybSvc && hybActive) {
+      const wrap = el('div', { className: 'stack', id: 'hybrid-workspace' }, [
+        el('p', { className: 'text-small text-muted', text: 'Loading Assisted Hybrid (Mode 2) workspace...' })
+      ]);
+      const renderHyb = async () => {
+        let p = await hybSvc.getProject(hybActive);
+        if (!p && typeof hybSvc.syncFromBackend === 'function') {
+          await hybSvc.syncFromBackend();
+          p = await hybSvc.getProject(hybActive);
+        }
+        wrap.textContent = '';
+        if (!p) {
+          wrap.appendChild(emptyState('Mode 2 project not found', 'PROJECT_NOT_FOUND — select a project from My Projects.', [
+            el('button', { type: 'button', className: 'btn btn-primary', onClick: () => { hybSvc.selectProject(null); navigate('projects'); } }, 'My Projects')
+          ]));
+          return;
+        }
+        const stageLabels = [
+          '1. Requirements', '2. Connection Verify', '3. Codex Planning', '4. MCP Task Created',
+          '5. Waiting for Antigravity', '6. Antigravity Coding', '7. File Verification',
+          '8. Sandbox Testing', '9. Browser Verify', '10. Correction', '11. Codex Review', '12. Final Delivery'
+        ];
+        wrap.appendChild(
+          el('div', { className: 'page-header' }, [
+            el('div', {}, [
+              el('h1', { className: 'page-heading', text: p.name }),
+              el('p', {
+                className: 'page-description',
+                text: `Mode 2 Assisted Hybrid (${p.kind || 'node'}) · Codex: ${p.codexRequestsUsed || 0}/${p.codexBudget || 3} · Antigravity: ${p.antigravityTasksUsed || 0}/${p.antigravityBudget || 6} · 0 DevBridge credits`
+              })
+            ]),
+            el('span', {
+              className: `badge ${p.status === 'COMPLETED' ? 'badge-success' : p.status === 'WAITING_FOR_ANTIGRAVITY' ? 'badge-warning' : 'badge-primary'}`,
+              text: p.status
+            })
+          ])
+        );
+        if (p.status === 'WAITING_FOR_ANTIGRAVITY') {
+          wrap.appendChild(banner(
+            'info',
+            'Waiting for Antigravity IDE',
+            'Your project plan is ready. Open Antigravity IDE and enter /devbridge-run once to begin development.'
+          ));
+        }
+        wrap.appendChild(
+          el('div', { className: 'row db-gap-2 db-wrap' },
+            stageLabels.map((lbl, i) =>
+              el('span', {
+                className: `badge ${p.status === 'WAITING_FOR_ANTIGRAVITY' && i === 4 ? 'badge-primary' : p.status === 'COMPLETED' && i === 11 ? 'badge-success' : 'badge-neutral'}`,
+                text: lbl
+              })
+            )
+          )
+        );
+        wrap.appendChild(
+          el('section', { className: 'card card-compact db-mt-3' }, [
+            el('div', { className: 'stack-sm text-small' }, [
+              el('div', { className: 'mono', text: `Project ID: ${p.projectId || p.id}` }),
+              p.taskId ? el('div', { className: 'mono', text: `Task ID: ${p.taskId}` }) : null,
+              Array.isArray(p.files) && p.files.length ? el('div', { className: 'mono', text: `Target files: ${p.files.join(', ')}` }) : null,
+              p.outputFolder ? el('div', { className: 'mono', text: `Output folder: ${p.outputFolder}` }) : null
+            ])
+          ])
+        );
+        wrap.appendChild(
+          el('div', { className: 'row db-gap-3 db-mt-3' }, [
+            el('button', {
+              type: 'button',
+              id: 'btn-ws-copy-devbridge-run',
+              className: 'btn btn-primary btn-sm',
+              onClick: async () => {
+                try {
+                  await navigator.clipboard.writeText('/devbridge-run');
+                  toast('Copied /devbridge-run command.', 'success');
+                } catch {
+                  toast('Enter /devbridge-run in Antigravity IDE.', 'info');
+                }
+              }
+            }, 'Copy /devbridge-run'),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-outline btn-sm',
+              onClick: async () => {
+                if (typeof hybSvc.syncFromBackend === 'function') await hybSvc.syncFromBackend();
+                await renderHyb();
+              }
+            }, 'Refresh Status'),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-ghost btn-sm',
+              onClick: () => { hybSvc.selectProject(null); navigate('projects'); }
+            }, 'Back to My Projects')
+          ])
+        );
+      };
+      void renderHyb();
+      return wrap;
+    }
+    const gwSvc = DevBridge.GatewayExecutionService;
+    const gwActive = gwSvc && typeof gwSvc.getRunState === 'function'
+      ? (gwSvc.getRunState().selectedGatewayProjectId || gwSvc.getRunState().activeProjectId)
+      : null;
+    if (gwSvc && gwActive) {
+      const wrap = el('div', { className: 'stack', id: 'gateway-workspace' }, [
+        el('p', { className: 'text-small text-muted', text: 'Loading Automatic Gateway (Mode 3) workspace...' })
+      ]);
+      const fmtElapsed = (iso) => {
+        if (!iso) return '0s';
+        const sec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+        const m = Math.floor(sec / 60);
+        const s2 = sec % 60;
+        return m > 0 ? `${m}m ${s2}s` : `${s2}s`;
+      };
+      let unsubscribe = null;
+      let tickTimer = null;
+      const cleanup = () => {
+        if (unsubscribe) { unsubscribe(); unsubscribe = null; }
+        if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+      };
+      const renderGw = async () => {
+        const p = await gwSvc.getProject(gwActive);
+        wrap.textContent = '';
+        if (!p) {
+          cleanup();
+          wrap.appendChild(emptyState('Mode 3 project not found', 'Select a project from My Projects.', [
+            el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('projects') }, 'My Projects')
+          ]));
+          return;
+        }
+        const rs = gwSvc.getRunState();
+        const stages = [
+          'requirements', 'planning', 'design', 'coding', 'validation', 'testing',
+          'browser', 'ui_quality', 'correction', 'evidence', 'review', 'delivery'
+        ];
+        const stageLabels = {
+          requirements: '1. Requirements',
+          planning: '2. Codex Planning',
+          design: '3. UI/UX Design',
+          coding: '4. File Generation',
+          validation: '5. Static Checks',
+          testing: '6. AppContainer Tests',
+          browser: '7. Browser Verify',
+          ui_quality: '8. Responsive & UI',
+          correction: '9. Correction',
+          evidence: '10. Evidence Verify',
+          review: '11. Codex Review',
+          delivery: '12. Final Delivery'
+        };
+        const isLive = rs.activeProjectId === p.id && (rs.runState === 'running' || rs.runState === 'paused' || rs.runState === 'checking');
+        if (!isLive && tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+        const tokText = p.tokenUsage && typeof p.tokenUsage === 'object'
+          ? `${p.tokenUsage.totalTokens ?? 'Unknown'} (in ${p.tokenUsage.inputTokens ?? '?'} / out ${p.tokenUsage.outputTokens ?? '?'})`
+          : String(p.tokenUsage || 'Unknown');
+        const reviewReadyState = p.status === 'COMPLETED'
+          ? 'REVIEW_ACCEPTED'
+          : p.status === 'READY_FOR_REVIEW_APPROVAL'
+            ? 'READY_FOR_REVIEW_APPROVAL'
+            : p.reviewDecision === 'CHANGES_REQUIRED'
+              ? 'CHANGES_REQUIRED'
+              : p.reviewDecision === 'REJECTED'
+                ? 'REVIEW_REJECTED'
+                : (p.testsPassed || 0) > 0
+                  ? 'READY_FOR_REVIEW'
+                  : 'VERIFICATION_PENDING';
+
+        wrap.appendChild(
+          el('div', { className: 'page-header' }, [
+            el('div', {}, [
+              el('h1', { className: 'page-heading', text: p.name }),
+              el('p', {
+                className: 'page-description',
+                text: `Automatic Gateway (Mode 3 · ${p.kind}) · Codex: ${p.codexRequestsUsed || 0}/${p.codexBudget || 3} · Gateway: ${p.gatewayAttemptsUsed || 0}/${p.gatewayBudget || 6} · 0 DevBridge credits`
+              })
+            ]),
+            el('span', {
+              className: `badge ${p.status === 'COMPLETED' ? 'badge-success' : p.status === 'CHANGES_REQUIRED' ? 'badge-warning' : p.status === 'FAILED' ? 'badge-error' : 'badge-primary'}`,
+              text: p.stalled ? 'STALLED' : p.status
+            })
+          ])
+        );
+        if (p.stalled && p.stallReason) {
+          wrap.appendChild(banner('warning', 'Build May Be Stalled', p.stallReason));
+        }
+        wrap.appendChild(
+          el('div', { className: 'row db-gap-2 db-wrap' },
+            stages.map((st) =>
+              el('span', {
+                className: `badge ${p.phase === st ? 'badge-primary' : 'badge-neutral'}`,
+                text: stageLabels[st]
+              })
+            )
+          )
+        );
+        wrap.appendChild(
+          el('div', { className: 'row db-gap-3 db-wrap db-mt-3 text-small text-muted' }, [
+            el('span', { text: `Provider: ${p.actualProvider || '—'}` }),
+            el('span', { text: `Model: ${p.actualModel || 'Auto-selecting…'}` }),
+            p.taskCategory ? el('span', { text: `Task: ${p.taskCategory}` }) : null,
+            p.currentFile ? el('span', { text: `File: ${p.currentFile}` }) : null,
+            el('span', { text: `Started: ${p.startedAt ? new Date(p.startedAt).toLocaleTimeString() : '—'}` }),
+            el('span', { text: `Elapsed: ${isLive ? fmtElapsed(p.startedAt) : (p.deliveryReport && p.deliveryReport.elapsedMs ? `${Math.round(p.deliveryReport.elapsedMs / 1000)}s` : fmtElapsed(p.startedAt))}` }),
+            el('span', { text: `Last activity: ${p.lastActivityAt ? new Date(p.lastActivityAt).toLocaleTimeString() : '—'}` }),
+            el('span', { text: `Tokens: ${tokText}` }),
+            el('span', { text: `Credits: ${p.hostedCreditsSpent || 0}` })
+          ])
+        );
+        if (Array.isArray(p.files) && p.files.length) {
+          const fsMap = p.fileStatuses || {};
+          wrap.appendChild(
+            el('section', { className: 'card card-compact db-mt-3' }, [
+              el('div', { className: 'form-label', text: 'File Development Status' }),
+              el('div', { className: 'stack-sm db-mt-2' },
+                p.files.map((f) => {
+                  const st = fsMap[f];
+                  const statusText = p.status === 'COMPLETED' ? 'Completed' : (st ? st.status : 'Pending');
+                  const detail = st && st.model ? ` · ${st.model}${st.elapsed ? ` (${st.elapsed})` : ''}` : '';
+                  return el('div', { className: 'row-between text-small' }, [
+                    el('span', { className: 'mono', text: f }),
+                    el('span', { className: 'text-muted', text: `${statusText}${detail}` })
+                  ]);
+                })
+              )
+            ])
+          );
+        }
+        wrap.appendChild(
+          el('div', { className: 'row db-gap-3 db-mt-3' }, [
+            isLive && rs.runState === 'running'
+              ? el('button', { type: 'button', id: 'btn-gw-pause', className: 'btn btn-outline btn-sm', onClick: () => { gwSvc.pause(); void renderGw(); } }, 'Pause')
+              : null,
+            isLive && rs.runState === 'paused'
+              ? el('button', { type: 'button', id: 'btn-gw-resume', className: 'btn btn-primary btn-sm', onClick: () => { gwSvc.resume(); void renderGw(); } }, 'Resume')
+              : null,
+            isLive
+              ? el('button', { type: 'button', id: 'btn-gw-stop', className: 'btn btn-secondary btn-sm', onClick: () => { gwSvc.stop(); void renderGw(); } }, 'Stop Safely')
+              : null,
+            el('button', {
+              type: 'button',
+              className: 'btn btn-ghost btn-sm',
+              onClick: () => { cleanup(); gwSvc.selectProject(null); navigate('projects'); }
+            }, 'Back to My Projects')
+          ])
+        );
+        wrap.appendChild(
+          el('section', { className: 'card card-compact db-mt-4' }, [
+            el('div', { className: 'form-label', text: 'Review Readiness & Evidence' }),
+            el('div', { className: 'row db-gap-2 db-wrap db-mt-2' }, [
+              el('span', { className: `badge ${p.status === 'COMPLETED' ? 'badge-success' : 'badge-neutral'}`, text: `State: ${reviewReadyState}` }),
+              el('span', { className: 'badge badge-neutral', text: `Evidence: DPAPI HMAC-SHA256` }),
+              el('span', { className: 'badge badge-neutral', text: `Codex: ${p.codexRequestsUsed || 0}/${p.codexBudget || 3}` }),
+              el('span', { className: 'badge badge-neutral', text: `Gateway: ${p.gatewayAttemptsUsed || 0}/${p.gatewayBudget || 10}` }),
+              el('span', { className: 'badge badge-success', text: `Hosted Credits: ${p.hostedCreditsSpent || 0}` })
+            ]),
+            reviewReadyState === 'READY_FOR_REVIEW_APPROVAL'
+              ? el('p', { className: 'text-small text-muted db-mt-2', text: 'Project verification passed. Additional Codex review authorization is required.' })
+              : null,
+            el('div', { className: 'text-small db-mt-2', text: `Generated files: ${(p.files || []).join(', ')}` }),
+            el('div', { className: 'text-small', text: `Tests passed: ${p.testsPassed || 0}` }),
+            p.outputFolder ? el('div', { className: 'text-small mono', text: `Output folder: ${p.outputFolder}` }) : null,
+            p.deliveryJsonPath ? el('div', { className: 'text-small mono', text: `Delivery receipt: ${p.deliveryJsonPath}` }) : null,
+            p.reviewDecision ? el('div', { className: 'text-small', text: `Codex review: ${p.reviewDecision}` }) : null,
+            p.lastError ? el('div', { className: 'text-small text-error', text: `Notice: ${p.lastError}` }) : null
+          ])
+        );
+        if ((p.logs || []).length) {
+          wrap.appendChild(
+            el('section', { className: 'card card-compact db-mt-4' }, [
+              el('div', { className: 'form-label', text: 'Activity Log' }),
+              el('pre', { className: 'mono text-small db-scroll-log', text: p.logs.slice(-30).join('\n') })
+            ])
+          );
+        }
+      };
+      unsubscribe = gwSvc.subscribe((ev) => {
+        if (!wrap.isConnected) { cleanup(); return; }
+        if (ev && (ev.type === 'state' || ev.type === 'runState')) void renderGw();
+      });
+      tickTimer = setInterval(() => {
+        if (!wrap.isConnected) { cleanup(); return; }
+        const rs = gwSvc.getRunState();
+        if (rs.activeProjectId === gwActive && (rs.runState === 'running' || rs.runState === 'checking')) {
+          void renderGw();
+        }
+      }, 1000);
+      void renderGw();
+      return wrap;
+    }
+    const lcSvc = DevBridge.LocalCodexService;
+    const lcActive = lcSvc ? (lcSvc.getRunState().selectedLocalProjectId || lcSvc.getRunState().activeProjectId) : null;
+    if (lcSvc && lcActive) {
+      const wrap = el('div', { className: 'stack', id: 'local-codex-workspace' }, [
+        el('p', { className: 'text-small text-muted', text: 'Loading Automatic Codex workspace...' })
+      ]);
+      const fmtElapsed = (iso) => {
+        if (!iso) return '0s';
+        const sec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+        const m = Math.floor(sec / 60);
+        const s2 = sec % 60;
+        return m > 0 ? `${m}m ${s2}s` : `${s2}s`;
+      };
+      let unsubscribe = null;
+      let tickTimer = null;
+      const cleanup = () => {
+        if (unsubscribe) { unsubscribe(); unsubscribe = null; }
+        if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+      };
+      const renderLc = async () => {
+        const p = await lcSvc.getProject(lcActive);
+        wrap.textContent = '';
+        if (!p) {
+          cleanup();
+          wrap.appendChild(emptyState('Local project not found', 'Select a project from My Projects.', [
+            el('button', { type: 'button', className: 'btn btn-primary', onClick: () => navigate('projects') }, 'My Projects')
+          ]));
+          return;
+        }
+        const rs = lcSvc.getRunState();
+        const stages = ['planning', 'coding', 'testing', 'correction', 'review', 'delivery'];
+        const stageLabels = {
+          planning: 'Planning',
+          coding: 'Coding',
+          testing: 'Testing',
+          correction: 'Error Correction',
+          review: 'AI Review',
+          delivery: 'Final Delivery'
+        };
+        const isLive = rs.activeProjectId === p.id && (rs.runState === 'running' || rs.runState === 'paused' || rs.runState === 'checking');
+        if (!isLive && tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+        wrap.appendChild(
+          el('div', { className: 'page-header' }, [
+            el('div', {}, [
+              el('h1', { className: 'page-heading', text: p.name }),
+              el('p', { className: 'page-description', text: `Automatic Codex (${p.kind}) · 0 DevBridge credits · Requests: ${p.requestsUsed || 0}/${p.requestBudget || 0}` })
+            ]),
+            el('span', {
+              className: `badge ${p.status === 'COMPLETED' ? 'badge-success' : p.status === 'CHANGES_REQUIRED' ? 'badge-warning' : p.status === 'FAILED' ? 'badge-error' : 'badge-primary'}`,
+              text: p.stalled ? 'STALLED' : p.status
+            })
+          ])
+        );
+        if (p.stalled && p.stallReason) {
+          wrap.appendChild(banner('warning', 'Build May Be Stalled', p.stallReason));
+        }
+        wrap.appendChild(
+          el('div', { className: 'row db-gap-2 db-wrap' },
+            stages.map((st) =>
+              el('span', {
+                className: `badge ${p.phase === st ? 'badge-primary' : 'badge-neutral'}`,
+                text: stageLabels[st]
+              })
+            )
+          )
+        );
+        wrap.appendChild(
+          el('div', { className: 'row db-gap-3 db-wrap db-mt-3 text-small text-muted' }, [
+            el('span', { text: `Started: ${p.startedAt ? new Date(p.startedAt).toLocaleTimeString() : '—'}` }),
+            el('span', { text: `Elapsed: ${isLive ? fmtElapsed(p.startedAt) : (p.deliveryReport ? 'Done' : fmtElapsed(p.startedAt))}` }),
+            el('span', { text: `Last activity: ${p.lastActivityAt ? new Date(p.lastActivityAt).toLocaleTimeString() : '—'}` }),
+            el('span', { text: `Stage: ${stageLabels[p.phase] || p.phase || 'checking'}` }),
+            el('span', { text: `Requests: ${p.requestsUsed || 0}/${p.requestBudget || 0}` })
+          ])
+        );
+        wrap.appendChild(
+          el('div', { className: 'row db-gap-3 db-mt-3' }, [
+            isLive && rs.runState === 'running'
+              ? el('button', { type: 'button', id: 'btn-lc-pause', className: 'btn btn-outline btn-sm', onClick: () => { lcSvc.pause(); void renderLc(); } }, 'Pause')
+              : null,
+            isLive && rs.runState === 'paused'
+              ? el('button', { type: 'button', id: 'btn-lc-resume', className: 'btn btn-primary btn-sm', onClick: () => { lcSvc.resume(); void renderLc(); } }, 'Resume')
+              : null,
+            isLive
+              ? el('button', { type: 'button', id: 'btn-lc-stop', className: 'btn btn-secondary btn-sm', onClick: () => { lcSvc.stop(); void renderLc(); } }, 'Stop')
+              : null,
+            !isLive && p.resumeHash
+              ? el('button', {
+                  type: 'button',
+                  id: 'btn-lc-continue-review',
+                  className: 'btn btn-primary btn-sm',
+                  onClick: async () => {
+                    const checkMigration = () => new Promise((resolve) => {
+                      try {
+                        const port = chrome.runtime.connectNative('com.devbridge.custom_v1');
+                        let settled = false;
+                        const timer = setTimeout(() => { if (!settled) { settled = true; try { port.disconnect(); } catch {} resolve(null); } }, 5000);
+                        port.onMessage.addListener((msg) => {
+                          if (msg && msg.type === 'mode1_recovery_preview' && !settled) {
+                            settled = true; clearTimeout(timer); try { port.disconnect(); } catch {} resolve(msg);
+                          }
+                        });
+                        port.onDisconnect.addListener(() => { if (!settled) { settled = true; clearTimeout(timer); resolve(null); } });
+                        port.postMessage({ action: 'mode1_recovery_preview', draftHash: p.resumeHash });
+                      } catch { resolve(null); }
+                    });
+                    const preview = await checkMigration();
+                    if (preview && preview.route === 'ARCHITECTURE_MIGRATION_RECOVERY') {
+                      toast(`Full-Stack Recovery Ready (${preview.status}): historical ${preview.historicalCodexAttempted}/${preview.historicalApprovedLimit}, 0 new requests authorized. Legacy RESUME-REVIEW blocked.`, 'warning');
+                      void renderLc();
+                      return;
+                    }
+                    const r = await lcSvc.continueReviewRecovery(p.id);
+                    if (!r.ok) toast(r.message, 'warning');
+                    else toast('Continuing from saved review feedback...', 'success');
+                    void renderLc();
+                  }
+                }, 'Continue Development (Review Recovery)')
+              : null,
+            el('button', {
+              type: 'button',
+              className: 'btn btn-ghost btn-sm',
+              onClick: () => { cleanup(); lcSvc.selectProject(null); navigate('projects'); }
+            }, 'Back to My Projects')
+          ])
+        );
+        wrap.appendChild(
+          el('section', { className: 'card card-compact db-mt-4' }, [
+            el('div', { className: 'text-small', text: `Generated files: ${(p.files || []).join(', ')}` }),
+            p.outputFolder ? el('div', { className: 'text-small mono', text: `Output folder: ${p.outputFolder}` }) : null,
+            p.reviewDecision
+              ? el('div', { className: 'text-small', text: `Latest review: ${p.reviewDecision}${Array.isArray(p.reviewHistory) && p.reviewHistory.length > 1 ? ` (${p.reviewHistory.length} total reviews)` : ''}` })
+              : null,
+            p.status !== 'COMPLETED' && p.reviewSummary
+              ? el('div', { className: 'text-small', text: `Review feedback: ${p.reviewSummary}` })
+              : null,
+            p.lastError ? el('div', { className: 'text-small text-error', text: `Notice: ${p.lastError}` }) : null
+          ])
+        );
+        if ((p.logs || []).length) {
+          wrap.appendChild(
+            el('section', { className: 'card card-compact db-mt-4' }, [
+              el('div', { className: 'form-label', text: 'Activity Log' }),
+              el('pre', { className: 'mono text-small db-scroll-log', text: p.logs.slice(-25).join('\n') })
+            ])
+          );
+        }
+      };
+      unsubscribe = lcSvc.subscribe((ev) => {
+        if (!wrap.isConnected) { cleanup(); return; }
+        if (ev && (ev.type === 'state' || ev.type === 'runState')) void renderLc();
+      });
+      tickTimer = setInterval(() => {
+        if (!wrap.isConnected) { cleanup(); return; }
+        const rs = lcSvc.getRunState();
+        if (rs.activeProjectId === lcActive && (rs.runState === 'running' || rs.runState === 'checking')) {
+          void renderLc();
+        }
+      }, 1000);
+      void renderLc();
+      return wrap;
+    }
     const project = s.projects.find((p) => p.id === s.activeProjectId) || s.projects[0] || null;
 
     if (!project) {

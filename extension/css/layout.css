@@ -272,11 +272,18 @@
   flex-wrap: wrap;
 }
 
+.page-header > div {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 260px;
+}
+
 .page-heading {
   font-size: var(--text-2xl);
   font-weight: 700;
   color: var(--color-text);
   line-height: 1.25;
+  overflow-wrap: anywhere;
 }
 
 .page-description {

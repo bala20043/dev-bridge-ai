@@ -677,11 +677,244 @@
         el('div', {}, [
           el('h1', { className: 'page-heading', text: 'My Projects' }),
           el('p', { className: 'page-description', text: 'Manage all your software projects, review progress, or continue building.' })
-        ])
+        ]),
+        el('button', {
+          type: 'button',
+          id: 'btn-sync-backend-history',
+          className: 'btn btn-outline btn-sm',
+          onClick: async () => {
+            const tasks = [];
+            if (DevBridge.HybridExecutionService && typeof DevBridge.HybridExecutionService.syncFromBackend === 'function') {
+              tasks.push(DevBridge.HybridExecutionService.syncFromBackend());
+            }
+            if (DevBridge.GatewayExecutionService && typeof DevBridge.GatewayExecutionService.syncFromBackend === 'function') {
+              tasks.push(DevBridge.GatewayExecutionService.syncFromBackend());
+            }
+            await Promise.all(tasks);
+            toast('Project history synchronized with native backend.', 'success');
+            DevBridge.Router.rerender();
+          }
+        }, 'Refresh Status')
       ]),
       staleBanner(s.syncStatus),
       allowanceBanner,
       controls,
+      (function renderHybridHistory() {
+        const svc = DevBridge.HybridExecutionService;
+        if (!svc || typeof svc.listProjects !== 'function') return null;
+        const container = el('section', { className: 'card db-mb-5', id: 'hybrid-history-section' }, [
+          el('div', { className: 'card-header' }, [
+            el('div', {}, [
+              el('h2', { className: 'card-title', text: 'Mode 2 — Assisted Hybrid Projects (0 Hosted Credits)' }),
+              el('p', { className: 'card-subtitle', text: 'Codex plans & reviews · Antigravity IDE MCP (/devbridge-run) develops & corrects.' })
+            ])
+          ]),
+          el('div', { className: 'stack', id: 'hybrid-history-list' }, [
+            el('p', { className: 'text-small text-muted', text: 'Loading Mode 2 history...' })
+          ])
+        ]);
+        const renderItems = (items) => {
+          const listEl = container.querySelector('#hybrid-history-list');
+          if (!listEl) return;
+          listEl.textContent = '';
+          if (!items.length) {
+            listEl.appendChild(el('p', { className: 'text-small text-muted', text: 'No Assisted Hybrid (Mode 2) projects yet.' }));
+            return;
+          }
+          for (const p of items) {
+            const pid = p.projectId || p.id;
+            listEl.appendChild(
+              el('div', { className: 'card card-compact db-mt-3' }, [
+                el('div', { className: 'row-between' }, [
+                  el('div', {}, [
+                    el('strong', { text: p.name }),
+                    el('div', {
+                      className: 'text-small text-muted',
+                      text: `Mode 2 (${p.subMode || 'assisted'} · ${p.kind || 'node'}) · Codex ${p.codexRequestsUsed || 0}/${p.codexBudget || 3} · Antigravity ${p.antigravityTasksUsed || 0}/${p.antigravityBudget || 6}`
+                    })
+                  ]),
+                  el('span', {
+                    className: `badge ${p.status === 'COMPLETED' ? 'badge-success' : p.status === 'WAITING_FOR_ANTIGRAVITY' ? 'badge-warning' : p.status === 'FAILED' ? 'badge-error' : 'badge-primary'}`,
+                    text: p.status
+                  })
+                ]),
+                p.taskId ? el('div', { className: 'text-small mono text-muted', text: `Task: ${p.taskId}` }) : null,
+                el('div', { className: 'row db-gap-3 db-mt-3' }, [
+                  el('button', {
+                    type: 'button',
+                    className: 'btn btn-outline btn-sm',
+                    onClick: () => {
+                      if (DevBridge.LocalCodexService) DevBridge.LocalCodexService.selectProject(null);
+                      if (DevBridge.GatewayExecutionService) DevBridge.GatewayExecutionService.selectProject(null);
+                      svc.selectProject(pid);
+                      navigate('project-workspace');
+                    }
+                  }, 'Open Workspace')
+                ])
+              ])
+            );
+          }
+        };
+        void (async () => {
+          const cached = await svc.listProjects();
+          renderItems(cached);
+          if (typeof svc.syncFromBackend === 'function') {
+            const synced = await svc.syncFromBackend();
+            if (synced && synced.ok) renderItems(synced.items);
+          }
+        })();
+        return container;
+      })(),
+      (function renderGatewayHistory() {
+        const svc = DevBridge.GatewayExecutionService;
+        if (!svc || typeof svc.listProjects !== 'function') return null;
+        const container = el('section', { className: 'card db-mb-5', id: 'gateway-history-section' }, [
+          el('div', { className: 'card-header' }, [
+            el('div', {}, [
+              el('h2', { className: 'card-title', text: 'Mode 3 — Automatic Gateway Projects (0 Hosted Credits)' }),
+              el('p', { className: 'card-subtitle', text: 'Codex plans & reviews · Alpha X Gateway (Free) generates & corrects.' })
+            ])
+          ]),
+          el('div', { className: 'stack', id: 'gateway-history-list' }, [
+            el('p', { className: 'text-small text-muted', text: 'Loading Mode 3 history...' })
+          ])
+        ]);
+        void (async () => {
+          const renderGwItems = (items) => {
+            const listEl = container.querySelector('#gateway-history-list');
+            if (!listEl) return;
+            listEl.textContent = '';
+            if (!items.length) {
+              listEl.appendChild(el('p', { className: 'text-small text-muted', text: 'No Automatic Gateway (Mode 3) projects yet.' }));
+              return;
+            }
+            for (const p of items) {
+              listEl.appendChild(
+                el('div', { className: 'card card-compact db-mt-3' }, [
+                  el('div', { className: 'row-between' }, [
+                    el('div', {}, [
+                      el('strong', { text: p.name }),
+                      el('div', {
+                        className: 'text-small text-muted',
+                        text: `Mode 3 (${p.kind}) · ${p.actualModel || p.actualProvider || 'Alpha X'} · Codex ${p.codexRequestsUsed || 0}/${p.codexBudget || 3} · Gateway ${p.gatewayAttemptsUsed || 0}/${p.gatewayBudget || 6}`
+                      })
+                    ]),
+                    el('span', {
+                      className: `badge ${p.status === 'COMPLETED' ? 'badge-success' : p.status === 'CHANGES_REQUIRED' ? 'badge-warning' : p.status === 'FAILED' ? 'badge-error' : 'badge-primary'}`,
+                      text: p.status
+                    })
+                  ]),
+                  p.outputFolder ? el('div', { className: 'text-small mono text-muted', text: `Output: ${p.outputFolder}` }) : null,
+                  el('div', { className: 'row db-gap-3 db-mt-3' }, [
+                    el('button', {
+                      type: 'button',
+                      className: 'btn btn-outline btn-sm',
+                      onClick: () => {
+                        if (DevBridge.LocalCodexService) DevBridge.LocalCodexService.selectProject(null);
+                        if (DevBridge.HybridExecutionService && typeof DevBridge.HybridExecutionService.selectProject === 'function') {
+                          DevBridge.HybridExecutionService.selectProject(null);
+                        }
+                        svc.selectProject(p.id);
+                        navigate('project-workspace');
+                      }
+                    }, 'Open Workspace')
+                  ])
+                ])
+              );
+            }
+          };
+          renderGwItems(await svc.listProjects());
+          if (typeof svc.syncFromBackend === 'function') {
+            const synced = await svc.syncFromBackend();
+            if (synced && synced.ok) renderGwItems(synced.items);
+          }
+        })();
+        return container;
+      })(),
+      (function renderLocalCodexHistory() {
+        const svc = DevBridge.LocalCodexService;
+        if (!svc) return null;
+        const container = el('section', { className: 'card db-mb-5', id: 'local-codex-history-section' }, [
+          el('div', { className: 'card-header' }, [
+            el('div', {}, [
+              el('h2', { className: 'card-title', text: 'Local Codex Projects (0 Hosted Credits)' }),
+              el('p', { className: 'card-subtitle', text: 'Stored separately from hosted Supabase projects.' })
+            ])
+          ]),
+          el('div', { className: 'stack', id: 'local-codex-history-list' }, [
+            el('p', { className: 'text-small text-muted', text: 'Loading local history...' })
+          ])
+        ]);
+        void svc.listProjects().then((items) => {
+          const listEl = container.querySelector('#local-codex-history-list');
+          if (!listEl) return;
+          listEl.textContent = '';
+          if (!items.length) {
+            listEl.appendChild(el('p', { className: 'text-small text-muted', text: 'No Automatic Codex local projects yet.' }));
+            return;
+          }
+          for (const p of items) {
+            listEl.appendChild(
+              el('div', { className: 'card card-compact db-mt-3' }, [
+                el('div', { className: 'row-between' }, [
+                  el('div', {}, [
+                    el('strong', { text: p.name }),
+                    el('div', {
+                      className: 'text-small text-muted',
+                      text: `Automatic Codex (${p.kind}) · ${new Date(p.createdAt).toLocaleString()} · Requests: ${p.requestsUsed || 0}/${p.requestBudget || 0}`
+                    })
+                  ]),
+                  el('span', {
+                    className: `badge ${p.status === 'COMPLETED' ? 'badge-success' : p.status === 'CHANGES_REQUIRED' ? 'badge-warning' : p.status === 'FAILED' ? 'badge-error' : 'badge-primary'}`,
+                    text: p.status
+                  })
+                ]),
+                p.outputFolder
+                  ? el('div', { className: 'text-small mono text-muted', text: `Output: ${p.outputFolder}` })
+                  : null,
+                p.deliveryReport
+                  ? el('div', { className: 'text-small text-muted', text: `Delivery: ${p.deliveryReport.reviewDecision} · ${p.deliveryReport.testsPassed} test(s) passed` })
+                  : null,
+                el('div', { className: 'row db-gap-3 db-mt-3' }, [
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn btn-outline btn-sm',
+                      onClick: () => {
+                        if (DevBridge.GatewayExecutionService) DevBridge.GatewayExecutionService.selectProject(null);
+                        if (DevBridge.HybridExecutionService && typeof DevBridge.HybridExecutionService.selectProject === 'function') {
+                          DevBridge.HybridExecutionService.selectProject(null);
+                        }
+                        svc.selectProject(p.id);
+                        navigate('project-workspace');
+                      }
+                    },
+                    'Open Workspace'
+                  ),
+                  p.resumeHash
+                    ? el(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'btn btn-primary btn-sm',
+                          onClick: async () => {
+                            const r = await svc.continueReviewRecovery(p.id);
+                            if (!r.ok) { toast(r.message, 'warning'); return; }
+                            toast('Review recovery started automatically (no RESUME-REVIEW copy needed).', 'success');
+                            navigate('project-workspace');
+                          }
+                        },
+                        'Continue Development'
+                      )
+                    : null
+                ])
+              ])
+            );
+          }
+        });
+        return container;
+      })(),
       listNode
     ]);
   };
