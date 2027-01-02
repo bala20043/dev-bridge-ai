@@ -280,6 +280,61 @@ export async function inspectMode1FullStackCapabilities({
 }
 
 /**
+ * R02: Persists a genuine authoritative proposal receipt into storeDir/proposal-receipts.json
+ * strictly after OS_SANDBOX_ENFORCED AppContainer verification succeeds.
+ */
+export function writeAuthoritativeProposalReceipt({
+  storeDir,
+  proposalId,
+  projectId,
+  taskId,
+  attemptNumber,
+  enforcementLevel,
+  promotedFiles,
+  promotedHashes,
+  verificationOutput = '',
+  sourceFingerprint
+}) {
+  if (enforcementLevel !== 'OS_SANDBOX_ENFORCED') {
+    throw Object.assign(new Error('AUTHORITATIVE_RECEIPT_REQUIRES_SANDBOX'), {
+      code: 'AUTHORITATIVE_RECEIPT_REQUIRES_SANDBOX',
+      enforcementLevel
+    });
+  }
+  if (!storeDir || !proposalId || !projectId || !taskId || !Number.isInteger(attemptNumber) || attemptNumber < 1) {
+    throw Object.assign(new Error('INVALID_RECEIPT_IDENTITY'), { code: 'INVALID_RECEIPT_IDENTITY' });
+  }
+  fs.mkdirSync(storeDir, { recursive: true });
+  const receiptsFile = path.join(storeDir, 'proposal-receipts.json');
+  let all = {};
+  if (fs.existsSync(receiptsFile)) {
+    try { all = JSON.parse(fs.readFileSync(receiptsFile, 'utf8')); } catch { all = {}; }
+  }
+  all[proposalId] = {
+    proposal_id: proposalId,
+    project_id: projectId,
+    task_id: taskId,
+    attempt_number: attemptNumber,
+    response: {
+      ok: true,
+      proposal_id: proposalId,
+      project_id: projectId,
+      task_id: taskId,
+      attempt_number: attemptNumber,
+      enforcement_level: enforcementLevel,
+      promoted_files: promotedFiles,
+      promoted_hashes: promotedHashes,
+      verification_output: String(verificationOutput || '').slice(0, 4000),
+      source_fingerprint: sourceFingerprint
+    }
+  };
+  const tmp = `${receiptsFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(all, null, 2), 'utf8');
+  fs.renameSync(tmp, receiptsFile);
+  return { ok: true, receiptsFile, proposalId };
+}
+
+/**
  * Validates an injected or constructed adapter bundle before the first AI call.
  */
 export function validateFullStackAdapters(adapters = {}) {
@@ -625,6 +680,24 @@ export async function createMode1FullStackAdapters({
             backendIsolation: { status: attestation?.enforcementLevel === 'ISOLATION_VERIFIED' ? 'PASS' : 'BLOCKED' }
           };
         }
+        // R01: Never pass empty verificationSpec || {} fallback into backend verification.
+        if (architecture.backendRequired && (!verificationSpec || typeof verificationSpec !== 'object' || Object.keys(verificationSpec).length === 0)) {
+          return {
+            manifest: { status: 'PASS', passed: requiredFiles.length },
+            syntaxAndContracts: syntaxErrors.length === 0 ? { status: 'PASS', passed: jsFiles.length } : { status: 'FAIL', detail: syntaxErrors.join('; ') },
+            backendUnit: { status: 'BLOCKED', detail: 'VERIFICATION_SPEC_MISSING' },
+            database: architecture.databaseRequired ? { status: 'BLOCKED', detail: 'VERIFICATION_SPEC_MISSING' } : { status: 'NOT_REQUIRED' },
+            apiIntegration: { status: 'BLOCKED', detail: 'VERIFICATION_SPEC_MISSING' },
+            authentication: architecture.authenticationRequired ? { status: 'BLOCKED', detail: 'VERIFICATION_SPEC_MISSING' } : { status: 'NOT_REQUIRED' },
+            authorization: architecture.authorizationRequired ? { status: 'BLOCKED', detail: 'VERIFICATION_SPEC_MISSING' } : { status: 'NOT_REQUIRED' },
+            restartPersistence: architecture.databaseRequired ? { status: 'BLOCKED', detail: 'VERIFICATION_SPEC_MISSING' } : { status: 'NOT_REQUIRED' },
+            frontendUnit: hasFrontend ? { status: 'BLOCKED', detail: 'VERIFICATION_SPEC_MISSING' } : { status: 'NOT_REQUIRED' },
+            browser: hasFrontend ? { status: 'BLOCKED', detail: 'VERIFICATION_SPEC_MISSING' } : { status: 'NOT_REQUIRED' },
+            responsive: hasFrontend ? { status: 'BLOCKED', detail: 'VERIFICATION_SPEC_MISSING' } : { status: 'NOT_REQUIRED' },
+            boundaryTesting: { status: 'BLOCKED', detail: 'VERIFICATION_SPEC_MISSING' },
+            backendIsolation: { status: attestation?.enforcementLevel === 'ISOLATION_VERIFIED' ? 'PASS' : 'BLOCKED' }
+          };
+        }
         const backendResult = await runBackendVerification({
           projectId: effPid,
           candidateId: effCid,
@@ -634,7 +707,7 @@ export async function createMode1FullStackAdapters({
           filesMap,
           architecture,
           attestation,
-          verificationSpec: verificationSpec || {},
+          verificationSpec,
           sandboxExe: launcher
         });
         const browserOut = hasFrontend && typeof browserVerifyFn === 'function'
@@ -671,7 +744,7 @@ export async function createMode1FullStackAdapters({
       }
     },
 
-    async reviewFn({ projectId: pid, candidateRevision = 1, manifest, filesMap, fileHashes, architecture, verificationReport, isolationAttestation }) {
+    async reviewFn({ projectId: pid, candidateRevision = 1, manifest, filesMap, fileHashes, architecture, verificationReport, isolationAttestation, receiptStoreDir = null, proposalId = null }) {
       const ws = makeWorkDir('devbridge-m1fs-rev-');
       try {
         await checkpoint();
@@ -692,6 +765,7 @@ export async function createMode1FullStackAdapters({
           requirement_ids: (manifest.requirements || []).map((r) => (typeof r === 'object' && r?.id ? r.id : null)).filter(Boolean),
           target_files: manifest.files.map((f) => f.relativePath)
         };
+        const effStoreDir = receiptStoreDir || process.env.DEVBRIDGE_STORE_DIR?.trim() || null;
         const report = {
           project_id: pid,
           task_id: task.task_id,
@@ -702,7 +776,8 @@ export async function createMode1FullStackAdapters({
           failed_tests: Object.values(verificationReport?.layers || {}).filter((l) => l.status === 'FAIL').length,
           source_fingerprint: sha(JSON.stringify(fileHashes)),
           evidence: {
-            enforcement_level: isolationAttestation?.enforcementLevel || 'UNVERIFIED'
+            enforcement_level: isolationAttestation?.enforcementLevel || 'UNVERIFIED',
+            ...(proposalId ? { proposal_id: proposalId } : {})
           }
         };
         // Phase 4I.3.4 (P04): Fail closed before dispatching Codex review when evidence is incomplete.
@@ -712,7 +787,11 @@ export async function createMode1FullStackAdapters({
             blockingLayers: verificationReport?.blockingLayers || []
           });
         }
-        const res = await restrictedReview(call, task, report, ws, { requireVerifiedExecution: false });
+        // R02: Enforce verified execution evidence in production review (requireVerifiedExecution: true).
+        const res = await restrictedReview(call, task, report, ws, {
+          ...(effStoreDir ? { storeDir: effStoreDir } : {}),
+          requireVerifiedExecution: true
+        });
         budgetLedger.review += 1;
         return {
           decision: res.reviewDecision,

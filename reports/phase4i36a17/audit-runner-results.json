@@ -1,0 +1,70 @@
+{
+  "phase": "4I.3.6A.17",
+  "scope": "STEP 1 — R01 (Mandatory Verification Spec) & R02 (Authoritative Review Evidence)",
+  "baseCommit": "4fe967ebbfe45d923a3c0ad5692b1f6cab33ff26",
+  "offlineFlagVerified": true,
+  "sandboxAvailable": true,
+  "nodeVersion": "v24.11.1",
+  "platform": "win32",
+  "totalDurationMs": 76505,
+  "memory": {
+    "beforeFreeMb": 728,
+    "afterFreeMb": 852,
+    "totalMb": 5989
+  },
+  "syntaxCheck": {
+    "total": 38,
+    "passed": 38,
+    "failed": 0,
+    "failures": []
+  },
+  "backendSuites": {
+    "exitCode": 0,
+    "suites": 18,
+    "tests": 68,
+    "pass": 68,
+    "fail": 0,
+    "skipped": 0,
+    "durationMs": 25359.5223
+  },
+  "repositoryRootSuites": {
+    "exitCode": 0,
+    "suites": 19,
+    "tests": 95,
+    "pass": 95,
+    "fail": 0,
+    "skipped": 0,
+    "durationMs": 15116.524
+  },
+  "compiledPhase2Suites": {
+    "available": true,
+    "exitCode": 1,
+    "suites": 11,
+    "tests": 53,
+    "pass": 49,
+    "fail": 4,
+    "skipped": 0,
+    "knownExternalFailures": [
+      "dedicated-worker.test.js:178 (missing optional devbridge-worker-broker.exe)",
+      "seven-defects-regression.test.js:202 (missing optional devbridge-worker-broker.exe)",
+      "worker-production-wiring.test.js:80 (missing optional devbridge-worker-broker.exe)",
+      "seven-defects-regression.test.js:291 (missing bundled worker-cli.mjs)"
+    ]
+  },
+  "backendParity": {
+    "fullstack-backend-verifier.mjs": {
+      "match": true,
+      "sha256": "A8EA5ED69FF67D60D92EA412BF1859433A031BB278E49D1DE0C15AB07533C760"
+    },
+    "mode1-fullstack-adapters.mjs": {
+      "match": true,
+      "sha256": "D83F95CF83FED8DC9AA4C01EFAD27F3476BE7BA87CAFE3E6C2C0438684B1ED14"
+    }
+  },
+  "orphanSandboxProcesses": 0,
+  "liveAiDispatchesAttempted": 0,
+  "gatewayDispatchesAttempted": 0,
+  "devbridgeCreditsSpent": 0,
+  "gitCommits": 0,
+  "gitPushes": 0
+}

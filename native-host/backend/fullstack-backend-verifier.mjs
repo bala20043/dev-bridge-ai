@@ -740,28 +740,41 @@ export async function runBackendVerification({
       }
     };
   }
-  // F02: Independently verify verificationSpecFingerprint before spawning any worker if provided.
-  if (verificationSpec && verificationSpec.verificationSpecFingerprint) {
+  // R01: Mandatory verificationSpec validation BEFORE spawning any worker.
+  // Conditional bypasses (if (spec && spec.fingerprint)) are eliminated.
+  const makeBlockedResult = (errorCode, detail) => {
+    const blocked = () => makeLayer('BLOCKED', { detail: detail || errorCode });
+    return {
+      schemaVersion: 1,
+      projectId,
+      candidateId,
+      candidateRevision,
+      isolationVerified: false,
+      enforcementLevel: 'UNVERIFIED',
+      errorCode,
+      layers: {
+        backendUnit: blocked(),
+        database: architecture.databaseRequired ? blocked() : makeLayer('NOT_REQUIRED'),
+        restartPersistence: architecture.databaseRequired ? blocked() : makeLayer('NOT_REQUIRED'),
+        apiIntegration: architecture.backendRequired ? blocked() : makeLayer('NOT_REQUIRED'),
+        authentication: architecture.authenticationRequired ? blocked() : makeLayer('NOT_REQUIRED'),
+        authorization: architecture.authorizationRequired ? blocked() : makeLayer('NOT_REQUIRED')
+      }
+    };
+  };
+  if (!verificationSpec || typeof verificationSpec !== 'object') {
+    return makeBlockedResult('VERIFICATION_SPEC_MISSING', 'Verification specification is required before backend execution.');
+  }
+  if (Object.keys(verificationSpec).length === 0) {
+    return makeBlockedResult('VERIFICATION_SPEC_EMPTY', 'Verification specification must not be empty.');
+  }
+  if (architecture.backendRequired) {
+    if (!verificationSpec.verificationSpecFingerprint || typeof verificationSpec.verificationSpecFingerprint !== 'string') {
+      return makeBlockedResult('VERIFICATION_SPEC_FINGERPRINT_MISSING', 'verificationSpecFingerprint is required before backend execution.');
+    }
     const expectedFp = computeVerificationSpecFingerprint(verificationSpec);
     if (expectedFp !== verificationSpec.verificationSpecFingerprint) {
-      const blocked = () => makeLayer('BLOCKED', { detail: 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH' });
-      return {
-        schemaVersion: 1,
-        projectId,
-        candidateId,
-        candidateRevision,
-        isolationVerified: false,
-        enforcementLevel: 'UNVERIFIED',
-        errorCode: 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH',
-        layers: {
-          backendUnit: blocked(),
-          database: architecture.databaseRequired ? blocked() : makeLayer('NOT_REQUIRED'),
-          restartPersistence: architecture.databaseRequired ? blocked() : makeLayer('NOT_REQUIRED'),
-          apiIntegration: architecture.backendRequired ? blocked() : makeLayer('NOT_REQUIRED'),
-          authentication: architecture.authenticationRequired ? blocked() : makeLayer('NOT_REQUIRED'),
-          authorization: architecture.authorizationRequired ? blocked() : makeLayer('NOT_REQUIRED')
-        }
-      };
+      return makeBlockedResult('VERIFICATION_SPEC_FINGERPRINT_MISMATCH', 'Verification spec fingerprint does not match canonical spec content.');
     }
   }
 

@@ -13,7 +13,12 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { runBackendVerification } from '../../native-host/backend/fullstack-backend-verifier.mjs';
+import { computeVerificationSpecFingerprint } from '../../native-host/backend/fullstack-verification-spec.mjs';
 import { createMode1FullStackAdapters } from '../../native-host/backend/mode1-fullstack-adapters.mjs';
+
+function withSpecFp(spec) {
+  return { ...spec, verificationSpecFingerprint: computeVerificationSpecFingerprint(spec) };
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SANDBOX_EXE = process.env.DEVBRIDGE_SANDBOX_EXE
@@ -123,7 +128,7 @@ test('Fixture A: CampusFlow backend passes ALL 6 layers inside real AppContainer
       },
       attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
       sandboxExe: SANDBOX_EXE,
-      verificationSpec: {
+      verificationSpec: withSpecFp({
         workerScriptPath: 'backend/worker.mjs',
         dbProbe: {
           insertSql: 'INSERT INTO students (reg_no, name, department) VALUES (?, ?, ?)',
@@ -159,7 +164,7 @@ test('Fixture A: CampusFlow backend passes ALL 6 layers inside real AppContainer
           { method: 'GET', path: '/api/students', role: 'teacher', expectStatus: 200 },
           { method: 'POST', path: '/api/students', role: 'teacher', body: { reg_no: 'CF-999', name: 'Blocked' }, expectStatus: 403 }
         ]
-      }
+      })
     });
     assert.equal(res.layers.backendUnit.status, 'PASS');
     assert.equal(res.layers.database.status, 'PASS');
@@ -211,13 +216,13 @@ test('Fixture C: calculation-only API requires NO database/auth/RBAC inside AppC
       },
       attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
       sandboxExe: SANDBOX_EXE,
-      verificationSpec: {
+      verificationSpec: withSpecFp({
         workerScriptPath: 'backend/worker.mjs',
         apiChecks: [
           { method: 'POST', path: '/api/sum', body: { values: [10, 20, 30] }, expectStatus: 200, assertJson: (j) => j?.sum === 60 },
           { method: 'POST', path: '/api/sum', body: { values: ['bad'] }, expectStatus: 400 }
         ]
-      }
+      })
     });
     assert.equal(res.layers.backendUnit.status, 'PASS');
     assert.equal(res.layers.apiIntegration.status, 'PASS');
@@ -247,7 +252,11 @@ test('Negative: invalid SQL, failing unit test, and unverified isolation fail cl
       filesMap,
       architecture: { backendRequired: true, databaseRequired: true },
       attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
-      sandboxExe: SANDBOX_EXE
+      sandboxExe: SANDBOX_EXE,
+      verificationSpec: withSpecFp({
+        workerScriptPath: 'backend/worker.mjs',
+        apiChecks: []
+      })
     });
     assert.equal(res.layers.backendUnit.status, 'FAIL');
     assert.equal(['FAIL', 'BLOCKED'].includes(res.layers.database.status), true);

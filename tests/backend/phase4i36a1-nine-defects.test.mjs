@@ -17,6 +17,7 @@ import {
 } from '../../native-host/backend/fullstack-backend-verifier.mjs';
 import {
   buildBackendVerificationSpec,
+  computeVerificationSpecFingerprint,
   resolveBackendWorker,
   validateBackendVerificationSpec
 } from '../../native-host/backend/fullstack-verification-spec.mjs';
@@ -236,29 +237,32 @@ test('A08 & A09: Inventory Backend Fixture (backend/worker.cjs) with real candid
       },
       attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
       sandboxExe: SANDBOX_EXE,
-      verificationSpec: {
-        workerScriptPath: 'backend/worker.cjs',
-        dbProbe: {
-          insertSql: 'INSERT INTO products (sku, name, price, qty) VALUES (?, ?, ?, ?)',
-          insertArgs: ['INV-001', 'Notebook', 45.5, 10],
-          countSql: 'SELECT COUNT(*) AS c FROM products',
-          updateSql: 'UPDATE products SET qty=? WHERE sku=?',
-          updateArgs: [25, 'INV-001'],
-          selectSql: 'SELECT * FROM products WHERE sku=?',
-          selectArgs: ['INV-001'],
-          expectField: 'qty',
-          expectValue: 25,
-          deleteSql: 'DELETE FROM products WHERE sku=?',
-          deleteArgs: ['INV-001']
-        },
-        apiChecks: [
-          { method: 'POST', path: '/api/products', body: { sku: 'INV-002', name: 'Pen', price: 10, qty: 20 }, expectStatus: 201 },
-          { method: 'POST', path: '/api/products', body: { sku: 'INV-002', name: 'Pen Dup', price: 10, qty: 5 }, expectStatus: 409 },
-          { method: 'POST', path: '/api/products/adjust', body: { sku: 'INV-002', delta: -5 }, expectStatus: 200, assertJson: (j) => j?.qty === 15 },
-          { method: 'POST', path: '/api/products/adjust', body: { sku: 'INV-002', delta: -50 }, expectStatus: 400 },
-          { method: 'GET', path: '/api/products', expectStatus: 200, assertJson: (j) => j?.items?.length === 1 && j.items[0].qty === 15 }
-        ]
-      }
+      verificationSpec: (() => {
+        const spec = {
+          workerScriptPath: 'backend/worker.cjs',
+          dbProbe: {
+            insertSql: 'INSERT INTO products (sku, name, price, qty) VALUES (?, ?, ?, ?)',
+            insertArgs: ['INV-001', 'Notebook', 45.5, 10],
+            countSql: 'SELECT COUNT(*) AS c FROM products',
+            updateSql: 'UPDATE products SET qty=? WHERE sku=?',
+            updateArgs: [25, 'INV-001'],
+            selectSql: 'SELECT * FROM products WHERE sku=?',
+            selectArgs: ['INV-001'],
+            expectField: 'qty',
+            expectValue: 25,
+            deleteSql: 'DELETE FROM products WHERE sku=?',
+            deleteArgs: ['INV-001']
+          },
+          apiChecks: [
+            { method: 'POST', path: '/api/products', body: { sku: 'INV-002', name: 'Pen', price: 10, qty: 20 }, expectStatus: 201 },
+            { method: 'POST', path: '/api/products', body: { sku: 'INV-002', name: 'Pen Dup', price: 10, qty: 5 }, expectStatus: 409 },
+            { method: 'POST', path: '/api/products/adjust', body: { sku: 'INV-002', delta: -5 }, expectStatus: 200, assertJson: (j) => j?.qty === 15 },
+            { method: 'POST', path: '/api/products/adjust', body: { sku: 'INV-002', delta: -50 }, expectStatus: 400 },
+            { method: 'GET', path: '/api/products', expectStatus: 200, assertJson: (j) => j?.items?.length === 1 && j.items[0].qty === 15 }
+          ]
+        };
+        return { ...spec, verificationSpecFingerprint: computeVerificationSpecFingerprint(spec) };
+      })()
     });
     assert.equal(res.layers.backendUnit.status, 'PASS');
     assert.equal(res.layers.database.status, 'PASS');
