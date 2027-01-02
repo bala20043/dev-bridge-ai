@@ -71,13 +71,15 @@ export function validateFullStackCheckpoint(cp, expectedProjectId = null) {
   if (!Number.isInteger(cp.codexUsed) || cp.codexUsed < 0) {
     return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'codexUsed must be a non-negative integer.' };
   }
-  if (cp.codexLimit !== undefined) {
-    if (!Number.isInteger(cp.codexLimit) || cp.codexLimit < 1 || cp.codexLimit > 12) {
-      return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'codexLimit must be an integer between 1 and 12.' };
-    }
-    if (cp.codexUsed > cp.codexLimit) {
-      return { ok: false, code: 'CHECKPOINT_BUDGET_EXCEEDED', reason: `codexUsed (${cp.codexUsed}) exceeds codexLimit (${cp.codexLimit}).` };
-    }
+  if (!Number.isInteger(cp.codexLimit) || cp.codexLimit < 1 || cp.codexLimit > 12) {
+    return {
+      ok: false,
+      code: cp.codexLimit === undefined ? 'CHECKPOINT_LIMIT_MISSING' : 'CHECKPOINT_INVALID',
+      reason: 'codexLimit is required and must be an integer between 1 and 12.'
+    };
+  }
+  if (cp.codexUsed > cp.codexLimit) {
+    return { ok: false, code: 'CHECKPOINT_BUDGET_EXCEEDED', reason: `codexUsed (${cp.codexUsed}) exceeds codexLimit (${cp.codexLimit}).` };
   }
   return { ok: true };
 }
@@ -176,8 +178,37 @@ export async function runFullStackWorkflow(
         codexUsed: 0
       });
     }
+    if (maxBudget > loaded.checkpoint.codexLimit) {
+      throw Object.assign(new Error('UNAUTHORIZED_BUDGET_EXPANSION'), {
+        code: 'UNAUTHORIZED_BUDGET_EXPANSION',
+        savedLimit: loaded.checkpoint.codexLimit,
+        requestedBudget: maxBudget,
+        codexUsed: loaded.checkpoint.codexUsed
+      });
+    }
     codexUsed = loaded.checkpoint.codexUsed;
     candidateRevision = loaded.checkpoint.candidateRevision;
+    // E03: A REVIEW_PENDING checkpoint MUST NOT replan or regenerate automatically.
+    if (loaded.checkpoint.status === 'REVIEW_PENDING') {
+      return {
+        ok: true,
+        restored: true,
+        status: 'REVIEW_PENDING',
+        projectId: pid,
+        candidateId: loaded.checkpoint.candidateId,
+        candidateRevision,
+        codexUsed,
+        codexBudget: loaded.checkpoint.codexLimit,
+        callCounts: {
+          planningAttempts: 0,
+          generationAttempts: 0,
+          correctionAttempts: 0,
+          reviewAttempts: 0,
+          deliveryAttempts: 0
+        },
+        checkpoint: loaded.checkpoint
+      };
+    }
   }
   const spend = (stage) => {
     const isReview = stage === 'review';

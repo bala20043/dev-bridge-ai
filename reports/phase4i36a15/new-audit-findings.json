@@ -1,0 +1,16 @@
+{
+  "phase": "4I.3.6A.15",
+  "startingCommit": "4f38323d7fec94cb331b1090b3d78b0384cc5937",
+  "findings": {
+    "E01": { "status": "VERIFIED", "description": "validateFullStackCheckpoint() rejects missing codexLimit with CHECKPOINT_LIMIT_MISSING" },
+    "E02": { "status": "VERIFIED", "description": "Recovery rejects requestBudget > saved codexLimit with UNAUTHORIZED_BUDGET_EXPANSION before planning" },
+    "E03": { "status": "VERIFIED", "description": "REVIEW_PENDING checkpoint restores existing candidate immediately with 0 planFn/generateGroupFn calls" },
+    "E04": { "status": "VERIFIED", "description": "computeManifestFingerprint() includes canonical sorted requirements (id, text, mandatory)" },
+    "E05": { "status": "VERIFIED", "description": "computeManifestFingerprint() includes canonical sorted acceptanceChecks" },
+    "E06": { "status": "VERIFIED", "description": "computeManifestFingerprint() includes file role" },
+    "E07": { "status": "OPEN", "description": "Full native session-to-workflow resumeFromCheckpoint UI wiring pending" },
+    "E08": { "status": "OPEN", "description": "restrictedReview() still receives requireVerifiedExecution: false" },
+    "E09": { "status": "OPEN", "description": "33 of 60 scenarios in phase4i36a4 use synthetic JSON assertion evaluation" },
+    "E10": { "status": "PARTIAL", "description": "Master report, audit-runner-results.json, and new-audit-findings.json generated; full 19-file bundle pending" }
+  }
+}

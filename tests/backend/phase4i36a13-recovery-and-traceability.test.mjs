@@ -27,6 +27,7 @@ test('F03: saveFullStackCheckpointAtomic and loadFullStackCheckpoint preserve ca
       candidateId: 'cand-prj-a13-cp-r2',
       candidateRevision: 2,
       codexUsed: 3,
+      codexLimit: 8,
       status: 'REVIEW_PENDING'
     });
     const loaded2 = loadFullStackCheckpoint(cpPath);

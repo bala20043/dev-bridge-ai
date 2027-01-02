@@ -112,6 +112,7 @@ export function computeManifestFingerprint(manifest) {
       .map((f) => ({
         path: f.relativePath,
         type: f.fileType,
+        role: f.role || f.fileType || null,
         required: Boolean(f.required),
         assignedTaskId: f.assignedTaskId || null,
         requirementIds: [...(f.requirementIds || [])].sort(),
@@ -125,7 +126,15 @@ export function computeManifestFingerprint(manifest) {
         files: [...(t.targetFiles || [])].sort(),
         requirementIds: [...(t.requirementIds || [])].sort()
       }))
-      .sort((a, b) => String(a.taskId || '').localeCompare(String(b.taskId || '')))
+      .sort((a, b) => String(a.taskId || '').localeCompare(String(b.taskId || ''))),
+    requirements: [...(manifest.requirements || [])]
+      .map((r) => (typeof r === 'string'
+        ? { id: r, text: r, mandatory: true }
+        : { id: r?.id || '', text: r?.sourceText || r?.text || '', mandatory: r?.mandatory !== false }))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id))),
+    acceptanceChecks: [...(manifest.acceptanceChecks || [])]
+      .map((c) => JSON.stringify(c))
+      .sort()
   };
   return sha(JSON.stringify(canonical));
 }
