@@ -187,6 +187,8 @@ export function buildTrustedBackendExecutionContext({
   candidateDir = null,
   filesMap = null,
   trustedTestFilesMap = null,
+  trustedTestSuiteRequired = false,
+  trustedTestProvenance = null,
   approvedWorkerEntryPoint = null,
   expectedVerificationSpecFingerprint = null
 } = {}) {
@@ -256,12 +258,34 @@ export function buildTrustedBackendExecutionContext({
   const allAppHashes = { ...sourceHashes, ...appTestHashes };
   const applicationFingerprint = hashFileMapCanonical(sourceHashes);
   const applicationTestFingerprint = hashFileMapCanonical(appTestHashes);
-  const trustedTestSuiteFingerprint = approvedTrustedTestFiles.length > 0
+
+  // R02: NEVER fall back to application-generated tests as trustedTestSuiteFingerprint.
+  const appTestSet = new Set(approvedApplicationTestFiles.map((f) => f.toLowerCase()));
+  const overlappingTrusted = approvedTrustedTestFiles.filter((f) => appTestSet.has(f.toLowerCase()));
+  const trustedTestSuiteProvenanceError = overlappingTrusted.length > 0
+    ? `TRUSTED_TEST_PROVENANCE_INVALID: overlap with generated tests: ${overlappingTrusted.join(', ')}`
+    : null;
+  const trustedTestSuitePresent = approvedTrustedTestFiles.length > 0 && !trustedTestSuiteProvenanceError;
+  const trustedTestSuiteFingerprint = trustedTestSuitePresent
     ? hashFileMapCanonical(trustedTestHashes)
-    : hashFileMapCanonical(appTestHashes);
+    : null;
+  const trustedTestSuiteStatus = trustedTestSuiteProvenanceError
+    ? 'INVALID'
+    : (trustedTestSuitePresent
+      ? 'PRESENT'
+      : (trustedTestSuiteRequired ? 'MISSING' : 'NOT_REQUIRED'));
+  const trustedTestRecords = trustedTestSuitePresent
+    ? approvedTrustedTestFiles.map((rel) => ({
+        relativePath: rel,
+        sha256: trustedTestHashes[rel],
+        provenance: trustedTestProvenance || 'backend-approved-independent-suite'
+      }))
+    : [];
   const verificationWorkspaceFingerprint = hashFileMapCanonical({
     ...allAppHashes,
-    ...Object.fromEntries(Object.entries(trustedTestHashes).map(([k, v]) => [`__trusted__/${k}`, v]))
+    ...(trustedTestSuitePresent
+      ? Object.fromEntries(Object.entries(trustedTestHashes).map(([k, v]) => [`__trusted__/${k}`, v]))
+      : {})
   });
 
   const ctx = {
@@ -278,6 +302,12 @@ export function buildTrustedBackendExecutionContext({
     approvedSourceFiles,
     approvedApplicationTestFiles,
     approvedTrustedTestFiles,
+    trustedTestSuiteRequired: Boolean(trustedTestSuiteRequired),
+    trustedTestSuitePresent,
+    trustedTestSuiteStatus,
+    trustedTestSuiteProvenance: trustedTestSuitePresent ? (trustedTestProvenance || 'backend-approved-independent-suite') : null,
+    trustedTestSuiteProvenanceError,
+    trustedTestRecords,
     approvedFileHashes: allAppHashes,
     approvedSourceHashes: sourceHashes,
     approvedApplicationTestHashes: appTestHashes,
@@ -620,8 +650,26 @@ export function validateTrustedBackendExecutionSpec(spec, trustedContext, { cand
   if (spec.applicationTestFingerprint && trustedContext.applicationTestFingerprint && spec.applicationTestFingerprint !== trustedContext.applicationTestFingerprint) {
     return { ok: false, code: 'APPLICATION_TEST_FINGERPRINT_MISMATCH', reason: 'Specification applicationTestFingerprint mismatch.' };
   }
-  if (!spec.trustedTestSuiteFingerprint || spec.trustedTestSuiteFingerprint !== trustedContext.trustedTestSuiteFingerprint) {
-    return { ok: false, code: 'TEST_FINGERPRINT_MISMATCH', reason: 'Specification trustedTestSuiteFingerprint does not match trusted test suite.' };
+  // R02: Enforce independent trusted test suite provenance without falling back to app tests.
+  if (trustedContext.trustedTestSuiteProvenanceError) {
+    return { ok: false, code: 'TRUSTED_TEST_PROVENANCE_INVALID', reason: trustedContext.trustedTestSuiteProvenanceError };
+  }
+  if (trustedContext.trustedTestSuiteRequired && !trustedContext.trustedTestSuitePresent) {
+    return { ok: false, code: 'TRUSTED_TEST_SUITE_MISSING', reason: 'Independently trusted test suite is required by approved contract.' };
+  }
+  if (trustedContext.trustedTestSuitePresent) {
+    if (!spec.trustedTestSuiteFingerprint || spec.trustedTestSuiteFingerprint !== trustedContext.trustedTestSuiteFingerprint) {
+      return { ok: false, code: 'TEST_FINGERPRINT_MISMATCH', reason: 'Specification trustedTestSuiteFingerprint does not match trusted test suite.' };
+    }
+    if (trustedContext.applicationTestFingerprint && spec.trustedTestSuiteFingerprint === trustedContext.applicationTestFingerprint) {
+      return { ok: false, code: 'TRUSTED_TEST_PROVENANCE_INVALID', reason: 'Application-generated test fingerprint cannot substitute for trusted test suite.' };
+    }
+  } else if (spec.trustedTestSuiteFingerprint) {
+    // Reject unauthorized claim of a trusted test suite when none is approved in trustedContext
+    if (trustedContext.applicationTestFingerprint && spec.trustedTestSuiteFingerprint === trustedContext.applicationTestFingerprint) {
+      return { ok: false, code: 'TRUSTED_TEST_PROVENANCE_INVALID', reason: 'Application-generated test fingerprint cannot be labeled as trusted test suite.' };
+    }
+    return { ok: false, code: 'TEST_FINGERPRINT_MISMATCH', reason: 'Unexpected trustedTestSuiteFingerprint when no trusted suite is approved.' };
   }
   if (spec.verificationWorkspaceFingerprint && trustedContext.verificationWorkspaceFingerprint && spec.verificationWorkspaceFingerprint !== trustedContext.verificationWorkspaceFingerprint) {
     return { ok: false, code: 'WORKSPACE_FINGERPRINT_MISMATCH', reason: 'Specification verificationWorkspaceFingerprint mismatch.' };
@@ -648,14 +696,13 @@ export function validateTrustedBackendExecutionSpec(spec, trustedContext, { cand
         return { ok: false, code: 'APPLICATION_FINGERPRINT_MISMATCH', reason: 'Actual candidate source bytes do not match approved applicationFingerprint.' };
       }
     }
-    if (trustedContext.approvedApplicationTestHashes && Object.keys(trustedContext.approvedApplicationTestHashes).length > 0 &&
-        (!trustedContext.approvedTrustedTestFiles || trustedContext.approvedTrustedTestFiles.length === 0)) {
+    if (trustedContext.approvedApplicationTestHashes && Object.keys(trustedContext.approvedApplicationTestHashes).length > 0) {
       const actualTestHashes = {};
       for (const rel of Object.keys(trustedContext.approvedApplicationTestHashes)) {
         if (byteCheck.actualHashes[rel]) actualTestHashes[rel] = byteCheck.actualHashes[rel];
       }
-      if (hashFileMapCanonical(actualTestHashes) !== trustedContext.trustedTestSuiteFingerprint) {
-        return { ok: false, code: 'TEST_FINGERPRINT_MISMATCH', reason: 'Actual test file bytes do not match approved trustedTestSuiteFingerprint.' };
+      if (hashFileMapCanonical(actualTestHashes) !== trustedContext.applicationTestFingerprint) {
+        return { ok: false, code: 'APPLICATION_TEST_FINGERPRINT_MISMATCH', reason: 'Actual application test file bytes do not match approved applicationTestFingerprint.' };
       }
     }
   }
@@ -702,4 +749,144 @@ export function validateTrustedBackendExecutionSpec(spec, trustedContext, { cand
     return { ok: false, code: 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH', reason: 'Specification fingerprint does not match independently expected verification spec.' };
   }
   return { ok: true };
+}
+
+/**
+ * Phase 4I.3.6A.19 (Step 1A.1 — R01) — Authoritative outer execution argument validator.
+ * Runs BEFORE deciding which verification layers are required, preventing caller-supplied
+ * outer projectId, candidateId, candidateRevision, architecture, manifest, or filesMap
+ * from bypassing or weakening trustedContext validation.
+ */
+export function validateBackendExecutionArguments({
+  projectId,
+  candidateId,
+  candidateRevision,
+  architecture,
+  manifest,
+  candidateDir = null,
+  filesMap = null,
+  verificationSpec = null,
+  trustedContext = null,
+  trustedTestFilesMap = null,
+  allowExtraFiles = false
+} = {}) {
+  // 1. Trusted context presence & structural validity MUST precede architecture checks
+  if (!trustedContext || typeof trustedContext !== 'object') {
+    return { ok: false, code: 'TRUSTED_EXECUTION_CONTEXT_MISSING', reason: 'Trusted backend execution context is required before execution.' };
+  }
+  if (!trustedContext.projectId || !trustedContext.candidateId ||
+      !Number.isSafeInteger(trustedContext.candidateRevision) || trustedContext.candidateRevision < 1 ||
+      !trustedContext.approvedArchitecture || typeof trustedContext.approvedArchitecture !== 'object' ||
+      !trustedContext.approvedManifest || !Array.isArray(trustedContext.approvedManifest.files)) {
+    return { ok: false, code: 'TRUSTED_EXECUTION_CONTEXT_INVALID', reason: 'Trusted execution context is missing mandatory approved fields.' };
+  }
+
+  // 2. Outer identity validation (projectId, candidateId, candidateRevision)
+  if (!projectId || typeof projectId !== 'string' || !projectId.trim()) {
+    return { ok: false, code: 'CANDIDATE_IDENTITY_MISSING', reason: 'Execution projectId is missing or invalid.' };
+  }
+  if (!candidateId || typeof candidateId !== 'string' || !candidateId.trim()) {
+    return { ok: false, code: 'CANDIDATE_IDENTITY_MISSING', reason: 'Execution candidateId is missing or invalid.' };
+  }
+  if (!Number.isSafeInteger(candidateRevision) || candidateRevision < 1) {
+    return { ok: false, code: 'CANDIDATE_REVISION_MISMATCH', reason: 'Execution candidateRevision must be a positive safe integer.' };
+  }
+  if (projectId !== trustedContext.projectId) {
+    return { ok: false, code: 'PROJECT_IDENTITY_MISMATCH', reason: 'Execution projectId does not match trusted context.' };
+  }
+  if (candidateId !== trustedContext.candidateId) {
+    return { ok: false, code: 'CANDIDATE_IDENTITY_MISMATCH', reason: 'Execution candidateId does not match trusted context.' };
+  }
+  if (candidateRevision !== trustedContext.candidateRevision) {
+    return { ok: false, code: 'CANDIDATE_REVISION_MISMATCH', reason: 'Execution candidateRevision does not match trusted context.' };
+  }
+
+  // 3. Outer architecture validation (MUST NOT trust caller backendRequired to skip checks)
+  if (!architecture || typeof architecture !== 'object') {
+    return { ok: false, code: 'ARCHITECTURE_MISSING', reason: 'Execution architecture is required.' };
+  }
+  const outerArchFp = computeArchitectureFingerprint(architecture);
+  const approvedArch = trustedContext.approvedArchitecture;
+  if (typeof architecture.backendRequired !== 'boolean' ||
+      Boolean(architecture.backendRequired) !== Boolean(approvedArch.backendRequired) ||
+      Boolean(architecture.databaseRequired) !== Boolean(approvedArch.databaseRequired) ||
+      Boolean(architecture.authenticationRequired) !== Boolean(approvedArch.authenticationRequired) ||
+      Boolean(architecture.authorizationRequired) !== Boolean(approvedArch.authorizationRequired) ||
+      Boolean(architecture.frontendRequired) !== Boolean(approvedArch.frontendRequired) ||
+      outerArchFp !== trustedContext.architectureFingerprint) {
+    return { ok: false, code: 'ARCHITECTURE_FINGERPRINT_MISMATCH', reason: 'Execution architecture does not match approved architecture.' };
+  }
+
+  // 4. Outer manifest validation (presence, non-empty, inventory, roles, duplicates, fingerprint)
+  if (!manifest || typeof manifest !== 'object' || !Array.isArray(manifest.files)) {
+    return { ok: false, code: 'MANIFEST_MISSING', reason: 'Execution manifest is required.' };
+  }
+  if (manifest.files.length === 0) {
+    return { ok: false, code: 'MANIFEST_EMPTY', reason: 'Execution manifest files array must not be empty.' };
+  }
+  const seenOuter = new Set();
+  const outerEntries = [];
+  for (const f of manifest.files) {
+    const rel = normalizeRelPath(f?.relativePath);
+    if (hasUnsafePathSegments(rel)) {
+      return { ok: false, code: 'UNAUTHORIZED_FILE', reason: `Invalid path in execution manifest: ${rel}` };
+    }
+    const key = rel.toLowerCase();
+    if (seenOuter.has(key)) {
+      return { ok: false, code: 'MANIFEST_FINGERPRINT_MISMATCH', reason: `Duplicate path in execution manifest: ${rel}` };
+    }
+    seenOuter.add(key);
+    outerEntries.push({ rel, role: f?.role || null });
+  }
+  const approvedEntries = trustedContext.approvedManifest.files
+    .map((f) => ({ rel: normalizeRelPath(f?.relativePath), role: f?.role || null }));
+  const approvedMap = new Map(approvedEntries.map((e) => [e.rel.toLowerCase(), e]));
+  const outerMap = new Map(outerEntries.map((e) => [e.rel.toLowerCase(), e]));
+  for (const [k, appr] of approvedMap.entries()) {
+    if (!outerMap.has(k)) {
+      return { ok: false, code: 'MANIFEST_FINGERPRINT_MISMATCH', reason: `Execution manifest missing approved file: ${appr.rel}` };
+    }
+    const got = outerMap.get(k);
+    if ((appr.role || null) !== (got.role || null)) {
+      return { ok: false, code: 'MANIFEST_FINGERPRINT_MISMATCH', reason: `Execution manifest changed role for ${appr.rel}` };
+    }
+  }
+  for (const [k, got] of outerMap.entries()) {
+    if (!approvedMap.has(k)) {
+      return { ok: false, code: 'UNAUTHORIZED_FILE', reason: `Execution manifest contains unapproved file: ${got.rel}` };
+    }
+  }
+  const outerManifestFp = manifest.manifestFingerprint || canonicalSha(outerEntries.map((e) => e.rel).sort());
+  if (manifest.manifestFingerprint && manifest.manifestFingerprint !== trustedContext.manifestFingerprint) {
+    return { ok: false, code: 'MANIFEST_FINGERPRINT_MISMATCH', reason: 'Execution manifestFingerprint does not match approved manifest.' };
+  }
+  if (!manifest.manifestFingerprint && outerManifestFp !== trustedContext.manifestFingerprint) {
+    return { ok: false, code: 'MANIFEST_FINGERPRINT_MISMATCH', reason: 'Computed execution manifest fingerprint does not match approved manifest.' };
+  }
+
+  // 5. Optional independent trusted test suite live bytes validation
+  if (trustedTestFilesMap && typeof trustedTestFilesMap === 'object') {
+    const liveTrustedKeys = Object.keys(trustedTestFilesMap).map(normalizeRelPath).sort();
+    const apprTrusted = (trustedContext.approvedTrustedTestFiles || []).slice().sort();
+    if (liveTrustedKeys.length !== apprTrusted.length || liveTrustedKeys.some((k, i) => k !== apprTrusted[i])) {
+      return { ok: false, code: 'TRUSTED_TEST_SUITE_MISMATCH', reason: 'Supplied trusted test suite file list does not match approved trusted tests.' };
+    }
+    for (const rel of liveTrustedKeys) {
+      const val = trustedTestFilesMap[rel] ?? trustedTestFilesMap[rel.replace(/\//g, '\\')];
+      const h = sha256Buffer(Buffer.from(String(val ?? ''), 'utf8'));
+      if (trustedContext.approvedTrustedTestHashes?.[rel] !== h) {
+        return { ok: false, code: 'TEST_FINGERPRINT_MISMATCH', reason: `Trusted test bytes modified for ${rel}` };
+      }
+    }
+  }
+
+  // 6. Delegate to strict spec + disk byte validator
+  if (approvedArch.backendRequired) {
+    return validateTrustedBackendExecutionSpec(verificationSpec, trustedContext, {
+      candidateDir,
+      filesMap,
+      allowExtraFiles
+    });
+  }
+  return { ok: true, nonBackend: true };
 }

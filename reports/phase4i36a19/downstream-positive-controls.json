@@ -1,0 +1,13 @@
+{
+  "phase": "4I.3.6A.19",
+  "scenario": "V25",
+  "observedCounters": {
+    "candidateRuntimeSetups": 1,
+    "applicationWorkerLaunches": 1,
+    "candidateBrokerStarts": 1,
+    "apiOperations": 2,
+    "liveAiRequests": 0
+  },
+  "enforcementLevel": "OS_SANDBOX_ENFORCED",
+  "orphanSandboxProcesses": 0
+}

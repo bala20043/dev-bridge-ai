@@ -1,0 +1,9 @@
+{
+  "phase": "4I.3.6A.19",
+  "validator": "validateBackendExecutionArguments()",
+  "cases": [
+    { "id": "V16", "mutation": "outer projectId mismatch", "errorCode": "PROJECT_IDENTITY_MISMATCH", "runtimeSetups": 0, "status": "PASS" },
+    { "id": "V17", "mutation": "outer candidateId mismatch", "errorCode": "CANDIDATE_IDENTITY_MISMATCH", "runtimeSetups": 0, "status": "PASS" },
+    { "id": "V18", "mutation": "outer candidateRevision mismatch & invalid formats [2,0,-1,1.5,'1',null]", "errorCode": "CANDIDATE_REVISION_MISMATCH", "runtimeSetups": 0, "status": "PASS" }
+  ]
+}

@@ -577,7 +577,7 @@ export async function createMode1FullStackAdapters({
       }
     },
 
-    async verifyFn({ projectId: vPid = null, candidateId = null, candidateRevision = null, manifest, filesMap, architecture = null, attestation, verificationSpec = null, trustedContext = null, browserVerifyFn = null, hooks = null }) {
+    async verifyFn({ projectId: vPid = null, candidateId = null, candidateRevision = null, manifest, filesMap, architecture = null, attestation, verificationSpec = null, trustedContext = null, trustedTestFilesMap = null, browserVerifyFn = null, hooks = null }) {
       const requiredFiles = (manifest?.files || []).map((f) => f.relativePath);
       const entries = Object.entries(filesMap || {});
       // Phase 4I.3.4 (P01): Reject empty filesMap or missing required files immediately.
@@ -709,6 +709,7 @@ export async function createMode1FullStackAdapters({
           attestation,
           verificationSpec,
           trustedContext,
+          trustedTestFilesMap,
           hooks,
           sandboxExe: launcher
         });

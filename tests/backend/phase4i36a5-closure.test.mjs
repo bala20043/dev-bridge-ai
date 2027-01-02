@@ -10,6 +10,7 @@ import test from 'node:test';
 
 import {
   buildBackendVerificationSpec,
+  buildTrustedBackendExecutionContext,
   canonicalSha,
   validateBackendVerificationSpec
 } from '../../native-host/backend/fullstack-verification-spec.mjs';
@@ -160,6 +161,14 @@ test('F02: content-based fingerprint & execution-stage REQUIRED_FINGERPRINT_MISS
 
   // Tampering verificationSpecFingerprint fails inside runBackendVerification BEFORE spawning any worker
   const tampered = { ...built.spec, verificationSpecFingerprint: 'deadbeef' };
+  const trustedContext = buildTrustedBackendExecutionContext({
+    projectId: 'p',
+    candidateId: 'cand-p-r1',
+    candidateRevision: 1,
+    approvedArchitecture: arch,
+    approvedManifest: manifest,
+    filesMap: { 'backend/worker.cjs': 'module.exports = () => ({});' }
+  });
   const runRes = await runBackendVerification({
     projectId: 'p',
     candidateId: 'cand-p-r1',
@@ -169,7 +178,8 @@ test('F02: content-based fingerprint & execution-stage REQUIRED_FINGERPRINT_MISS
     filesMap: { 'backend/worker.cjs': 'module.exports = () => ({});' },
     architecture: arch,
     attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
-    verificationSpec: tampered
+    verificationSpec: tampered,
+    trustedContext
   });
   assert.equal(runRes.isolationVerified, false);
   assert.equal(runRes.errorCode, 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH');

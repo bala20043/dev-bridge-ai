@@ -1,0 +1,12 @@
+{
+  "phase": "4I.3.6A.19",
+  "appTestFallbackRemoved": true,
+  "cases": [
+    { "id": "V22A", "case": "required trusted suite missing", "errorCode": "TRUSTED_TEST_SUITE_MISSING", "status": "PASS" },
+    { "id": "V22B", "case": "optional trusted suite absent", "trustedTestSuitePresent": false, "trustedTestSuiteFingerprint": null, "trustedTestSuiteStatus": "NOT_REQUIRED", "status": "PASS" },
+    { "id": "V22D", "case": "appTestFingerprint spoofed as trustedTestSuiteFingerprint", "errorCode": "TRUSTED_TEST_PROVENANCE_INVALID", "status": "PASS" },
+    { "id": "V23.1", "case": "modified trusted test bytes", "errorCode": "TEST_FINGERPRINT_MISMATCH", "status": "PASS" },
+    { "id": "V23.2", "case": "wrong trusted test file list", "errorCode": "TRUSTED_TEST_SUITE_MISMATCH", "status": "PASS" },
+    { "id": "V23.3", "case": "overlap between trusted test and generated app test", "errorCode": "TRUSTED_TEST_PROVENANCE_INVALID", "status": "PASS" }
+  ]
+}

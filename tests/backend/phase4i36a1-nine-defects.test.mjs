@@ -117,7 +117,7 @@ test('A06 & A07: missing architecture or candidate identity fails closed (NO fil
     architecture: { backendRequired: true },
     attestation: { enforcementLevel: 'ISOLATION_VERIFIED' }
   });
-  assert.equal(noId.layers.backendUnit.detail, 'CANDIDATE_IDENTITY_MISSING');
+  assert.equal(noId.errorCode, 'TRUSTED_EXECUTION_CONTEXT_MISSING');
 
   const noArch = await runBackendVerification({
     projectId: 'p-a06',
@@ -127,7 +127,7 @@ test('A06 & A07: missing architecture or candidate identity fails closed (NO fil
     architecture: null,
     attestation: { enforcementLevel: 'ISOLATION_VERIFIED' }
   });
-  assert.equal(noArch.layers.authentication.detail, 'ARCHITECTURE_MISSING');
+  assert.equal(noArch.errorCode, 'TRUSTED_EXECUTION_CONTEXT_MISSING');
 
   const adapters = await createMode1FullStackAdapters({
     load: async () => ({

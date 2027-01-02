@@ -1,0 +1,12 @@
+{
+  "phase": "4I.3.6A.19",
+  "scope": "STEP 1A.1 — R01, R02, R03 (V01-V25)",
+  "totalPrimary": 25,
+  "passed": 25,
+  "failed": 0,
+  "skipped": 0,
+  "suites": [
+    "tests/backend/phase4i36a18-trusted-specification.test.mjs (V01-V15: 15/15 PASS)",
+    "tests/backend/phase4i36a19-execution-context.test.mjs (V16-V25: 10/10 PASS)"
+  ]
+}

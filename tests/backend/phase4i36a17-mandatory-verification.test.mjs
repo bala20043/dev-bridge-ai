@@ -28,6 +28,17 @@ const CALC_ARCH = {
   backendEntry: 'backend/worker.cjs'
 };
 
+function makeCtx(projectId, candidateId) {
+  return buildTrustedBackendExecutionContext({
+    projectId,
+    candidateId,
+    candidateRevision: 1,
+    approvedArchitecture: CALC_ARCH,
+    approvedManifest: { files: [{ relativePath: 'backend/worker.cjs' }] },
+    filesMap: { 'backend/worker.cjs': 'module.exports = () => ({});' }
+  });
+}
+
 test('V01: missing verificationSpec is rejected before worker execution', async () => {
   const res = await runBackendVerification({
     projectId: 'prj-v01',
@@ -38,7 +49,8 @@ test('V01: missing verificationSpec is rejected before worker execution', async 
     filesMap: { 'backend/worker.cjs': 'module.exports = () => ({});' },
     architecture: CALC_ARCH,
     attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
-    verificationSpec: null
+    verificationSpec: null,
+    trustedContext: makeCtx('prj-v01', 'cand-prj-v01-r1')
   });
   assert.equal(res.isolationVerified, false);
   assert.equal(res.errorCode, 'VERIFICATION_SPEC_MISSING');
@@ -55,7 +67,8 @@ test('V02: empty verificationSpec {} is rejected before worker execution', async
     filesMap: { 'backend/worker.cjs': 'module.exports = () => ({});' },
     architecture: CALC_ARCH,
     attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
-    verificationSpec: {}
+    verificationSpec: {},
+    trustedContext: makeCtx('prj-v02', 'cand-prj-v02-r1')
   });
   assert.equal(res.isolationVerified, false);
   assert.equal(res.errorCode, 'VERIFICATION_SPEC_EMPTY');
@@ -75,7 +88,8 @@ test('V03: verificationSpec missing verificationSpecFingerprint is rejected befo
       schemaVersion: 1,
       workerScriptPath: 'backend/worker.cjs',
       apiChecks: [{ method: 'POST', path: '/api/sum', body: { a: 1, b: 2 }, expectStatus: 200 }]
-    }
+    },
+    trustedContext: makeCtx('prj-v03', 'cand-prj-v03-r1')
   });
   assert.equal(res.isolationVerified, false);
   assert.equal(res.errorCode, 'VERIFICATION_SPEC_FINGERPRINT_MISSING');
@@ -103,7 +117,8 @@ test('V04: tampered verificationSpecFingerprint is rejected before worker execut
     filesMap: { 'backend/worker.cjs': 'module.exports = () => ({});' },
     architecture: CALC_ARCH,
     attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
-    verificationSpec: { ...built.spec, verificationSpecFingerprint: 'deadbeef' }
+    verificationSpec: { ...built.spec, verificationSpecFingerprint: 'deadbeef' },
+    trustedContext: makeCtx('prj-v04', 'cand-prj-v04-r1')
   });
   assert.equal(res.isolationVerified, false);
   assert.equal(res.errorCode, 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH');

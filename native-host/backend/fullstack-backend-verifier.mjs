@@ -24,6 +24,7 @@ import { promisify } from 'node:util';
 import { DEFAULT_SANDBOX_EXE, startTrustedCommunicationBroker } from './fullstack-communication-broker.mjs';
 import {
   computeVerificationSpecFingerprint,
+  validateBackendExecutionArguments,
   validateTrustedBackendExecutionSpec
 } from './fullstack-verification-spec.mjs';
 
@@ -684,112 +685,79 @@ export async function runBackendVerification({
   attestation = null,
   verificationSpec = null,
   trustedContext = null,
+  trustedTestFilesMap = null,
   hooks = null,
   sandboxExe = DEFAULT_SANDBOX_EXE,
   timeoutMs = 15000
 } = {}) {
-  if (!projectId || !candidateId || !Number.isInteger(candidateRevision) || candidateRevision < 1) {
-    const blocked = (reason) => makeLayer('BLOCKED', { detail: reason });
+  const makeBlockedResult = (errorCode, detail) => {
+    const blocked = () => makeLayer('BLOCKED', { detail: detail || errorCode });
+    const reqDb = Boolean(trustedContext?.approvedArchitecture?.databaseRequired ?? architecture?.databaseRequired);
+    const reqBe = Boolean(trustedContext?.approvedArchitecture?.backendRequired ?? architecture?.backendRequired);
+    const reqAuth = Boolean(trustedContext?.approvedArchitecture?.authenticationRequired ?? architecture?.authenticationRequired);
+    const reqAuthz = Boolean(trustedContext?.approvedArchitecture?.authorizationRequired ?? architecture?.authorizationRequired);
     return {
+      ok: false,
+      status: 'BLOCKED',
+      reviewPreflightReady: false,
       schemaVersion: 1,
       projectId: projectId || null,
       candidateId: candidateId || null,
       candidateRevision: candidateRevision || null,
       isolationVerified: false,
       enforcementLevel: 'UNVERIFIED',
-      layers: {
-        backendUnit: blocked('CANDIDATE_IDENTITY_MISSING'),
-        database: blocked('CANDIDATE_IDENTITY_MISSING'),
-        restartPersistence: blocked('CANDIDATE_IDENTITY_MISSING'),
-        apiIntegration: blocked('CANDIDATE_IDENTITY_MISSING'),
-        authentication: blocked('CANDIDATE_IDENTITY_MISSING'),
-        authorization: blocked('CANDIDATE_IDENTITY_MISSING')
-      }
-    };
-  }
-  if (!architecture || typeof architecture !== 'object') {
-    const blocked = (reason) => makeLayer('BLOCKED', { detail: reason });
-    return {
-      schemaVersion: 1,
-      projectId,
-      candidateId,
-      candidateRevision,
-      isolationVerified: false,
-      enforcementLevel: 'UNVERIFIED',
-      layers: {
-        backendUnit: blocked('ARCHITECTURE_MISSING'),
-        database: blocked('ARCHITECTURE_MISSING'),
-        restartPersistence: blocked('ARCHITECTURE_MISSING'),
-        apiIntegration: blocked('ARCHITECTURE_MISSING'),
-        authentication: blocked('ARCHITECTURE_MISSING'),
-        authorization: blocked('ARCHITECTURE_MISSING')
-      }
-    };
-  }
-  if (!attestation || attestation.enforcementLevel !== 'ISOLATION_VERIFIED') {
-    const blocked = (reason) => makeLayer('BLOCKED', { detail: reason });
-    return {
-      schemaVersion: 1,
-      projectId,
-      candidateId,
-      candidateRevision,
-      isolationVerified: false,
-      enforcementLevel: attestation?.enforcementLevel || 'FULLSTACK_ISOLATION_UNVERIFIED',
-      layers: {
-        backendUnit: blocked('ISOLATION_UNVERIFIED'),
-        database: architecture.databaseRequired ? blocked('ISOLATION_UNVERIFIED') : makeLayer('NOT_REQUIRED'),
-        restartPersistence: architecture.databaseRequired ? blocked('ISOLATION_UNVERIFIED') : makeLayer('NOT_REQUIRED'),
-        apiIntegration: architecture.backendRequired ? blocked('ISOLATION_UNVERIFIED') : makeLayer('NOT_REQUIRED'),
-        authentication: architecture.authenticationRequired ? blocked('ISOLATION_UNVERIFIED') : makeLayer('NOT_REQUIRED'),
-        authorization: architecture.authorizationRequired ? blocked('ISOLATION_UNVERIFIED') : makeLayer('NOT_REQUIRED')
-      }
-    };
-  }
-  // Phase 4I.3.6A.18 (Step 1A): Mandatory trusted specification validation BEFORE creating
-  // runtime dirs, starting workers, initializing SQLite, or launching brokers.
-  const makeBlockedResult = (errorCode, detail) => {
-    const blocked = () => makeLayer('BLOCKED', { detail: detail || errorCode });
-    return {
-      ok: false,
-      status: 'BLOCKED',
-      schemaVersion: 1,
-      projectId,
-      candidateId,
-      candidateRevision,
-      isolationVerified: false,
-      enforcementLevel: 'UNVERIFIED',
       errorCode,
       layers: {
         backendUnit: blocked(),
-        database: architecture.databaseRequired ? blocked() : makeLayer('NOT_REQUIRED'),
-        restartPersistence: architecture.databaseRequired ? blocked() : makeLayer('NOT_REQUIRED'),
-        apiIntegration: architecture.backendRequired ? blocked() : makeLayer('NOT_REQUIRED'),
-        authentication: architecture.authenticationRequired ? blocked() : makeLayer('NOT_REQUIRED'),
-        authorization: architecture.authorizationRequired ? blocked() : makeLayer('NOT_REQUIRED')
+        database: reqDb ? blocked() : makeLayer('NOT_REQUIRED'),
+        restartPersistence: reqDb ? blocked() : makeLayer('NOT_REQUIRED'),
+        apiIntegration: reqBe ? blocked() : makeLayer('NOT_REQUIRED'),
+        authentication: reqAuth ? blocked() : makeLayer('NOT_REQUIRED'),
+        authorization: reqAuthz ? blocked() : makeLayer('NOT_REQUIRED')
       }
     };
   };
-  if (!verificationSpec || typeof verificationSpec !== 'object') {
-    return makeBlockedResult('VERIFICATION_SPEC_MISSING', 'Verification specification is required before backend execution.');
+
+  // Phase 4I.3.6A.19 (Step 1A.1 — R01): Authoritative outer execution argument validation.
+  // Runs BEFORE trusting caller-supplied architecture.backendRequired or creating runtime dirs.
+  const argsCheck = validateBackendExecutionArguments({
+    projectId,
+    candidateId,
+    candidateRevision,
+    architecture,
+    manifest,
+    candidateDir,
+    filesMap,
+    verificationSpec,
+    trustedContext,
+    trustedTestFilesMap
+  });
+  if (!argsCheck.ok) {
+    return makeBlockedResult(argsCheck.code, argsCheck.reason || argsCheck.code);
   }
-  if (Object.keys(verificationSpec).length === 0) {
-    return makeBlockedResult('VERIFICATION_SPEC_EMPTY', 'Verification specification must not be empty.');
+  if (!attestation || attestation.enforcementLevel !== 'ISOLATION_VERIFIED') {
+    return makeBlockedResult('ISOLATION_UNVERIFIED', attestation?.enforcementLevel || 'FULLSTACK_ISOLATION_UNVERIFIED');
   }
-  if (architecture.backendRequired) {
-    if (!verificationSpec.verificationSpecFingerprint || typeof verificationSpec.verificationSpecFingerprint !== 'string') {
-      return makeBlockedResult('VERIFICATION_SPEC_FINGERPRINT_MISSING', 'verificationSpecFingerprint is required before backend execution.');
-    }
-    const expectedFp = computeVerificationSpecFingerprint(verificationSpec);
-    if (expectedFp !== verificationSpec.verificationSpecFingerprint) {
-      return makeBlockedResult('VERIFICATION_SPEC_FINGERPRINT_MISMATCH', 'Verification spec fingerprint does not match canonical spec content.');
-    }
-    const trustedCheck = validateTrustedBackendExecutionSpec(verificationSpec, trustedContext, {
-      candidateDir,
-      filesMap
-    });
-    if (!trustedCheck.ok) {
-      return makeBlockedResult(trustedCheck.code, trustedCheck.reason || trustedCheck.code);
-    }
+  if (argsCheck.nonBackend) {
+    return {
+      ok: true,
+      status: 'NOT_REQUIRED',
+      reviewPreflightReady: true,
+      schemaVersion: 1,
+      projectId,
+      candidateId,
+      candidateRevision,
+      isolationVerified: true,
+      enforcementLevel: 'NOT_REQUIRED',
+      layers: {
+        backendUnit: makeLayer('NOT_REQUIRED'),
+        database: makeLayer('NOT_REQUIRED'),
+        restartPersistence: makeLayer('NOT_REQUIRED'),
+        apiIntegration: makeLayer('NOT_REQUIRED'),
+        authentication: makeLayer('NOT_REQUIRED'),
+        authorization: makeLayer('NOT_REQUIRED')
+      }
+    };
   }
 
   const requiredFiles = (manifest?.files || []).map((f) => f.relativePath);

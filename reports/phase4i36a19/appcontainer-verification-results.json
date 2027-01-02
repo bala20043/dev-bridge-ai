@@ -1,0 +1,8 @@
+{
+  "phase": "4I.3.6A.19",
+  "sandboxExecutable": "C:\\Users\\balam\\Downloads\\devbridge-ai-cli-consolidation\\installer\\dist\\payload\\devbridge-sandbox.exe",
+  "enforcementLevel": "OS_SANDBOX_ENFORCED",
+  "isolationVerified": true,
+  "orphanSandboxProcesses": 0,
+  "verifiedFixtures": ["V15 Calculation API + mutation", "V25 Calculation API positive-control", "Fixture A CampusFlow 6 layers", "Fixture C Calculation API", "A08/A09 Inventory + mutation", "P08 CampusFlow auto-contract 6 layers"]
+}
