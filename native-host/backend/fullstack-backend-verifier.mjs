@@ -22,7 +22,10 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 import { DEFAULT_SANDBOX_EXE, startTrustedCommunicationBroker } from './fullstack-communication-broker.mjs';
-import { computeVerificationSpecFingerprint } from './fullstack-verification-spec.mjs';
+import {
+  computeVerificationSpecFingerprint,
+  validateTrustedBackendExecutionSpec
+} from './fullstack-verification-spec.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -679,7 +682,9 @@ export async function runBackendVerification({
   filesMap = {},
   architecture = null,
   attestation = null,
-  verificationSpec = {},
+  verificationSpec = null,
+  trustedContext = null,
+  hooks = null,
   sandboxExe = DEFAULT_SANDBOX_EXE,
   timeoutMs = 15000
 } = {}) {
@@ -740,11 +745,13 @@ export async function runBackendVerification({
       }
     };
   }
-  // R01: Mandatory verificationSpec validation BEFORE spawning any worker.
-  // Conditional bypasses (if (spec && spec.fingerprint)) are eliminated.
+  // Phase 4I.3.6A.18 (Step 1A): Mandatory trusted specification validation BEFORE creating
+  // runtime dirs, starting workers, initializing SQLite, or launching brokers.
   const makeBlockedResult = (errorCode, detail) => {
     const blocked = () => makeLayer('BLOCKED', { detail: detail || errorCode });
     return {
+      ok: false,
+      status: 'BLOCKED',
       schemaVersion: 1,
       projectId,
       candidateId,
@@ -776,6 +783,13 @@ export async function runBackendVerification({
     if (expectedFp !== verificationSpec.verificationSpecFingerprint) {
       return makeBlockedResult('VERIFICATION_SPEC_FINGERPRINT_MISMATCH', 'Verification spec fingerprint does not match canonical spec content.');
     }
+    const trustedCheck = validateTrustedBackendExecutionSpec(verificationSpec, trustedContext, {
+      candidateDir,
+      filesMap
+    });
+    if (!trustedCheck.ok) {
+      return makeBlockedResult(trustedCheck.code, trustedCheck.reason || trustedCheck.code);
+    }
   }
 
   const requiredFiles = (manifest?.files || []).map((f) => f.relativePath);
@@ -787,9 +801,12 @@ export async function runBackendVerification({
 
   // P07: Single shared disposable runtime-data context so SQL verifier & broker worker
   // operate on the exact same application.sqlite file.
+  if (typeof hooks?.onRuntimeSetup === 'function') hooks.onRuntimeSetup();
   const sharedRuntimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-rt-'));
   try {
+    if (typeof hooks?.onWorkerLaunch === 'function') hooks.onWorkerLaunch('backendUnit');
     const backendUnit = await verifyBackendUnitTests({ candidateDir, testFiles, sandboxExe, timeoutMs });
+    if (architecture.databaseRequired && typeof hooks?.onDatabaseInit === 'function') hooks.onDatabaseInit();
     const { database, restartPersistence } = architecture.databaseRequired
       ? await verifyDatabaseAndRestartPersistence({
           candidateDir,
@@ -808,6 +825,13 @@ export async function runBackendVerification({
       ? (path.isAbsolute(verificationSpec.workerScriptPath) ? verificationSpec.workerScriptPath : path.join(candidateDir, verificationSpec.workerScriptPath))
       : null;
 
+    if (typeof hooks?.onBrokerStart === 'function') hooks.onBrokerStart();
+    if (Array.isArray(verificationSpec.apiChecks) && verificationSpec.apiChecks.length > 0 && typeof hooks?.onApiOperations === 'function') {
+      hooks.onApiOperations(verificationSpec.apiChecks.length);
+    }
+    if (architecture.authenticationRequired && typeof hooks?.onAuthenticationOperations === 'function') {
+      hooks.onAuthenticationOperations();
+    }
     const { apiIntegration, authentication, authorization } = await verifyBrokerApiAuthRbac({
       projectId,
       candidateDir,
@@ -826,8 +850,11 @@ export async function runBackendVerification({
     const derivedEnforcement = activeLayers.length > 0 && activeLayers.every((l) => l.enforcementLevel === 'OS_SANDBOX_ENFORCED')
       ? 'OS_SANDBOX_ENFORCED'
       : 'UNVERIFIED';
+    const allPassed = activeLayers.length > 0 && activeLayers.every((l) => l.status === 'PASS');
 
     return {
+      ok: allPassed && derivedEnforcement === 'OS_SANDBOX_ENFORCED',
+      status: allPassed ? 'PASS' : 'FAIL',
       schemaVersion: 1,
       projectId,
       candidateId,

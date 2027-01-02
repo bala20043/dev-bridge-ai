@@ -1,0 +1,15 @@
+{
+  "phase": "4I.3.6A.18",
+  "recomputedTamperTests": [
+    { "mutatedField": "applicationContractFingerprint", "code": "CONTRACT_FINGERPRINT_MISMATCH", "blocked": true },
+    { "mutatedField": "manifestFingerprint", "code": "MANIFEST_FINGERPRINT_MISMATCH", "blocked": true },
+    { "mutatedField": "architectureFingerprint", "code": "ARCHITECTURE_FINGERPRINT_MISMATCH", "blocked": true },
+    { "mutatedField": "databaseRequired (true->false)", "code": "ARCHITECTURE_FINGERPRINT_MISMATCH", "blocked": true },
+    { "mutatedField": "projectId", "code": "PROJECT_IDENTITY_MISMATCH", "blocked": true },
+    { "mutatedField": "candidateId", "code": "CANDIDATE_IDENTITY_MISMATCH", "blocked": true },
+    { "mutatedField": "candidateRevision", "code": "CANDIDATE_REVISION_MISMATCH", "blocked": true },
+    { "mutatedField": "applicationFingerprint / disk bytes", "code": "APPLICATION_FINGERPRINT_MISMATCH", "blocked": true },
+    { "mutatedField": "trustedTestSuiteFingerprint", "code": "TEST_FINGERPRINT_MISMATCH", "blocked": true },
+    { "mutatedField": "workerScriptPath", "code": "UNAUTHORIZED_WORKER_ENTRYPOINT", "blocked": true }
+  ]
+}

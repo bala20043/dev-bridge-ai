@@ -1,0 +1,27 @@
+{
+  "phase": "4I.3.6A.18",
+  "baseCommit": "9e231513a4deeedbe5292c9b8b473adc19e08b87",
+  "nodeVersion": "v24.11.1",
+  "platform": "win32",
+  "totalDurationMs": 78895,
+  "memory": { "beforeFreeMb": 596, "afterFreeMb": 812, "totalMb": 5989 },
+  "syntaxCheck": { "total": 38, "passed": 38, "failed": 0 },
+  "backendSuites": { "exitCode": 0, "suites": 19, "tests": 83, "pass": 83, "fail": 0, "skipped": 0, "durationMs": 26800.9396 },
+  "repositoryRootSuites": { "exitCode": 0, "suites": 19, "tests": 95, "pass": 95, "fail": 0, "skipped": 0, "durationMs": 13518.5429 },
+  "compiledPhase2Suites": {
+    "available": true,
+    "exitCode": 1,
+    "suites": 11,
+    "tests": 53,
+    "pass": 49,
+    "fail": 4,
+    "skipped": 0,
+    "preExistingExternalFailures": [
+      "dedicated-worker.test.js:178 (missing optional devbridge-worker-broker.exe)",
+      "seven-defects-regression.test.js:202 (missing optional devbridge-worker-broker.exe)",
+      "worker-production-wiring.test.js:80 (missing optional devbridge-worker-broker.exe)",
+      "seven-defects-regression.test.js:291 (missing bundled worker-cli.mjs)"
+    ]
+  },
+  "orphanSandboxProcesses": 0
+}

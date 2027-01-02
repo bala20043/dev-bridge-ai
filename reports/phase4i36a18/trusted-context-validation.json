@@ -1,0 +1,10 @@
+{
+  "phase": "4I.3.6A.18",
+  "validationFunction": "validateTrustedBackendExecutionSpec()",
+  "contextBuilder": "buildTrustedBackendExecutionContext()",
+  "diskVerifier": "verifyCandidateDirectoryBytes()",
+  "zeroBypassFlags": true,
+  "mandatoryChecks": 20,
+  "trustedContextMandatoryInRunBackendVerification": true,
+  "separatesSourceAppTestsAndTrustedTests": true
+}

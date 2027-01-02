@@ -9,6 +9,7 @@
  *   mismatched fingerprints against trusted independent context.
  */
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { compileVerificationContractFromPlan } from './fullstack-application-contract.mjs';
 
@@ -31,6 +32,285 @@ export function canonicalSha(value) {
 }
 
 const SUPPORTED_WORKER_EXTENSIONS = new Set(['.cjs', '.js']);
+
+export function computeArchitectureFingerprint(architecture = {}) {
+  return canonicalSha({
+    classification: architecture?.architectureClassification || null,
+    backendRequired: Boolean(architecture?.backendRequired),
+    databaseRequired: Boolean(architecture?.databaseRequired),
+    authenticationRequired: Boolean(architecture?.authenticationRequired),
+    authorizationRequired: Boolean(architecture?.authorizationRequired),
+    frontendRequired: Boolean(architecture?.frontendRequired),
+    roles: Array.isArray(architecture?.roles) ? architecture.roles.slice().sort() : []
+  });
+}
+
+export function computeRequirementsFingerprint(requirements = []) {
+  const arr = Array.isArray(requirements) ? requirements : [];
+  return canonicalSha(arr);
+}
+
+function sha256Buffer(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function normalizeRelPath(p) {
+  return String(p || '').replace(/\\/g, '/').replace(/^\.\/+/, '');
+}
+
+function hasUnsafePathSegments(rel) {
+  if (!rel || path.isAbsolute(rel) || rel.includes('\0')) return true;
+  const parts = rel.split('/');
+  return parts.some((seg) => seg === '' || seg === '.' || seg === '..' || /^[A-Za-z]:/.test(seg));
+}
+
+function walkDirectoryFiles(rootDir, curDir = rootDir, out = []) {
+  if (!fs.existsSync(curDir)) return out;
+  for (const entry of fs.readdirSync(curDir)) {
+    const full = path.join(curDir, entry);
+    const st = fs.lstatSync(full);
+    if (st.isSymbolicLink()) {
+      out.push({ full, rel: normalizeRelPath(path.relative(rootDir, full)), isSymlink: true });
+      continue;
+    }
+    if (st.isDirectory()) {
+      walkDirectoryFiles(rootDir, full, out);
+    } else if (st.isFile()) {
+      out.push({ full, rel: normalizeRelPath(path.relative(rootDir, full)), isSymlink: false });
+    }
+  }
+  return out;
+}
+
+/**
+ * Reads actual approved candidate file bytes from disk and checks:
+ * - No symlinks/junctions
+ * - No path escapes outside candidateDir
+ * - No missing required files
+ * - No unapproved extra files
+ * - Actual disk SHA-256 matches expectedHashes (and caller filesMap if supplied)
+ */
+export function verifyCandidateDirectoryBytes({
+  candidateDir,
+  approvedFiles = [],
+  expectedHashes = null,
+  filesMap = null,
+  allowExtraFiles = false
+} = {}) {
+  if (!candidateDir || !fs.existsSync(candidateDir)) {
+    return { ok: false, code: 'MISSING_REQUIRED_FILE', reason: 'Candidate directory does not exist.' };
+  }
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync.native(candidateDir);
+  } catch {
+    return { ok: false, code: 'MISSING_REQUIRED_FILE', reason: 'Candidate directory cannot be resolved.' };
+  }
+
+  const seenNorm = new Set();
+  const approvedList = [];
+  for (const raw of approvedFiles) {
+    const rel = normalizeRelPath(raw);
+    if (hasUnsafePathSegments(rel)) {
+      return { ok: false, code: 'UNAPPROVED_FILE', reason: `Unsafe path in approvedFiles: ${rel}` };
+    }
+    const key = rel.toLowerCase();
+    if (seenNorm.has(key)) {
+      return { ok: false, code: 'UNAPPROVED_FILE', reason: `Duplicate normalized path: ${rel}` };
+    }
+    seenNorm.add(key);
+    approvedList.push(rel);
+  }
+
+  const diskEntries = walkDirectoryFiles(realRoot);
+  for (const entry of diskEntries) {
+    if (entry.isSymlink) {
+      return { ok: false, code: 'UNAPPROVED_FILE', reason: `Symlink/junction rejected: ${entry.rel}` };
+    }
+    if (!allowExtraFiles && !seenNorm.has(entry.rel.toLowerCase())) {
+      return { ok: false, code: 'UNAPPROVED_FILE', reason: `Unapproved extra file in candidate workspace: ${entry.rel}` };
+    }
+  }
+
+  const actualHashes = {};
+  for (const rel of approvedList.slice().sort()) {
+    const abs = path.join(realRoot, rel);
+    if (!fs.existsSync(abs)) {
+      return { ok: false, code: 'MISSING_REQUIRED_FILE', reason: `Missing required file: ${rel}` };
+    }
+    const lst = fs.lstatSync(abs);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return { ok: false, code: 'UNAPPROVED_FILE', reason: `Expected regular file: ${rel}` };
+    }
+    const resolved = fs.realpathSync.native(abs);
+    const relCheck = path.relative(realRoot, resolved);
+    if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+      return { ok: false, code: 'UNAPPROVED_FILE', reason: `File escapes candidate directory: ${rel}` };
+    }
+    const buf = fs.readFileSync(resolved);
+    const h = sha256Buffer(buf);
+    actualHashes[rel] = h;
+    if (expectedHashes && typeof expectedHashes[rel] === 'string' && expectedHashes[rel] !== h) {
+      return { ok: false, code: 'APPLICATION_FINGERPRINT_MISMATCH', reason: `Disk bytes changed for ${rel}` };
+    }
+    if (filesMap && Object.prototype.hasOwnProperty.call(filesMap, rel)) {
+      const memHash = sha256Buffer(Buffer.from(String(filesMap[rel] ?? ''), 'utf8'));
+      if (memHash !== h) {
+        return { ok: false, code: 'APPLICATION_FINGERPRINT_MISMATCH', reason: `Caller filesMap disagrees with disk bytes for ${rel}` };
+      }
+    }
+  }
+
+  return { ok: true, actualHashes };
+}
+
+function hashFileMapCanonical(hashesObj) {
+  const entries = Object.keys(hashesObj || {})
+    .sort()
+    .map((k) => `${k}:${hashesObj[k]}`);
+  return crypto.createHash('sha256').update(entries.join('\n')).digest('hex');
+}
+
+/**
+ * Independently constructs a trusted backend execution context from approved
+ * backend-owned project state and actual candidate bytes on disk.
+ * NEVER copies expected fingerprints from an incoming verificationSpec.
+ */
+export function buildTrustedBackendExecutionContext({
+  projectId,
+  candidateId,
+  candidateRevision,
+  approvedArchitecture,
+  approvedApplicationContract = null,
+  approvedManifest,
+  approvedRequirements = [],
+  candidateDir = null,
+  filesMap = null,
+  trustedTestFilesMap = null,
+  approvedWorkerEntryPoint = null,
+  expectedVerificationSpecFingerprint = null
+} = {}) {
+  if (!projectId || !candidateId || !Number.isInteger(candidateRevision) || candidateRevision < 1) {
+    throw Object.assign(new Error('CANDIDATE_IDENTITY_MISSING'), { code: 'CANDIDATE_IDENTITY_MISSING' });
+  }
+  if (!approvedArchitecture || typeof approvedArchitecture !== 'object') {
+    throw Object.assign(new Error('TRUSTED_EXECUTION_CONTEXT_INVALID'), { code: 'TRUSTED_EXECUTION_CONTEXT_INVALID', reason: 'approvedArchitecture is required.' });
+  }
+  if (!approvedManifest || !Array.isArray(approvedManifest.files)) {
+    throw Object.assign(new Error('TRUSTED_EXECUTION_CONTEXT_INVALID'), { code: 'TRUSTED_EXECUTION_CONTEXT_INVALID', reason: 'approvedManifest with files array is required.' });
+  }
+
+  const approvedAll = approvedManifest.files.map((f) => normalizeRelPath(f.relativePath)).sort();
+  const approvedApplicationTestFiles = approvedAll.filter((f) => /^test\/[A-Za-z0-9_.-]+\.test\.cjs$/i.test(f));
+  const approvedSourceFiles = approvedAll.filter((f) => !approvedApplicationTestFiles.includes(f));
+
+  // Separate independently trusted tests from application-generated tests.
+  const trustedTestsObj = trustedTestFilesMap && typeof trustedTestFilesMap === 'object' ? trustedTestFilesMap : {};
+  const approvedTrustedTestFiles = Object.keys(trustedTestsObj).map(normalizeRelPath).sort();
+
+  const sourceHashes = {};
+  const appTestHashes = {};
+  const trustedTestHashes = {};
+
+  for (const rel of approvedAll) {
+    let h = null;
+    if (candidateDir && fs.existsSync(path.join(candidateDir, rel))) {
+      const st = fs.lstatSync(path.join(candidateDir, rel));
+      if (!st.isSymbolicLink() && st.isFile()) {
+        h = sha256Buffer(fs.readFileSync(path.join(candidateDir, rel)));
+      }
+    } else if (filesMap && Object.prototype.hasOwnProperty.call(filesMap, rel)) {
+      h = sha256Buffer(Buffer.from(String(filesMap[rel] ?? ''), 'utf8'));
+    }
+    if (h) {
+      if (approvedApplicationTestFiles.includes(rel)) appTestHashes[rel] = h;
+      else sourceHashes[rel] = h;
+    }
+  }
+  for (const rel of approvedTrustedTestFiles) {
+    const val = trustedTestsObj[rel] ?? trustedTestsObj[rel.replace(/\//g, '\\')];
+    trustedTestHashes[rel] = sha256Buffer(Buffer.from(String(val ?? ''), 'utf8'));
+  }
+
+  const workerRes = approvedArchitecture.backendRequired
+    ? (approvedWorkerEntryPoint
+      ? (() => {
+          const norm = normalizeRelPath(approvedWorkerEntryPoint);
+          if (!approvedAll.includes(norm)) return { ok: false, code: 'UNAUTHORIZED_WORKER_ENTRYPOINT', path: norm };
+          const ext = path.posix.extname(norm).toLowerCase();
+          if (!SUPPORTED_WORKER_EXTENSIONS.has(ext)) return { ok: false, code: 'UNSUPPORTED_WORKER_EXTENSION', path: norm };
+          return { ok: true, path: norm };
+        })()
+      : resolveBackendWorker(approvedManifest, approvedArchitecture))
+    : { ok: true, path: null };
+
+  let contractFp = null;
+  if (approvedApplicationContract) {
+    const compiled = compileVerificationContractFromPlan(approvedApplicationContract, approvedArchitecture);
+    if (compiled.ok) contractFp = compiled.contractFingerprint;
+  }
+
+  const archFp = computeArchitectureFingerprint(approvedArchitecture);
+  const manifestFp = approvedManifest.manifestFingerprint || canonicalSha(approvedAll);
+  const reqFp = computeRequirementsFingerprint(approvedRequirements);
+  const allAppHashes = { ...sourceHashes, ...appTestHashes };
+  const applicationFingerprint = hashFileMapCanonical(sourceHashes);
+  const applicationTestFingerprint = hashFileMapCanonical(appTestHashes);
+  const trustedTestSuiteFingerprint = approvedTrustedTestFiles.length > 0
+    ? hashFileMapCanonical(trustedTestHashes)
+    : hashFileMapCanonical(appTestHashes);
+  const verificationWorkspaceFingerprint = hashFileMapCanonical({
+    ...allAppHashes,
+    ...Object.fromEntries(Object.entries(trustedTestHashes).map(([k, v]) => [`__trusted__/${k}`, v]))
+  });
+
+  const ctx = {
+    stage: 'execution',
+    projectId,
+    candidateId,
+    candidateRevision,
+    approvedArchitecture,
+    approvedApplicationContract,
+    approvedManifest,
+    approvedRequirements: Array.isArray(approvedRequirements) ? approvedRequirements : [],
+    approvedWorkerEntryPoint: workerRes.ok ? workerRes.path : null,
+    approvedWorkerError: workerRes.ok ? null : workerRes.code,
+    approvedSourceFiles,
+    approvedApplicationTestFiles,
+    approvedTrustedTestFiles,
+    approvedFileHashes: allAppHashes,
+    approvedSourceHashes: sourceHashes,
+    approvedApplicationTestHashes: appTestHashes,
+    approvedTrustedTestHashes: trustedTestHashes,
+    applicationContractFingerprint: contractFp,
+    manifestFingerprint: manifestFp,
+    architectureFingerprint: archFp,
+    requirementsFingerprint: reqFp,
+    applicationFingerprint,
+    applicationTestFingerprint,
+    trustedTestSuiteFingerprint,
+    verificationWorkspaceFingerprint,
+    expectedVerificationSpecFingerprint: expectedVerificationSpecFingerprint || null
+  };
+
+  // Independently compile expected verificationSpecFingerprint if contract is available
+  if (!ctx.expectedVerificationSpecFingerprint && approvedApplicationContract && approvedArchitecture.backendRequired) {
+    const compiledSpec = buildBackendVerificationSpec({
+      projectId,
+      candidateId,
+      candidateRevision,
+      architecture: approvedArchitecture,
+      manifest: approvedManifest,
+      applicationContract: approvedApplicationContract,
+      applicationFingerprint,
+      trustedTestSuiteFingerprint
+    });
+    if (compiledSpec.ok) {
+      ctx.expectedVerificationSpecFingerprint = compiledSpec.spec.verificationSpecFingerprint;
+    }
+  }
+  return ctx;
+}
 
 /**
  * Resolves the approved backend worker entry point inside the manifest.
@@ -127,15 +407,7 @@ export function buildBackendVerificationSpec({
   ];
 
   const manifestFp = manifest?.manifestFingerprint || canonicalSha(files.slice().sort());
-  const archFp = canonicalSha({
-    classification: architecture.architectureClassification || null,
-    backendRequired,
-    databaseRequired,
-    authenticationRequired,
-    authorizationRequired,
-    frontendRequired: Boolean(architecture.frontendRequired),
-    roles: Array.isArray(architecture.roles) ? architecture.roles.slice().sort() : []
-  });
+  const archFp = computeArchitectureFingerprint(architecture);
 
   const spec = {
     schemaVersion: 1,
@@ -269,6 +541,165 @@ export function validateBackendVerificationSpec(spec, trustedContext = null) {
         return { ok: false, code: 'RBAC_ROLE_COVERAGE_MISSING', reason: `RBAC checks missing approved roles: ${missingRoles.join(', ')}` };
       }
     }
+  }
+  return { ok: true };
+}
+
+/**
+ * Phase 4I.3.6A.18 (Step 1A) — Strict execution-stage trusted specification validator.
+ * Rejects self-consistent recomputed specs that disagree with independently derived
+ * backend trusted context or actual candidate file bytes on disk.
+ * ZERO bypass flags are supported.
+ */
+export function validateTrustedBackendExecutionSpec(spec, trustedContext, { candidateDir = null, filesMap = null, allowExtraFiles = false } = {}) {
+  // 1-2: Presence & non-empty
+  if (!spec || typeof spec !== 'object') {
+    return { ok: false, code: 'VERIFICATION_SPEC_MISSING', reason: 'Verification specification is required.' };
+  }
+  if (Object.keys(spec).length === 0) {
+    return { ok: false, code: 'VERIFICATION_SPEC_EMPTY', reason: 'Verification specification must not be empty.' };
+  }
+  // 3: Schema version
+  if (spec.schemaVersion !== 1) {
+    return { ok: false, code: 'VERIFICATION_SPEC_INVALID', reason: 'Unsupported or missing verification spec schemaVersion.' };
+  }
+  // 4-5: Fingerprint presence & internal integrity
+  if (!spec.verificationSpecFingerprint || typeof spec.verificationSpecFingerprint !== 'string') {
+    return { ok: false, code: 'VERIFICATION_SPEC_FINGERPRINT_MISSING', reason: 'verificationSpecFingerprint is required.' };
+  }
+  if (computeVerificationSpecFingerprint(spec) !== spec.verificationSpecFingerprint) {
+    return { ok: false, code: 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH', reason: 'verificationSpecFingerprint does not match canonical spec content.' };
+  }
+  // 6: Trusted execution context presence
+  if (!trustedContext || typeof trustedContext !== 'object') {
+    return { ok: false, code: 'TRUSTED_EXECUTION_CONTEXT_MISSING', reason: 'Trusted backend execution context is required.' };
+  }
+  if (!trustedContext.approvedArchitecture || typeof trustedContext.approvedArchitecture !== 'object' || !trustedContext.approvedManifest) {
+    return { ok: false, code: 'TRUSTED_EXECUTION_CONTEXT_INVALID', reason: 'Trusted context missing approvedArchitecture or approvedManifest.' };
+  }
+  // 7-9: Identity checks
+  if (!trustedContext.projectId || !spec.projectId || spec.projectId !== trustedContext.projectId) {
+    return { ok: false, code: 'PROJECT_IDENTITY_MISMATCH', reason: 'Specification projectId does not match trusted context.' };
+  }
+  if (!trustedContext.candidateId || !spec.candidateId || spec.candidateId !== trustedContext.candidateId) {
+    return { ok: false, code: 'CANDIDATE_IDENTITY_MISMATCH', reason: 'Specification candidateId does not match trusted context.' };
+  }
+  if (!Number.isInteger(spec.candidateRevision) || spec.candidateRevision < 1 || spec.candidateRevision !== trustedContext.candidateRevision) {
+    return { ok: false, code: 'CANDIDATE_REVISION_MISMATCH', reason: 'Specification candidateRevision does not match trusted context.' };
+  }
+  // 10: Approved architecture identity & no weakening of mandatory flags
+  const arch = trustedContext.approvedArchitecture;
+  if (!spec.architectureFingerprint || spec.architectureFingerprint !== trustedContext.architectureFingerprint) {
+    return { ok: false, code: 'ARCHITECTURE_FINGERPRINT_MISMATCH', reason: 'Specification architectureFingerprint does not match approved architecture.' };
+  }
+  if (Boolean(arch.backendRequired) !== Boolean(spec.backendRequired) ||
+      Boolean(arch.databaseRequired) !== Boolean(spec.databaseRequired) ||
+      Boolean(arch.authenticationRequired) !== Boolean(spec.authenticationRequired) ||
+      Boolean(arch.authorizationRequired) !== Boolean(spec.authorizationRequired)) {
+    return { ok: false, code: 'ARCHITECTURE_FINGERPRINT_MISMATCH', reason: 'Specification cannot weaken approved architecture requirements.' };
+  }
+  // 11: Approved application contract identity
+  if (arch.backendRequired && !trustedContext.applicationContractFingerprint) {
+    return { ok: false, code: 'APPLICATION_CONTRACT_MISSING', reason: 'Trusted applicationContractFingerprint is required for backend verification.' };
+  }
+  if (trustedContext.applicationContractFingerprint && spec.applicationContractFingerprint !== trustedContext.applicationContractFingerprint) {
+    return { ok: false, code: 'CONTRACT_FINGERPRINT_MISMATCH', reason: 'Specification applicationContractFingerprint does not match approved contract.' };
+  }
+  // 12: Approved manifest identity
+  if (!spec.manifestFingerprint || spec.manifestFingerprint !== trustedContext.manifestFingerprint) {
+    return { ok: false, code: 'MANIFEST_FINGERPRINT_MISMATCH', reason: 'Specification manifestFingerprint does not match approved manifest.' };
+  }
+  // 13: Requirement identity (when present in spec or context)
+  if (trustedContext.requirementsFingerprint && spec.requirementsFingerprint && spec.requirementsFingerprint !== trustedContext.requirementsFingerprint) {
+    return { ok: false, code: 'REQUIREMENTS_FINGERPRINT_MISMATCH', reason: 'Specification requirementsFingerprint does not match approved requirements.' };
+  }
+  // 14-16: Application source, app test & independent trusted test fingerprints
+  if (!spec.applicationFingerprint || spec.applicationFingerprint !== trustedContext.applicationFingerprint) {
+    return { ok: false, code: 'APPLICATION_FINGERPRINT_MISMATCH', reason: 'Specification applicationFingerprint does not match trusted source fingerprint.' };
+  }
+  if (spec.applicationTestFingerprint && trustedContext.applicationTestFingerprint && spec.applicationTestFingerprint !== trustedContext.applicationTestFingerprint) {
+    return { ok: false, code: 'APPLICATION_TEST_FINGERPRINT_MISMATCH', reason: 'Specification applicationTestFingerprint mismatch.' };
+  }
+  if (!spec.trustedTestSuiteFingerprint || spec.trustedTestSuiteFingerprint !== trustedContext.trustedTestSuiteFingerprint) {
+    return { ok: false, code: 'TEST_FINGERPRINT_MISMATCH', reason: 'Specification trustedTestSuiteFingerprint does not match trusted test suite.' };
+  }
+  if (spec.verificationWorkspaceFingerprint && trustedContext.verificationWorkspaceFingerprint && spec.verificationWorkspaceFingerprint !== trustedContext.verificationWorkspaceFingerprint) {
+    return { ok: false, code: 'WORKSPACE_FINGERPRINT_MISMATCH', reason: 'Specification verificationWorkspaceFingerprint mismatch.' };
+  }
+  // 17: Real disk byte verification (source + app tests + trusted tests)
+  if (candidateDir) {
+    const approvedFiles = (trustedContext.approvedManifest.files || []).map((f) => f.relativePath);
+    const byteCheck = verifyCandidateDirectoryBytes({
+      candidateDir,
+      approvedFiles,
+      expectedHashes: trustedContext.approvedFileHashes || null,
+      filesMap,
+      allowExtraFiles
+    });
+    if (!byteCheck.ok) {
+      return byteCheck;
+    }
+    if (trustedContext.approvedSourceHashes && Object.keys(trustedContext.approvedSourceHashes).length > 0) {
+      const actualSrcHashes = {};
+      for (const rel of Object.keys(trustedContext.approvedSourceHashes)) {
+        if (byteCheck.actualHashes[rel]) actualSrcHashes[rel] = byteCheck.actualHashes[rel];
+      }
+      if (hashFileMapCanonical(actualSrcHashes) !== trustedContext.applicationFingerprint) {
+        return { ok: false, code: 'APPLICATION_FINGERPRINT_MISMATCH', reason: 'Actual candidate source bytes do not match approved applicationFingerprint.' };
+      }
+    }
+    if (trustedContext.approvedApplicationTestHashes && Object.keys(trustedContext.approvedApplicationTestHashes).length > 0 &&
+        (!trustedContext.approvedTrustedTestFiles || trustedContext.approvedTrustedTestFiles.length === 0)) {
+      const actualTestHashes = {};
+      for (const rel of Object.keys(trustedContext.approvedApplicationTestHashes)) {
+        if (byteCheck.actualHashes[rel]) actualTestHashes[rel] = byteCheck.actualHashes[rel];
+      }
+      if (hashFileMapCanonical(actualTestHashes) !== trustedContext.trustedTestSuiteFingerprint) {
+        return { ok: false, code: 'TEST_FINGERPRINT_MISMATCH', reason: 'Actual test file bytes do not match approved trustedTestSuiteFingerprint.' };
+      }
+    }
+  }
+  // 18: Approved worker entry point
+  if (arch.backendRequired) {
+    if (trustedContext.approvedWorkerError) {
+      return { ok: false, code: trustedContext.approvedWorkerError, reason: 'Approved worker resolution failed.' };
+    }
+    if (!spec.workerScriptPath) {
+      return { ok: false, code: 'BACKEND_ENTRYPOINT_MISSING', reason: 'workerScriptPath is required.' };
+    }
+    const normSpecWorker = normalizeRelPath(spec.workerScriptPath);
+    const ext = path.posix.extname(normSpecWorker).toLowerCase();
+    if (!SUPPORTED_WORKER_EXTENSIONS.has(ext)) {
+      return { ok: false, code: 'UNSUPPORTED_WORKER_EXTENSION', reason: `Unsupported worker extension: ${ext}` };
+    }
+    if (normSpecWorker !== normalizeRelPath(trustedContext.approvedWorkerEntryPoint)) {
+      return { ok: false, code: 'UNAUTHORIZED_WORKER_ENTRYPOINT', reason: `Worker ${normSpecWorker} does not match approved worker ${trustedContext.approvedWorkerEntryPoint}.` };
+    }
+  }
+  // 19: Required operation plans
+  if (arch.backendRequired && (!Array.isArray(spec.apiChecks) || spec.apiChecks.length === 0)) {
+    return { ok: false, code: 'API_VERIFICATION_PLAN_EMPTY', reason: 'Backend verification spec requires non-empty apiChecks.' };
+  }
+  if (arch.databaseRequired && (!Array.isArray(spec.schemaFiles) || spec.schemaFiles.length === 0)) {
+    return { ok: false, code: 'REQUIRED_DATABASE_IMPLEMENTATION_MISSING', reason: 'Database verification requires schema files.' };
+  }
+  if (arch.databaseRequired && !spec.dbProbe) {
+    return { ok: false, code: 'DATABASE_CONTRACT_MISSING', reason: 'Database verification requires dbProbe.' };
+  }
+  if (arch.authenticationRequired) {
+    if (!spec.authChecks || typeof spec.authChecks !== 'object' || !spec.authChecks.loginPath || !spec.authChecks.logoutPath) {
+      return { ok: false, code: 'AUTH_CONTRACT_MISSING', reason: 'Authentication verification requires authChecks.' };
+    }
+  }
+  if (arch.authorizationRequired) {
+    if (!Array.isArray(spec.rbacChecks) || spec.rbacChecks.length === 0) {
+      return { ok: false, code: 'RBAC_CONTRACT_MISSING', reason: 'Authorization verification requires rbacChecks.' };
+    }
+  }
+  // 20: Compare against independently compiled expected verification spec fingerprint
+  if (trustedContext.expectedVerificationSpecFingerprint &&
+      spec.verificationSpecFingerprint !== trustedContext.expectedVerificationSpecFingerprint) {
+    return { ok: false, code: 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH', reason: 'Specification fingerprint does not match independently expected verification spec.' };
   }
   return { ok: true };
 }

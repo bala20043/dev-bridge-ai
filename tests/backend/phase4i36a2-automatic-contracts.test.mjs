@@ -22,6 +22,7 @@ import {
 import { runBackendVerification } from '../../native-host/backend/fullstack-backend-verifier.mjs';
 import {
   buildBackendVerificationSpec,
+  buildTrustedBackendExecutionContext,
   validateBackendVerificationSpec
 } from '../../native-host/backend/fullstack-verification-spec.mjs';
 
@@ -170,13 +171,25 @@ test('P08 Fixture A (CampusFlow): ZERO manual verificationSpec — automatically
       }
     };
     const manifest = { files: Object.keys(filesMap).map((r) => ({ relativePath: r })) };
+    const trustedContext = buildTrustedBackendExecutionContext({
+      projectId: 'cf-auto-4i36a2',
+      candidateId: 'cand-cf-r1',
+      candidateRevision: 1,
+      approvedArchitecture: architecture,
+      approvedApplicationContract: applicationContract,
+      approvedManifest: manifest,
+      candidateDir: dir,
+      filesMap
+    });
     const built = buildBackendVerificationSpec({
       projectId: 'cf-auto-4i36a2',
       candidateId: 'cand-cf-r1',
       candidateRevision: 1,
       architecture,
       manifest,
-      applicationContract
+      applicationContract,
+      applicationFingerprint: trustedContext.applicationFingerprint,
+      trustedTestSuiteFingerprint: trustedContext.trustedTestSuiteFingerprint
     });
     assert.equal(built.ok, true);
     assert.equal(validateBackendVerificationSpec(built.spec).ok, true);
@@ -190,6 +203,7 @@ test('P08 Fixture A (CampusFlow): ZERO manual verificationSpec — automatically
       architecture,
       attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
       verificationSpec: built.spec,
+      trustedContext,
       sandboxExe: SANDBOX_EXE
     });
     assert.equal(res.layers.backendUnit.status, 'PASS');

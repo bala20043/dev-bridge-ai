@@ -1,0 +1,15 @@
+{
+  "phase": "4I.3.6A.18",
+  "scenario": "V14 (13 invalid V01-V13 mutations executed through runBackendVerification)",
+  "observedCounters": {
+    "applicationWorkerLaunches": 0,
+    "candidateRuntimeSetups": 0,
+    "databaseInitializations": 0,
+    "candidateBrokerStarts": 0,
+    "apiOperations": 0,
+    "authenticationOperations": 0,
+    "reviewDispatches": 0,
+    "deliveryAttempts": 0,
+    "liveAiRequests": 0
+  }
+}

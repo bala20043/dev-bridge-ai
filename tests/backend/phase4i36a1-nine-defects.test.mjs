@@ -17,6 +17,8 @@ import {
 } from '../../native-host/backend/fullstack-backend-verifier.mjs';
 import {
   buildBackendVerificationSpec,
+  buildTrustedBackendExecutionContext,
+  computeArchitectureFingerprint,
   computeVerificationSpecFingerprint,
   resolveBackendWorker,
   validateBackendVerificationSpec
@@ -222,47 +224,74 @@ test('A08 & A09: Inventory Backend Fixture (backend/worker.cjs) with real candid
       `
     };
     writeFiles(dir, filesMap);
+    const invArch = {
+      backendRequired: true,
+      databaseRequired: true,
+      authenticationRequired: false,
+      authorizationRequired: false
+    };
+    const invManifest = { files: Object.keys(filesMap).map((r) => ({ relativePath: r })) };
+    const invCtx = buildTrustedBackendExecutionContext({
+      projectId: 'inv-4i36a1',
+      candidateId: 'cand-inv-r1',
+      candidateRevision: 1,
+      approvedArchitecture: invArch,
+      approvedApplicationContract: { schemaVersion: 1, api: { routes: [{ method: 'GET', path: '/api/products' }] }, database: { entities: [{ table: 'products', primaryKey: 'sku' }] } },
+      approvedManifest: invManifest,
+      candidateDir: dir,
+      filesMap
+    });
+    const invSpec = {
+      schemaVersion: 1,
+      projectId: 'inv-4i36a1',
+      candidateId: 'cand-inv-r1',
+      candidateRevision: 1,
+      backendRequired: true,
+      databaseRequired: true,
+      authenticationRequired: false,
+      authorizationRequired: false,
+      architectureFingerprint: computeArchitectureFingerprint(invArch),
+      manifestFingerprint: invCtx.manifestFingerprint,
+      applicationContractFingerprint: invCtx.applicationContractFingerprint,
+      applicationFingerprint: invCtx.applicationFingerprint,
+      trustedTestSuiteFingerprint: invCtx.trustedTestSuiteFingerprint,
+      schemaFiles: ['database/schema.sql'],
+      workerScriptPath: 'backend/worker.cjs',
+      dbProbe: {
+        insertSql: 'INSERT INTO products (sku, name, price, qty) VALUES (?, ?, ?, ?)',
+        insertArgs: ['INV-001', 'Notebook', 45.5, 10],
+        countSql: 'SELECT COUNT(*) AS c FROM products',
+        updateSql: 'UPDATE products SET qty=? WHERE sku=?',
+        updateArgs: [25, 'INV-001'],
+        selectSql: 'SELECT * FROM products WHERE sku=?',
+        selectArgs: ['INV-001'],
+        expectField: 'qty',
+        expectValue: 25,
+        deleteSql: 'DELETE FROM products WHERE sku=?',
+        deleteArgs: ['INV-001']
+      },
+      apiChecks: [
+        { method: 'POST', path: '/api/products', body: { sku: 'INV-002', name: 'Pen', price: 10, qty: 20 }, expectStatus: 201 },
+        { method: 'POST', path: '/api/products', body: { sku: 'INV-002', name: 'Pen Dup', price: 10, qty: 5 }, expectStatus: 409 },
+        { method: 'POST', path: '/api/products/adjust', body: { sku: 'INV-002', delta: -5 }, expectStatus: 200, assertJson: (j) => j?.qty === 15 },
+        { method: 'POST', path: '/api/products/adjust', body: { sku: 'INV-002', delta: -50 }, expectStatus: 400 },
+        { method: 'GET', path: '/api/products', expectStatus: 200, assertJson: (j) => j?.items?.length === 1 && j.items[0].qty === 15 }
+      ]
+    };
+    invSpec.verificationSpecFingerprint = computeVerificationSpecFingerprint(invSpec);
+    invCtx.expectedVerificationSpecFingerprint = invSpec.verificationSpecFingerprint;
     const res = await runBackendVerification({
       projectId: 'inv-4i36a1',
       candidateId: 'cand-inv-r1',
       candidateRevision: 1,
       candidateDir: dir,
-      manifest: { files: Object.keys(filesMap).map((r) => ({ relativePath: r })) },
+      manifest: invManifest,
       filesMap,
-      architecture: {
-        backendRequired: true,
-        databaseRequired: true,
-        authenticationRequired: false,
-        authorizationRequired: false
-      },
+      architecture: invArch,
       attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
       sandboxExe: SANDBOX_EXE,
-      verificationSpec: (() => {
-        const spec = {
-          workerScriptPath: 'backend/worker.cjs',
-          dbProbe: {
-            insertSql: 'INSERT INTO products (sku, name, price, qty) VALUES (?, ?, ?, ?)',
-            insertArgs: ['INV-001', 'Notebook', 45.5, 10],
-            countSql: 'SELECT COUNT(*) AS c FROM products',
-            updateSql: 'UPDATE products SET qty=? WHERE sku=?',
-            updateArgs: [25, 'INV-001'],
-            selectSql: 'SELECT * FROM products WHERE sku=?',
-            selectArgs: ['INV-001'],
-            expectField: 'qty',
-            expectValue: 25,
-            deleteSql: 'DELETE FROM products WHERE sku=?',
-            deleteArgs: ['INV-001']
-          },
-          apiChecks: [
-            { method: 'POST', path: '/api/products', body: { sku: 'INV-002', name: 'Pen', price: 10, qty: 20 }, expectStatus: 201 },
-            { method: 'POST', path: '/api/products', body: { sku: 'INV-002', name: 'Pen Dup', price: 10, qty: 5 }, expectStatus: 409 },
-            { method: 'POST', path: '/api/products/adjust', body: { sku: 'INV-002', delta: -5 }, expectStatus: 200, assertJson: (j) => j?.qty === 15 },
-            { method: 'POST', path: '/api/products/adjust', body: { sku: 'INV-002', delta: -50 }, expectStatus: 400 },
-            { method: 'GET', path: '/api/products', expectStatus: 200, assertJson: (j) => j?.items?.length === 1 && j.items[0].qty === 15 }
-          ]
-        };
-        return { ...spec, verificationSpecFingerprint: computeVerificationSpecFingerprint(spec) };
-      })()
+      verificationSpec: invSpec,
+      trustedContext: invCtx
     });
     assert.equal(res.layers.backendUnit.status, 'PASS');
     assert.equal(res.layers.database.status, 'PASS');

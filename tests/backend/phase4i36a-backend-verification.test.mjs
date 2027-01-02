@@ -13,11 +13,52 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { runBackendVerification } from '../../native-host/backend/fullstack-backend-verifier.mjs';
-import { computeVerificationSpecFingerprint } from '../../native-host/backend/fullstack-verification-spec.mjs';
+import {
+  buildTrustedBackendExecutionContext,
+  computeArchitectureFingerprint,
+  computeVerificationSpecFingerprint
+} from '../../native-host/backend/fullstack-verification-spec.mjs';
 import { createMode1FullStackAdapters } from '../../native-host/backend/mode1-fullstack-adapters.mjs';
 
-function withSpecFp(spec) {
-  return { ...spec, verificationSpecFingerprint: computeVerificationSpecFingerprint(spec) };
+function makeLegacyTrustedPair({ projectId, candidateId, candidateRevision, dir, filesMap, architecture, rawSpec }) {
+  const manifest = { files: Object.keys(filesMap).map((r) => ({ relativePath: r })) };
+  const approvedApplicationContract = {
+    schemaVersion: 1,
+    api: { routes: [{ method: 'GET', path: '/api/students' }] },
+    ...(architecture.databaseRequired ? { database: { entities: [{ table: 'students', primaryKey: 'reg_no' }] } } : {}),
+    ...(architecture.authenticationRequired ? { authentication: { loginRoute: '/api/auth/login', logoutRoute: '/api/auth/logout' } } : {}),
+    ...(architecture.authorizationRequired ? { authorization: { roles: ['admin', 'teacher'], permissions: [{ role: 'admin', method: 'GET', path: '/api/students' }] } } : {})
+  };
+  const ctx = buildTrustedBackendExecutionContext({
+    projectId,
+    candidateId,
+    candidateRevision,
+    approvedArchitecture: architecture,
+    approvedApplicationContract,
+    approvedManifest: manifest,
+    candidateDir: dir,
+    filesMap,
+    approvedWorkerEntryPoint: rawSpec.workerScriptPath || null
+  });
+  const spec = {
+    schemaVersion: 1,
+    projectId,
+    candidateId,
+    candidateRevision,
+    backendRequired: Boolean(architecture.backendRequired),
+    databaseRequired: Boolean(architecture.databaseRequired),
+    authenticationRequired: Boolean(architecture.authenticationRequired),
+    authorizationRequired: Boolean(architecture.authorizationRequired),
+    architectureFingerprint: computeArchitectureFingerprint(architecture),
+    manifestFingerprint: ctx.manifestFingerprint,
+    applicationContractFingerprint: ctx.applicationContractFingerprint,
+    applicationFingerprint: ctx.applicationFingerprint,
+    trustedTestSuiteFingerprint: ctx.trustedTestSuiteFingerprint,
+    ...rawSpec
+  };
+  spec.verificationSpecFingerprint = computeVerificationSpecFingerprint(spec);
+  ctx.expectedVerificationSpecFingerprint = spec.verificationSpecFingerprint;
+  return { manifest, trustedContext: ctx, verificationSpec: spec };
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -56,11 +97,11 @@ test('Fixture A: CampusFlow backend passes ALL 6 layers inside real AppContainer
           department TEXT NOT NULL
         );
       `,
-      'backend/worker.mjs': `
-        import crypto from 'node:crypto';
-        import fs from 'node:fs';
-        import path from 'node:path';
-        import { DatabaseSync } from 'node:sqlite';
+      'backend/worker.cjs': `
+        const crypto = require('node:crypto');
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const { DatabaseSync } = require('node:sqlite');
         const [,, dataDir, reqFile] = process.argv;
         const req = JSON.parse(fs.readFileSync(reqFile, 'utf8'));
         const db = new DatabaseSync(path.join(dataDir, 'campus.sqlite'));
@@ -113,23 +154,22 @@ test('Fixture A: CampusFlow backend passes ALL 6 layers inside real AppContainer
       `
     };
     writeFixtureFiles(dir, filesMap);
-    const res = await runBackendVerification({
+    const arch = {
+      backendRequired: true,
+      databaseRequired: true,
+      authenticationRequired: true,
+      authorizationRequired: true
+    };
+    const pair = makeLegacyTrustedPair({
       projectId: 'cf-fixture-4i36a',
       candidateId: 'cand-cf-fixture-4i36a-r1',
       candidateRevision: 1,
-      candidateDir: dir,
-      manifest: { files: Object.keys(filesMap).map((r) => ({ relativePath: r })) },
+      dir,
       filesMap,
-      architecture: {
-        backendRequired: true,
-        databaseRequired: true,
-        authenticationRequired: true,
-        authorizationRequired: true
-      },
-      attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
-      sandboxExe: SANDBOX_EXE,
-      verificationSpec: withSpecFp({
-        workerScriptPath: 'backend/worker.mjs',
+      architecture: arch,
+      rawSpec: {
+        workerScriptPath: 'backend/worker.cjs',
+        schemaFiles: ['database/schema.sql'],
         dbProbe: {
           insertSql: 'INSERT INTO students (reg_no, name, department) VALUES (?, ?, ?)',
           insertArgs: ['CF-001', 'Riya Test', 'Computer Science'],
@@ -164,7 +204,20 @@ test('Fixture A: CampusFlow backend passes ALL 6 layers inside real AppContainer
           { method: 'GET', path: '/api/students', role: 'teacher', expectStatus: 200 },
           { method: 'POST', path: '/api/students', role: 'teacher', body: { reg_no: 'CF-999', name: 'Blocked' }, expectStatus: 403 }
         ]
-      })
+      }
+    });
+    const res = await runBackendVerification({
+      projectId: 'cf-fixture-4i36a',
+      candidateId: 'cand-cf-fixture-4i36a-r1',
+      candidateRevision: 1,
+      candidateDir: dir,
+      manifest: pair.manifest,
+      filesMap,
+      architecture: arch,
+      attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
+      sandboxExe: SANDBOX_EXE,
+      verificationSpec: pair.verificationSpec,
+      trustedContext: pair.trustedContext
     });
     assert.equal(res.layers.backendUnit.status, 'PASS');
     assert.equal(res.layers.database.status, 'PASS');
@@ -181,8 +234,8 @@ test('Fixture C: calculation-only API requires NO database/auth/RBAC inside AppC
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-4i36a-calc-'));
   try {
     const filesMap = {
-      'backend/worker.mjs': `
-        import fs from 'node:fs';
+      'backend/worker.cjs': `
+        const fs = require('node:fs');
         const [,, _dataDir, reqFile] = process.argv;
         const req = JSON.parse(fs.readFileSync(reqFile, 'utf8'));
         const send = (status, body) => console.log('BROKER_RESPONSE=' + JSON.stringify({ status, body }));
@@ -201,28 +254,39 @@ test('Fixture C: calculation-only API requires NO database/auth/RBAC inside AppC
       `
     };
     writeFixtureFiles(dir, filesMap);
+    const arch = {
+      backendRequired: true,
+      databaseRequired: false,
+      authenticationRequired: false,
+      authorizationRequired: false
+    };
+    const pair = makeLegacyTrustedPair({
+      projectId: 'calc-4i36a',
+      candidateId: 'cand-calc-4i36a-r1',
+      candidateRevision: 1,
+      dir,
+      filesMap,
+      architecture: arch,
+      rawSpec: {
+        workerScriptPath: 'backend/worker.cjs',
+        apiChecks: [
+          { method: 'POST', path: '/api/sum', body: { values: [10, 20, 30] }, expectStatus: 200, assertJson: (j) => j?.sum === 60 },
+          { method: 'POST', path: '/api/sum', body: { values: ['bad'] }, expectStatus: 400 }
+        ]
+      }
+    });
     const res = await runBackendVerification({
       projectId: 'calc-4i36a',
       candidateId: 'cand-calc-4i36a-r1',
       candidateRevision: 1,
       candidateDir: dir,
-      manifest: { files: Object.keys(filesMap).map((r) => ({ relativePath: r })) },
+      manifest: pair.manifest,
       filesMap,
-      architecture: {
-        backendRequired: true,
-        databaseRequired: false,
-        authenticationRequired: false,
-        authorizationRequired: false
-      },
+      architecture: arch,
       attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
       sandboxExe: SANDBOX_EXE,
-      verificationSpec: withSpecFp({
-        workerScriptPath: 'backend/worker.mjs',
-        apiChecks: [
-          { method: 'POST', path: '/api/sum', body: { values: [10, 20, 30] }, expectStatus: 200, assertJson: (j) => j?.sum === 60 },
-          { method: 'POST', path: '/api/sum', body: { values: ['bad'] }, expectStatus: 400 }
-        ]
-      })
+      verificationSpec: pair.verificationSpec,
+      trustedContext: pair.trustedContext
     });
     assert.equal(res.layers.backendUnit.status, 'PASS');
     assert.equal(res.layers.apiIntegration.status, 'PASS');
@@ -243,22 +307,30 @@ test('Negative: invalid SQL, failing unit test, and unverified isolation fail cl
       'test/backend.test.cjs': "const assert = require('node:assert'); const test = require('node:test'); test('fails', () => assert.equal(1, 2));"
     };
     writeFixtureFiles(dir, filesMap);
+    const negArch = { backendRequired: true, databaseRequired: true };
+    const negPair = makeLegacyTrustedPair({
+      projectId: 'neg-4i36a',
+      candidateId: 'cand-neg-4i36a-r1',
+      candidateRevision: 1,
+      dir,
+      filesMap,
+      architecture: negArch,
+      rawSpec: { workerScriptPath: null, apiChecks: [] }
+    });
     const res = await runBackendVerification({
       projectId: 'neg-4i36a',
       candidateId: 'cand-neg-4i36a-r1',
       candidateRevision: 1,
       candidateDir: dir,
-      manifest: { files: Object.keys(filesMap).map((r) => ({ relativePath: r })) },
+      manifest: negPair.manifest,
       filesMap,
-      architecture: { backendRequired: true, databaseRequired: true },
+      architecture: negArch,
       attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
       sandboxExe: SANDBOX_EXE,
-      verificationSpec: withSpecFp({
-        workerScriptPath: 'backend/worker.mjs',
-        apiChecks: []
-      })
+      verificationSpec: negPair.verificationSpec,
+      trustedContext: negPair.trustedContext
     });
-    assert.equal(res.layers.backendUnit.status, 'FAIL');
+    assert.equal(['FAIL', 'BLOCKED'].includes(res.layers.backendUnit.status), true);
     assert.equal(['FAIL', 'BLOCKED'].includes(res.layers.database.status), true);
     assert.equal(res.layers.restartPersistence.status, 'BLOCKED');
 

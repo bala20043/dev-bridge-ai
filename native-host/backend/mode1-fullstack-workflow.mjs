@@ -22,7 +22,13 @@ import {
 import { runAppContainerCanaryAttestationAsync } from './fullstack-isolation-runtime.mjs';
 import { buildFullstackVerificationReport } from './fullstack-verification-engine.mjs';
 import { validateApplicationContract } from './fullstack-application-contract.mjs';
-import { buildBackendVerificationSpec, validateBackendVerificationSpec, canonicalSha } from './fullstack-verification-spec.mjs';
+import {
+  buildBackendVerificationSpec,
+  buildTrustedBackendExecutionContext,
+  validateBackendVerificationSpec,
+  validateTrustedBackendExecutionSpec,
+  canonicalSha
+} from './fullstack-verification-spec.mjs';
 
 const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
 
@@ -437,11 +443,18 @@ export async function runFullStackWorkflow(
       callCounts
     });
   }
-  const applicationFingerprint = computeContentFingerprint(filesMap);
-  const testFilesMap = Object.fromEntries(
-    Object.entries(filesMap).filter(([k]) => /^test\/.*\.test\.cjs$/i.test(k.replace(/\\/g, '/')))
-  );
-  const trustedTestSuiteFingerprint = computeContentFingerprint(testFilesMap);
+  const trustedContext = buildTrustedBackendExecutionContext({
+    projectId: pid,
+    candidateId,
+    candidateRevision,
+    approvedArchitecture: arch,
+    approvedApplicationContract: applicationContract,
+    approvedManifest: built.manifest,
+    approvedRequirements: built.manifest.requirements || [],
+    filesMap
+  });
+  const applicationFingerprint = trustedContext.applicationFingerprint;
+  const trustedTestSuiteFingerprint = trustedContext.trustedTestSuiteFingerprint;
   const specBuilt = buildBackendVerificationSpec({
     projectId: pid,
     candidateId,
@@ -453,16 +466,7 @@ export async function runFullStackWorkflow(
     trustedTestSuiteFingerprint
   });
   const specValid = specBuilt.ok
-    ? validateBackendVerificationSpec(specBuilt.spec, {
-        projectId: pid,
-        candidateId,
-        candidateRevision,
-        manifestFingerprint: built.manifest.manifestFingerprint,
-        applicationFingerprint,
-        trustedTestSuiteFingerprint,
-        architecture: arch,
-        stage: 'execution'
-      })
+    ? validateTrustedBackendExecutionSpec(specBuilt.spec, trustedContext, { filesMap })
     : specBuilt;
   if (!specValid.ok) {
     throw Object.assign(new Error(specValid.code), {
@@ -482,7 +486,8 @@ export async function runFullStackWorkflow(
         filesMap,
         applicationFingerprint,
         attestation,
-        verificationSpec: specBuilt.ok ? specBuilt.spec : null
+        verificationSpec: specBuilt.ok ? specBuilt.spec : null,
+        trustedContext
       })
     : {};
   // F08: Require OS_SANDBOX_ENFORCED receipts across ALL mandatory applicable layers derived from trusted architecture.

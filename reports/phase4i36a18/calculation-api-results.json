@@ -1,0 +1,29 @@
+{
+  "phase": "4I.3.6A.18",
+  "scenario": "V15",
+  "fixture": "Calculation API (backend/calc.cjs + backend/worker.cjs + test/calc.test.cjs)",
+  "sandboxExecutable": "C:\\Users\\balam\\Downloads\\devbridge-ai-cli-consolidation\\installer\\dist\\payload\\devbridge-sandbox.exe",
+  "validCandidate": {
+    "ok": true,
+    "status": "PASS",
+    "enforcementLevel": "OS_SANDBOX_ENFORCED",
+    "isolationVerified": true,
+    "layers": {
+      "backendUnit": "PASS",
+      "apiIntegration": "PASS",
+      "database": "NOT_REQUIRED",
+      "authentication": "NOT_REQUIRED",
+      "authorization": "NOT_REQUIRED",
+      "restartPersistence": "NOT_REQUIRED"
+    }
+  },
+  "mutatedCandidate": {
+    "mutation": "return a + b + 1;",
+    "ok": false,
+    "status": "FAIL",
+    "layers": {
+      "backendUnit": "FAIL",
+      "apiIntegration": "FAIL"
+    }
+  }
+}

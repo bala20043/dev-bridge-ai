@@ -14,6 +14,7 @@ import {
 } from '../../native-host/backend/fullstack-communication-broker.mjs';
 import {
   buildBackendVerificationSpec,
+  buildTrustedBackendExecutionContext,
   canonicalSha
 } from '../../native-host/backend/fullstack-verification-spec.mjs';
 
@@ -137,28 +138,39 @@ test('V15: valid fingerprinted Calculation API spec executes inside real Windows
 
     const filesMap = { 'backend/worker.cjs': workerSrc, 'test/calc.test.cjs': testSrc };
     const manifest = { files: [{ relativePath: 'backend/worker.cjs' }, { relativePath: 'test/calc.test.cjs' }] };
+    const applicationContract = {
+      schemaVersion: 1,
+      api: {
+        routes: [{
+          method: 'POST',
+          path: '/api/sum',
+          sampleBody: { a: 10, b: 20 },
+          invalidBody: { a: 'bad', b: 2 },
+          expectStatus: 200,
+          invalidExpectStatus: 400,
+          assertions: [{ op: 'numericEquals', path: 'sum', value: 30 }]
+        }]
+      }
+    };
+    const trustedContext = buildTrustedBackendExecutionContext({
+      projectId: 'prj-v15-calc',
+      candidateId: 'cand-prj-v15-calc-r1',
+      candidateRevision: 1,
+      approvedArchitecture: CALC_ARCH,
+      approvedApplicationContract: applicationContract,
+      approvedManifest: manifest,
+      candidateDir: dir,
+      filesMap
+    });
     const built = buildBackendVerificationSpec({
       projectId: 'prj-v15-calc',
       candidateId: 'cand-prj-v15-calc-r1',
       candidateRevision: 1,
       architecture: CALC_ARCH,
       manifest,
-      applicationFingerprint: canonicalSha(filesMap),
-      trustedTestSuiteFingerprint: canonicalSha({ 'test/calc.test.cjs': testSrc }),
-      applicationContract: {
-        schemaVersion: 1,
-        api: {
-          routes: [{
-            method: 'POST',
-            path: '/api/sum',
-            sampleBody: { a: 10, b: 20 },
-            invalidBody: { a: 'bad', b: 2 },
-            expectStatus: 200,
-            invalidExpectStatus: 400,
-            assertions: [{ op: 'numericEquals', path: 'sum', value: 30 }]
-          }]
-        }
-      }
+      applicationFingerprint: trustedContext.applicationFingerprint,
+      trustedTestSuiteFingerprint: trustedContext.trustedTestSuiteFingerprint,
+      applicationContract
     });
     assert.equal(built.ok, true, built.code);
 
@@ -172,6 +184,7 @@ test('V15: valid fingerprinted Calculation API spec executes inside real Windows
       architecture: CALC_ARCH,
       attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
       verificationSpec: built.spec,
+      trustedContext,
       sandboxExe: DEFAULT_SANDBOX_EXE
     });
     assert.equal(res.isolationVerified, true);
