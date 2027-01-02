@@ -25,6 +25,7 @@ import { validateApplicationContract } from './fullstack-application-contract.mj
 import {
   buildBackendVerificationSpec,
   buildTrustedBackendExecutionContext,
+  resolveTrustedBackendTestSuite,
   validateBackendVerificationSpec,
   validateTrustedBackendExecutionSpec,
   canonicalSha
@@ -443,6 +444,11 @@ export async function runFullStackWorkflow(
       callCounts
     });
   }
+  const trustedSuite = resolveTrustedBackendTestSuite({
+    projectId: pid,
+    architecture: arch,
+    applicationContract
+  });
   const trustedContext = buildTrustedBackendExecutionContext({
     projectId: pid,
     candidateId,
@@ -451,7 +457,10 @@ export async function runFullStackWorkflow(
     approvedApplicationContract: applicationContract,
     approvedManifest: built.manifest,
     approvedRequirements: built.manifest.requirements || [],
-    filesMap
+    filesMap,
+    trustedTestFilesMap: trustedSuite.ok ? trustedSuite.trustedTestFilesMap : null,
+    trustedTestSuiteRequired: Boolean(trustedSuite.required),
+    trustedTestProvenance: trustedSuite.provenance || null
   });
   const applicationFingerprint = trustedContext.applicationFingerprint;
   const trustedTestSuiteFingerprint = trustedContext.trustedTestSuiteFingerprint;
@@ -487,7 +496,8 @@ export async function runFullStackWorkflow(
         applicationFingerprint,
         attestation,
         verificationSpec: specBuilt.ok ? specBuilt.spec : null,
-        trustedContext
+        trustedContext,
+        trustedTestFilesMap: trustedSuite.ok ? trustedSuite.trustedTestFilesMap : null
       })
     : {};
   // F08: Require OS_SANDBOX_ENFORCED receipts across ALL mandatory applicable layers derived from trusted architecture.

@@ -469,6 +469,78 @@ export async function verifyDatabaseAndRestartPersistence({
  * the Trusted Communication Broker (127.0.0.1:0, NEVER port 4000) backed by
  * isolated Windows AppContainer workers.
  */
+export async function verifyIndependentTrustedTests({
+  trustedTestFilesMap = null,
+  candidateDir,
+  provenance = 'backend-approved-independent-suite',
+  sandboxExe = DEFAULT_SANDBOX_EXE,
+  timeoutMs = 15000,
+  hooks = null
+}) {
+  if (!trustedTestFilesMap || typeof trustedTestFilesMap !== 'object' || Object.keys(trustedTestFilesMap).length === 0) {
+    return makeLayer('NOT_REQUIRED', { provenance: null });
+  }
+  const t0 = Date.now();
+  const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-trusted-tests-'));
+  let passed = 0;
+  let failed = 0;
+  let skipped = 0;
+  let allEnforced = true;
+  const errors = [];
+  const fileResults = [];
+  try {
+    for (const [relRaw, content] of Object.entries(trustedTestFilesMap)) {
+      const rel = String(relRaw).replace(/\\/g, '/');
+      const dest = path.join(stageDir, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, String(content), 'utf8');
+      const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-it-'));
+      let res;
+      try {
+        if (typeof hooks?.onWorkerLaunch === 'function') hooks.onWorkerLaunch('independentTrustedTests');
+        res = await runInAppContainer({
+          sandboxExe,
+          profileName: `DevBridge.IT.${Date.now()}.${process.pid}.${fileResults.length}`,
+          args: ['--', dest],
+          cwd: candidateDir,
+          readonlyDirs: [candidateDir, stageDir],
+          writableDirs: [dataDir],
+          timeoutMs
+        });
+      } finally {
+        fs.rmSync(dataDir, { recursive: true, force: true });
+      }
+      if (res.enforcementLevel !== 'OS_SANDBOX_ENFORCED' || res.cleanupOk !== true) allEnforced = false;
+      const out = String(res.stdout || '') + '\n' + String(res.stderr || '');
+      const passM = out.match(/\bpass (\d+)/i);
+      const failM = out.match(/\bfail (\d+)/i);
+      const skipM = out.match(/\bskipped (\d+)/i);
+      const p = passM ? Number(passM[1]) : 0;
+      const f = failM ? Number(failM[1]) : 0;
+      const s = skipM ? Number(skipM[1]) : 0;
+      passed += p;
+      failed += f;
+      skipped += s;
+      const ok = res.exitCode === 0 && f === 0 && s === 0;
+      fileResults.push({ file: rel, exitCode: res.exitCode, passed: p, failed: f, skipped: s, ok });
+      if (!ok) errors.push(`${rel}: exit=${res.exitCode}, fail=${f}, skip=${s}`);
+    }
+    const status = failed === 0 && skipped === 0 && errors.length === 0 && passed > 0 ? 'PASS' : 'FAIL';
+    return makeLayer(status, {
+      provenance,
+      passed,
+      failed,
+      skipped,
+      fileResults,
+      enforcementLevel: allEnforced ? 'OS_SANDBOX_ENFORCED' : 'UNVERIFIED',
+      durationMs: Date.now() - t0,
+      ...(errors.length ? { detail: errors.join('; ') } : {})
+    });
+  } finally {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+  }
+}
+
 export async function verifyBrokerApiAuthRbac({
   projectId = 'verify-backend',
   candidateDir,
@@ -478,7 +550,8 @@ export async function verifyBrokerApiAuthRbac({
   rbacChecks = null,
   sharedRuntimeDir = null,
   sandboxExe = DEFAULT_SANDBOX_EXE,
-  timeoutMs = 15000
+  timeoutMs = 15000,
+  hooks = null
 }) {
   if (!workerScriptPath || !fs.existsSync(workerScriptPath)) {
     return {
@@ -501,8 +574,18 @@ export async function verifyBrokerApiAuthRbac({
       approvedApiPrefixes: ['/api/'],
       timeoutMs
     });
+    if (typeof hooks?.onBrokerStart === 'function') hooks.onBrokerStart();
 
-    const callApi = async (method, urlPath, { body = null, token = null, query = null } = {}) => {
+    const callApi = async (method, urlPath, { body = null, token = null, query = null, kind = 'api' } = {}) => {
+      if (kind === 'auth') {
+        if (typeof hooks?.onAuthenticationOperation === 'function') hooks.onAuthenticationOperation();
+        else if (typeof hooks?.onAuthenticationOperations === 'function') hooks.onAuthenticationOperations(1);
+      } else if (kind === 'rbac') {
+        if (typeof hooks?.onAuthorizationOperation === 'function') hooks.onAuthorizationOperation();
+      } else {
+        if (typeof hooks?.onApiOperation === 'function') hooks.onApiOperation();
+        else if (typeof hooks?.onApiOperations === 'function') hooks.onApiOperations(1);
+      }
       const headers = {};
       if (body !== null) headers['content-type'] = 'application/json';
       if (token) headers.authorization = `Bearer ${token}`;
@@ -531,19 +614,19 @@ export async function verifyBrokerApiAuthRbac({
       const authErrors = [];
       // 1. Unauthenticated protected request must be 401
       if (authChecks.protectedPath) {
-        const unauth = await callApi('GET', authChecks.protectedPath);
+        const unauth = await callApi('GET', authChecks.protectedPath, { kind: 'auth' });
         if (unauth.status === 401) authPassed++;
         else { authFailed++; authErrors.push(`Expected 401 unauth on ${authChecks.protectedPath}, got ${unauth.status}`); }
       }
       // 2. Invalid password must be 401
       if (authChecks.invalidLogin) {
-        const bad = await callApi('POST', authChecks.loginPath, { body: authChecks.invalidLogin });
+        const bad = await callApi('POST', authChecks.loginPath, { body: authChecks.invalidLogin, kind: 'auth' });
         if (bad.status === 401) authPassed++;
         else { authFailed++; authErrors.push(`Expected 401 invalid login, got ${bad.status}`); }
       }
       // 3. Valid logins per role
       for (const [role, creds] of Object.entries(authChecks.logins || {})) {
-        const okRes = await callApi('POST', authChecks.loginPath, { body: creds });
+        const okRes = await callApi('POST', authChecks.loginPath, { body: creds, kind: 'auth' });
         if (okRes.status === 200 && okRes.json?.token) {
           tokensByRole[role] = okRes.json.token;
           authPassed++;
@@ -680,7 +763,7 @@ export async function runBackendVerification({
   candidateRevision,
   candidateDir,
   manifest,
-  filesMap = {},
+  filesMap = null,
   architecture = null,
   attestation = null,
   verificationSpec = null,
@@ -774,6 +857,16 @@ export async function runBackendVerification({
   try {
     if (typeof hooks?.onWorkerLaunch === 'function') hooks.onWorkerLaunch('backendUnit');
     const backendUnit = await verifyBackendUnitTests({ candidateDir, testFiles, sandboxExe, timeoutMs });
+    const independentTrustedTests = trustedTestFilesMap && Object.keys(trustedTestFilesMap).length > 0
+      ? await verifyIndependentTrustedTests({
+          trustedTestFilesMap,
+          candidateDir,
+          provenance: trustedContext?.trustedTestSuiteProvenance || 'backend-approved-independent-suite',
+          sandboxExe,
+          timeoutMs,
+          hooks
+        })
+      : makeLayer('NOT_REQUIRED', { provenance: null });
     if (architecture.databaseRequired && typeof hooks?.onDatabaseInit === 'function') hooks.onDatabaseInit();
     const { database, restartPersistence } = architecture.databaseRequired
       ? await verifyDatabaseAndRestartPersistence({
@@ -793,13 +886,6 @@ export async function runBackendVerification({
       ? (path.isAbsolute(verificationSpec.workerScriptPath) ? verificationSpec.workerScriptPath : path.join(candidateDir, verificationSpec.workerScriptPath))
       : null;
 
-    if (typeof hooks?.onBrokerStart === 'function') hooks.onBrokerStart();
-    if (Array.isArray(verificationSpec.apiChecks) && verificationSpec.apiChecks.length > 0 && typeof hooks?.onApiOperations === 'function') {
-      hooks.onApiOperations(verificationSpec.apiChecks.length);
-    }
-    if (architecture.authenticationRequired && typeof hooks?.onAuthenticationOperations === 'function') {
-      hooks.onAuthenticationOperations();
-    }
     const { apiIntegration, authentication, authorization } = await verifyBrokerApiAuthRbac({
       projectId,
       candidateDir,
@@ -809,10 +895,11 @@ export async function runBackendVerification({
       rbacChecks: architecture.authorizationRequired ? (verificationSpec.rbacChecks || null) : null,
       sharedRuntimeDir,
       sandboxExe,
-      timeoutMs
+      timeoutMs,
+      hooks
     });
 
-    const activeLayers = [backendUnit, database, restartPersistence, apiIntegration, authentication, authorization]
+    const activeLayers = [backendUnit, independentTrustedTests, database, restartPersistence, apiIntegration, authentication, authorization]
       .filter((l) => l && l.status !== 'NOT_REQUIRED');
     // R07: Do NOT filter out missing enforcement receipts — every required layer must have OS_SANDBOX_ENFORCED.
     const derivedEnforcement = activeLayers.length > 0 && activeLayers.every((l) => l.enforcementLevel === 'OS_SANDBOX_ENFORCED')
@@ -823,6 +910,7 @@ export async function runBackendVerification({
     return {
       ok: allPassed && derivedEnforcement === 'OS_SANDBOX_ENFORCED',
       status: allPassed ? 'PASS' : 'FAIL',
+      reviewPreflightReady: allPassed && derivedEnforcement === 'OS_SANDBOX_ENFORCED',
       schemaVersion: 1,
       projectId,
       candidateId,
@@ -833,6 +921,7 @@ export async function runBackendVerification({
       isolationVerified: derivedEnforcement === 'OS_SANDBOX_ENFORCED',
       layers: {
         backendUnit,
+        independentTrustedTests,
         database,
         restartPersistence,
         apiIntegration,

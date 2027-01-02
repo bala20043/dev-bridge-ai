@@ -1,0 +1,14 @@
+{
+  "phase": "4I.3.6A.20",
+  "scope": "STEP 1A.2 — P01–P06 (V01–V45)",
+  "baseCommit": "f98623d1f60ea1664aa1fddcacf7a21ada54feec",
+  "totalPrimary": 45,
+  "passed": 45,
+  "failed": 0,
+  "skipped": 0,
+  "suites": [
+    "tests/backend/phase4i36a18-trusted-specification.test.mjs (V01-V15: 15/15 PASS)",
+    "tests/backend/phase4i36a19-execution-context.test.mjs (V16-V25: 10/10 PASS)",
+    "tests/backend/phase4i36a20-execution-integrity.test.mjs (V26-V45: 20/20 PASS)"
+  ]
+}

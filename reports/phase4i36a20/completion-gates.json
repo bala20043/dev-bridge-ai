@@ -1,0 +1,13 @@
+{
+  "phase": "4I.3.6A.20",
+  "gatesPassed": 25,
+  "gatesTotal": 25,
+  "classification": "A. STEP 1A.2 COMPLETE AND INDEPENDENTLY REPRODUCIBLE",
+  "gates": {
+    "C01": "PASS", "C02": "PASS", "C03": "PASS", "C04": "PASS", "C05": "PASS",
+    "C06": "PASS", "C07": "PASS", "C08": "PASS", "C09": "PASS", "C10": "PASS",
+    "C11": "PASS", "C12": "PASS", "C13": "PASS", "C14": "PASS", "C15": "PASS",
+    "C16": "PASS", "C17": "PASS", "C18": "PASS", "C19": "PASS", "C20": "PASS",
+    "C21": "PASS", "C22": "PASS", "C23": "PASS", "C24": "PASS", "C25": "PASS"
+  }
+}

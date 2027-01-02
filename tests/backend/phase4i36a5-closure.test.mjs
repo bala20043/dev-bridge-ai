@@ -145,7 +145,7 @@ test('F02: content-based fingerprint & execution-stage REQUIRED_FINGERPRINT_MISS
   assert.notEqual(fp1, fp2, 'fingerprint must change when file contents change');
 
   const arch = { backendRequired: true, databaseRequired: false, authenticationRequired: false, authorizationRequired: false, backendEntry: 'backend/worker.cjs' };
-  const manifest = { projectId: 'p', manifestFingerprint: canonicalSha(['backend/worker.cjs']), files: [{ relativePath: 'backend/worker.cjs' }] };
+  const manifest = { projectId: 'p', files: [{ relativePath: 'backend/worker.cjs' }] };
   const built = buildBackendVerificationSpec({
     projectId: 'p',
     candidateId: 'cand-p-r1',
@@ -160,6 +160,9 @@ test('F02: content-based fingerprint & execution-stage REQUIRED_FINGERPRINT_MISS
   assert.equal(built.ok, true);
 
   // Tampering verificationSpecFingerprint fails inside runBackendVerification BEFORE spawning any worker
+  const f02Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-f02-'));
+  fs.mkdirSync(path.join(f02Dir, 'backend'), { recursive: true });
+  fs.writeFileSync(path.join(f02Dir, 'backend/worker.cjs'), 'module.exports = () => ({});', 'utf8');
   const tampered = { ...built.spec, verificationSpecFingerprint: 'deadbeef' };
   const trustedContext = buildTrustedBackendExecutionContext({
     projectId: 'p',
@@ -167,20 +170,26 @@ test('F02: content-based fingerprint & execution-stage REQUIRED_FINGERPRINT_MISS
     candidateRevision: 1,
     approvedArchitecture: arch,
     approvedManifest: manifest,
+    candidateDir: f02Dir,
     filesMap: { 'backend/worker.cjs': 'module.exports = () => ({});' }
   });
-  const runRes = await runBackendVerification({
-    projectId: 'p',
-    candidateId: 'cand-p-r1',
-    candidateRevision: 1,
-    candidateDir: os.tmpdir(),
-    manifest,
-    filesMap: { 'backend/worker.cjs': 'module.exports = () => ({});' },
-    architecture: arch,
-    attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
-    verificationSpec: tampered,
-    trustedContext
-  });
+  let runRes;
+  try {
+    runRes = await runBackendVerification({
+      projectId: 'p',
+      candidateId: 'cand-p-r1',
+      candidateRevision: 1,
+      candidateDir: f02Dir,
+      manifest,
+      filesMap: { 'backend/worker.cjs': 'module.exports = () => ({});' },
+      architecture: arch,
+      attestation: { enforcementLevel: 'ISOLATION_VERIFIED' },
+      verificationSpec: tampered,
+      trustedContext
+    });
+  } finally {
+    fs.rmSync(f02Dir, { recursive: true, force: true });
+  }
   assert.equal(runRes.isolationVerified, false);
   assert.equal(runRes.errorCode, 'VERIFICATION_SPEC_FINGERPRINT_MISMATCH');
 

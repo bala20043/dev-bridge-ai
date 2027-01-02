@@ -1,0 +1,11 @@
+{
+  "phase": "4I.3.6A.20",
+  "canonicalDir": "C:\\Users\\balam\\Downloads\\devbridge ai\\native-host\\backend",
+  "installedDir": "C:\\Users\\balam\\Downloads\\DevBridge-Custom-Codex\\backend",
+  "files": {
+    "fullstack-backend-verifier.mjs": { "match": true, "sha256": "C0604ADB4EEFEA5A19D067B748B0D13330A331548236F6AEB27C0FEB0B07178B" },
+    "fullstack-verification-spec.mjs": { "match": true, "sha256": "86ABA058EEF9BCD772EDD9F81A00E77AE7DEC60C3FC821DBF6CF1E6A14AD03C2" },
+    "mode1-fullstack-adapters.mjs": { "match": true, "sha256": "5FE5A5E5B3E7705171401EE652B3456A0194D937314902972585F9AA734D33FD" },
+    "mode1-fullstack-workflow.mjs": { "match": true, "sha256": "59317C261340201F2DA5D5E7FE4E7419885A96D5BDEE20B607F80C946530D252" }
+  }
+}

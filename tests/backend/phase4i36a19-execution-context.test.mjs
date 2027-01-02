@@ -101,7 +101,9 @@ function createBaseline({
   projectId = 'prj-4i36a19',
   candidateId = 'cand-4i36a19-r1',
   candidateRevision = 1,
-  trustedTestFilesMap = { 'trusted/sum.verify.cjs': 'module.exports = () => ({ ok: true });' },
+  trustedTestFilesMap = {
+    'trusted/sum.verify.cjs': "const assert = require('node:assert/strict'); const test = require('node:test'); const { sumNumbers } = require(process.cwd() + '/backend/calc.cjs'); test('independent sum check', () => assert.equal(sumNumbers([10, 20]), 30));"
+  },
   trustedTestSuiteRequired = true
 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-4i36a19-'));
@@ -595,7 +597,7 @@ test('V25: positive-control observers genuinely increment during real AppContain
     assert.equal(res.status, 'PASS');
     assert.equal(res.enforcementLevel, 'OS_SANDBOX_ENFORCED');
     assert.equal(counters.candidateRuntimeSetups, 1);
-    assert.equal(counters.applicationWorkerLaunches, 1);
+    assert.equal(counters.applicationWorkerLaunches, 2);
     assert.equal(counters.candidateBrokerStarts, 1);
     assert.equal(counters.apiOperations, 2);
     assert.equal(counters.liveAiRequests, 0);

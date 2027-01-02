@@ -1,0 +1,14 @@
+{
+  "phase": "4I.3.6A.20",
+  "independentExecution": {
+    "V38_appPass_indFail": { "backendUnit": "PASS", "independentTrustedTests": "FAIL", "overall": "FAIL", "reviewPreflightReady": false },
+    "V39_indPass_appFail": { "backendUnit": "FAIL", "independentTrustedTests": "PASS", "overall": "FAIL", "reviewPreflightReady": false },
+    "V40_bothPass": { "backendUnit": "PASS", "independentTrustedTests": "PASS", "apiIntegration": "PASS", "overall": "PASS", "enforcementLevel": "OS_SANDBOX_ENFORCED" }
+  },
+  "observerMatrix": {
+    "V41_apiDispatchObserver": { "apiOperations": 1, "candidateBrokerStarts": 1, "applicationWorkerLaunches": 2 },
+    "V43_workflowNegative": { "reviewDispatches": 0, "deliveryAttempts": 0, "liveAiRequests": 0 },
+    "V44_atomicDeliveryControl": { "reviewDispatches": 1, "deliveryAttempts": 1, "liveAiRequests": 0 },
+    "V45_offlineTransportGuard": { "aiTransportAttempts": 1, "mockAiTransportCalls": 1, "liveAiRequests": 0 }
+  }
+}
