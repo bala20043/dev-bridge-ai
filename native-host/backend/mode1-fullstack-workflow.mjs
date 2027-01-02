@@ -40,6 +40,52 @@ export function sanitizeContractForPrompt(contract) {
 }
 
 /**
+ * F03: Atomic checkpoint save/load/validation for durable candidate recovery.
+ * Never silently resets an existing r2/r3 candidate back to r1.
+ */
+export function saveFullStackCheckpointAtomic(cpPath, state) {
+  fs.mkdirSync(path.dirname(cpPath), { recursive: true });
+  const tmpPath = `${cpPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify({ ...state, savedAt: new Date().toISOString() }, null, 2), 'utf8');
+  fs.renameSync(tmpPath, cpPath);
+  return cpPath;
+}
+
+export function validateFullStackCheckpoint(cp) {
+  if (!cp || typeof cp !== 'object') {
+    return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'Checkpoint must be a JSON object.' };
+  }
+  if (!cp.projectId || typeof cp.projectId !== 'string') {
+    return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'Missing projectId.' };
+  }
+  if (!Number.isInteger(cp.candidateRevision) || cp.candidateRevision < 1) {
+    return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'candidateRevision must be an integer >= 1.' };
+  }
+  if (!cp.candidateId || typeof cp.candidateId !== 'string') {
+    return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'Missing candidateId.' };
+  }
+  if (typeof cp.codexUsed !== 'number' || cp.codexUsed < 0) {
+    return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'Invalid codexUsed counter.' };
+  }
+  return { ok: true };
+}
+
+export function loadFullStackCheckpoint(cpPath) {
+  if (!cpPath || !fs.existsSync(cpPath)) {
+    return { ok: false, code: 'CHECKPOINT_MISSING', reason: 'Checkpoint file does not exist.' };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(cpPath, 'utf8'));
+  } catch (err) {
+    return { ok: false, code: 'CHECKPOINT_CORRUPT', reason: `Invalid checkpoint JSON: ${err.message}` };
+  }
+  const valid = validateFullStackCheckpoint(parsed);
+  if (!valid.ok) return valid;
+  return { ok: true, checkpoint: parsed };
+}
+
+/**
  * F02: Computes canonical content-based source fingerprint from actual file bytes.
  * Never hashes filenames alone.
  */
@@ -172,7 +218,7 @@ export async function runFullStackWorkflow(
     entryPoints: Array.isArray(plan.entryPoints) && plan.entryPoints.length > 0 ? plan.entryPoints : [defaultEntry],
     files: plan.files,
     tasks: plan.tasks || [],
-    requirements: plan.requirements || [{ id: 'REQ-1', text: input.description }],
+    requirements: Array.isArray(plan.requirements) ? plan.requirements : [],
     approvedBudgets: { codexBudget: maxBudget }
   });
   if (!built.ok) {
@@ -190,7 +236,11 @@ export async function runFullStackWorkflow(
 
   // R01: Validate pre-generation backend verification spec from trusted plan.applicationContract ONLY.
   // Never accept untrusted input.applicationContract or input.verificationContract overrides.
-  let candidateRevision = 1;
+  const cpFile = path.join(deliveryRoot, '.mode3-checkpoints', pid, 'checkpoint.json');
+  const priorCp = input.resumeFromCheckpoint === true ? loadFullStackCheckpoint(cpFile) : null;
+  let candidateRevision = (priorCp && priorCp.ok && priorCp.checkpoint.projectId === pid)
+    ? priorCp.checkpoint.candidateRevision
+    : 1;
   if (arch.backendRequired) {
     const preSpec = buildBackendVerificationSpec({
       projectId: pid,
@@ -393,7 +443,7 @@ export async function runFullStackWorkflow(
   // 6. Save checkpoint prior to final review (F03: persists full identity, contract, hashes, callCounts)
   const cpDir = path.join(deliveryRoot, '.mode3-checkpoints', pid);
   const fileHashes = Object.fromEntries(Object.entries(filesMap).map(([k, v]) => [k, sha(String(v))]));
-  saveDynamicCheckpoint(path.join(cpDir, 'checkpoint.json'), {
+  saveFullStackCheckpointAtomic(path.join(cpDir, 'checkpoint.json'), {
     projectId: pid,
     candidateId,
     candidateRevision,

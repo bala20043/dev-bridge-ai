@@ -1,0 +1,18 @@
+{
+  "phase": "4I.3.6A.13",
+  "startingCommit": "38bfff1073e9d6419459ce01f7bf20a165d84f1d",
+  "repairs": {
+    "F01": { "status": "VERIFIED", "summary": "Removed REQ-1 fallback in workflow; added mapTasksToManifestFiles() preserving ALL tasks/requirements/deps on shared files" },
+    "F02": { "status": "IMPLEMENTED", "summary": "Execution-stage fingerprints enforced in workflow & spec validator" },
+    "F03": { "status": "VERIFIED", "summary": "Added saveFullStackCheckpointAtomic(), validateFullStackCheckpoint(), and loadFullStackCheckpoint() with r2/r3 preservation and corruption detection" },
+    "F04": { "status": "VERIFIED", "summary": "3-color DFS cycle detection & exact grouped-generation budget preflight passing" },
+    "F05": { "status": "IMPLEMENTED", "summary": "16 declarative assertion operators & broker API checks passing" },
+    "F06": { "status": "IMPLEMENTED", "summary": "Expected auth operation coverage & RBAC worker receipts passing" },
+    "F07": { "status": "IMPLEMENTED", "summary": "Shared application.sqlite multi-entity & 3-broker restart tests passing" },
+    "F08": { "status": "IMPLEMENTED", "summary": "Dynamic attempt_number & brief_revision in reviewFn; mandatory enforcement receipt gate active" },
+    "F09": { "status": "IMPLEMENTED", "summary": "60/60 named N01-N60 cases in phase4i36a4 passing" },
+    "F10": { "status": "IMPLEMENTED", "summary": "CampusFlow 6-layer, Inventory mutation, and Calculation API AppContainer fixtures passing" },
+    "F11": { "status": "IMPLEMENTED", "summary": "mcp-integration.test.js 7/7 PASS; 4 remaining failures are missing optional devbridge-worker-broker.exe / worker-cli.mjs artifacts" },
+    "F12": { "status": "IMPLEMENTED", "summary": "Canonical verify-devbridge-offline.mjs executes 38 syntax + 13 backend + 19 root + 11 compiled Phase 2 suites" }
+  }
+}

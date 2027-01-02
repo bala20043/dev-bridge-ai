@@ -41,6 +41,51 @@ export const REQUIRED_ADAPTER_KEYS = Object.freeze([
 const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
 
 /**
+ * F01/F04: Maps planner tasks to manifest file entries, preserving ALL tasks touching
+ * a shared file (no silent loss via tasks.find()) and deduplicating requirementIds & dependencies.
+ */
+export function mapTasksToManifestFiles(tasks = []) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const taskByKey = new Map();
+  for (const t of list) {
+    const id = t?.taskKey || t?.taskId;
+    if (id) taskByKey.set(id, t);
+  }
+  const uniqueFiles = [
+    ...new Set(list.flatMap((t) => (t?.targetFiles || []).map((f) => String(f).replace(/\\/g, '/'))))
+  ];
+  return uniqueFiles.map((norm) => {
+    const matchingTasks = list.filter((t) =>
+      (t?.targetFiles || []).map((f) => String(f).replace(/\\/g, '/')).includes(norm)
+    );
+    const reqSet = new Set();
+    const depSet = new Set();
+    for (const task of matchingTasks) {
+      for (const rid of task?.requirementIds || []) {
+        if (rid) reqSet.add(rid);
+      }
+      for (const depKey of task?.dependsOn || []) {
+        const depTask = taskByKey.get(depKey);
+        for (const df of depTask?.targetFiles || []) {
+          const dfNorm = String(df).replace(/\\/g, '/');
+          if (dfNorm !== norm && uniqueFiles.includes(dfNorm)) depSet.add(dfNorm);
+        }
+      }
+    }
+    const primaryTask = matchingTasks[0] || null;
+    return {
+      relativePath: norm,
+      role: norm.startsWith('test') ? 'test' : norm.endsWith('.sql') ? 'schema' : norm.endsWith('.md') ? 'doc' : 'source',
+      responsibility: primaryTask?.title || norm,
+      assignedTaskId: primaryTask?.taskKey || primaryTask?.taskId || null,
+      taskIds: matchingTasks.map((t) => t?.taskKey || t?.taskId).filter(Boolean),
+      requirementIds: [...reqSet],
+      dependencies: [...depSet]
+    };
+  });
+}
+
+/**
  * F01: Safely strips only explicit list bullets/markers while preserving meaningful
  * leading numbers, decimals, and negative values (e.g. "100 marks", "0.5 minimum", "-1 is invalid").
  */
@@ -356,30 +401,7 @@ export async function createMode1FullStackAdapters({
           requireApplicationContract: Boolean(architecture.backendRequired)
         });
         budgetLedger.planning += 1;
-        const taskByKey = new Map(rawPlan.tasks.map((t) => [t.taskKey, t]));
-        const uniqueFiles = [...new Set(rawPlan.tasks.flatMap((t) => (t.targetFiles || []).map((f) => String(f).replace(/\\/g, '/'))))];
-        const files = uniqueFiles.map((norm) => {
-          const task = rawPlan.tasks.find((t) => (t.targetFiles || []).map((f) => String(f).replace(/\\/g, '/')).includes(norm));
-          // F04: Preserve real task dependency file mappings instead of hardcoded dependencies: [].
-          const depFiles = [];
-          for (const depKey of task?.dependsOn || []) {
-            const depTask = taskByKey.get(depKey);
-            for (const df of depTask?.targetFiles || []) {
-              const dfNorm = String(df).replace(/\\/g, '/');
-              if (dfNorm !== norm && uniqueFiles.includes(dfNorm) && !depFiles.includes(dfNorm)) {
-                depFiles.push(dfNorm);
-              }
-            }
-          }
-          return {
-            relativePath: norm,
-            role: norm.startsWith('test') ? 'test' : norm.endsWith('.sql') ? 'schema' : norm.endsWith('.md') ? 'doc' : 'source',
-            responsibility: task?.title || norm,
-            assignedTaskId: task?.taskKey || null,
-            requirementIds: Array.isArray(task?.requirementIds) ? [...task.requirementIds] : [],
-            dependencies: depFiles
-          };
-        });
+        const files = mapTasksToManifestFiles(rawPlan.tasks);
         const generationGroups = rawPlan.tasks
           .map((t) => [...new Set((t.targetFiles || []).map((f) => String(f).replace(/\\/g, '/')))])
           .filter((g) => g.length > 0);
@@ -649,7 +671,7 @@ export async function createMode1FullStackAdapters({
       }
     },
 
-    async reviewFn({ projectId: pid, manifest, filesMap, fileHashes, architecture, verificationReport, isolationAttestation }) {
+    async reviewFn({ projectId: pid, candidateRevision = 1, manifest, filesMap, fileHashes, architecture, verificationReport, isolationAttestation }) {
       const ws = makeWorkDir('devbridge-m1fs-rev-');
       try {
         await checkpoint();
@@ -661,8 +683,8 @@ export async function createMode1FullStackAdapters({
         const task = {
           project_id: pid,
           task_id: `rev-${pid}`,
-          attempt_number: 1,
-          brief_revision: 1,
+          attempt_number: Number.isInteger(candidateRevision) && candidateRevision >= 1 ? candidateRevision : 1,
+          brief_revision: Number.isInteger(manifest?.revision) && manifest.revision >= 1 ? manifest.revision : 1,
           brief_hash: manifest.manifestFingerprint,
           title: manifest.projectName,
           instructions: `Review full-stack architecture (${architecture.architectureClassification}), ${manifest.files.length} files, hashes, and verification evidence.`,
