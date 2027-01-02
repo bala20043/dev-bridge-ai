@@ -113,16 +113,19 @@ export function computeManifestFingerprint(manifest) {
         path: f.relativePath,
         type: f.fileType,
         required: Boolean(f.required),
+        assignedTaskId: f.assignedTaskId || null,
+        requirementIds: [...(f.requirementIds || [])].sort(),
         dependencies: [...(f.dependencies || [])].sort()
       }))
       .sort((a, b) => a.path.localeCompare(b.path)),
     tasks: [...(manifest.tasks || [])]
       .map((t) => ({
-        taskId: t.taskId,
+        taskId: t.taskId || t.taskKey,
         dependsOn: [...(t.dependsOn || [])].sort(),
-        files: [...(t.targetFiles || [])].sort()
+        files: [...(t.targetFiles || [])].sort(),
+        requirementIds: [...(t.requirementIds || [])].sort()
       }))
-      .sort((a, b) => a.taskId.localeCompare(b.taskId))
+      .sort((a, b) => String(a.taskId || '').localeCompare(String(b.taskId || '')))
   };
   return sha(JSON.stringify(canonical));
 }
@@ -295,14 +298,21 @@ export function buildDynamicManifest({
     folders,
     files: normFiles,
     dependencies,
-    tasks: tasks.map((t, idx) => ({
-      taskId: t.taskId || `task_${idx + 1}`,
-      title: t.title || `Task ${idx + 1}`,
-      dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn : [],
-      targetFiles: Array.isArray(t.targetFiles) ? t.targetFiles.map((x) => String(x).replace(/\\/g, '/')) : [],
-      requirementIds: Array.isArray(t.requirementIds) ? t.requirementIds : [],
-      status: 'PENDING'
-    })),
+    tasks: tasks.map((t, idx) => {
+      if (t.taskId && t.taskKey && t.taskId !== t.taskKey) {
+        throw Object.assign(new Error(`CONFLICTING_TASK_IDENTITY: taskId=${t.taskId} taskKey=${t.taskKey}`), {
+          code: 'CONFLICTING_TASK_IDENTITY'
+        });
+      }
+      return {
+        taskId: t.taskId || t.taskKey || `task_${idx + 1}`,
+        title: t.title || `Task ${idx + 1}`,
+        dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn : [],
+        targetFiles: Array.isArray(t.targetFiles) ? t.targetFiles.map((x) => String(x).replace(/\\/g, '/')) : [],
+        requirementIds: Array.isArray(t.requirementIds) ? t.requirementIds : [],
+        status: 'PENDING'
+      };
+    }),
     requirements,
     acceptanceChecks,
     allowFullStack: Boolean(allowFullStack),

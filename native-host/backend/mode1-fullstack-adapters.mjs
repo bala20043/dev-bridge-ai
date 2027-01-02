@@ -695,7 +695,7 @@ export async function createMode1FullStackAdapters({
         const report = {
           project_id: pid,
           task_id: task.task_id,
-          attempt_number: 1,
+          attempt_number: task.attempt_number,
           implementation_summary: `Dynamic full-stack candidate (${manifest.files.length} files) verified under ${isolationAttestation?.enforcementLevel || 'UNVERIFIED'}.`,
           test_results: JSON.stringify(verificationReport?.layers || {}),
           passed_tests: Object.values(verificationReport?.layers || {}).filter((l) => l.status === 'PASS').length,

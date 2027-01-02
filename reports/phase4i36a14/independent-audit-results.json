@@ -1,0 +1,20 @@
+{
+  "phase": "4I.3.6A.14",
+  "startingCommit": "3a05c2a702b6921163d74036dc8aae3625d2c8fd",
+  "findings": {
+    "D01": { "status": "VERIFIED", "description": "Planner taskKey normalized to canonical taskId in buildDynamicManifest(); rejects conflicting taskId/taskKey" },
+    "D02": { "status": "VERIFIED", "description": "computeManifestFingerprint() includes assignedTaskId, file requirementIds, and task requirementIds" },
+    "D03": { "status": "VERIFIED", "description": "validateFullStackCheckpoint() rejects mismatched candidateId, fractional codexUsed, and codexUsed > codexLimit" },
+    "D04": { "status": "VERIFIED", "description": "Recovery checkpoint loaded and validated BEFORE spend('planning')" },
+    "D05": { "status": "VERIFIED", "description": "codexUsed and candidateRevision restored before any new request is spent" },
+    "D06": { "status": "VERIFIED", "description": "Missing/corrupt/invalid requested recovery checkpoint fails closed with 0 requests spent" },
+    "D07": { "status": "VERIFIED", "description": "runFullStackWorkflow() passes explicit candidateId and candidateRevision into adapters.reviewFn()" },
+    "D08": { "status": "VERIFIED", "description": "reviewFn() report.attempt_number matches task.attempt_number" },
+    "D09": { "status": "OPEN", "description": "restrictedReview() still receives requireVerifiedExecution: false" },
+    "D10": { "status": "OPEN", "description": "fullstack-backend-verifier.mjs checks verificationSpecFingerprint conditionally when provided" },
+    "D11": { "status": "OPEN", "description": "mode1-fullstack-adapters.mjs still passes verificationSpec || {}" },
+    "D12": { "status": "VERIFIED", "description": "verify-devbridge-offline.mjs reports phase 4I.3.6A.14" },
+    "D13": { "status": "OPEN", "description": "33 of 60 scenarios in phase4i36a4 use synthetic JSON assertion evaluation" },
+    "D14": { "status": "PARTIAL", "description": "Master report, audit-runner-results.json, and independent-audit-results.json generated; full 17-file evidence bundle pending" }
+  }
+}

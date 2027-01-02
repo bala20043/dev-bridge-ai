@@ -51,21 +51,33 @@ export function saveFullStackCheckpointAtomic(cpPath, state) {
   return cpPath;
 }
 
-export function validateFullStackCheckpoint(cp) {
+export function validateFullStackCheckpoint(cp, expectedProjectId = null) {
   if (!cp || typeof cp !== 'object') {
     return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'Checkpoint must be a JSON object.' };
   }
   if (!cp.projectId || typeof cp.projectId !== 'string') {
     return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'Missing projectId.' };
   }
+  if (expectedProjectId && cp.projectId !== expectedProjectId) {
+    return { ok: false, code: 'PROJECT_IDENTITY_MISMATCH', reason: `Checkpoint projectId ${cp.projectId} !== ${expectedProjectId}.` };
+  }
   if (!Number.isInteger(cp.candidateRevision) || cp.candidateRevision < 1) {
     return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'candidateRevision must be an integer >= 1.' };
   }
-  if (!cp.candidateId || typeof cp.candidateId !== 'string') {
-    return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'Missing candidateId.' };
+  const expectedCandId = `cand-${cp.projectId}-r${cp.candidateRevision}`;
+  if (!cp.candidateId || typeof cp.candidateId !== 'string' || cp.candidateId !== expectedCandId) {
+    return { ok: false, code: 'CANDIDATE_IDENTITY_MISMATCH', reason: `Expected candidateId ${expectedCandId}, got ${cp.candidateId}.` };
   }
-  if (typeof cp.codexUsed !== 'number' || cp.codexUsed < 0) {
-    return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'Invalid codexUsed counter.' };
+  if (!Number.isInteger(cp.codexUsed) || cp.codexUsed < 0) {
+    return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'codexUsed must be a non-negative integer.' };
+  }
+  if (cp.codexLimit !== undefined) {
+    if (!Number.isInteger(cp.codexLimit) || cp.codexLimit < 1 || cp.codexLimit > 12) {
+      return { ok: false, code: 'CHECKPOINT_INVALID', reason: 'codexLimit must be an integer between 1 and 12.' };
+    }
+    if (cp.codexUsed > cp.codexLimit) {
+      return { ok: false, code: 'CHECKPOINT_BUDGET_EXCEEDED', reason: `codexUsed (${cp.codexUsed}) exceeds codexLimit (${cp.codexLimit}).` };
+    }
   }
   return { ok: true };
 }
@@ -143,7 +155,30 @@ export async function runFullStackWorkflow(
   }
   const maxBudget = input.requestBudget;
   const reviewReserve = 1;
+  // D04/D05/D06: Load and strictly validate recovery checkpoint BEFORE spending ANY new request.
+  const cpFile = path.join(deliveryRoot, '.mode3-checkpoints', pid, 'checkpoint.json');
   let codexUsed = 0;
+  let candidateRevision = 1;
+  if (input.resumeFromCheckpoint === true) {
+    const loaded = loadFullStackCheckpoint(cpFile);
+    if (!loaded.ok) {
+      throw Object.assign(new Error(loaded.code), {
+        code: loaded.code,
+        reason: loaded.reason || 'Recovery checkpoint missing or invalid; refusing silent fallback to r1.',
+        codexUsed: 0
+      });
+    }
+    const valid = validateFullStackCheckpoint(loaded.checkpoint, pid);
+    if (!valid.ok) {
+      throw Object.assign(new Error(valid.code), {
+        code: valid.code,
+        reason: valid.reason,
+        codexUsed: 0
+      });
+    }
+    codexUsed = loaded.checkpoint.codexUsed;
+    candidateRevision = loaded.checkpoint.candidateRevision;
+  }
   const spend = (stage) => {
     const isReview = stage === 'review';
     const limit = isReview ? maxBudget : maxBudget - reviewReserve;
@@ -236,11 +271,6 @@ export async function runFullStackWorkflow(
 
   // R01: Validate pre-generation backend verification spec from trusted plan.applicationContract ONLY.
   // Never accept untrusted input.applicationContract or input.verificationContract overrides.
-  const cpFile = path.join(deliveryRoot, '.mode3-checkpoints', pid, 'checkpoint.json');
-  const priorCp = input.resumeFromCheckpoint === true ? loadFullStackCheckpoint(cpFile) : null;
-  let candidateRevision = (priorCp && priorCp.ok && priorCp.checkpoint.projectId === pid)
-    ? priorCp.checkpoint.candidateRevision
-    : 1;
   if (arch.backendRequired) {
     const preSpec = buildBackendVerificationSpec({
       projectId: pid,
@@ -470,6 +500,8 @@ export async function runFullStackWorkflow(
   callCounts.reviewAttempts += 1;
   const review = await adapters.reviewFn({
     projectId: pid,
+    candidateId,
+    candidateRevision,
     manifest: built.manifest,
     filesMap,
     fileHashes,
