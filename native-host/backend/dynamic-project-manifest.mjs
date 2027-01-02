@@ -102,6 +102,16 @@ export function inferFileType(filePath) {
   return 'js';
 }
 
+function canonicalizeForHash(value) {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalizeForHash);
+  const out = {};
+  for (const k of Object.keys(value).sort()) {
+    if (value[k] !== undefined) out[k] = canonicalizeForHash(value[k]);
+  }
+  return out;
+}
+
 export function computeManifestFingerprint(manifest) {
   const canonical = {
     manifestVersion: manifest.manifestVersion,
@@ -133,7 +143,7 @@ export function computeManifestFingerprint(manifest) {
         : { id: r?.id || '', text: r?.sourceText || r?.text || '', mandatory: r?.mandatory !== false }))
       .sort((a, b) => String(a.id).localeCompare(String(b.id))),
     acceptanceChecks: [...(manifest.acceptanceChecks || [])]
-      .map((c) => JSON.stringify(c))
+      .map((c) => JSON.stringify(canonicalizeForHash(c)))
       .sort()
   };
   return sha(JSON.stringify(canonical));
@@ -263,6 +273,7 @@ export function buildDynamicManifest({
       fileId: (typeof raw === 'object' && raw.fileId) || `file_${idx + 1}`,
       relativePath: rel,
       fileType: (typeof raw === 'object' && raw.fileType) || inferFileType(rel),
+      role: (typeof raw === 'object' && raw.role) || inferFileType(rel),
       purpose: (typeof raw === 'object' && raw.purpose) || `Application file ${rel}`,
       required: typeof raw === 'object' ? raw.required !== false : true,
       dependencies: typeof raw === 'object' && Array.isArray(raw.dependencies)

@@ -188,27 +188,46 @@ export async function runFullStackWorkflow(
     }
     codexUsed = loaded.checkpoint.codexUsed;
     candidateRevision = loaded.checkpoint.candidateRevision;
-    // E03: A REVIEW_PENDING checkpoint MUST NOT replan or regenerate automatically.
-    if (loaded.checkpoint.status === 'REVIEW_PENDING') {
-      return {
-        ok: true,
-        restored: true,
-        status: 'REVIEW_PENDING',
-        projectId: pid,
-        candidateId: loaded.checkpoint.candidateId,
-        candidateRevision,
-        codexUsed,
-        codexBudget: loaded.checkpoint.codexLimit,
-        callCounts: {
-          planningAttempts: 0,
-          generationAttempts: 0,
-          correctionAttempts: 0,
-          reviewAttempts: 0,
-          deliveryAttempts: 0
-        },
-        checkpoint: loaded.checkpoint
-      };
+    // R03: Explicit stage-aware recovery state machine — NEVER fall through into fresh planning.
+    const SUPPORTED_RECOVERY_STAGES = new Set([
+      'PLANNED',
+      'GENERATING',
+      'CANDIDATE_READY',
+      'VERIFYING',
+      'CORRECTION_REQUIRED',
+      'REVIEW_PENDING',
+      'REVIEW_RUNNING',
+      'ACCEPTED',
+      'DELIVERY_PENDING',
+      'COMPLETED'
+    ]);
+    const savedStage = String(loaded.checkpoint.status || '');
+    if (!SUPPORTED_RECOVERY_STAGES.has(savedStage)) {
+      throw Object.assign(new Error(`INVALID_CHECKPOINT_STAGE: ${savedStage || 'EMPTY'}`), {
+        code: 'INVALID_CHECKPOINT_STAGE',
+        stage: savedStage || null,
+        codexUsed
+      });
     }
+    return {
+      ok: true,
+      restored: true,
+      idempotent: savedStage === 'COMPLETED',
+      status: savedStage,
+      projectId: pid,
+      candidateId: loaded.checkpoint.candidateId,
+      candidateRevision,
+      codexUsed,
+      codexBudget: loaded.checkpoint.codexLimit,
+      callCounts: {
+        planningAttempts: 0,
+        generationAttempts: 0,
+        correctionAttempts: 0,
+        reviewAttempts: 0,
+        deliveryAttempts: 0
+      },
+      checkpoint: loaded.checkpoint
+    };
   }
   const spend = (stage) => {
     const isReview = stage === 'review';
