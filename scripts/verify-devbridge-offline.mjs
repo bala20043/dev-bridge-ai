@@ -69,14 +69,16 @@ const syntax = checkMjsSyntax();
 const backend = runSuiteDir(BACKEND_TEST_DIR, 180000);
 const rootSuites = runSuiteDir(ROOT_TEST_DIR, 180000);
 const phase2TestsDir = process.env.DEVBRIDGE_PHASE2_TESTS_DIR
-  || 'C:\\Users\\balam\\Downloads\\devbridge-ai-cli-consolidation\\phase2\\dist\\tests';
+  || (fs.existsSync(path.join(ROOT, 'phase2', 'dist', 'tests'))
+      ? path.join(ROOT, 'phase2', 'dist', 'tests')
+      : 'C:\\Users\\balam\\Downloads\\devbridge-ai-cli-consolidation\\phase2\\dist\\tests');
 const phase2Compiled = fs.existsSync(phase2TestsDir)
   ? (() => {
       const files = fs.readdirSync(phase2TestsDir)
         .filter((f) => f.endsWith('.test.js'))
         .sort()
         .map((f) => path.join(phase2TestsDir, f));
-      if (files.length === 0) return { available: false, suites: 0, tests: 0, pass: 0, fail: 0, skipped: 0, exitCode: 0 };
+      if (files.length === 0) return { available: false, reason: 'EMPTY_PHASE2_TEST_DIR', suites: 0, tests: 0, pass: 0, fail: 0, skipped: 0, exitCode: 1 };
       const res = spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...files], {
         cwd: path.resolve(phase2TestsDir, '../..'),
         encoding: 'utf8',
@@ -98,11 +100,11 @@ const phase2Compiled = fs.existsSync(phase2TestsDir)
         skipped: getCount('skipped')
       };
     })()
-  : { available: false, suites: 0, tests: 0, pass: 0, fail: 0, skipped: 0, exitCode: 0 };
+  : { available: false, reason: 'MISSING_PHASE2_TEST_DIR', suites: 0, tests: 0, pass: 0, fail: 0, skipped: 0, exitCode: 1 };
 const memAfterMb = Math.round(os.freemem() / (1024 * 1024));
 
 const result = {
-  phase: '4I.3.6A.9',
+  phase: '4I.3.6A.12',
   offlineFlagVerified: true,
   sandboxAvailable: fs.existsSync(DEFAULT_SANDBOX),
   nodeVersion: process.version,
@@ -127,7 +129,9 @@ if (
   rootSuites.fail > 0 ||
   backend.tests === 0 ||
   rootSuites.tests === 0 ||
-  (phase2Compiled.available && (phase2Compiled.exitCode !== 0 || phase2Compiled.fail > 0))
+  !phase2Compiled.available ||
+  phase2Compiled.exitCode !== 0 ||
+  phase2Compiled.fail > 0
 ) {
   process.exit(1);
 }

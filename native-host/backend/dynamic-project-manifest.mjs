@@ -257,7 +257,7 @@ export function buildDynamicManifest({
         ? raw.dependencies.map((d) => String(d).replace(/\\/g, '/'))
         : [],
       assignedTaskId: (typeof raw === 'object' && raw.assignedTaskId) || null,
-      requirementIds: (typeof raw === 'object' && Array.isArray(raw.requirementIds)) ? raw.requirementIds : ['REQ-1'],
+      requirementIds: (typeof raw === 'object' && Array.isArray(raw.requirementIds)) ? raw.requirementIds : [],
       generationStatus: 'PENDING',
       verificationStatus: 'PENDING',
       contentHash: null,
@@ -300,7 +300,7 @@ export function buildDynamicManifest({
       title: t.title || `Task ${idx + 1}`,
       dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn : [],
       targetFiles: Array.isArray(t.targetFiles) ? t.targetFiles.map((x) => String(x).replace(/\\/g, '/')) : [],
-      requirementIds: Array.isArray(t.requirementIds) ? t.requirementIds : ['REQ-1'],
+      requirementIds: Array.isArray(t.requirementIds) ? t.requirementIds : [],
       status: 'PENDING'
     })),
     requirements,

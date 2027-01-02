@@ -375,6 +375,8 @@ export async function createMode1FullStackAdapters({
             relativePath: norm,
             role: norm.startsWith('test') ? 'test' : norm.endsWith('.sql') ? 'schema' : norm.endsWith('.md') ? 'doc' : 'source',
             responsibility: task?.title || norm,
+            assignedTaskId: task?.taskKey || null,
+            requirementIds: Array.isArray(task?.requirementIds) ? [...task.requirementIds] : [],
             dependencies: depFiles
           };
         });
@@ -664,8 +666,8 @@ export async function createMode1FullStackAdapters({
           brief_hash: manifest.manifestFingerprint,
           title: manifest.projectName,
           instructions: `Review full-stack architecture (${architecture.architectureClassification}), ${manifest.files.length} files, hashes, and verification evidence.`,
-          acceptance_criteria: (manifest.requirements || []).map((r) => r.text || String(r)),
-          requirement_ids: (manifest.requirements || []).map((r) => r.id || 'REQ-1'),
+          acceptance_criteria: (manifest.requirements || []).map((r) => (typeof r === 'string' ? r : (r?.sourceText || r?.text || '')).trim()).filter(Boolean),
+          requirement_ids: (manifest.requirements || []).map((r) => (typeof r === 'object' && r?.id ? r.id : null)).filter(Boolean),
           target_files: manifest.files.map((f) => f.relativePath)
         };
         const report = {
