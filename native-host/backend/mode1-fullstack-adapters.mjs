@@ -40,6 +40,73 @@ export const REQUIRED_ADAPTER_KEYS = Object.freeze([
 
 const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
 
+/**
+ * F01: Safely strips only explicit list bullets/markers while preserving meaningful
+ * leading numbers, decimals, and negative values (e.g. "100 marks", "0.5 minimum", "-1 is invalid").
+ */
+function stripListMarker(line) {
+  return String(line || '')
+    .replace(/^\s*(?:[-*•]+)\s+/, '')
+    .replace(/^\s*\d+[.)]\s+/, '')
+    .trim();
+}
+
+/**
+ * F01: Normalizes structured or multiline user requirements with zero silent truncation,
+ * zero overlap between mandatoryIds and optionalIds, and strict duplicate ID rejection.
+ */
+export function normalizeRequirements(input = {}) {
+  let reqList = [];
+  if (Array.isArray(input.requirements) && input.requirements.length > 0) {
+    reqList = input.requirements
+      .map((r, idx) => {
+        if (typeof r === 'string') {
+          const text = r.trim();
+          return text ? { id: `REQ-${idx + 1}`, sourceText: text, mandatory: true, section: 'core' } : null;
+        }
+        const text = String(r?.sourceText || r?.text || '').trim();
+        if (!text) return null;
+        const explicitId = (typeof r?.id === 'string' && r.id.trim()) ? r.id.trim() : `REQ-${idx + 1}`;
+        return {
+          id: explicitId,
+          sourceText: text,
+          mandatory: r?.mandatory !== false,
+          section: r?.section || 'core'
+        };
+      })
+      .filter(Boolean);
+  } else {
+    const rawDesc = String(input.description || '');
+    const lines = rawDesc
+      .split(/\r?\n/)
+      .map(stripListMarker)
+      .filter(Boolean);
+    const effective = lines.length > 0 ? lines : (rawDesc.trim() ? [rawDesc.trim()] : []);
+    reqList = effective.map((text, idx) => ({
+      id: `REQ-${idx + 1}`,
+      sourceText: text,
+      mandatory: true,
+      section: 'core'
+    }));
+  }
+
+  // Reject duplicate requirement IDs
+  const seenIds = new Set();
+  for (const r of reqList) {
+    if (seenIds.has(r.id)) {
+      throw Object.assign(new Error(`DUPLICATE_REQUIREMENT_ID: ${r.id}`), {
+        code: 'DUPLICATE_REQUIREMENT_ID',
+        requirementId: r.id
+      });
+    }
+    seenIds.add(r.id);
+  }
+
+  const mandatoryIds = reqList.filter((r) => r.mandatory).map((r) => r.id);
+  const optionalIds = reqList.filter((r) => !r.mandatory).map((r) => r.id);
+  return { requirements: reqList, mandatoryIds, optionalIds };
+}
+
 const UNTRUSTED_OVERRIDE_KEYS = [
   'mockMode',
   'testMode',
@@ -274,45 +341,14 @@ export async function createMode1FullStackAdapters({
           '',
           input.description
         ].join('\n');
-        // F01: Extract individually traceable requirements without silent truncation or discarding short requirements.
-        const reqList = Array.isArray(input.requirements) && input.requirements.length > 0
-          ? input.requirements
-              .map((r, idx) => {
-                if (typeof r === 'string') {
-                  const text = r.trim();
-                  return text ? { id: `REQ-${idx + 1}`, sourceText: text, mandatory: true, section: 'core' } : null;
-                }
-                const text = String(r?.sourceText || r?.text || '').trim();
-                if (!text) return null;
-                return {
-                  id: (r.id && typeof r.id === 'string' && r.id.trim()) ? r.id.trim() : `REQ-${idx + 1}`,
-                  sourceText: text,
-                  mandatory: r.mandatory !== false,
-                  section: r.section || 'core'
-                };
-              })
-              .filter(Boolean)
-          : (() => {
-              const lines = String(input.description || '')
-                .split(/\r?\n/)
-                .map((l) => l.replace(/^\s*[-*•\d.)]+\s*/, '').trim())
-                .filter(Boolean);
-              const effective = lines.length > 0 ? lines : [String(input.description || '').trim()];
-              return effective.filter(Boolean).map((text, idx) => ({
-                id: `REQ-${idx + 1}`,
-                sourceText: text,
-                mandatory: true,
-                section: 'core'
-              }));
-            })();
-        const mandatoryIds = reqList.filter((r) => r.mandatory).map((r) => r.id);
-        const optionalIds = reqList.filter((r) => !r.mandatory).map((r) => r.id);
+        // F01: Normalize requirements cleanly (no truncation, no overlap, no duplicate IDs, preserves numbers & Unicode).
+        const { requirements: reqList, mandatoryIds, optionalIds } = normalizeRequirements(input);
         const brief = {
           description: briefText,
           hash: sha(briefText),
           revision: 1,
           sourceComplete: true,
-          mandatoryIds: mandatoryIds.length > 0 ? mandatoryIds : reqList.map((r) => r.id),
+          mandatoryIds,
           optionalIds,
           requirements: reqList
         };
