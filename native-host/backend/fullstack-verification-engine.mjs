@@ -19,13 +19,31 @@ export function buildFullstackVerificationReport({ architecture, layers = {} } =
 
   const normalize = (val, required) => {
     if (!required && !val) return { status: 'NOT_REQUIRED' };
-    if (!val) return { status: required ? 'SKIPPED' : 'NOT_REQUIRED' };
-    return {
-      status: LAYER_STATUSES.includes(val.status) ? val.status : 'SKIPPED',
+    if (!val || typeof val !== 'object') return { status: required ? 'SKIPPED' : 'NOT_REQUIRED' };
+    const status = LAYER_STATUSES.includes(val.status) ? val.status : 'SKIPPED';
+    const out = {
+      status,
       ...(val.detail ? { detail: val.detail } : {}),
       ...(typeof val.passed === 'number' ? { passed: val.passed } : {}),
-      ...(typeof val.failed === 'number' ? { failed: val.failed } : {})
+      ...(typeof val.failed === 'number' ? { failed: val.failed } : {}),
+      ...(typeof val.skipped === 'number' ? { skipped: val.skipped } : {}),
+      ...(typeof val.cancelled === 'number' ? { cancelled: val.cancelled } : {}),
+      ...(val.enforcementLevel ? { enforcementLevel: val.enforcementLevel } : {}),
+      ...(val.provenance ? { provenance: val.provenance } : {})
     };
+    if (required && status === 'PASS') {
+      if ((typeof val.passed === 'number' && val.passed <= 0) ||
+          (typeof val.failed === 'number' && val.failed > 0) ||
+          (typeof val.skipped === 'number' && val.skipped > 0) ||
+          (typeof val.cancelled === 'number' && val.cancelled > 0)) {
+        out.status = 'FAIL';
+        out.detail = out.detail || 'INDEPENDENT_EVIDENCE_INCOMPLETE';
+      } else if (val.enforcementLevel && val.enforcementLevel !== 'OS_SANDBOX_ENFORCED') {
+        out.status = 'BLOCKED';
+        out.detail = out.detail || 'MISSING_MANDATORY_SANDBOX_RECEIPT';
+      }
+    }
+    return out;
   };
 
   const report = {
@@ -33,6 +51,7 @@ export function buildFullstackVerificationReport({ architecture, layers = {} } =
     syntaxAndContracts: normalize(layers.syntaxAndContracts, true),
     frontendUnit: normalize(layers.frontendUnit, uiReq),
     backendUnit: normalize(layers.backendUnit, apiReq),
+    independentTrustedTests: normalize(layers.independentTrustedTests, apiReq),
     database: normalize(layers.database, dbReq),
     apiIntegration: normalize(layers.apiIntegration, apiReq),
     authentication: normalize(layers.authentication, authReq),
@@ -52,6 +71,7 @@ export function buildFullstackVerificationReport({ architecture, layers = {} } =
     syntaxAndContracts: true,
     frontendUnit: uiReq,
     backendUnit: apiReq,
+    independentTrustedTests: apiReq,
     database: dbReq,
     apiIntegration: apiReq,
     authentication: authReq,

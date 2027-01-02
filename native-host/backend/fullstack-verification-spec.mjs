@@ -81,42 +81,196 @@ export function createVerificationOperationObserver() {
   };
 }
 
+const SUPPORTED_INDEPENDENT_ASSERTIONS = new Set([
+  'statusEquals',
+  'contentTypeEquals',
+  'equals',
+  'exists',
+  'type',
+  'contains',
+  'arrayLength',
+  'numericEquals',
+  'numericWithinTolerance',
+  'fieldEquals'
+]);
+
 /**
- * P04: Generic, backend-controlled independent trusted test suite resolver.
- * Never reads or copies candidate-generated tests; derives assertions strictly
- * from approved applicationContract & architecture metadata.
+ * Phase 4I.3.6A.21B (A03) — Generic, backend-controlled independent behavioural test suite.
+ * Never relies on metadata-only route counts. Derives deterministic executable checks
+ * strictly from approved applicationContract & architecture metadata.
+ * Fails closed with explicit codes when business semantics are missing or unsupported.
  */
 export function resolveTrustedBackendTestSuite({
   projectId,
   architecture = {},
-  applicationContract = null
+  applicationContract = null,
+  manifest = null
 } = {}) {
   if (!architecture?.backendRequired) {
-    return { ok: true, required: false, trustedTestFilesMap: null, provenance: null };
+    return { ok: true, required: false, trustedTestFilesMap: null, provenance: null, checkIds: [], coveredRequirementIds: [] };
   }
   const routes = Array.isArray(applicationContract?.api?.routes) ? applicationContract.api.routes : [];
   if (routes.length === 0) {
-    return { ok: false, required: true, code: 'TRUSTED_TEST_SUITE_MISSING', reason: 'No approved API routes available to derive independent trusted tests.' };
+    return {
+      ok: false,
+      required: true,
+      code: 'INDEPENDENT_BEHAVIOR_CONTRACT_MISSING',
+      reason: 'No approved API routes available to derive independent behavioural verification.'
+    };
   }
-  const safeMeta = JSON.stringify({
+
+  const workerEntry = architecture?.backendEntry
+    ? String(architecture.backendEntry).replace(/\\/g, '/')
+    : (manifest ? (resolveBackendWorker(manifest, architecture).path || 'backend/worker.cjs') : 'backend/worker.cjs');
+
+  const checks = [];
+  const coveredRequirementIds = new Set();
+
+  for (let i = 0; i < routes.length; i++) {
+    const r = routes[i];
+    if (!r || typeof r !== 'object' || !r.path || !r.method) continue;
+    const method = String(r.method).toUpperCase();
+    const routePath = String(r.path);
+    const reqId = r.requirementId || r.requirementIds?.[0] || `ROUTE-${i + 1}`;
+    const assertions = Array.isArray(r.assertions) ? r.assertions : [];
+
+    // Reject unsupported assertion operators instead of silently skipping them
+    for (const a of assertions) {
+      if (!a || typeof a !== 'object' || !SUPPORTED_INDEPENDENT_ASSERTIONS.has(a.op)) {
+        return {
+          ok: false,
+          required: true,
+          code: 'INDEPENDENT_ASSERTION_UNSUPPORTED',
+          reason: `Unsupported independent assertion operator: ${a?.op || 'UNKNOWN'}`
+        };
+      }
+    }
+
+    if (r.sampleBody !== undefined && assertions.length > 0) {
+      checks.push({
+        checkId: `IND-${i + 1}-SAMPLE`,
+        requirementId: reqId,
+        method,
+        path: routePath,
+        body: r.sampleBody,
+        expectStatus: Number.isInteger(r.expectStatus) ? r.expectStatus : (method === 'POST' ? 201 : 200),
+        assertions
+      });
+      coveredRequirementIds.add(reqId);
+    } else if ((method === 'GET' || method === 'DELETE') && assertions.length > 0) {
+      checks.push({
+        checkId: `IND-${i + 1}-QUERY`,
+        requirementId: reqId,
+        method,
+        path: routePath,
+        body: null,
+        expectStatus: Number.isInteger(r.expectStatus) ? r.expectStatus : 200,
+        assertions
+      });
+      coveredRequirementIds.add(reqId);
+    }
+
+    if (r.invalidBody !== undefined) {
+      checks.push({
+        checkId: `IND-${i + 1}-INVALID`,
+        requirementId: reqId,
+        method,
+        path: routePath,
+        body: r.invalidBody,
+        expectStatus: Number.isInteger(r.invalidExpectStatus) ? r.invalidExpectStatus : 400,
+        assertions: []
+      });
+      coveredRequirementIds.add(reqId);
+    }
+  }
+
+  // Auth / RBAC checks from approved contract
+  if (architecture.authenticationRequired && applicationContract?.authentication?.protectedRoute) {
+    checks.push({
+      checkId: 'IND-AUTH-UNAUTH',
+      requirementId: 'AUTH-UNAUTH',
+      method: 'GET',
+      path: String(applicationContract.authentication.protectedRoute),
+      body: null,
+      expectStatus: 401,
+      assertions: []
+    });
+    coveredRequirementIds.add('AUTH-UNAUTH');
+  }
+
+  // Metadata-only contracts (no behavioural assertions, no invalidBody, no auth rule) MUST fail closed.
+  if (checks.length === 0) {
+    return {
+      ok: false,
+      required: true,
+      code: 'INDEPENDENT_BEHAVIOR_CONTRACT_MISSING',
+      reason: 'Approved contract contains route metadata only without verifiable business behaviour or assertions.'
+    };
+  }
+
+  const probePayload = JSON.stringify({
     projectId: String(projectId || ''),
-    routeCount: routes.length,
-    methods: routes.map((r) => `${String(r.method || 'GET').toUpperCase()} ${String(r.path || '/')}`).sort()
+    workerEntry,
+    checks
   });
+
   const testCode = [
     "const assert = require('node:assert/strict');",
+    "const { execFileSync } = require('node:child_process');",
+    "const fs = require('node:fs');",
+    "const os = require('node:os');",
+    "const path = require('node:path');",
     "const test = require('node:test');",
-    `const META = ${safeMeta};`,
-    "test('independent contract metadata is well-formed and non-empty', () => {",
-    "  assert.equal(META.routeCount > 0, true);",
-    "  assert.equal(Array.isArray(META.methods) && META.methods.length === META.routeCount, true);",
-    "});"
+    `const PROBE = ${probePayload};`,
+    "function getAtPath(obj, dotPath) {",
+    "  if (!dotPath) return obj;",
+    "  return String(dotPath).split('.').reduce((acc, k) => (acc && typeof acc === 'object' ? acc[k] : undefined), obj);",
+    "}",
+    "function runWorker(chk) {",
+    "  const baseTmp = process.argv[2] || os.tmpdir();",
+    "  const reqFile = path.join(baseTmp, 'ind-req-' + Math.random().toString(36).slice(2) + '.json');",
+    "  const dataDir = fs.mkdtempSync(path.join(baseTmp, 'ind-data-'));",
+    "  fs.writeFileSync(reqFile, JSON.stringify({ method: chk.method, path: chk.path, headers: {}, body: chk.body }), 'utf8');",
+    "  try {",
+    "    const workerPath = path.join(process.cwd(), PROBE.workerEntry);",
+    "    const stdout = execFileSync(process.execPath, [workerPath, dataDir, reqFile], { encoding: 'utf8', timeout: 8000 });",
+    "    const line = String(stdout).split(/\\r?\\n/).find((l) => l.startsWith('BROKER_RESPONSE='));",
+    "    if (!line) throw new Error('MISSING_BROKER_RESPONSE');",
+    "    return JSON.parse(line.slice('BROKER_RESPONSE='.length));",
+    "  } finally {",
+    "    try { fs.unlinkSync(reqFile); } catch {}",
+    "    try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch {}",
+    "  }",
+    "}",
+    "function verifyAssertion(a, res) {",
+    "  const val = getAtPath(res.body, a.path);",
+    "  if (a.op === 'numericEquals') { assert.equal(typeof val, 'number'); assert.equal(val, a.value); }",
+    "  else if (a.op === 'numericWithinTolerance') { assert.equal(typeof val, 'number'); assert.equal(Math.abs(val - a.value) <= (a.tolerance ?? 1e-6), true); }",
+    "  else if (a.op === 'equals' || a.op === 'fieldEquals') { assert.deepEqual(val, a.value); }",
+    "  else if (a.op === 'exists') { assert.notEqual(val, undefined); }",
+    "  else if (a.op === 'type') { assert.equal(typeof val, a.value); }",
+    "  else if (a.op === 'contains') { assert.equal(String(val).includes(String(a.value)), true); }",
+    "  else if (a.op === 'arrayLength') { assert.equal(Array.isArray(val) && val.length === a.value, true); }",
+    "  else if (a.op === 'statusEquals') { assert.equal(res.status, a.value); }",
+    "  else { throw new Error('UNSUPPORTED_ASSERTION:' + a.op); }",
+    "}",
+    "for (const chk of PROBE.checks) {",
+    "  test(`${chk.checkId}: ${chk.method} ${chk.path} (req=${chk.requirementId})`, () => {",
+    "    const res = runWorker(chk);",
+    "    assert.equal(res.status, chk.expectStatus, `Expected status ${chk.expectStatus}, got ${res.status}`);",
+    "    for (const a of chk.assertions || []) verifyAssertion(a, res);",
+    "  });",
+    "}"
   ].join('\n');
+
   return {
     ok: true,
     required: true,
-    trustedTestFilesMap: { 'trusted/contract-check.test.cjs': testCode },
-    provenance: 'backend-contract-derived-suite'
+    trustedTestFilesMap: { 'trusted/independent-behavior.test.cjs': testCode },
+    provenance: 'backend-behavioral-contract-suite',
+    checkIds: checks.map((c) => c.checkId),
+    coveredRequirementIds: [...coveredRequirementIds].sort(),
+    checkCount: checks.length
   };
 }
 

@@ -724,6 +724,9 @@ export async function createMode1FullStackAdapters({
           backendUnit: syntaxErrors.length === 0
             ? backendResult.layers.backendUnit
             : { status: 'FAIL', detail: 'Backend syntax errors' },
+          independentTrustedTests: hasBackend
+            ? (backendResult.layers?.independentTrustedTests || { status: 'BLOCKED', detail: 'INDEPENDENT_TRUSTED_TESTS_MISSING' })
+            : { status: 'NOT_REQUIRED' },
           database: backendResult.layers.database,
           apiIntegration: backendResult.layers.apiIntegration,
           authentication: backendResult.layers.authentication,

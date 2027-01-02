@@ -104,7 +104,7 @@ const phase2Compiled = fs.existsSync(phase2TestsDir)
 const memAfterMb = Math.round(os.freemem() / (1024 * 1024));
 
 const result = {
-  phase: '4I.3.6A.20',
+  phase: '4I.3.6A.21B',
   offlineFlagVerified: true,
   sandboxAvailable: fs.existsSync(DEFAULT_SANDBOX),
   nodeVersion: process.version,

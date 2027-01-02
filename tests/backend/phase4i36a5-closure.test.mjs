@@ -110,6 +110,7 @@ test('F01: applicationContract propagated sanitized (zero secrets) to generation
           assert.equal(candidateRevision, 2, 'targeted correction must advance candidateRevision to 2');
           return {
             backendUnit: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
+            independentTrustedTests: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
             database: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
             restartPersistence: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
             apiIntegration: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
@@ -239,7 +240,7 @@ test('F08: missing enforcement receipt on database layer blocks review dispatch'
             applicationContract: {
               schemaVersion: 1,
               database: { entities: [{ table: 'items', primaryKey: 'id', fields: [{ name: 'id', type: 'identifier' }] }] },
-              api: { routes: [{ method: 'GET', path: '/api/items', expectStatus: 200 }] }
+              api: { routes: [{ method: 'GET', path: '/api/items', expectStatus: 200, assertions: [{ op: 'exists', path: 'items' }] }] }
             }
           }),
           generateGroupFn: async () => ({
@@ -248,6 +249,7 @@ test('F08: missing enforcement receipt on database layer blocks review dispatch'
           }),
           verifyFn: async () => ({
             backendUnit: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
+            independentTrustedTests: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
             apiIntegration: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
             // Intentionally missing OS_SANDBOX_ENFORCED on database!
             database: { status: 'PASS' },

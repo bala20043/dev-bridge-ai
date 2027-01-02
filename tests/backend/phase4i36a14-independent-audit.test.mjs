@@ -174,6 +174,7 @@ test('D07: runFullStackWorkflow passes explicit candidateId and candidateRevisio
         }),
         verifyFn: async () => ({
           backendUnit: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
+          independentTrustedTests: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
           apiIntegration: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
           boundaryTesting: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 }
         }),

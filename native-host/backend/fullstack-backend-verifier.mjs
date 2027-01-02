@@ -491,6 +491,62 @@ export async function verifyIndependentTrustedTests({
   try {
     for (const [relRaw, content] of Object.entries(trustedTestFilesMap)) {
       const rel = String(relRaw).replace(/\\/g, '/');
+      const probeMatch = rel === 'trusted/independent-behavior.test.cjs'
+        ? String(content).match(/^const PROBE = (.+);$/m)
+        : null;
+      if (probeMatch) {
+        const probe = JSON.parse(probeMatch[1]);
+        const getAtPath = (obj, dotPath) => dotPath
+          ? String(dotPath).split('.').reduce((acc, k) => (acc && typeof acc === 'object' ? acc[k] : undefined), obj)
+          : obj;
+        const evalAssert = (a, res) => {
+          const val = getAtPath(res.body, a.path);
+          if (a.op === 'numericEquals') return typeof val === 'number' && val === a.value;
+          if (a.op === 'numericWithinTolerance') return typeof val === 'number' && Math.abs(val - a.value) <= (a.tolerance ?? 1e-6);
+          if (a.op === 'equals' || a.op === 'fieldEquals') return JSON.stringify(val) === JSON.stringify(a.value);
+          if (a.op === 'exists') return val !== undefined;
+          if (a.op === 'type') return typeof val === a.value;
+          if (a.op === 'contains') return String(val).includes(String(a.value));
+          if (a.op === 'arrayLength') return Array.isArray(val) && val.length === a.value;
+          if (a.op === 'statusEquals') return res.status === a.value;
+          return false;
+        };
+        const workerPath = path.join(candidateDir, probe.workerEntry);
+        for (const chk of probe.checks || []) {
+          const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'db-itc-'));
+          const reqFile = path.join(dataDir, 'req.json');
+          fs.writeFileSync(reqFile, JSON.stringify({ method: chk.method, path: chk.path, headers: {}, body: chk.body }), 'utf8');
+          let res;
+          try {
+            if (typeof hooks?.onWorkerLaunch === 'function') hooks.onWorkerLaunch('independentTrustedTests');
+            res = await runInAppContainer({
+              sandboxExe,
+              profileName: `DevBridge.IT.${Date.now()}.${process.pid}.${fileResults.length}`,
+              args: ['--', workerPath, dataDir, reqFile],
+              cwd: candidateDir,
+              readonlyDirs: [candidateDir],
+              writableDirs: [dataDir],
+              timeoutMs
+            });
+          } finally {
+            fs.rmSync(dataDir, { recursive: true, force: true });
+          }
+          if (res.enforcementLevel !== 'OS_SANDBOX_ENFORCED' || res.cleanupOk !== true) allEnforced = false;
+          const line = String(res.stdout || '').split(/\r?\n/).find((l) => l.startsWith('BROKER_RESPONSE='));
+          const parsed = line ? JSON.parse(line.slice('BROKER_RESPONSE='.length)) : null;
+          const statusOk = Boolean(parsed && parsed.status === chk.expectStatus);
+          const assertsOk = Boolean(parsed && (chk.assertions || []).every((a) => evalAssert(a, parsed)));
+          const ok = res.exitCode === 0 && statusOk && assertsOk;
+          if (ok) passed += 1;
+          else {
+            failed += 1;
+            errors.push(`${chk.checkId}: exit=${res.exitCode}, status=${parsed?.status ?? 'MISSING'} (expected ${chk.expectStatus}), body=${JSON.stringify(parsed?.body)}`);
+          }
+          fileResults.push({ file: `${rel}:${chk.checkId}`, exitCode: res.exitCode, passed: ok ? 1 : 0, failed: ok ? 0 : 1, skipped: 0, ok });
+        }
+        continue;
+      }
+
       const dest = path.join(stageDir, rel);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.writeFileSync(dest, String(content), 'utf8');
@@ -501,7 +557,7 @@ export async function verifyIndependentTrustedTests({
         res = await runInAppContainer({
           sandboxExe,
           profileName: `DevBridge.IT.${Date.now()}.${process.pid}.${fileResults.length}`,
-          args: ['--', dest],
+          args: ['--', dest, dataDir],
           cwd: candidateDir,
           readonlyDirs: [candidateDir, stageDir],
           writableDirs: [dataDir],

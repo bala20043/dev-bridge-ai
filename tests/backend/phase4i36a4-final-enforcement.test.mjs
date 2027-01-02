@@ -262,6 +262,7 @@ test('R02: compiled restricted-actions.js exports restrictedPlan and backend-onl
         },
         verifyFn: async () => ({
           backendUnit: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
+          independentTrustedTests: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
           apiIntegration: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 },
           boundaryTesting: { status: 'PASS', enforcementLevel: 'OS_SANDBOX_ENFORCED', passed: 1 }
         }),

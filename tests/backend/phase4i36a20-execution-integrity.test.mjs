@@ -423,7 +423,7 @@ test('V37: resolveTrustedBackendTestSuite produces backend-controlled suite from
   });
   assert.equal(resolved.ok, true);
   assert.equal(resolved.required, true);
-  assert.equal(resolved.provenance, 'backend-contract-derived-suite');
+  assert.equal(resolved.provenance, 'backend-behavioral-contract-suite');
   assert.equal(Object.keys(resolved.trustedTestFilesMap).length, 1);
 });
 

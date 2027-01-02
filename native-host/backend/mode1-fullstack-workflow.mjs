@@ -502,7 +502,7 @@ export async function runFullStackWorkflow(
     : {};
   // F08: Require OS_SANDBOX_ENFORCED receipts across ALL mandatory applicable layers derived from trusted architecture.
   const mandatoryEnforcementLayers = [
-    ...(arch.backendRequired ? ['backendUnit', 'apiIntegration'] : []),
+    ...(arch.backendRequired ? ['backendUnit', 'independentTrustedTests', 'apiIntegration'] : []),
     ...(arch.databaseRequired ? ['database', 'restartPersistence'] : []),
     ...(arch.authenticationRequired ? ['authentication'] : []),
     ...(arch.authorizationRequired ? ['authorization'] : [])
